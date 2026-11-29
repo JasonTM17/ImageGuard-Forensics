@@ -473,8 +473,11 @@ def restore(image: np.ndarray, kind: str, params: dict) -> tuple[np.ndarray, dic
             y_out = ip_spat.highboost(stretched, k=boost_k, size=3, sigma=0.9)
         else:
             gam_y = ip_int.gamma_transform(y_ch, gamma=gamma)
-            tile = max(1, min(h, w, max(16, min(h, w) // 8)))
-            eq_y = ip_hist.local_equalize(gam_y, tile=tile, clip_limit=clip_limit)
+            # Dùng CLAHE nội suy song tuyến thay cho local_equalize không nội suy
+            # để tránh hiệu ứng chia ô bàn cờ trên ảnh camera thật.
+            clahe_clip = max(1.0, min(6.0, clip_limit * 60.0))
+            grid = (max(1, min(8, w)), max(1, min(8, h)))
+            eq_y = cv2.createCLAHE(clipLimit=clahe_clip, tileGridSize=grid).apply(gam_y)
             y_out = ip_spat.highboost(eq_y, k=boost_k, size=3, sigma=0.9)
 
         if ycrcb is None:

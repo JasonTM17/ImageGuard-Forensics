@@ -748,3 +748,29 @@ def test_study_keeps_decisive_verdict_without_a_score(verdict, decision) -> None
     assert entry["runtime_decision"] == decision
     assert entry["score"] is None
     assert entry["exclusion_reason"] == "invalid_score"
+
+
+def test_ensemble_prefers_ml_mask_over_cues_mask_without_promotion(monkeypatch) -> None:
+    cues_mask = np.zeros((8, 8), dtype=np.uint8)
+    ml_mask = np.ones((8, 8), dtype=np.uint8)
+    screen_mask = np.full((8, 8), 2, dtype=np.uint8)
+    _patch_members(
+        monkeypatch,
+        cues=_FakeMember(_result(0.85, Verdict.INCONCLUSIVE, mask=cues_mask)),
+        ml=_FakeMember(
+            _result(0.9, Verdict.SUSPICIOUS_INDICATION, method=MethodName.DEEPFAKE_ML, mask=ml_mask)
+        ),
+        screen=_FakeMember(
+            _result(
+                0.85,
+                Verdict.SUSPICIOUS_INDICATION,
+                method=MethodName.DEEPFAKE_SCREEN_COC,
+                mask=screen_mask,
+            )
+        ),
+    )
+    res = DeepfakeEnsemble().analyze(_doc(_synthetic_face_frame()), load_thresholds())
+    assert res.verdict is Verdict.SUSPICIOUS_INDICATION
+    assert res.evidence["promoted_from_member"] is None
+    assert res.evidence["mask_from"] == "deepfake_ml"
+    assert res.mask is ml_mask

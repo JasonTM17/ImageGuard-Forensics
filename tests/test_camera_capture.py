@@ -318,3 +318,36 @@ def test_capture_burst_helper_returns_primary_from_module(
     dlg = dlg_mod.CameraCaptureDialog(out_dir=tmp_path)
     assert dlg._capture_burst(1, tmp_path) == expected
     assert calls == [5]
+
+
+def test_capture_device_frame_skips_initial_black_warmup_frames(
+    tmp_path: Path, monkeypatch
+) -> None:
+    black = np.zeros((64, 96, 3), dtype=np.uint8)
+    bright = np.full((64, 96, 3), 90, dtype=np.uint8)
+
+    class _WarmupCap:
+        def __init__(self) -> None:
+            self.reads = 0
+            self.released = False
+            self._seq = [black, black, black, bright]
+
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            idx = min(self.reads, len(self._seq) - 1)
+            self.reads += 1
+            return True, self._seq[idx].copy()
+
+        def release(self) -> None:
+            self.released = True
+
+    cap = _WarmupCap()
+    monkeypatch.setattr(camera_mod, "_open_capture", lambda _idx: cap)
+
+    out = camera_mod.capture_device_frame(device_index=1, out_dir=tmp_path, warmup_frames=2)
+    assert cap.released is True
+    assert cap.reads == 4
+    doc = safe_open(out)
+    np.testing.assert_array_equal(doc.array, bright)

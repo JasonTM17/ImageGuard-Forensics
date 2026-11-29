@@ -229,9 +229,15 @@ class DeepfakeEnsemble:
             if promoted_from is not None:
                 verdict = Verdict.SUSPICIOUS_INDICATION
 
-        # An overriding detector owns the overlay; another member's mask may
-        # highlight an entirely different face or only a texture cue.
-        mask_from = promoted_from if promoted_from is not None else next(iter(masks), None)
+        # An overriding detector owns the overlay; otherwise prefer ML face masks
+        # over coarse texture-cue masks so UI overlays highlight the face box.
+        if promoted_from is not None:
+            mask_from = promoted_from
+        else:
+            mask_from = next(
+                (k for k in ("deepfake_ml", "deepfake_screen") if k in masks),
+                next(iter(masks), None),
+            )
         mask = masks.get(mask_from) if mask_from is not None else None
         evidence.update(
             members=members_detail,

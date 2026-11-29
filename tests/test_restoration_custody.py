@@ -182,3 +182,19 @@ def test_wiener_and_richardson_lucy_custody_and_determinism() -> None:
     np.testing.assert_array_equal(img, orig)
     np.testing.assert_array_equal(rl1, rl2)
     assert rl1.dtype == np.uint8 and rl1.shape == img.shape
+
+
+def test_cam_calibrate_single_camera_avoids_tile_checkerboard() -> None:
+    from imageguard.evaluation.enhance_metrics import ssim
+
+    yy, xx = np.mgrid[0:128, 0:128].astype(np.float32)
+    grad = np.clip(65.0 + 0.6 * xx + 0.4 * yy, 0, 255).astype(np.uint8)
+    smooth = np.stack([grad, grad, grad], axis=-1)
+
+    out, meta = restore(smooth, "cam_calibrate", {"gamma": 0.85, "clip_limit": 0.04, "boost_k": 1.3})
+    assert meta["dual_matched"] is False
+    s_val = ssim(out, smooth)
+    assert s_val is not None and s_val >= 0.70
+    # Smooth gradients must not jump sharply across 16px tile boundaries.
+    col_diffs = np.abs(np.diff(out[:, :, 0].astype(np.int16), axis=1))
+    assert int(col_diffs.max()) < 25

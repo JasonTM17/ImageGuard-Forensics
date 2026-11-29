@@ -81,6 +81,16 @@ def _read_frame_from_device(device_index: int, warmup_frames: int) -> np.ndarray
             ok, candidate = cap.read()
             if ok and _is_valid_bgr_frame(candidate):
                 frame = candidate
+        if frame is not None and int(frame.max()) <= 8 and float(frame.mean()) < 2.0:
+            # Một số camera USB DirectShow trả khung đen trước khi tự cân sáng xong.
+            for _ in range(12):
+                ok, candidate = cap.read()
+                if not ok or not _is_valid_bgr_frame(candidate):
+                    break
+                frame = candidate
+                if float(candidate.mean()) >= 2.0 or int(candidate.max()) > 8:
+                    break
+                time.sleep(0.03)
         if frame is None:
             raise RuntimeError(
                 f"Không đọc được khung hình hợp lệ từ camera (index={idx})."
