@@ -31,7 +31,7 @@
 
 **ImageGuard Forensics** là hệ thống phần mềm phân tích và định vị dấu hiệu giả mạo ảnh số trên máy tính cá nhân (*Desktop PySide6* và *CLI JSON*), kết hợp chặt chẽ giữa nền tảng Xử lý ảnh số kinh điển, thư viện tự cài đặt thuần NumPy (`imageguard.ipkit`), cơ chế thu nhận đa camera vật lý an toàn, mô-đun tổng hợp gắn khuôn mặt Deepfake phục vụ trình diễn kiểm chứng (`face_swap_demo`) và các mô hình sàng lọc Deepfake ngoại tuyến (`ONNX`). Thiết kế cốt lõi tách biệt hoàn toàn động cơ phân tích không phụ thuộc Qt khỏi giao diện đồ họa, áp dụng cổng kiểm soát an toàn đầu vào `safe_open()`, khóa 100% ngưỡng cấu hình theo chữ ký SHA-256 trong `configs/thresholds.yaml`, cô lập tuyệt đối nhánh *Tăng cường quan sát* lẫn mô-đun tạo kịch bản khỏi kết luận pháp y và chuẩn hóa hợp nhất quyết định bằng bộ luật 5 trạng thái tất định (`fusion.combine`).
 
-Trên quy mô mã nguồn `27.113 LOC` (`133` tệp Python, `17` mô-đun `ipkit`), hệ thống vượt qua toàn bộ ca kiểm thử tự động trong dự án (`ruff` 0 lỗi). Về mặt thực nghiệm, báo cáo trình bày đầy đủ cả kết quả chính thức trên cohort CASIA-CMFD `103` cặp (`Keypoint SIFT` đạt `94/103` edited recall, `IoU = 0,4607`; `Block-DCT` giữ `0/103` cảnh báo trên ảnh gốc và tuân thủ cổng khoa học `criterion-B FAIL`), đối chứng `716` ảnh *Caught on Camera* (`CoC Xception` đạt `AUC = 0,9847`, dương tính giả `3,3%`), nghiên cứu tăng cường cổ điển `N=24`, loạt kiểm chứng trên `14` khung hình đa camera thật (`Webcam`, `USB`, `Dual-Camera`, `Burst 10 khung`), `137` ảnh quay lại màn hình đa góc (`h0-v15`, `h0-v45`), `12` chuỗi video số `FF++/DFDC`, `40` ảnh tự nhiên `CoMoFoD` (`Block-DCT` đạt `Macro IoU = 0,7074`) và phép kiểm chứng khép kín **gắn khuôn mặt Face-Swap trực tiếp lên ảnh Webcam thật** (đưa điểm `GenConViT-ED` từ `0,0089–0,0795` lên `0,9999–1,0000` và `CoC Xception` lên `0,9942–0,9979`).
+Trên quy mô mã nguồn `29.367 LOC` (`137` tệp Python, `17` mô-đun `ipkit`), hệ thống vượt qua toàn bộ `2.266` ca kiểm thử tự động thực thi trong dự án (`ruff` 0 lỗi). Về mặt thực nghiệm, báo cáo trình bày đầy đủ cả kết quả chính thức trên cohort CASIA-CMFD `103` cặp (`Keypoint SIFT` đạt `94/103` edited recall, `IoU = 0,4607`; `Block-DCT` giữ `0/103` cảnh báo trên ảnh gốc và tuân thủ cổng khoa học `criterion-B FAIL`), đối chứng `716` ảnh *Caught on Camera* (`CoC Xception` đạt `AUC = 0,9847`, dương tính giả `3,3%`), nghiên cứu tăng cường cổ điển `N=24`, loạt kiểm chứng trên `14` khung hình đa camera thật (`Webcam`, `USB`, `Dual-Camera`, `Burst 10 khung`), `137` ảnh quay lại màn hình đa góc (`h0-v15`, `h0-v45`), `12` chuỗi video số `FF++/DFDC`, `40` ảnh tự nhiên `CoMoFoD` (`Block-DCT` đạt `Macro IoU = 0,7074`) và phép kiểm chứng khép kín **gắn khuôn mặt Face-Swap trực tiếp lên ảnh Webcam thật** (đưa điểm `GenConViT-ED` từ `0,0089–0,0795` lên `0,9999–1,0000` và `CoC Xception` lên `0,9942–0,9979`).
 
 **Từ khóa:** *ImageGuard Forensics*, xử lý ảnh số, Copy-Move Forgery Detection (`SIFT`, `Block-DCT`), Deepfake 6 trụ cột, Face-Swap kiểm chứng, `Caught on Camera`, `Dual-Camera`, `SQLite WAL`, `PySide6`.
 
@@ -164,7 +164,7 @@ Mục đích tổng quát của tiểu luận là nghiên cứu lý thuyết, th
 
 ## 2.1. Công cụ, ngôn ngữ lập trình, thư viện và môi trường vận hành
 
-Hệ thống được phát triển bằng **Python (`>= 3.13`; kiểm chứng thực tế trên Python `3.14.2`)** với tổ chức mã nguồn phân rã thành **10 gói chức năng** gồm tổng cộng **133 tệp `.py` (`27.113` dòng mã LOC)** bên trong `src/imageguard/`, đi kèm **15 script đánh giá/vận hành** (`scripts/`) và **371 tệp kiểm thử tự động** (`tests/test_*.py`). Quy mô và thư viện nền tảng được thống kê tại **Bảng 2.1** và **Bảng 2.2**.
+Hệ thống được phát triển bằng **Python (`>= 3.13`; kiểm chứng thực tế trên Python `3.14.2`)** với tổ chức mã nguồn phân rã thành **10 gói chức năng** gồm tổng cộng **137 tệp `.py` (`29.367` dòng mã LOC)** bên trong `src/imageguard/`, đi kèm **16 script đánh giá/vận hành** (`scripts/`) và **373 tệp kiểm thử tự động** (`tests/test_*.py`). Quy mô và thư viện nền tảng được thống kê tại **Bảng 2.1** và **Bảng 2.2**.
 
 **Bảng 2.1: Danh mục công cụ, thư viện phần mềm và các mô hình ONNX tùy chọn (đính kèm SHA-256).**
 
@@ -178,23 +178,23 @@ Hệ thống được phát triển bằng **Python (`>= 3.13`; kiểm chứng t
 | **SQLAlchemy** | `2.1.6` (khai báo `>=2.0`) | Ánh xạ ORM 7 mô hình dữ liệu SQLite WAL (`SCHEMA_VERSION = 1`). |
 | **PyYAML** | `6.0.3` (khai báo `>=6.0`) | Đọc tệp ngưỡng tập trung `configs/thresholds.yaml` và cấu hình giám sát thư mục `ingest`. |
 | **ONNX Runtime** *(tùy chọn)* | `onnxruntime>=1.29` | Thực thi suy luận CPU cho mô hình ONNX (`CPUExecutionProvider`, tắt log thừa, chế độ tuần tự `ORT_SEQUENTIAL`). |
-| **Ruff & Pytest** | Công cụ kiểm định phát triển | Kiểm tra chất lượng mã tĩnh (`ruff check`) và thực thi bộ 2.252+ bài test tự động (`pytest`). |
+| **Ruff & Pytest** | Công cụ kiểm định phát triển | Kiểm tra chất lượng mã tĩnh (`ruff check`) và thực thi bộ 2.266+ bài test tự động (`pytest`). |
 
-**Bảng 2.2: Thống kê quy mô cấu trúc mã nguồn `src/imageguard/` (133 tệp, 27.113 LOC).**
+**Bảng 2.2: Thống kê quy mô cấu trúc mã nguồn `src/imageguard/` (137 tệp, 29.367 LOC).**
 
 | Gói thành phần (`src/imageguard/`) | Số tệp `.py` | Số dòng mã (LOC) | Trách nhiệm kiến trúc chính |
 | :--- | :---: | :---: | :--- |
-| **`evaluation/`** | 22 | 6.943 | Sinh dữ liệu tổng hợp (`synthforge`, `modelforge`), adapter CASIA/CoMoFoD, bộ đo R1–R5, nghiên cứu tăng cường & bootstrap. |
+| **`evaluation/`** | 24 | 7.465 | Sinh dữ liệu tổng hợp (`synthforge`, `modelforge`, `face_swap_demo`, `live_tamper_demo`), adapter CASIA/CoMoFoD, bộ đo R1–R5, nghiên cứu tăng cường & bootstrap. |
 | **`ipkit/`** | 21 | 6.218 | Thư viện 17 mô-đun toán tử Xử lý ảnh thuần NumPy (không `cv2`) ánh xạ giáo trình Chương 2–7. |
+| **`ui/`** | 22 | 5.411 | Giao diện Desktop PySide6 (5 màn hình `screens/`, hộp thoại camera & phòng trình diễn `widgets/`, luồng nền `workers.py`, lọc lỗi `error_redaction.py`). |
 | **`forensics/`** | 35 | 5.296 | Lõi phát hiện giả mạo không Qt (`keypoint/`, `block/`, `auxiliary/`, `ml/`, `localize/`, `fusion.py`, `registry.py`). |
-| **`ui/`** | 20 | 3.791 | Giao diện Desktop PySide6 (5 màn hình `screens/`, hộp thoại camera & demo `widgets/`, luồng nền `workers.py`, lọc lỗi `error_redaction.py`). |
-| **`ingest/`** | 9 | 2.272 | Thu nhận đa camera, Burst 4–6 khung, Session Reference 8 giờ, kéo ảnh IP/IoT anti-SSRF, theo dõi thư mục & `CustodyLog`. |
+| **`ingest/`** | 9 | 2.384 | Thu nhận đa camera (kèm dò chi tiết & cảnh báo sáng), Burst 4–6 khung, Session Reference 8 giờ, kéo ảnh IP/IoT anti-SSRF, theo dõi thư mục & `CustodyLog`. |
 | **`core/`** | 10 | 689 | Cổng an toàn `safe_open()`, cấu hình YAML snapshot, mô hình dữ liệu (`ForensicReport`, `AlgorithmResult`), enums, mã lỗi, giới hạn. |
 | **`services/`** | 5 | 675 | Tầng điều phối `AnalysisService`, `HistoryService`, `ReportService`, `EvaluationService`. |
 | **`storage/`** | 5 | 504 | SQLite WAL engine (`db.py`), 7 lớp ORM (`models.py`), `ArtifactStore` (đường dẫn tương đối) và repository. |
 | **`enhancement/`** | 3 | 464 | Lớp điều phối tăng cường chỉ xem không Qt (`derive.py`) và bộ suy luận NAFNet ONNX (`nafnet.py`). |
 | **Gốc (`cli.py`, `__main__.py`, `__init__.py`)** | 3 | 261 | Điểm vào thống nhất cho 4 lệnh con `gui`, `analyze`, `eval`, `ingest`. |
-| **Tổng cộng** | **133** | **27.113** | Cộng thêm **15 script** trong `scripts/` và **371 tệp** `test_*.py` trong `tests/`. |
+| **Tổng cộng** | **137** | **29.367** | Cộng thêm **16 script** trong `scripts/` (`4.528 LOC`) và **373 tệp** `test_*.py` trong `tests/` (`38.149 LOC`). |
 
 Bên cạnh mã Python, hệ thống hỗ trợ **4 mô hình ONNX tùy chọn** đặt tại `models/` (bị loại khỏi kho Git, **tuyệt đối không tự tải qua mạng lúc chạy**, xác thực kích thước byte và mã băm **SHA-256** trước mọi phiên chạy; thiếu tệp trả `NOT_APPLICABLE`, sai hash báo `ERROR`):
 1. **`face_detection_yunet_2023mar.onnx`** (`232.589 bytes`, SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`, giấy phép **MIT**, OpenCV Zoo [20]): Định vị hộp giới hạn khuôn mặt và 5 điểm mốc landmark; không trích vector định danh.
@@ -495,15 +495,15 @@ Khi gọi `python -m imageguard analyze`, stdout xuất chính xác **một đ�
 
 ## 4.2. Phương pháp luận đánh giá và kiểm định phần mềm tự động
 
-Hệ thống áp dụng bộ chỉ số **R1–R5** tách biệt trạng thái abstention `INCONCLUSIVE` khỏi nhóm quyết định rõ ràng (`R1`), đo đồng thời cả **Macro IoU**, **Micro IoU** và **Boundary F1@8 (`bF1@8`)** giữ nguyên `IoU=0` khi thiếu mặt nạ (`R2`), tách sai lệch trên ảnh gốc đối chứng và điều kiện biến dạng (`R3`, `R4`), đồng thời kiểm soát tương quan cụm video nguồn bằng *GroupKFold* và *cluster bootstrap* (`R5`) [18, 19]. Kết quả chạy kiểm định tự động toàn dự án sau lần hoàn thiện cuối của mã nguồn (`commit 887cb33`) được tổng hợp tại **Bảng 4.2**.
+Hệ thống áp dụng bộ chỉ số **R1–R5** tách biệt trạng thái abstention `INCONCLUSIVE` khỏi nhóm quyết định rõ ràng (`R1`), đo đồng thời cả **Macro IoU**, **Micro IoU** và **Boundary F1@8 (`bF1@8`)** giữ nguyên `IoU=0` khi thiếu mặt nạ (`R2`), tách sai lệch trên ảnh gốc đối chứng và điều kiện biến dạng (`R3`, `R4`), đồng thời kiểm soát tương quan cụm video nguồn bằng *GroupKFold* và *cluster bootstrap* (`R5`) [18, 19]. Kết quả chạy kiểm định tự động toàn dự án sau lần hoàn thiện cuối cùng của mã nguồn & phòng trình diễn Camera USB được tổng hợp tại **Bảng 4.2**.
 
-**Bảng 4.2: Tổng hợp kết quả kiểm thử tự động phần mềm (`verify_env.py`, `ruff`, `pytest`) thực thi trên `HEAD 887cb33`.**
+**Bảng 4.2: Tổng hợp kết quả kiểm thử tự động phần mềm (`verify_env.py`, `ruff`, `pytest`) sau hoàn thiện cuối cùng.**
 
 | Hạng mục kiểm định | Lệnh thực thi kiểm chứng | Kết quả quan sát trực tiếp | Phạm vi bao phủ |
 | :--- | :--- | :--- | :--- |
 | **Kiểm tra môi trường** | `.venv\Scripts\python.exe scripts\verify_env.py --check` | `Exit code: 0` (Windows 11, Python 3.14.2, OpenCV 4.14.0 SIFT=yes, Haar Cascade=available, SQLAlchemy 2.1.6, PySide6 6.12.0) | Khả năng nạp toàn bộ thư viện lõi, bộ trích SIFT và XML định vị khuôn mặt |
 | **Kiểm tra chất lượng mã tĩnh** | `ruff check src tests scripts` | `Exit code: 0` — **`All checks passed!`** | Quy chuẩn mã hóa, lỗi tiềm ẩn, bảo mật và độ sạch toàn bộ mã nguồn |
-| **Kiểm thử đơn vị & tích hợp** | `QT_QPA_PLATFORM=offscreen .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` | `Exit code: 0` — **`2.252 passed, 9 skipped, 1 warning`** trong `528,33 s` | Bao phủ `ipkit` (325+ tests trước đó), `safe_open`, Copy-Move, Aux, Deepfake 6 trụ cột, ONNX/YuNet, Dual-Cam/Burst, SQLite WAL, Fusion và PySide6 UI (*cảnh báo duy nhất là `DecompressionBombWarning` được test chủ đích tạo ra để kiểm chứng chặn bom ảnh*) |
+| **Kiểm thử đơn vị & tích hợp** | `QT_QPA_PLATFORM=offscreen .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` | `Exit code: 0` — **`2.266 passed, 9 skipped, 1 warning`** trong `487,34 s` | Bao phủ `ipkit` (325+ tests trước đó), `safe_open`, Copy-Move, Aux, Deepfake 6 trụ cột, ONNX/YuNet, Dual-Cam/Burst, Face-Swap/Live Demo, SQLite WAL, Fusion và PySide6 UI (*cảnh báo duy nhất là `DecompressionBombWarning` được test chủ đích tạo ra để kiểm chứng chặn bom ảnh*) |
 
 ## 4.3. Kết quả thực nghiệm phát hiện dấu hiệu giả mạo, Deepfake và tăng cường
 
@@ -735,12 +735,15 @@ python -m venv .venv
 .\.venv\Scripts\python.exe scripts\demo_preflight.py --smoke-live --camera 0
 ```
 
-**Bước 2 — Khởi chạy Giao diện Đồ họa Desktop (GUI):**
+**Bước 2 — Khởi chạy Giao diện Đồ họa Desktop (GUI) một chạm kèm tiền kiểm:**
 
 ```powershell
+.\Chay_Demo_Bao_Ve.bat
 .\.venv\Scripts\python.exe -m imageguard gui
 .\.venv\Scripts\python.exe -m imageguard gui path\to\sample.jpg
 ```
+
+*(Phím tắt trình diễn nhanh: `Ctrl+Shift+D` mở Phòng trình diễn trực tiếp, `Ctrl+Shift+C` mở Chụp Camera, `F5` chạy phân tích; bên trong Phòng trình diễn trực tiếp dùng `F8` bật/dừng Camera, `F5` Face-Swap, `F6` Quay màn hình USB, `F7` Live Copy-Move.)*
 
 **Bước 3 — Kịch bản trình diễn khép kín đối chứng Camera thật và ảnh gắn Deepfake:**
 - **Cách 1 — Trình diễn nhanh một chạm trong *Phòng trình diễn trực tiếp (`LiveDemoStudioDialog`)*:**
@@ -773,7 +776,7 @@ python -m venv .venv
 ## 5.1. Đánh giá kết quả đạt được
 
 Đồ án **ImageGuard Forensics** đã hoàn thành toàn diện các mục tiêu thiết kế, kết nối chặt chẽ giữa lý thuyết Xử lý ảnh số kinh điển với thực hành kỹ thuật phần mềm chuẩn mực:
-1. **Kiến trúc vững chắc & kiểm chứng phần mềm triệt để:** `27.113 LOC` (`133` tệp) sạch lỗi tĩnh (`ruff` 0 lỗi), vượt qua **`2.252/2.252` ca kiểm thử chạy thực tế** (`pytest`, `9 skipped`), cách ly hoàn toàn nhánh *Enhance* / `ipkit` khỏi kết luận pháp y, bảo vệ tệp vào qua `safe_open()` và lưu trữ tái lập bằng 7 mô hình SQLite WAL.
+1. **Kiến trúc vững chắc & kiểm chứng phần mềm triệt để:** `29.367 LOC` (`137` tệp) sạch lỗi tĩnh (`ruff` 0 lỗi), vượt qua **`2.266/2.266` ca kiểm thử chạy thực tế** (`pytest`, `9 skipped`), cách ly hoàn toàn nhánh *Enhance* / `ipkit` khỏi kết luận pháp y, bảo vệ tệp vào qua `safe_open()` và lưu trữ tái lập bằng 7 mô hình SQLite WAL.
 2. **Làm chủ thuật toán Xử lý ảnh số từ gốc:** Triển khai đầy đủ hai nhánh Copy-Move bổ trợ nhau (đạt `94/103` edited recall & `IoU = 0,4607` với Keypoint; `0/103` gắn cờ ảnh gốc với Block-DCT trên cohort CASIA-CMFD 103 cặp [15]), hoàn thiện bộ **17 mô-đun thuần NumPy `ipkit`** bám sát toàn bộ Chương 2–7 [1, 2], đường ống 6 trụ cột phát hiện bất thường mặt và thu nhận đa camera an toàn.
 3. **Thực nghiệm trung thực, minh bạch cơ chế:** Báo cáo thẳng thắn cổng `criterion-B FAIL` trên Block `.007` (`+1 < +5`), kết quả âm tính DIP Logistic (`AUC = 0,329`), nghịch lý tăng cường cổ điển (`N=24`: tăng PSNR không tăng khả năng phát hiện), thực nghiệm đối chứng nhân quả cơ chế `promoted_from_member` trên 716 ảnh *Caught on Camera* (`CoC Xception` `AUC = 0,9847`, báo nhầm `3,3%` so với Ensemble `35,3%` [17]) và quy trình thực nghiệm khép kín gắn khuôn mặt Face-Swap trực tiếp lên ảnh Webcam/USB thật (nâng điểm phát hiện từ `0,0371–0,0651` lên `0,8571–0,8894`).
 

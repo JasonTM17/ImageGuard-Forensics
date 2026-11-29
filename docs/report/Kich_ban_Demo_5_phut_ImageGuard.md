@@ -6,12 +6,16 @@ Tài liệu tóm tắt thao tác thực hành tại buổi báo cáo trước gi
 
 ## 0. Kiểm tra trước giờ lên trình bày (30 giây)
 
-Mở PowerShell tại `D:\ImageGuard_Forensics` và chạy:
+Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuard_Forensics` để tự động kiểm tra nhanh phần cứng/ONNX rồi mở GUI, hoặc mở PowerShell chạy:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\demo_preflight.py --smoke-live --camera 0
 .\.venv\Scripts\python.exe -m imageguard gui
 ```
+
+**Phím tắt thao tác một tay khi đang cầm Camera USB:**
+- Trên **Tab Phân tích:** `Ctrl+Shift+D` (Mở Phòng trình diễn trực tiếp), `Ctrl+Shift+C` (Mở Chụp từ Camera), `F5` (Chạy phân tích).
+- Trong **Phòng trình diễn trực tiếp (`LiveDemoStudioDialog`):** `F8` (Bật/Dừng Camera trực tiếp), `F5` (Đối chứng Face-Swap khép kín), `F6` (Kiểm chứng Quay màn hình qua USB), `F7` (Chụp & Tạo Copy-Move trên ảnh thật).
 
 **Kiểm tra nhanh trên bảng preflight:**
 - Cả 4 mô hình ONNX (`YuNet`, `GenConViT-ED`, `CoC Xception`, `NAFNet`) đều báo `[PASS]`.

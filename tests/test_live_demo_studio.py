@@ -284,3 +284,23 @@ def test_live_demo_studio_copymove_and_screen_recapture(qtbot, services, tmp_pat
     assert "Quay màn hình USB" in dlg.lbl_delta.text()
     dlg._accept_orig()
     assert "deepfake_screen" in dlg.recommended_methods
+
+
+def test_presentation_shortcuts_registered(qtbot, services, tmp_path: Path) -> None:
+    from imageguard.ui.screens.analyze import AnalyzeScreen
+
+    analysis, _ = services
+    scr = AnalyzeScreen(analysis)
+    qtbot.addWidget(scr)
+    assert "F5" in scr.btn_run.toolTip()
+    assert "Ctrl+Shift+D" in scr.btn_live_demo.toolTip()
+    assert "Ctrl+Shift+C" in scr.btn_camera.toolTip()
+    assert scr._sc_run.key().toString() == "F5"
+
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+    assert "F5" in dlg.btn_compare.toolTip()
+    assert "F6" in dlg.btn_screen_recap.toolTip()
+    assert "F7" in dlg.btn_live_copymove.toolTip()
+    assert "F8" in dlg.btn_live.toolTip()
+    assert dlg._sc_live.key().toString() == "F8"

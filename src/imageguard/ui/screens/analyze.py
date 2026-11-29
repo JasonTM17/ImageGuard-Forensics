@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -89,6 +90,7 @@ class AnalyzeScreen(QWidget):
         apply_a11y(self.btn_open, strings.A11Y_ANALYZE_OPEN)
         self.btn_open.clicked.connect(self._pick_file)
         self.btn_camera = QPushButton(strings.CAMERA_BTN_OPEN)
+        self.btn_camera.setToolTip("Phím tắt: Ctrl+Shift+C")
         apply_a11y(self.btn_camera, strings.A11Y_CAMERA_OPEN)
         self.btn_camera.clicked.connect(self._capture_camera)
         file_row.addWidget(self.btn_open, 1)
@@ -100,6 +102,7 @@ class AnalyzeScreen(QWidget):
         apply_a11y(self.btn_demo_sample, strings.A11Y_DEMO_SAMPLE)
         self.btn_demo_sample.clicked.connect(self._open_demo_sample)
         self.btn_live_demo = QPushButton(strings.BTN_LIVE_DEMO)
+        self.btn_live_demo.setToolTip("Phím tắt: Ctrl+Shift+D")
         apply_a11y(self.btn_live_demo, strings.A11Y_LIVE_DEMO)
         self.btn_live_demo.clicked.connect(self._open_live_demo)
         demo_row.addWidget(self.btn_demo_sample, 1)
@@ -216,6 +219,7 @@ class AnalyzeScreen(QWidget):
         rl.addWidget(methods_box)
 
         self.btn_run = QPushButton(strings.BTN_RUN)
+        self.btn_run.setToolTip("Phím tắt: F5")
         apply_a11y(self.btn_run, strings.A11Y_ANALYZE_RUN)
         self.btn_run.setEnabled(False)
         self.btn_run.clicked.connect(self._run)
@@ -278,6 +282,19 @@ class AnalyzeScreen(QWidget):
 
         self._refresh_ref_status()
         self.setAcceptDrops(True)
+        self._init_shortcuts()
+
+    def _init_shortcuts(self) -> None:
+        self._sc_run = QShortcut(QKeySequence("F5"), self)
+        self._sc_run.activated.connect(lambda: self._run() if self.btn_run.isEnabled() else None)
+        self._sc_live_demo = QShortcut(QKeySequence("Ctrl+Shift+D"), self)
+        self._sc_live_demo.activated.connect(
+            lambda: self._open_live_demo() if self.btn_live_demo.isEnabled() else None
+        )
+        self._sc_camera = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
+        self._sc_camera.activated.connect(
+            lambda: self._capture_camera() if self.btn_camera.isEnabled() else None
+        )
 
     # --- session reference ---
     def _refresh_ref_status(self) -> None:

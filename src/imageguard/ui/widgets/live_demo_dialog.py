@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 from PIL import Image
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -239,6 +240,7 @@ class LiveDemoStudioDialog(QDialog):
         cam_row.addWidget(self.btn_refresh_cams)
 
         self.btn_live = QPushButton(strings.LIVE_DEMO_START)
+        self.btn_live.setToolTip("Phím tắt: F8")
         self.btn_live.clicked.connect(self._toggle_live)
         cam_row.addWidget(self.btn_live)
 
@@ -313,6 +315,7 @@ class LiveDemoStudioDialog(QDialog):
         rl = QVBoxLayout(right)
 
         self.btn_compare = QPushButton(strings.LIVE_DEMO_COMPARE_BTN)
+        self.btn_compare.setToolTip("Phím tắt: F5")
         self.btn_compare.setStyleSheet(
             "font-weight:bold; padding:8px; background:#1d4ed8; color:white; border-radius:4px;"
         )
@@ -321,8 +324,10 @@ class LiveDemoStudioDialog(QDialog):
 
         extra_demo_row = QHBoxLayout()
         self.btn_screen_recap = QPushButton(strings.LIVE_DEMO_SCREEN_BTN)
+        self.btn_screen_recap.setToolTip("Phím tắt: F6")
         self.btn_screen_recap.clicked.connect(lambda: self.run_screen_recapture_check())
         self.btn_live_copymove = QPushButton(strings.LIVE_DEMO_COPYMOVE_BTN)
+        self.btn_live_copymove.setToolTip("Phím tắt: F7")
         self.btn_live_copymove.clicked.connect(lambda: self.run_live_copymove_comparison())
         extra_demo_row.addWidget(self.btn_screen_recap, 1)
         extra_demo_row.addWidget(self.btn_live_copymove, 1)
@@ -332,7 +337,9 @@ class LiveDemoStudioDialog(QDialog):
         self.progress.setRange(0, 100)
         rl.addWidget(self.progress)
 
-        self.lbl_compare_status = QLabel("Chưa chạy đối chứng. Nhấn nút phía trên để chụp và so sánh ngay.")
+        self.lbl_compare_status = QLabel(
+            "Phím tắt nhanh: F8 Bật/Dừng Camera · F5 Face-Swap · F6 Quay màn hình USB · F7 Copy-Move"
+        )
         self.lbl_compare_status.setWordWrap(True)
         self.lbl_compare_status.setStyleSheet("color:#4b5563;")
         rl.addWidget(self.lbl_compare_status)
@@ -402,6 +409,25 @@ class LiveDemoStudioDialog(QDialog):
         splitter.setStretchFactor(1, 1)
         root.addWidget(splitter, 1)
         apply_a11y(self, strings.LIVE_DEMO_TITLE)
+        self._init_shortcuts()
+
+    def _init_shortcuts(self) -> None:
+        self._sc_compare = QShortcut(QKeySequence("F5"), self)
+        self._sc_compare.activated.connect(
+            lambda: self.run_closed_loop_comparison() if self.btn_compare.isEnabled() else None
+        )
+        self._sc_screen = QShortcut(QKeySequence("F6"), self)
+        self._sc_screen.activated.connect(
+            lambda: self.run_screen_recapture_check() if self.btn_screen_recap.isEnabled() else None
+        )
+        self._sc_copymove = QShortcut(QKeySequence("F7"), self)
+        self._sc_copymove.activated.connect(
+            lambda: self.run_live_copymove_comparison() if self.btn_live_copymove.isEnabled() else None
+        )
+        self._sc_live = QShortcut(QKeySequence("F8"), self)
+        self._sc_live.activated.connect(
+            lambda: self._toggle_live() if self.btn_live.isEnabled() else None
+        )
 
     def _make_compare_card(self, title: str) -> tuple[QFrame, QLabel, QLabel, QLabel, QLabel]:
         frame = QFrame()

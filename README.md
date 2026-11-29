@@ -64,7 +64,20 @@ python -m venv .venv
 
 # Kiểm tra môi trường (chỉ đọc)
 .\.venv\Scripts\python.exe scripts\verify_env.py --check
+
+# Kiểm tra phần cứng Camera USB/Webcam + ONNX & chạy GUI trình diễn một chạm
+.\Chay_Demo_Bao_Ve.bat
+# hoặc chạy smoke test khép kín camera thật trước khi lên trình bày:
+.\.venv\Scripts\python.exe scripts\demo_preflight.py --smoke-live --camera 0
 ```
+
+### Trình diễn trực tiếp Camera USB & Đối chứng khép kín (`LiveDemoStudioDialog`)
+
+Nút **Trình diễn trực tiếp (Camera & Deepfake)…** (`Ctrl+Shift+D`) trên tab Phân tích mở phòng trình diễn hai khung dành cho phần cứng Camera USB gắn ngoài và Webcam tích hợp:
+- **Xem trực tiếp (`F8`):** Quét tên thiết bị hệ thống qua `QMediaDevices`, đọc tuần tự bằng `CAP_DSHOW`, hiển thị khung mặt + 5 điểm mốc `YuNet`, chỉ số `FPS / Luma / Độ nét Laplacian` và cảnh báo phơi sáng bão hòa (`>= 5%`) hoặc quá tối/mờ.
+- **Đối chứng Face-Swap (`F5`):** Chụp khung gốc trực tiếp từ camera, tổng hợp ghép mặt (`YuNet + CIELab + Poisson Seamless Cloning`) trên chính khung đó và chạy đối chứng 4 bộ dò trước/sau kèm lớp phủ vùng mặt nghi vấn và xuất ảnh `.png`.
+- **Kiểm chứng Quay màn hình qua USB (`F6`):** Hướng Camera USB vào màn hình điện thoại/máy tính phát Deepfake để đánh giá trực tiếp `CoC Xception`, `GenConViT-ED` và phổ `2D FFT`.
+- **Chụp & Tạo Copy-Move trên ảnh thật (`F7`):** Tự động nhân bản vùng giàu kết cấu gradient trên ảnh vừa chụp (`live_tamper_demo.py`, cũng có tại Mục 6 hộp thoại *Tạo kịch bản ảnh mẫu…*) để `SIFT Keypoint + RANSAC` và `Block-DCT` bắt trực tiếp.
 
 Yêu cầu: Python ≥ 3.13 (phát triển trên 3.14). Không cần kích hoạt venv thủ công nếu gọi trực tiếp `\.venv\Scripts\python.exe`.
 
@@ -114,6 +127,9 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/keypoint-calibration-study.md`](docs/keypoint-calibration-study.md) | Nghiên cứu offline false-cue keypoint (không đổi ngưỡng shipped) |
 | [`docs/reading-list.md`](docs/reading-list.md) | Tài liệu tham khảo |
 | [`docs/course-coverage.md`](docs/course-coverage.md) | Bản đồ đối chiếu thuật toán → mã nguồn, kiểm thử |
+| [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.md`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.md) | Báo cáo cuối kỳ hoàn chỉnh (hệ Tiếng Việt HCMUTE) |
+| [`docs/report/Kich_ban_Demo_5_phut_ImageGuard.md`](docs/report/Kich_ban_Demo_5_phut_ImageGuard.md) | Kịch bản trình diễn trực tiếp 5 phút (Camera USB & Deepfake) |
+| [`docs/report/Cau_hoi_Phan_bien_va_Tra_loi_ImageGuard.md`](docs/report/Cau_hoi_Phan_bien_va_Tra_loi_ImageGuard.md) | Bộ 12 câu hỏi phản biện chuyên sâu & trả lời chuẩn số liệu |
 | [`docs/report/capstone-skeleton.md`](docs/report/capstone-skeleton.md) | Khung báo cáo kỹ thuật |
 | [`docs/report/capstone-draft.md`](docs/report/capstone-draft.md) | Bản nháp báo cáo đầy đủ (Chương 1–7) |
 | [`docs/report/figures.md`](docs/report/figures.md) | Hình minh họa synthetic cho báo cáo |
