@@ -156,7 +156,7 @@ Mục đích tổng quát của tiểu luận là nghiên cứu lý thuyết, th
 | :---: | :--- | :---: | :--- |
 | **24110054** | Nguyễn Tiến Sơn | **34%** | Thiết kế kiến trúc phân lớp (`core`, `services`, `storage`), cổng an toàn `safe_open()`, thuật toán `copy_move_keypoint` (`SIFT/ORB` + RANSAC 2 pha), `fusion.combine()`, CLI JSON contract, đóng gói và điều phối thực nghiệm CASIA / CoC. |
 | **24110051** | Trần Thị Ngọc Quyên | **33%** | Hiện thực hóa `copy_move_block` (`Fridrich–Popescu`), bộ dò phụ trợ (`ela`, `noise`, `noise_local`, `freq`, `splicing`), đường ống 6 trụ cột `deepfake_cues`, thu nhận đa camera / Burst / SessionRef và biên soạn cơ sở lý thuyết, phân tích thực nghiệm. |
-| **24110032** | Trương Gia Kiệt | **33%** | Xây dựng trọn bộ 17 mô-đun thuần NumPy `imageguard.ipkit` (Chương 2–7), phân hệ Tăng cường quan sát tách biệt (`cam_calibrate`, `freq_sharpen`, `super_res` IBP, `nafnet`), giao diện Desktop PySide6 (5 tab + 2 hộp thoại) và bộ kiểm thử hồi quy `pytest`. |
+| **24110032** | Trương Gia Kiệt | **33%** | Xây dựng trọn bộ 17 mô-đun thuần NumPy `imageguard.ipkit` (Chương 2–7), phân hệ Tăng cường quan sát tách biệt (`cam_calibrate`, `freq_sharpen`, `super_res` IBP, `nafnet`), giao diện Desktop PySide6 (5 tab + 3 hộp thoại) và bộ kiểm thử hồi quy `pytest`. |
 
 ---
 
@@ -174,7 +174,7 @@ Hệ thống được phát triển bằng **Python (`>= 3.13`; kiểm chứng t
 | **OpenCV (`opencv-python`)** | `4.14.0` (kiểm chứng env & pytest) / `5.0.0` (khi đo benchmark) | Giải mã ảnh, `SIFT`/`ORB`, `BFMatcher`, `estimateAffine2D`, `boxFilter`, `medianBlur`, `Haar Cascade`, `YuNet`, `fastNlMeansDenoisingColored`. |
 | **NumPy** | `2.5.4` (khai báo `>=2.0`) | Tính toán vector hóa cho `DCT-II` (`einsum`), `FFT 2D`, `MAD`, `lexsort`, và **toàn bộ 17 mô-đun thuần NumPy `ipkit`**. |
 | **Pillow (`PIL`)** | `13.0.0` (khai báo `>=11.0`) | Thăm dò header ảnh trước decode (chống bom giải nén), trích xuất EXIF & chunk PNG `ImageGuard.CaptureLayout`. |
-| **PySide6 (Qt 6)** | `6.12.0` (khai báo `>=6.10.1`) | Xây dựng ứng dụng Desktop 5 màn hình và 2 hộp thoại tương tác, quản lý worker bất đồng bộ qua `QThreadPool`. |
+| **PySide6 (Qt 6)** | `6.12.0` (khai báo `>=6.10.1`) | Xây dựng ứng dụng Desktop 5 màn hình và 3 hộp thoại tương tác, quản lý worker bất đồng bộ qua `QThreadPool`. |
 | **SQLAlchemy** | `2.1.6` (khai báo `>=2.0`) | Ánh xạ ORM 7 mô hình dữ liệu SQLite WAL (`SCHEMA_VERSION = 1`). |
 | **PyYAML** | `6.0.3` (khai báo `>=6.0`) | Đọc tệp ngưỡng tập trung `configs/thresholds.yaml` và cấu hình giám sát thư mục `ingest`. |
 | **ONNX Runtime** *(tùy chọn)* | `onnxruntime>=1.29` | Thực thi suy luận CPU cho mô hình ONNX (`CPUExecutionProvider`, tắt log thừa, chế độ tuần tự `ORT_SEQUENTIAL`). |
