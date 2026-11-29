@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from functools import partial
 from io import BytesIO
@@ -14,7 +16,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -32,9 +34,11 @@ from PySide6.QtWidgets import (
 from imageguard.core.io import _capture_layout
 from imageguard.core.paths import data_root
 from imageguard.ingest.camera import (
+    _open_capture,
     capture_device_frame,
     capture_dual_device_frames,
     capture_iot_http_frame,
+    detect_exposure_warning,
     probe_camera_indices,
 )
 from imageguard.ui import strings
@@ -44,6 +48,12 @@ from imageguard.ui.widgets.camera_deepfake_preview import (
     format_burst_deepfake_preview,
     format_deepfake_preview,
 )
+from imageguard.ui.widgets.camera_utils import (
+    draw_live_hud,
+    format_camera_label,
+    friendly_camera_names,
+)
+from imageguard.ui.widgets.image_canvas import ndarray_to_qpixmap
 
 
 def analyze_camera_frame_ipkit(
@@ -252,9 +262,17 @@ class CameraCaptureDialog(QDialog):
         self._worker: _CameraWorker | None = None
         self._operation: str | None = None
         self._closed = False
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(80)
+        self._live_timer.timeout.connect(self._on_live_tick)
+        self._live_cap = None
+        self._live_tick_count = 0
+        self._live_last_ts = 0.0
+        self._live_fps = 0.0
+        self._live_face = None
         self.captured_path: Path | None = None
         self.setWindowTitle(strings.CAMERA_DIALOG_TITLE)
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(520)
         self._build()
 
     def _build(self) -> None:
@@ -304,11 +322,12 @@ class CameraCaptureDialog(QDialog):
         lay.addWidget(self.chk_burst)
 
         for rad in (self.rad_webcam, self.rad_usb, self.rad_dual, self.rad_iot):
-            rad.toggled.connect(self._sync_inputs)
+            rad.toggled.connect(self._on_source_changed)
+        self.spin_usb.valueChanged.connect(self._on_source_changed)
 
         self.lbl_preview = QLabel("Chưa có ảnh xem trước")
         self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_preview.setMinimumHeight(140)
+        self.lbl_preview.setMinimumHeight(180)
         self.lbl_preview.setStyleSheet(
             "border:1px solid #d1d5db; background:#f9fafb; color:#6b7280;"
         )
@@ -327,6 +346,8 @@ class CameraCaptureDialog(QDialog):
         btn_row = QHBoxLayout()
         self.btn_probe = QPushButton(strings.CAMERA_BTN_PROBE)
         self.btn_probe.clicked.connect(self.probe_ports)
+        self.btn_live = QPushButton(strings.CAMERA_BTN_LIVE_START)
+        self.btn_live.clicked.connect(self._toggle_live_preview)
         self.btn_preview = QPushButton("Xem thử thiết bị")
         self.btn_preview.clicked.connect(self.preview_now)
         self.btn_capture = QPushButton("Chụp khung hình")
@@ -335,6 +356,7 @@ class CameraCaptureDialog(QDialog):
         self.btn_cancel = QPushButton(strings.BTN_CANCEL)
         self.btn_cancel.clicked.connect(self.reject)
         btn_row.addWidget(self.btn_probe)
+        btn_row.addWidget(self.btn_live)
         btn_row.addWidget(self.btn_preview)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_capture)
@@ -355,6 +377,7 @@ class CameraCaptureDialog(QDialog):
 
     def probe_ports(self) -> None:
         """Start a port probe and update the suggestion when it completes."""
+        self.stop_live_preview()
         self._start_job("probe", partial(probe_camera_indices, max_index=4))
 
     def _show_ports(self, found: list[int]) -> None:
@@ -364,9 +387,12 @@ class CameraCaptureDialog(QDialog):
         ext = [idx for idx in found if idx >= 1]
         if ext:
             self.spin_usb.setValue(int(ext[0]))
+        names = friendly_camera_names()
+        labeled = ", ".join(format_camera_label(idx, names) for idx in found)
         lines = [
             f"Thiết bị phát hiện: {found}"
-            + (f" · Cổng camera ngoài gợi ý: {ext[0]}" if ext else " · Chỉ thấy Webcam 0")
+            + (f" · Cổng camera ngoài gợi ý: {ext[0]}" if ext else " · Chỉ thấy Webcam 0"),
+            f"Tên thiết bị hệ thống: {labeled}",
         ]
         if 0 in found and ext:
             lines.append(strings.CAMERA_DUAL_HINT)
@@ -396,16 +422,119 @@ class CameraCaptureDialog(QDialog):
         )
         return primary
 
+    def _on_source_changed(self, *_args) -> None:
+        self.stop_live_preview()
+        self._sync_inputs()
+
     def _sync_inputs(self) -> None:
         idle = self._worker is None
         single = self.rad_webcam.isChecked() or self.rad_usb.isChecked()
         self.spin_usb.setEnabled(idle and (self.rad_usb.isChecked() or self.rad_dual.isChecked()))
         self.edit_url.setEnabled(idle and self.rad_iot.isChecked())
         self.chk_burst.setEnabled(idle and single)
+        self.btn_live.setEnabled(idle and single)
         if not single:
             self._burst_enabled = False
             if self.chk_burst.isChecked():
                 self.chk_burst.setChecked(False)
+
+    def _toggle_live_preview(self) -> None:
+        if self._live_timer.isActive():
+            self.stop_live_preview()
+        else:
+            self.start_live_preview()
+
+    def start_live_preview(self) -> None:
+        if self._worker is not None or self._closed or self._live_timer.isActive():
+            return
+        if not (self.rad_webcam.isChecked() or self.rad_usb.isChecked()):
+            self.lbl_err.setText("Xem trực tiếp chỉ hỗ trợ Webcam hoặc Camera USB đơn lẻ.")
+            return
+        idx = 0 if self.rad_webcam.isChecked() else int(self.spin_usb.value())
+        self.lbl_err.setText("")
+        cap = _open_capture(idx)
+        if not cap.isOpened():
+            cap.release()
+            self.lbl_err.setText(f"Không mở được thiết bị camera (index={idx}) để xem trực tiếp.")
+            return
+        self._live_cap = cap
+        self._live_tick_count = 0
+        self._live_last_ts = time.perf_counter()
+        self._live_fps = 0.0
+        self._live_face = None
+        self.btn_live.setText(strings.CAMERA_BTN_LIVE_STOP)
+        self._live_timer.start()
+
+    def stop_live_preview(self) -> None:
+        if self._live_timer.isActive():
+            self._live_timer.stop()
+        if self._live_cap is not None:
+            try:
+                self._live_cap.release()
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("live_cap release ignored: %s", exc)
+            self._live_cap = None
+        self._live_face = None
+        if hasattr(self, "btn_live"):
+            self.btn_live.setText(strings.CAMERA_BTN_LIVE_START)
+
+    def _on_live_tick(self) -> None:
+        cap = self._live_cap
+        if cap is None or self._closed:
+            self.stop_live_preview()
+            return
+        ok, frame = cap.read()
+        if not ok or frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+            return
+        self._live_tick_count += 1
+        now = time.perf_counter()
+        dt = now - self._live_last_ts
+        self._live_last_ts = now
+        if dt > 0:
+            inst = 1.0 / dt
+            self._live_fps = inst if self._live_fps <= 0 else 0.75 * self._live_fps + 0.25 * inst
+
+        if self._live_tick_count % 3 == 1:
+            try:
+                from imageguard.forensics.ml.face_detect import (
+                    detect_primary_face_details,
+                )
+
+                det = detect_primary_face_details(frame, detect_max_side=640)
+                self._live_face = (det[0], det[2]) if det is not None else None
+            except Exception:  # noqa: BLE001
+                self._live_face = None
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        luma = float(np.mean(gray))
+        clip_hi = float(np.mean(gray >= 240) * 100.0)
+        sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        warn = detect_exposure_warning(frame) or ""
+        face_bbox, landmarks = self._live_face if self._live_face is not None else (None, None)
+        status = f"FPS: {self._live_fps:.1f} · Sáng: {luma:.0f}/255 · Nét: {sharp:.0f}"
+        hud = draw_live_hud(
+            frame,
+            face_bbox=face_bbox,
+            landmarks=landmarks,
+            status_line=status,
+            warning_line=warn,
+        )
+        pix = ndarray_to_qpixmap(hud)
+        if not pix.isNull():
+            self.lbl_preview.setPixmap(
+                pix.scaled(
+                    420,
+                    180,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        diag = (
+            f"{strings.CAMERA_LIVE_RUNNING.format(fps=self._live_fps)}\n"
+            f"Luma: {luma:.1f}/255 · Bão hòa: {clip_hi:.1f}% · Độ nét: {sharp:.0f}"
+            + (f"\nCảnh báo: {warn}" if warn else "")
+        )
+        self.lbl_probe_info.setText(diag)
 
     def _capture_request(self) -> Callable[[Path], Path]:
         """Snapshot Qt inputs on the GUI thread before dispatching native I/O."""
@@ -423,6 +552,7 @@ class CameraCaptureDialog(QDialog):
     def _set_busy(self, busy: bool) -> None:
         for control in (
             self.btn_probe,
+            self.btn_live,
             self.btn_preview,
             self.btn_capture,
             self.rad_webcam,
@@ -456,6 +586,7 @@ class CameraCaptureDialog(QDialog):
         return True
 
     def _retake_capture(self) -> None:
+        self.stop_live_preview()
         if self.captured_path is not None:
             discard_capture_artifacts(self.captured_path, self._out_dir)
         self.captured_path = None
@@ -514,17 +645,20 @@ class CameraCaptureDialog(QDialog):
             self._set_busy(False)
 
     def preview_now(self) -> None:
+        self.stop_live_preview()
         self._start_job("preview", partial(_preview_result, self._capture_request(),
                                            self.rad_dual.isChecked()))
 
     def capture_now(self) -> None:
         if self._worker is not None or self._closed:
             return
+        self.stop_live_preview()
         self.captured_path = None
         self._start_job("capture", partial(_capture_result, self._capture_request(), self._out_dir))
 
     def done(self, result: int) -> None:
         self._closed = True
+        self.stop_live_preview()
         if result != QDialog.DialogCode.Accepted and self.captured_path is not None:
             discard_capture_artifacts(self.captured_path, self._out_dir)
             self.captured_path = None

@@ -18,6 +18,7 @@ import secrets
 import sys
 import time
 import urllib.parse
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -300,3 +301,114 @@ def probe_camera_indices(max_index: int = 3) -> list[int]:
         finally:
             cap.release()
     return available
+
+
+@dataclass(frozen=True)
+class CameraProbeInfo:
+    """Thông tin kiểm tra chi tiết từng thiết bị camera cục bộ."""
+
+    index: int
+    opened: bool
+    has_signal: bool
+    width: int
+    height: int
+    mean_luma: float
+    clip_high_pct: float
+    sharpness: float
+    warning: str | None = None
+
+
+def detect_exposure_warning(bgr: np.ndarray) -> str | None:
+    """Phát hiện cảnh báo phơi sáng/tiêu cự trên khung hình camera (Qt-free)."""
+    if not _is_valid_bgr_frame(bgr):
+        return "Không có dữ liệu khung hình hợp lệ."
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    mean_luma = float(np.mean(gray))
+    clip_high_pct = float(np.mean(gray >= 240) * 100.0)
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if mean_luma < 12.0:
+        return "Khung hình quá tối — kiểm tra nắp che hoặc ánh sáng camera."
+    if clip_high_pct >= 5.0 or mean_luma > 205.0:
+        return "Vùng sáng bị bão hòa (≥5%) — nên giảm đèn chiếu trực tiếp hoặc chỉnh góc Camera USB."
+    if sharpness < 35.0:
+        return "Khung hình bị mờ tiêu cự — giữ ổn định camera trước khi chụp."
+    return None
+
+
+def probe_camera_details(
+    max_index: int = 4,
+    warmup_frames: int = 4,
+) -> list[CameraProbeInfo]:
+    """Dò tuần tự các camera ``0..max_index-1`` và đo tín hiệu quang học từng cổng."""
+    limit = max(0, int(max_index))
+    warmup = max(1, int(warmup_frames))
+    results: list[CameraProbeInfo] = []
+    for idx in range(limit):
+        cap = _open_capture(idx)
+        try:
+            if not cap.isOpened():
+                results.append(
+                    CameraProbeInfo(
+                        index=idx,
+                        opened=False,
+                        has_signal=False,
+                        width=0,
+                        height=0,
+                        mean_luma=0.0,
+                        clip_high_pct=0.0,
+                        sharpness=0.0,
+                        warning="Không mở được thiết bị.",
+                    )
+                )
+                continue
+            frame: np.ndarray | None = None
+            for _ in range(warmup):
+                ok, cand = cap.read()
+                if ok and _is_valid_bgr_frame(cand):
+                    frame = cand
+            if frame is not None and int(frame.max()) <= 8 and float(frame.mean()) < 2.0:
+                for _ in range(6):
+                    ok, cand = cap.read()
+                    if not ok or not _is_valid_bgr_frame(cand):
+                        break
+                    frame = cand
+                    if float(cand.mean()) >= 2.0 or int(cand.max()) > 8:
+                        break
+                    time.sleep(0.025)
+            if frame is None:
+                results.append(
+                    CameraProbeInfo(
+                        index=idx,
+                        opened=True,
+                        has_signal=False,
+                        width=0,
+                        height=0,
+                        mean_luma=0.0,
+                        clip_high_pct=0.0,
+                        sharpness=0.0,
+                        warning="Thiết bị mở được nhưng chưa có khung hình.",
+                    )
+                )
+                continue
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            h, w = frame.shape[:2]
+            luma = float(np.mean(gray))
+            clip_hi = float(np.mean(gray >= 240) * 100.0)
+            sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            has_signal = luma >= 2.0 or int(frame.max()) > 8
+            results.append(
+                CameraProbeInfo(
+                    index=idx,
+                    opened=True,
+                    has_signal=has_signal,
+                    width=int(w),
+                    height=int(h),
+                    mean_luma=round(luma, 2),
+                    clip_high_pct=round(clip_hi, 2),
+                    sharpness=round(sharp, 1),
+                    warning=detect_exposure_warning(frame),
+                )
+            )
+        finally:
+            cap.release()
+    return results

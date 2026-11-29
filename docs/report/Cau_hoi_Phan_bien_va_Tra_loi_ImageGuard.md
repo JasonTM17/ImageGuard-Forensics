@@ -1,0 +1,87 @@
+# Bộ Câu hỏi Phản biện & Trả lời Chuẩn Xác — Đồ án ImageGuard Forensics
+
+Tổng hợp **12 câu hỏi chuyên sâu** thường gặp trong buổi bảo vệ tiểu luận môn **Xử lý ảnh (PGS.TS. Hoàng Văn Dũng)** kèm câu trả lời ngắn gọn, bám sát công thức toán học và số liệu thực nghiệm đã đo đạc trong báo cáo.
+
+---
+
+### Câu 1. Vì sao khi gắn khuôn mặt bằng *Poisson Seamless Cloning* ($\nabla^2 f = \nabla \cdot \mathbf{v}$) biên ghép đã rất mượt mà mô hình `GenConViT-ED` và các tín hiệu DIP (`LBP`, `Noise`) vẫn phát hiện ra?
+**Trả lời:**
+- Phương trình Poisson giải bài toán $\min_f \iint_{\Omega} |\nabla f - \mathbf{v}|^2$ với điều kiện biên Dirichlet $f|_{\partial\Omega} = g|_{\partial\Omega}$, tức ép đạo hàm gradient bên trong khớp với mặt nguồn $\mathbf{v}$ còn cường độ viền khớp nền $g$.
+- Tuy nhiên: (1) Mạng `GenConViT-ED` học biểu diễn vi kết cấu nén và phân bố tần số cao nội vùng khuôn mặt `224×224`, nên bản chất mặt nguồn Deepfake (`CoC_case03_fake`, `FFpp_0017_fake`) hoặc quá trình nội suy *warp affine* + khớp màu `CIELab` làm thay đổi phổ cao tần bên trong ROI, khiến `GenConViT-ED` tăng từ `0,0089–0,0795` lên `0,9999–1,0000` trên ảnh Webcam thật; (2) Khi bật làm mịn da song phương (`smooth_skin=True`), phương sai cao tần và lỗ chân lông suy giảm rõ rệt, kéo `deepfake_cues` tăng từ `0,1227–0,1323` lên `0,3805–0,5062`.
+
+---
+
+### Câu 2. Tại sao cùng một tác vụ *Deepfake*, hệ thống phải tách làm 3 mô hình/nhánh (`deepfake_cues`, `deepfake_ml / GenConViT-ED`, `deepfake_screen / CoC Xception`) thay vì gộp thành một điểm duy nhất?
+**Trả lời:**
+- Thực nghiệm đối chứng trên **716 ảnh test Caught on Camera** và **12 video số FF++/DFDC** chứng minh hai miền vật lý hoàn toàn khác nhau:
+  - Trên video số thuần (`FF++/DFDC`), `GenConViT-ED` bắt **`6/6` giả (`0,915–1,000`)** và `0/6` thật, trong khi `CoC Xception` trả `0,0000–0,0025` vì ảnh số không có moiré màn hình.
+  - Ngược lại, khi quay lại qua màn hình bằng camera thật (*Caught on Camera*), `CoC Xception` đạt **`AUC = 0,9847` (`86,5%` giả, chỉ `3,3%` báo nhầm)**, còn `GenConViT-ED` bị nhiễu quang học màn hình làm lệch nặng (`33,1%` báo nhầm ảnh thật).
+- Hiện tại, quy tắc `promoted_from_member` trong `deepfake_ensemble` đang đẩy **`122/127` (96%)** báo nhầm trên 716 ảnh *CoC test*, và nghiên cứu chọn lọc trên 1.040 ảnh *dev* (`5-fold GroupKFold`, trần $FPR \le 5\%$) chốt khuyến nghị tách nhánh **`C1 CoC-only`** cho miền quay màn hình.
+
+---
+
+### Câu 3. Vì sao khử mờ `Richardson–Lucy (oracle PSF)` tăng mạnh `PSNR (+1,7582 dB)` và `SSIM (+0,0946)`, nhưng lại làm giảm độ chính xác định vị giả mạo `Block-DCT IoU (-0,1086)`?
+**Trả lời:**
+- Trong thực nghiệm *Nghiên cứu Tăng cường cổ điển* (`N=24`, seed `20261106`), phép giải chập lặp `Richardson–Lucy` khuếch đại dải tần số cao và thay đổi phân bố hệ số DCT-II trên các khối $16 \times 16$, phá vỡ độ giống hệt (*exact/near-exact match*) vốn là điều kiện tiên quyết của `Copy-Move Block-DCT`.
+- Tương tự, `CLAHE` cân bằng histogram cục bộ làm sụp đổ hoàn toàn `Block-DCT` về **`0/24`**, còn `Wiener (wrong PSF)` tuy đẩy nhẹ `Keypoint IoU` nhưng sinh ra **`3` cảnh báo giả trên ảnh gốc**. Đây là bằng chứng thực nghiệm khẳng định nguyên tắc **tách ly tuyệt đối Tab Tăng cường (Chỉ xem) khỏi đường ống Pháp y**.
+
+---
+
+### Câu 4. Chuẩn hóa năng lượng đỉnh phổ `2D FFT` mới khắc phục sai lệch theo kích thước ROI ($32^2 \rightarrow 256^2$) bằng cách nào?
+**Trả lời:**
+- Trước đây, phép đếm cố định 3 đỉnh cao nhất và ngưỡng `1e-12` khiến nhiễu Gaussian trắng thuần trên ROI nhỏ ($32 \times 32$) bị chuẩn hóa phình to (`0,283165` điểm báo giả), trong khi ROI lớn ($256 \times 256$) bị làm loãng đỉnh lưới tuần hoàn (`0,103114`).
+- Bản sửa kết hợp 2 cải tiến: (1) dùng **cửa sổ Hann 2 chiều** $W(x,y) = w_H(x)w_H(y)$ triệt tiêu rò rỉ phổ chữ thập biên; (2) tính tỉ lệ mật độ cực trị **top 1% bin** bất biến diện tích ($k = \max(3, \lfloor 0{,}01 \cdot |\mathcal{M}_{>r_{\min}}| \rfloor)$) và hệ số nén logarit $1 - \ln q$ thay cho chuẩn hóa tuyến tính. Kết quả kiểm chứng 50 seed/kích thước hạ điểm nhiễu giả tại $32^2$ từ `0,2832` xuống **`0,000051`** và đẩy độ nhạy lưới tại $256^2$ từ `0,1031` lên **`1,000000`**.
+
+---
+
+### Câu 5. Hai nhánh `Copy-Move Keypoint (SIFT + RANSAC)` và `Copy-Move Block-DCT` khác nhau ra sao về toán học và ứng dụng thực tế?
+**Trả lời:**
+- **`Keypoint (SIFT/ORB)`:** Dựa trên bất biến không gian tỷ lệ (DoG) và vector 128 chiều hướng gradient, kèm **RANSAC 2 pha** lọc phép biến đổi *affine* $\mathbf{A}\mathbf{x}+\mathbf{t}$. Do đó bắt được vùng copy có **xoay, đổi tỷ lệ** (`94/103` trên CASIA-CMFD, `Macro IoU = 0,4607`), nhưng dễ báo nhầm ở vùng tán lá/kiến trúc lặp tự nhiên (`10/20` trên tập gốc `CoMoFoD`, `22/103` trên CASIA) và tốn **`47,60 s`** tại ảnh `2048 px` do `BFMatcher` vét cạn.
+- **`Block-DCT`:** Chia cửa sổ trượt $16 \times 16$ chồng lấn, tính DCT-II 2 chiều lượng tử hóa, trích $16$ hệ số tần số thấp nhất rồi sắp xếp từ điển (`lexicographical sort`) + *Shift Voting*. Tuy nhạy với xoay/co giãn lớn (`37/103` trên CASIA), nhưng trên ảnh tự nhiên không nén mất dữ liệu như PNG (`CoMoFoD 20 cặp`), Block-DCT đạt **`Macro IoU = 0,7074` (`median 0,8243`)** và giữ sạch **`17/20`** ảnh gốc, chạy ổn định **`6,89 s`** nhờ khóa `max_side = 768 px`.
+
+---
+
+### Câu 6. Tại sao ứng viên ngưỡng `Block .007` tăng được recall trên CASIA nhưng nhóm vẫn giữ baseline `.01`? (`criterion-B FAIL`)
+**Trả lời:**
+- Theo kỷ luật khoa học, nhóm đăng ký trước cổng định lượng `criterion-B`: ứng viên `.007` chỉ được chấp nhận nếu tăng thêm ít nhất **+5 True Positives** ở mức ảnh trên `CASIA-CMFD 103 cặp` mà không vi phạm giới hạn FP/IoU.
+- Khi kiểm chứng thực tế, `.007` chỉ tăng đúng **`+1 TP`** (`37 → 38` ở `Au_ind_00041`) với `Macro IoU` giữ nguyên `0,2891`. Nhóm thẳng thắn ghi nhận `criterion-B FAIL` và bảo toàn `.01` thay vì tinh chỉnh cảm tính làm *overfit* tập test.
+
+---
+
+### Câu 7. Khi ảnh bị AI xóa hẳn vật thể nguồn (`LaMa inpainting`: `erase`, `move`), `Copy-Move` không bắt được thì hệ thống xử lý thế nào?
+**Trả lời:**
+- Về bản chất vật lý, khi vật thể nguồn bị xóa/vá bằng AI sinh tổng hợp (`LaMa`), không tồn tại cặp vùng giống nhau để SIFT hay Block-DCT bắt (`0,0`).
+- Lúc này tín hiệu phụ **`noise_local` (bộ lọc 2 tầng MAD)** phát hiện độ lệch chuẩn nhiễu phần dư $r = f - G_\sigma * f$ sụt giảm đột ngột bên trong vùng vá (`2,62–3,30` so với `10,49–11,15` ngoài nền, kiểm định Mann–Whitney U $p < 10^{-10}$), định vị đạt **`IoU = 0,665` (`bF1@8 = 0,888`)** cho `erase` và **`IoU = 0,376` (`bF1@8 = 0,655`)** cho `move`. Tuy nhiên do vẫn có thể kích hoạt nhẹ trên ảnh trơn (`1/6` ảnh gốc holdout với `0,586%` mask), nó được xếp nhóm `AUX_METHODS` (tối đa `INCONCLUSIVE`).
+
+---
+
+### Câu 8. Khi gắn cả Webcam (`dev0`) lẫn Camera USB (`dev1`), hệ thống xử lý vấn đề sai lệch cảm biến và băng thông USB ra sao?
+**Trả lời:**
+- **Cô lập miền ghép (`Dual-Camera`):** Ảnh ghép `1280×480` gắn metadata PNG `ImageGuard.CaptureLayout` (`split_x = 640`). Qua đo thực địa, hai cảm biến lệch nhiễu gần 4 lần ($\sigma_L = 5{,}158$ so với $\sigma_R = 1{,}275$). Nếu đưa cả ảnh ghép vào mạng ONNX hoặc tìm kiếm trên toàn khung sẽ tạo báo nhầm chéo; do đó `deepfake_ml` / `deepfake_screen` / `deepfake_ensemble` tự khóa về `NOT_APPLICABLE`, còn `deepfake_cues` tách phân tích độc lập trên từng nửa ảnh (`roi_source = dual_left`).
+- **Tránh nghẽn băng thông & treo driver Windows:** Hệ thống dùng backend `CAP_DSHOW` (tránh `CAP_MSMF` treo vô hạn trên Windows), tự động dừng/nhả khung hình xem trước đang chạy trước khi chụp `Dual-Camera` hoặc chuyển sang cổng USB, và luôn chụp tuần tự hai thiết bị (`dev0` xong mới tới `dev1`).
+
+---
+
+### Câu 9. Tại sao bộ phân loại học máy cổ điển `DIP Logistic (13 đặc trưng)` không được bật mặc định thay cho công thức heuristic 6 trụ cột?
+**Trả lời:**
+- Khi huấn luyện `Logistic Regression` chuẩn $L_2=1$ trên 13 đặc trưng DIP của tập phát triển `dev` và đánh giá trên **716 ảnh test Caught on Camera**, `DIP Logistic` đạt **`AUC = 0,329`** và **báo nhầm tới `62,8%` (`226/360`) ảnh thật** do quá khớp miền ảnh huấn luyện. Nhóm giữ kết quả âm tính này làm bằng chứng minh bạch và giữ mô hình `.json` ở chế độ tùy chọn nạp thủ công.
+
+---
+
+### Câu 10. Hợp đồng 5 trạng thái (`Verdict`) trong `fusion.combine()` hoạt động như thế nào và có bao giờ trả kết luận "Thật 100%" không?
+**Trả lời:**
+- Tuyệt đối không. Hợp đồng đầu ra quy định cứng 5 trạng thái: `NOT_APPLICABLE`, `ERROR`, `NO_INDICATION`, `INCONCLUSIVE`, `SUSPICIOUS_INDICATION`.
+- Chỉ nhóm **Detector chính thức** (`copy_move_keypoint`, `copy_move_block`, `deepfake_ml`, `deepfake_screen_coc`, `deepfake_ensemble`) mới được quyền trả `SUSPICIOUS_INDICATION`. Các bộ dò khám phá `AUX_METHODS` (`ela`, `exif_audit`, `noise_inconsistency`, `noise_local`, `frequency_analysis`, `splicing_cues`, `deepfake_cues`) tối đa chỉ trả `INCONCLUSIVE`. Kết quả `NO_INDICATION` chỉ có nghĩa *chưa thấy dấu hiệu bất thường theo bộ dò đã chọn*, không chứng minh ảnh nguyên bản.
+
+---
+
+### Câu 11. Thuật toán cốt lõi trong `imageguard.ipkit` đóng vai trò gì khi OpenCV đã có sẵn nhiều hàm?
+**Trả lời:**
+- `imageguard.ipkit` gồm **17 mô-đun thuần NumPy** (tuyệt đối không phụ thuộc `cv2` ở logic cốt lõi), ánh xạ trực tiếp từ **Chương 2 đến Chương 7** giáo trình Xử lý ảnh (Intensity/Histogram, Spatial filters, DFT/Butterworth, Hình thái học, Sobel/Canny/Hough/Otsu, Hu Moments/SAT/LBP/Harris/HOG/PCA/LDA, và các bộ phân lớp SVM/MLP/CNN).
+- Bên cạnh giá trị kiểm chứng học thuật, `ipkit` được gọi **trực tiếp trong ứng dụng thực tế** tại 3 chỗ: chẩn đoán quang học thời gian thực trong `CameraCaptureDialog` & `LiveDemoStudioDialog` (`Otsu`, `Histogram clip`, `Laplacian`, `LBPH + χ²`), bộ lọc `cam_calibrate` & `freq_sharpen`, và 6 trụ cột `deepfake_cues`.
+
+---
+
+### Câu 12. Nút thắt hiệu năng lớn nhất hiện nay của hệ thống nằm ở đâu và hướng tối ưu?
+**Trả lời:**
+- Qua đo *wall-clock* và hồ sơ `cProfile` từ `256²` đến `2048²`: các bộ dò phụ trợ đều chạy dưới `0,5 s` tại `2048 px`, `Block-DCT` bão hòa quanh `6,89 s` nhờ `max_side = 768 px`, nhưng **`copy_move_keypoint` (`BFMatcher.knnMatch` với `nfeatures = 0`) tăng nhảy vọt $\times 29{,}46$ lên `47,60 s`** tại `2048 px`. Hướng phát triển tiếp theo là thay `BFMatcher` bằng chỉ mục xấp xỉ **FLANN / KD-Tree** kèm đánh giá lại trên toàn bộ cohort CASIA (kể cả 34 cặp *held-aside* chưa mở).

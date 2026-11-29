@@ -49,6 +49,7 @@ from imageguard.ui.widgets.image_canvas import (
     heat_to_qpixmap,
     ndarray_to_qpixmap,
 )
+from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
 from imageguard.ui.widgets.sample_dialog import SampleGeneratorDialog
 from imageguard.ui.widgets.verdict_panel import MethodCard, VerdictBanner
 from imageguard.ui.workers import AnalysisWorker, make_pool
@@ -94,10 +95,16 @@ class AnalyzeScreen(QWidget):
         file_row.addWidget(self.btn_camera, 1)
         rl.addLayout(file_row)
 
+        demo_row = QHBoxLayout()
         self.btn_demo_sample = QPushButton(strings.BTN_DEMO_SAMPLE)
         apply_a11y(self.btn_demo_sample, strings.A11Y_DEMO_SAMPLE)
         self.btn_demo_sample.clicked.connect(self._open_demo_sample)
-        rl.addWidget(self.btn_demo_sample)
+        self.btn_live_demo = QPushButton(strings.BTN_LIVE_DEMO)
+        apply_a11y(self.btn_live_demo, strings.A11Y_LIVE_DEMO)
+        self.btn_live_demo.clicked.connect(self._open_live_demo)
+        demo_row.addWidget(self.btn_demo_sample, 1)
+        demo_row.addWidget(self.btn_live_demo, 1)
+        rl.addLayout(demo_row)
 
         ref_row = QHBoxLayout()
         self.btn_set_ref = QPushButton(strings.ANALYZE_BTN_SET_REFERENCE)
@@ -382,9 +389,23 @@ class AnalyzeScreen(QWidget):
         if self._worker is not None:
             self._show_busy_open()
             return
-        dlg = SampleGeneratorDialog(self)
+        dlg = SampleGeneratorDialog(self, current_target_path=self._path)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.generated_path is not None:
             self.load_path(dlg.generated_path)
+            if dlg.recommended_methods:
+                self._apply_method_preset(dlg.recommended_methods)
+
+    def _open_live_demo(self) -> None:
+        if self._worker is not None:
+            self._show_busy_open()
+            return
+        dlg = LiveDemoStudioDialog(self._svc, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_path is not None:
+            if dlg.send_to_enhance:
+                self.load_path(dlg.selected_path)
+                self.send_to_enhance.emit(dlg.selected_path)
+                return
+            self.load_path(dlg.selected_path)
             if dlg.recommended_methods:
                 self._apply_method_preset(dlg.recommended_methods)
 
@@ -478,6 +499,7 @@ class AnalyzeScreen(QWidget):
         self.btn_open.setEnabled(not running)
         self.btn_camera.setEnabled(not running)
         self.btn_demo_sample.setEnabled(not running)
+        self.btn_live_demo.setEnabled(not running)
         self.btn_preset_default.setEnabled(not running)
         self.btn_preset_camera.setEnabled(not running)
         self.btn_preset_all.setEnabled(not running)

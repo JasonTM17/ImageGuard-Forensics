@@ -1,0 +1,286 @@
+"""Tests cho Live Demo Studio, HUD xem trước Camera và đối chứng Face-Swap khép kín."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import cv2
+import numpy as np
+import pytest
+
+pytest.importorskip("PySide6")
+
+from imageguard.evaluation.face_swap_demo import (
+    list_demo_source_faces,
+    prepare_source_face,
+    render_before_after_comparison_plate,
+    synthesize_face_swap_prepared,
+)
+from imageguard.evaluation.live_tamper_demo import (
+    synthesize_live_copymove,
+    synthesize_live_copymove_file,
+)
+from imageguard.forensics.ml.face_detect import yunet_integrity_error
+from imageguard.ingest.camera import detect_exposure_warning, probe_camera_details
+from imageguard.services.analysis_service import AnalysisRequest
+from imageguard.ui.widgets.camera_dialog import CameraCaptureDialog
+from imageguard.ui.widgets.camera_utils import draw_live_hud, format_camera_label
+from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+from imageguard.ui.widgets.sample_dialog import SampleGeneratorDialog
+
+
+@pytest.fixture()
+def services(tmp_path: Path):
+    from imageguard.ui.app import build_services
+
+    return build_services(db_path=tmp_path / "demo.db", artifacts_root=tmp_path / "art")
+
+
+def test_detect_exposure_warning_states() -> None:
+    dark = np.full((120, 160, 3), 5, dtype=np.uint8)
+    assert "tối" in (detect_exposure_warning(dark) or "")
+
+    bright = np.full((120, 160, 3), 248, dtype=np.uint8)
+    assert "bão hòa" in (detect_exposure_warning(bright) or "")
+
+    blurry = np.full((120, 160, 3), 110, dtype=np.uint8)
+    assert "mờ" in (detect_exposure_warning(blurry) or "")
+
+    rng = np.random.default_rng(7)
+    sharp = rng.integers(50, 180, (120, 160, 3), dtype=np.uint8)
+    assert detect_exposure_warning(sharp) is None
+
+
+def test_probe_camera_details_sequential(monkeypatch) -> None:
+    rng = np.random.default_rng(12)
+    bright_frame = rng.integers(50, 180, (120, 160, 3), dtype=np.uint8)
+    black_frame = np.zeros((120, 160, 3), dtype=np.uint8)
+
+    class _FakeCap:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return self.idx in (0, 1)
+
+        def read(self):
+            if self.idx == 0:
+                return True, bright_frame
+            if self.idx == 1:
+                return True, black_frame
+            return False, None
+
+        def release(self) -> None:
+            self.released = True
+
+    caps: list[_FakeCap] = []
+
+    def _fake_open(idx: int):
+        c = _FakeCap(idx)
+        caps.append(c)
+        return c
+
+    monkeypatch.setattr("imageguard.ingest.camera._open_capture", _fake_open)
+    infos = probe_camera_details(max_index=3, warmup_frames=2)
+    assert len(infos) == 3
+    assert infos[0].opened and infos[0].has_signal and infos[0].width == 160
+    assert infos[1].opened and not infos[1].has_signal and infos[1].warning is not None
+    assert not infos[2].opened
+    assert all(c.released for c in caps)
+
+
+def test_draw_live_hud_and_label_formatting() -> None:
+    frame = np.full((240, 320, 3), 90, dtype=np.uint8)
+    orig = frame.copy()
+    lms = np.array([[100, 100], [160, 100], [130, 130], [110, 160], [150, 160]], dtype=np.float32)
+    hud = draw_live_hud(
+        frame,
+        face_bbox=(80, 70, 100, 120),
+        landmarks=lms,
+        status_line="RAW CAMERA · 12.5 FPS",
+        warning_line="Vùng sáng cao",
+    )
+    assert np.array_equal(frame, orig)
+    assert hud.shape == frame.shape
+    assert not np.array_equal(hud, frame)
+
+    names = ["Integrated Webcam", "USB Camera"]
+    assert format_camera_label(0, names) == "[0] Integrated Webcam"
+    assert format_camera_label(1, names) == "[1] USB Camera"
+    assert format_camera_label(3, names) == "[3] Camera #3"
+
+
+def test_render_comparison_plate_with_mask() -> None:
+    rng = np.random.default_rng(42)
+    orig = rng.integers(40, 200, (240, 320, 3), dtype=np.uint8)
+    swapped = orig.copy()
+    mask = np.zeros((240, 320), dtype=np.uint8)
+    mask[60:180, 100:220] = 255
+    plate = render_before_after_comparison_plate(
+        orig,
+        swapped,
+        ["Tổng thể: Không dấu hiệu", "Ensemble: 0,0400"],
+        ["Tổng thể: Có dấu hiệu nghi vấn", "Ensemble: 0,8600"],
+        swapped_mask=mask,
+    )
+    assert plate.ndim == 3 and plate.shape[2] == 3 and plate.dtype == np.uint8
+    assert plate.shape[1] >= 1000 and plate.shape[0] >= 480
+
+
+def test_list_demo_source_faces_and_prepared_swap() -> None:
+    donors = list_demo_source_faces()
+    assert isinstance(donors, list)
+    if yunet_integrity_error() is not None:
+        pytest.skip("YuNet model not installed")
+    t_path = Path("data/captures/camera_dev0_20261124T133733Z_bd08a084.png")
+    s_path = Path("data/deepfake-coc-pilot/case-03.png")
+    if not t_path.is_file() or not s_path.is_file():
+        pytest.skip("Bundled camera/donor portraits unavailable")
+    tgt = cv2.imread(str(t_path))
+    src = cv2.imread(str(s_path))
+    prep = prepare_source_face(src, label="CoC case-03")
+    out, meta = synthesize_face_swap_prepared(tgt, prep, blend_mode="poisson", smooth_skin=True)
+    assert out.shape == tgt.shape
+    assert meta["mask_area_frac"] > 0.01
+
+
+def test_camera_dialog_live_preview_lifecycle(qtbot, tmp_path: Path, monkeypatch) -> None:
+    rng = np.random.default_rng(99)
+    frame = rng.integers(60, 180, (240, 320, 3), dtype=np.uint8)
+
+    class _MockCap:
+        def __init__(self) -> None:
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            return True, frame
+
+        def release(self) -> None:
+            self.released = True
+
+    cap_holder: list[_MockCap] = []
+
+    def _mock_open(_idx: int):
+        c = _MockCap()
+        cap_holder.append(c)
+        return c
+
+    monkeypatch.setattr("imageguard.ui.widgets.camera_dialog._open_capture", _mock_open)
+    dlg = CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+    dlg.start_live_preview()
+    assert dlg._live_timer.isActive()
+    dlg._on_live_tick()
+    assert dlg.lbl_preview.pixmap() is not None and not dlg.lbl_preview.pixmap().isNull()
+    assert "FPS" in dlg.lbl_probe_info.text()
+
+    dlg.rad_usb.setChecked(True)
+    assert not dlg._live_timer.isActive()
+    assert cap_holder and cap_holder[0].released
+
+
+def test_live_demo_studio_closed_loop_compare_and_plate(qtbot, services, tmp_path: Path) -> None:
+    if yunet_integrity_error() is not None:
+        pytest.skip("YuNet model not installed")
+    target_path = Path("data/captures/camera_dev0_20261124T133733Z_bd08a084.png")
+    donor_path = Path("data/deepfake-coc-pilot/case-03.png")
+    if not target_path.is_file() or not donor_path.is_file():
+        pytest.skip("Bundled camera/donor portraits unavailable")
+
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+
+    tgt_bgr = cv2.imread(str(target_path))
+    idx_donor = dlg.cmb_donor.findData(str(donor_path))
+    if idx_donor >= 0:
+        dlg.cmb_donor.setCurrentIndex(idx_donor)
+
+    dlg.run_closed_loop_comparison(frame_bgr=tgt_bgr)
+    qtbot.waitUntil(lambda: dlg._worker is None and dlg._compare_result is not None, timeout=60_000)
+
+    comp = dlg._compare_result
+    assert comp is not None
+    assert Path(comp["orig_path"]).is_file()
+    assert Path(comp["fake_path"]).is_file()
+    assert dlg.btn_open_orig.isEnabled()
+    assert dlg.btn_open_fake.isEnabled()
+    assert dlg.btn_save_plate.isEnabled()
+    assert not dlg.lbl_delta.isHidden()
+    assert "Δ =" in dlg.lbl_delta.text()
+    assert comp["fake_report"].overall_verdict.value == "suspicious_indication"
+
+    # Kiểm chứng toggle lớp phủ đỏ & nút mở vào AnalyzeScreen
+    dlg.chk_show_mask.setChecked(False)
+    dlg.chk_show_mask.setChecked(True)
+    dlg._accept_fake()
+    assert dlg.selected_path == Path(comp["fake_path"])
+    assert "deepfake_ensemble" in dlg.recommended_methods
+
+
+def test_synthesize_live_copymove_and_service_detection(services, tmp_path: Path) -> None:
+    rng = np.random.default_rng(123)
+    bgr = rng.integers(35, 220, (256, 320, 3), dtype=np.uint8)
+    forged, mask, meta = synthesize_live_copymove(bgr)
+    assert forged.shape == bgr.shape
+    assert mask.shape == bgr.shape[:2] and mask.dtype == np.uint8
+    assert meta["displacement"] >= meta["patch_side"] * 1.5
+    assert int(np.count_nonzero(mask)) == 2 * meta["patch_side"] * meta["patch_side"]
+
+    src_p = tmp_path / "cam_orig.png"
+    cv2.imwrite(str(src_p), bgr)
+    out_p, _ = synthesize_live_copymove_file(src_p, tmp_path / "out")
+    assert out_p.is_file()
+
+    analysis, _ = services
+    rep = analysis.analyze(AnalysisRequest(path=out_p, methods=["keypoint", "block"]))
+    by_m = {m.method.value: m for m in rep.methods}
+    assert by_m["copy_move_keypoint"].verdict.value in {"suspicious_indication", "inconclusive"}
+    assert (by_m["copy_move_keypoint"].score or 0.0) > 0.0
+
+
+def test_sample_dialog_option6_live_copymove(qtbot, tmp_path: Path) -> None:
+    rng = np.random.default_rng(55)
+    img = rng.integers(30, 210, (240, 320, 3), dtype=np.uint8)
+    target_p = tmp_path / "usb_capture.png"
+    cv2.imwrite(str(target_p), img)
+
+    dlg = SampleGeneratorDialog(out_dir=tmp_path / "demos", current_target_path=target_p)
+    qtbot.addWidget(dlg)
+    dlg.show()
+    dlg.rad_live_copymove.setChecked(True)
+    assert dlg.faceswap_box.isVisible()
+    assert not dlg.faceswap_extra.isVisible()
+
+    dlg.create_now()
+    assert dlg.generated_path is not None and dlg.generated_path.is_file()
+    assert {"keypoint", "block", "ela"} <= set(dlg.recommended_methods)
+
+
+def test_live_demo_studio_copymove_and_screen_recapture(qtbot, services, tmp_path: Path) -> None:
+    rng = np.random.default_rng(77)
+    tex_bgr = rng.integers(40, 220, (256, 320, 3), dtype=np.uint8)
+    analysis, _ = services
+
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+
+    dlg.run_live_copymove_comparison(frame_bgr=tex_bgr)
+    qtbot.waitUntil(lambda: dlg._worker is None and dlg._compare_mode == "copymove" and dlg._compare_result is not None, timeout=60_000)
+    assert dlg.btn_open_fake.isEnabled()
+    assert "Copy-Move" in dlg.lbl_delta.text()
+
+    dlg.run_screen_recapture_check(frame_bgr=tex_bgr)
+    qtbot.waitUntil(lambda: dlg._worker is None and dlg._compare_mode == "screen" and dlg._compare_result is not None, timeout=60_000)
+    assert dlg.btn_open_orig.isEnabled()
+    assert not dlg.btn_open_fake.isEnabled()
+    assert "Quay màn hình USB" in dlg.lbl_delta.text()
+    dlg._accept_orig()
+    assert "deepfake_screen" in dlg.recommended_methods

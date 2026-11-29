@@ -8,16 +8,27 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
+    QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QRadioButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from imageguard.core.paths import data_root
+from imageguard.evaluation.face_swap_demo import (
+    default_demo_face_paths,
+    synthesize_face_swap_file,
+)
+from imageguard.evaluation.live_tamper_demo import synthesize_live_copymove_file
 from imageguard.ui import strings
+from imageguard.ui.error_redaction import redact_paths_in_message
 from imageguard.ui.method_presets import (
     DEMO_COPYMOVE_METHODS,
     DEMO_DEEPFAKE_METHODS,
@@ -42,6 +53,14 @@ _DEMO_SPECS: dict[str, tuple[str, list[str]]] = {
     "clean": (
         "Ảnh đối chứng sạch 256×256 có nhiễu cảm biến đồng nhất tự nhiên — không có can thiệp.",
         ["keypoint", "block", "ela", "deepfake"],
+    ),
+    "faceswap": (
+        strings.DEMO_FACESWAP_DESC,
+        list(DEMO_DEEPFAKE_METHODS),
+    ),
+    "live_copymove": (
+        strings.DEMO_LIVE_COPYMOVE_DESC,
+        list(DEMO_COPYMOVE_METHODS),
     ),
 }
 
@@ -125,13 +144,20 @@ def generate_demo_sample(
 class SampleGeneratorDialog(QDialog):
     """Hộp thoại chọn và sinh nhanh ảnh mẫu phục vụ trình diễn đồ án."""
 
-    def __init__(self, parent=None, *, out_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        parent=None,
+        *,
+        out_dir: Path | None = None,
+        current_target_path: Path | None = None,
+    ) -> None:
         super().__init__(parent)
         self._out_dir = Path(out_dir) if out_dir is not None else data_root() / "demo_samples"
+        self._current_target_path = Path(current_target_path) if current_target_path is not None else None
         self.generated_path: Path | None = None
         self.recommended_methods: list[str] = []
         self.setWindowTitle(strings.DEMO_DIALOG_TITLE)
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(500)
         self._build()
 
     def _build(self) -> None:
@@ -147,6 +173,8 @@ class SampleGeneratorDialog(QDialog):
         self.rad_splicing = QRadioButton("2. Mẫu Ghép vùng Splicing (lệch nhiễu cảm biến cục bộ)")
         self.rad_deepfake = QRadioButton("3. Mẫu Tín hiệu Deepfake / AI (làm mịn khuôn mặt & lưới FFT)")
         self.rad_clean = QRadioButton("4. Ảnh sạch đối chứng (nhiễu đồng nhất tự nhiên)")
+        self.rad_faceswap = QRadioButton(strings.DEMO_FACESWAP_RADIO)
+        self.rad_live_copymove = QRadioButton(strings.DEMO_LIVE_COPYMOVE_RADIO)
         self.rad_copymove.setChecked(True)
 
         self._radios = (
@@ -154,15 +182,70 @@ class SampleGeneratorDialog(QDialog):
             ("splicing", self.rad_splicing),
             ("deepfake", self.rad_deepfake),
             ("clean", self.rad_clean),
+            ("faceswap", self.rad_faceswap),
+            ("live_copymove", self.rad_live_copymove),
         )
         for _k, rad in self._radios:
             rad.toggled.connect(self._update_desc)
             lay.addWidget(rad)
 
+        self.faceswap_box = QFrame()
+        self.faceswap_box.setFrameShape(QFrame.Shape.StyledPanel)
+        fs_lay = QVBoxLayout(self.faceswap_box)
+
+        default_target, default_source = default_demo_face_paths()
+        init_target = (
+            str(self._current_target_path)
+            if self._current_target_path is not None and self._current_target_path.is_file()
+            else (str(default_target) if default_target is not None else "")
+        )
+        init_source = str(default_source) if default_source is not None else ""
+
+        t_row = QHBoxLayout()
+        t_row.addWidget(QLabel(strings.DEMO_FACESWAP_TARGET_LBL))
+        self.txt_fs_target = QLineEdit(init_target)
+        self.btn_fs_target = QPushButton(strings.DEMO_FACESWAP_BTN_BROWSE)
+        self.btn_fs_target.clicked.connect(lambda: self._pick_face_file(self.txt_fs_target))
+        t_row.addWidget(self.txt_fs_target, 1)
+        t_row.addWidget(self.btn_fs_target)
+        fs_lay.addLayout(t_row)
+
+        self.faceswap_extra = QWidget()
+        extra_lay = QVBoxLayout(self.faceswap_extra)
+        extra_lay.setContentsMargins(0, 0, 0, 0)
+
+        s_row = QHBoxLayout()
+        s_row.addWidget(QLabel(strings.DEMO_FACESWAP_SOURCE_LBL))
+        self.txt_fs_source = QLineEdit(init_source)
+        self.btn_fs_source = QPushButton(strings.DEMO_FACESWAP_BTN_BROWSE)
+        self.btn_fs_source.clicked.connect(lambda: self._pick_face_file(self.txt_fs_source))
+        s_row.addWidget(self.txt_fs_source, 1)
+        s_row.addWidget(self.btn_fs_source)
+        extra_lay.addLayout(s_row)
+
+        m_row = QHBoxLayout()
+        m_row.addWidget(QLabel(strings.DEMO_FACESWAP_BLEND_LBL))
+        self.cmb_fs_mode = QComboBox()
+        self.cmb_fs_mode.addItem("Poisson Seamless + Làm mịn da (Mô phỏng Deepfake)", ("poisson", True))
+        self.cmb_fs_mode.addItem("Poisson Seamless Clone (Ghép chuẩn)", ("poisson", False))
+        self.cmb_fs_mode.addItem("Hòa trộn biên mềm (Feathered Blend)", ("feather", False))
+        m_row.addWidget(self.cmb_fs_mode, 1)
+        extra_lay.addLayout(m_row)
+        fs_lay.addWidget(self.faceswap_extra)
+
+        lay.addWidget(self.faceswap_box)
+
         self.lbl_desc = QLabel("")
         self.lbl_desc.setWordWrap(True)
         self.lbl_desc.setStyleSheet("color:#374151; padding:6px; background:#f3f4f6; border-radius:4px;")
         lay.addWidget(self.lbl_desc)
+
+        self.lbl_err = QLabel("")
+        self.lbl_err.setWordWrap(True)
+        self.lbl_err.setStyleSheet("color:#b91c1c;")
+        self.lbl_err.hide()
+        lay.addWidget(self.lbl_err)
+
         self._update_desc()
 
         btn_row = QHBoxLayout()
@@ -175,6 +258,16 @@ class SampleGeneratorDialog(QDialog):
         btn_row.addWidget(self.btn_cancel)
         lay.addLayout(btn_row)
 
+    def _pick_face_file(self, line_edit: QLineEdit) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            strings.DEMO_DIALOG_TITLE,
+            line_edit.text().strip() or "",
+            "Ảnh (*.png *.jpg *.jpeg *.bmp *.webp)",
+        )
+        if selected:
+            line_edit.setText(selected)
+
     def _selected_kind(self) -> str:
         for key, rad in self._radios:
             if rad.isChecked():
@@ -185,9 +278,58 @@ class SampleGeneratorDialog(QDialog):
         key = self._selected_kind()
         desc, methods = _DEMO_SPECS[key]
         self.lbl_desc.setText(f"{desc}\nPhương pháp gợi ý: {', '.join(methods)}")
+        self.faceswap_box.setVisible(key in ("faceswap", "live_copymove"))
+        self.faceswap_extra.setVisible(key == "faceswap")
+        if hasattr(self, "lbl_err"):
+            self.lbl_err.hide()
 
     def create_now(self) -> None:
-        path, methods = generate_demo_sample(self._selected_kind(), self._out_dir)
+        key = self._selected_kind()
+        if key == "live_copymove":
+            target_str = self.txt_fs_target.text().strip()
+            if not target_str:
+                self.lbl_err.setText("Vui lòng chọn ảnh nền để tạo Copy-Move.")
+                self.lbl_err.show()
+                return
+            try:
+                path, _meta = synthesize_live_copymove_file(
+                    Path(target_str),
+                    self._out_dir,
+                )
+            except (OSError, ValueError) as exc:
+                self.lbl_err.setText(redact_paths_in_message(str(exc)))
+                self.lbl_err.show()
+                return
+            self.generated_path = path
+            self.recommended_methods = list(DEMO_COPYMOVE_METHODS)
+            self.accept()
+            return
+        if key == "faceswap":
+            target_str = self.txt_fs_target.text().strip()
+            source_str = self.txt_fs_source.text().strip()
+            if not target_str or not source_str:
+                self.lbl_err.setText(strings.DEMO_FACESWAP_ERR_EMPTY)
+                self.lbl_err.show()
+                return
+            blend_mode, smooth_skin = self.cmb_fs_mode.currentData()
+            try:
+                path, _meta = synthesize_face_swap_file(
+                    Path(target_str),
+                    Path(source_str),
+                    self._out_dir,
+                    blend_mode=blend_mode,
+                    smooth_skin=smooth_skin,
+                )
+            except (OSError, ValueError) as exc:
+                self.lbl_err.setText(redact_paths_in_message(str(exc)))
+                self.lbl_err.show()
+                return
+            self.generated_path = path
+            self.recommended_methods = list(DEMO_DEEPFAKE_METHODS)
+            self.accept()
+            return
+
+        path, methods = generate_demo_sample(key, self._out_dir)
         self.generated_path = path
         self.recommended_methods = methods
         self.accept()

@@ -41,3 +41,8 @@ nul
 # Local verification artifacts
 /docs/evidence/cloud_stability_2026-11-27.json
 /scripts/verify_deepfake_ml_samples.py
+
+# Generated Office / PDF deliverables (kept on disk & OneDrive, excluded from git)
+/docs/report/*.docx
+/docs/report/*.pdf
+/docs/report/*.pptx

@@ -69,6 +69,16 @@ A11Y_CAMERA_OPEN = "Chụp khung hình trực tiếp từ webcam hoặc camera n
 BTN_DEMO_SAMPLE = "Tạo kịch bản ảnh mẫu…"
 DEMO_DIALOG_TITLE = "Bộ tạo kịch bản kiểm thử Forensics & Deepfake"
 A11Y_DEMO_SAMPLE = "Tạo ảnh mẫu tổng hợp để kiểm chứng phát hiện thao túng"
+DEMO_FACESWAP_RADIO = "5. Gắn Deepfake khuôn mặt (Face-Swap trên ảnh thật / Webcam)"
+DEMO_FACESWAP_DESC = (
+    "Ghép khuôn mặt nguồn vào ảnh đích (Webcam/USB/ảnh chân dung) qua 5 mốc YuNet, "
+    "khớp màu Lab và Poisson Seamless Cloning để kiểm thử phát hiện Deepfake trực tiếp."
+)
+DEMO_FACESWAP_TARGET_LBL = "Ảnh đích (Webcam/ảnh gốc):"
+DEMO_FACESWAP_SOURCE_LBL = "Ảnh mặt nguồn (Deepfake):"
+DEMO_FACESWAP_BLEND_LBL = "Kiểu ghép mặt:"
+DEMO_FACESWAP_BTN_BROWSE = "Chọn tệp…"
+DEMO_FACESWAP_ERR_EMPTY = "Vui lòng chọn đầy đủ cả tệp ảnh đích và ảnh mặt nguồn."
 
 BTN_PRESET_DEFAULT = "Mặc định (3)"
 BTN_PRESET_CAMERA = "Chế độ Camera / AI"
@@ -293,3 +303,33 @@ DEEPFAKE_PREVIEW_LIVE_TEXTURE = (
     "Tín hiệu làm mịn và biến đổi vi kết cấu ở vùng mặt đều thấp."
 )
 DEEPFAKE_VERDICT_SCREEN = "Không phải kết luận deepfake."
+
+CAMERA_BTN_LIVE_START = "Bật xem trực tiếp"
+CAMERA_BTN_LIVE_STOP = "Dừng xem trực tiếp"
+CAMERA_LIVE_IDLE = "Chế độ xem trực tiếp đã tắt."
+CAMERA_LIVE_RUNNING = "Đang phát xem trực tiếp từ camera ({fps:.1f} FPS)…"
+
+BTN_LIVE_DEMO = "Trình diễn trực tiếp (Camera & Deepfake)…"
+A11Y_LIVE_DEMO = "Mở phòng trình diễn trực tiếp Camera và gắn mặt Deepfake"
+LIVE_DEMO_TITLE = "Phòng trình diễn trực tiếp — Camera USB & Đối chứng Deepfake"
+LIVE_DEMO_START = "Bật Camera trực tiếp"
+LIVE_DEMO_STOP = "Dừng Camera"
+LIVE_DEMO_SWAP_CHK = "Gắn Deepfake trực tiếp lên khung Camera"
+LIVE_DEMO_HUD_CHK = "Hiện 5 mốc YuNet && chẩn đoán sáng"
+LIVE_DEMO_COMPARE_BTN = "Chụp && Đối chứng Khép kín: Ảnh gốc so với Gắn Deepfake"
+LIVE_DEMO_DUAL_BTN = "Chụp đối chứng 2 Camera (Webcam + USB)"
+LIVE_DEMO_OPEN_ORIG = "Mở ảnh gốc vào Phân tích"
+LIVE_DEMO_OPEN_FAKE = "Mở ảnh Deepfake vào Phân tích"
+LIVE_DEMO_SAVE_PLATE = "Lưu ảnh ghép đối chứng (.png)"
+LIVE_DEMO_DISCLAIMER = (
+    "Quy trình trình diễn khép kín: chụp ảnh gốc trực tiếp từ cảm biến camera, kiểm chứng sạch "
+    "rồi tổng hợp ghép mặt Deepfake trên chính khung hình đó để đối chiếu phản ứng của mô hình. "
+    "Kết quả mang tính sàng lọc dấu hiệu kỹ thuật, không khẳng định danh tính hay kết luận pháp lý."
+)
+DEMO_LIVE_COPYMOVE_RADIO = "6. Sao chép vùng tự động trên ảnh thật / Camera USB (Live Copy-Move)"
+DEMO_LIVE_COPYMOVE_DESC = (
+    "Tự động chọn vùng giàu chi tiết trên ảnh đang mở (hoặc ảnh chụp Camera USB) để nhân bản "
+    "dịch vị trí, phục vụ kiểm chứng trực tiếp SIFT Keypoint và Block-DCT."
+)
+LIVE_DEMO_SCREEN_BTN = "Kiểm chứng Quay màn hình qua USB (CoC + FFT)"
+LIVE_DEMO_COPYMOVE_BTN = "Chụp && Tạo Copy-Move trên ảnh thật"
