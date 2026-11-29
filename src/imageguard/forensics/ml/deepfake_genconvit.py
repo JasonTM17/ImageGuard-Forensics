@@ -26,6 +26,7 @@ Licence: code GenConViT MIT; weights gốc trên HuggingFace ghi CC BY-NC 4.0
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from functools import lru_cache
@@ -79,6 +80,10 @@ def model_integrity_error() -> str | None:
     return None
 
 
+def _intra_op_threads() -> int:
+    return max(1, min(8, (os.cpu_count() or 1) // 2))
+
+
 @lru_cache(maxsize=1)
 def _session() -> Any:
     """Load ONNX session CPU deterministic (lru_cache: load một lần/process)."""
@@ -87,7 +92,7 @@ def _session() -> Any:
     options = ort.SessionOptions()
     options.log_severity_level = 3
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    options.intra_op_num_threads = 1
+    options.intra_op_num_threads = _intra_op_threads()
     options.inter_op_num_threads = 1
     return ort.InferenceSession(
         str(MODEL_PATH), sess_options=options, providers=["CPUExecutionProvider"]

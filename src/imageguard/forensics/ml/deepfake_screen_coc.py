@@ -21,6 +21,7 @@ phi thương mại/nghiên cứu.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from functools import lru_cache
@@ -74,7 +75,7 @@ def _session() -> Any:
     options = ort.SessionOptions()
     options.log_severity_level = 3
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    options.intra_op_num_threads = 1
+    options.intra_op_num_threads = max(1, min(8, (os.cpu_count() or 1) // 2))
     options.inter_op_num_threads = 1
     return ort.InferenceSession(
         str(MODEL_PATH), sess_options=options, providers=["CPUExecutionProvider"]

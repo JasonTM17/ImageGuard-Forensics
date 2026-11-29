@@ -116,6 +116,7 @@ def test_face_auto_selection_explains_failure_and_does_not_leak(qtbot, monkeypat
     monkeypatch.setattr(face_detect, "detect_primary_face", lambda *args: ((0, 0, 96, 96), 0.9))
     screen.load_path(path)
     assert _SCREENING <= set(screen._methods())
+    assert screen.lbl_status.text() == strings.DEEPFAKE_AUTO_ENABLED
     screen.chk_dfml.click()
     screen.chk_dfml.click()  # A deliberate choice must survive the next image.
     monkeypatch.setattr(face_detect, "detect_primary_face", lambda *args: None)

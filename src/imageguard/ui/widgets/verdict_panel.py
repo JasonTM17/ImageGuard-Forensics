@@ -15,16 +15,34 @@ from imageguard.ui import strings
 from imageguard.ui.a11y import apply_a11y
 
 
+def _hex_to_rgba(color: str, alpha: int = 34) -> str:
+    """Convert `#RRGGBB` to Qt QSS `rgba(r, g, b, alpha)` (Qt treats `#XXXXXXXX` as AARRGGBB)."""
+    hex_str = color.strip().lstrip("#")
+    if len(hex_str) == 6:
+        try:
+            r = int(hex_str[0:2], 16)
+            g = int(hex_str[2:4], 16)
+            b = int(hex_str[4:6], 16)
+            return f"rgba({r}, {g}, {b}, {alpha})"
+        except ValueError:
+            pass
+    return "transparent"
+
+
 class VerdictBanner(QFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self.setObjectName("verdict_banner")
         self.setFrameShape(QFrame.Shape.StyledPanel)
         lay = QVBoxLayout(self)
         self._label = QLabel("—")
-        self._label.setStyleSheet("font-size:20px; font-weight:bold;")
+        self._label.setStyleSheet(
+            "font-size:20px; font-weight:bold; background:transparent; border:none;"
+        )
         self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._label)
         self._sub = QLabel("")
+        self._sub.setStyleSheet("background:transparent; border:none;")
         self._sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._sub.setWordWrap(True)
         lay.addWidget(self._sub)
@@ -34,10 +52,16 @@ class VerdictBanner(QFrame):
         v = verdict.value
         self._label.setText(strings.VERDICT_LABEL.get(v, v))
         color = strings.VERDICT_COLOR.get(v, "#444")
-        self.setStyleSheet(f"background:{color}22; border:2px solid {color};"
-                           "border-radius:6px;")
+        bg_rgba = _hex_to_rgba(color, 34)
+        self.setStyleSheet(
+            f"QFrame#verdict_banner {{ background:{bg_rgba}; border:2px solid {color}; "
+            "border-radius:6px; }}"
+        )
         self._label.setStyleSheet(
-            f"font-size:20px; font-weight:bold; color:{color};")
+            f"font-size:20px; font-weight:bold; color:{color}; "
+            "background:transparent; border:none;"
+        )
+        self._sub.setStyleSheet("background:transparent; border:none;")
         signal_text = strings.VERDICT_SIGNALS_PREFIX + ", ".join(signals) if signals else ""
         self._sub.setText("\n".join(text for text in (signal_text, detail) if text))
 

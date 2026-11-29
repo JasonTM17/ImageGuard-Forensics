@@ -53,3 +53,5 @@ class SettingsScreen(QWidget):
                     snode.addChild(QTreeWidgetItem(
                         [k, str(v["value"]), str(v.get("source", "—"))]))
         self.tree.expandAll()
+        self.tree.resizeColumnToContents(0)
+        self.tree.resizeColumnToContents(1)

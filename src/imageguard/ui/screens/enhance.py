@@ -283,6 +283,7 @@ class EnhanceScreen(QWidget):
         self.btn_export.clicked.connect(self._export)
         self.btn_export.hide()
         rl.addWidget(self.btn_export)
+        rl.addStretch(1)
 
         right_scroll = QScrollArea()
         right_scroll.setWidgetResizable(True)

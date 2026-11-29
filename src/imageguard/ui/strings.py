@@ -85,6 +85,10 @@ DEEPFAKE_AUTO_YUNET = "Deepfake tự động: YuNet chưa sẵn sàng."
 DEEPFAKE_AUTO_FAILED = "Deepfake tự động: lỗi định vị khuôn mặt."
 DEEPFAKE_AUTO_NO_FACE = "Deepfake tự động: chưa định vị được khuôn mặt."
 DEEPFAKE_AUTO_DUAL = "Ảnh ghép hai camera: GenConViT và CoC chỉ phân tích từng ảnh riêng."
+DEEPFAKE_AUTO_ENABLED = (
+    "Deepfake tự động: phát hiện khuôn mặt, đã bật sàng lọc ML "
+    "(bấm 'Mặc định (3)' để chạy nhanh hơn)."
+)
 ANALYZE_REUSED_INFERENCE = "dùng lại kết quả"
 BTN_SEND_TO_ENHANCE = "Đưa sang Tăng cường / Siêu phân giải →"
 

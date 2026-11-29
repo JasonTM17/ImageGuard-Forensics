@@ -217,3 +217,47 @@ def test_stats_empty_label_visible(qtbot, services) -> None:
     qtbot.addWidget(s)
     s.refresh()
     assert not s.lbl_empty.isHidden()
+
+
+def test_analyze_right_panel_scroll_area_and_no_crushed_methods(
+    qtbot, services, valid_png: Path,
+) -> None:
+    from imageguard.services.analysis_service import AnalysisRequest
+    from imageguard.ui.main_window import MainWindow
+
+    analysis, history = services
+    w = MainWindow(analysis, history)
+    qtbot.addWidget(w)
+    w.show()
+    w.analyze.load_path(valid_png)
+    rep = analysis.analyze(
+        AnalysisRequest(path=valid_png, methods=["keypoint", "block", "ela", "deepfake"])
+    )
+    w.analyze._on_result(rep)
+    qtbot.waitUntil(lambda: w.analyze.banner.isVisible(), timeout=2000)
+    qtbot.wait(50)
+
+    scrolls = w.analyze.findChildren(QScrollArea)
+    assert any(
+        sa.widget() is not w.analyze.cards_inner and sa.widgetResizable()
+        for sa in scrolls
+    )
+    assert w.minimumSizeHint().height() <= 720
+    assert w.analyze.methods_box.height() >= w.analyze.methods_box.minimumSizeHint().height()
+    assert w.analyze.chk_dfens.geometry().top() >= w.analyze.chk_kp.geometry().bottom()
+
+
+def test_verdict_banner_uses_scoped_rgba_stylesheet(qtbot) -> None:
+    from imageguard.core.enums import Verdict
+    from imageguard.ui.widgets.verdict_panel import VerdictBanner
+
+    banner = VerdictBanner()
+    qtbot.addWidget(banner)
+    banner.set_verdict(Verdict.INCONCLUSIVE, ["ELA"])
+
+    qss = banner.styleSheet()
+    assert "QFrame#verdict_banner" in qss
+    assert "rgba(" in qss
+    assert "22;" not in qss
+    assert "background:transparent" in banner._label.styleSheet()
+    assert "background:transparent" in banner._sub.styleSheet()

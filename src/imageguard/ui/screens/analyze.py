@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -120,6 +121,7 @@ class AnalyzeScreen(QWidget):
         rl.addWidget(self.lbl_meta)
 
         methods_box = QGroupBox(strings.LBL_METHODS)
+        self.methods_box = methods_box
         methods_outer = QVBoxLayout(methods_box)
         preset_row = QHBoxLayout()
         self.btn_preset_default = QPushButton(strings.BTN_PRESET_DEFAULT)
@@ -187,7 +189,7 @@ class AnalyzeScreen(QWidget):
                 label=label,
             )
             apply_a11y(c, a11y_name)
-            methods_grid.addWidget(c, i // 2, i % 2)
+            methods_grid.addWidget(c, i, 0)
         methods_outer.addLayout(methods_grid)
         model_row = QHBoxLayout()
         self.btn_deepfake_model = QPushButton(strings.BTN_DEEPFAKE_MODEL)
@@ -251,15 +253,21 @@ class AnalyzeScreen(QWidget):
 
         self.cards_area = QScrollArea()
         apply_a11y(self.cards_area, strings.A11Y_ANALYZE_CARDS)
-        self.cards_area.setMinimumHeight(180)
+        self.cards_area.setMinimumHeight(220)
         self.cards_area.setWidgetResizable(True)
         self.cards_inner = QWidget()
         self.cards_layout = QVBoxLayout(self.cards_inner)
         self.cards_area.setWidget(self.cards_inner)
         rl.addWidget(self.cards_area, 1)
-        split.addWidget(right)
+
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_scroll.setWidget(right)
+        split.addWidget(right_scroll)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
+        split.setSizes([720, 480])
 
         self._refresh_ref_status()
         self.setAcceptDrops(True)
@@ -419,11 +427,15 @@ class AnalyzeScreen(QWidget):
         except Exception:  # noqa: BLE001 - YuNet/OpenCV inference boundary
             self.lbl_status.setText(strings.DEEPFAKE_AUTO_FAILED)
             return
+        enabled_any = False
         for spec in DEEPFAKE_SCREENING_METHODS:
             check = self._deepfake_screening_checks[spec]
             if not check.isChecked():
                 check.setChecked(True)
                 self._automatic_deepfake_checks.add(check)
+                enabled_any = True
+        if enabled_any:
+            self.lbl_status.setText(strings.DEEPFAKE_AUTO_ENABLED)
 
     def _emit_send_to_enhance(self) -> None:
         if self._path is not None and self._worker is None:
