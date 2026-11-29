@@ -37,8 +37,8 @@ python -m venv .venv
 # hoặc
 .\run_app.bat
 
-# Kiểm tra môi trường
-.\.venv\Scripts\python.exe scripts\verify_env.py
+# Kiểm tra môi trường (chỉ đọc)
+.\.venv\Scripts\python.exe scripts\verify_env.py --check
 ```
 
 Requirements: Python ≥ 3.13 (developed on 3.14). Activating the venv manually is not

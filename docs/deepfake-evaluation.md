@@ -108,13 +108,21 @@ cần giao thức lấy frame và tổng hợp theo video riêng.
 
 ## So sánh nhiều detector và chấm điểm ensemble (`deepfake_ensemble`)
 
-`deepfake_ensemble` là bộ nhận diện tổng hợp chạy đồng thời các detector deepfake
+`deepfake_ensemble` là bộ nhận diện tổng hợp chạy các detector deepfake
 (cues 6 trụ cột hoặc DIP đã học, GenConViT-ED, CoC Xception) rồi gộp điểm theo
 **trung bình có trọng số** với trọng số đọc từ section `deepfake_ensemble` trong
-`configs/thresholds.yaml`. Detector không chạy được trên một ảnh bị loại khỏi
-trung bình và ghi rõ trong `evidence.members`; cần tối thiểu `min_members` detector
-khả dụng, nếu không verdict là `INCONCLUSIVE`. Điểm tổng hợp vẫn là chỉ số
-heuristic, không phải xác suất.
+`configs/thresholds.yaml`. Detector có trọng số 0 bị tắt trong ensemble. Kết quả
+còn lại cần ít nhất `min_members` detector có điểm và trọng số dương để ra
+verdict ngoài vùng xám. Nếu không có detector góp điểm, verdict là
+`NOT_APPLICABLE`; có điểm nhưng không đủ số detector thì `INCONCLUSIVE`.
+Khi đủ thành viên, cờ nghi vấn của GenConViT hoặc CoC được giữ kể cả khi
+điểm gộp thấp hơn ngưỡng; xem `evidence.promoted_from_member`. Điểm tổng hợp
+là chỉ số heuristic, không phải xác suất. CoC được huấn luyện cho ảnh quay
+lại màn hình; các model ML chỉ xét một vùng mặt, chưa sàng lọc tất cả mặt.
+Với ảnh PNG khai báo bố cục hai camera, GenConViT và CoC trả `NOT_APPLICABLE`;
+chỉ nhánh DIP cổ điển có thể góp điểm trong ensemble. Nếu một model ML nâng
+verdict, overlay ensemble dùng mask của chính model đó nếu có;
+`evidence.mask_from` ghi nguồn mask hoặc `null`.
 
 Để chấm điểm từng detector và ensemble trên bộ có nhãn cho báo cáo đồ án:
 
@@ -127,12 +135,212 @@ heuristic, không phải xác suất.
   --output data\deepfake\test_ensemble.json
 ```
 
-Báo cáo JSON gồm, cho mỗi detector và cho ensemble: coverage, ROC AUC của điểm
-trên mẫu đủ điều kiện, và accuracy/precision/recall/F1 tại ngưỡng cố định của
-detector đó (không chỉnh ngưỡng trong lúc chạy). Thêm `--model <dip.json>` để
+Mặc định evaluator chạy tuần tự (`--workers 1`). Có thể thêm `--workers 8`
+cho benchmark batch vì các ảnh độc lập và thứ tự hàng vẫn theo manifest;
+đây chỉ là song song hoá đánh giá, không đổi detector, ngưỡng hay fusion.
+YuNet được khoá quanh lời gọi detect vì object detector cache theo kích
+thước ảnh không phải tài nguyên thread-safe. Phép đo kiểm chứng trước khi
+dùng song song: 4 ảnh ONNX thật cho rows, detector summaries, screening
+stack và paired scores giống hệt lượt chạy tuần tự.
+
+Báo cáo JSON `deepfake-ensemble-study-v2` gồm:
+
+- `runtime_decisions`: dùng verdict thật của GenConViT/CoC/ensemble và
+  `cue_flag` thật của DIP. `classification_decided` chỉ tính trên ca đã có
+  quyết định; `n_abstained` giữ vùng xám, `n_unavailable` giữ ca không đánh
+  giá được. Báo kèm `decision_coverage` và `by_class.*.flag_yield` trên toàn bộ
+  ảnh của lớp để thấy tác động của việc từ chối đánh giá. Quyết định đã có
+  vẫn được đếm khi điểm không đủ điều kiện tính AUC hoặc so ngưỡng.
+- `runtime_decisions.by_class.*.macro_source_flag_yield` lấy tỷ lệ bật cờ
+  trên toàn bộ ảnh trong từng `source_group`, rồi lấy trung bình đều theo
+  nguồn trong lớp. `n_source_groups` là số nhóm của lớp đó. Mẫu thiếu điểm
+  hoặc vùng xám vẫn nằm trong mẫu số; đây không phải verdict cấp video.
+- `screening_stack`: áp dụng quy tắc gộp verdict của ứng dụng cho đúng ba
+  phương pháp Deepfake tự chọn khi mở ảnh có mặt. Không gồm Copy-Move, ELA,
+  EXIF hay các phương pháp khác. Ba phương pháp này dùng lại kết quả ONNX
+  trong ensemble, không phải ba nguồn bằng chứng độc lập. `usable_method_counts`,
+  `clear_by_usable_method_count`, `flagged_by_usable_method_count` và
+  `clear_partial_coverage_share` cho biết quyết định dựa trên một, hai hay đủ
+  ba phương pháp; một ca clear một phần không được đọc như clear có đủ ba
+  phương pháp.
+- `paired_scores`: so sánh AUC của GenConViT, CoC và ensemble trên cùng các
+  ảnh mà cả ba có điểm. `n_input_by_class` và `n_ineligible_by_method` ghi cỡ
+  mẫu đầu vào cùng số ảnh bị loại trước khi ghép cặp. Nếu thiếu một lớp thì
+  AUC là `null`. Chỉ số này không tính vùng xám là ảnh thật và không đo quyết
+  định của `screening_stack`.
+- `coverage` và `by_class.*.coverage`: tỷ lệ có điểm, dùng toàn bộ split làm
+  mẫu số, kể cả file lỗi hoặc bố cục không hỗ trợ. `score_roc_auc_eligible` và
+  `classification_at_threshold` chỉ mô tả điểm trên mẫu có điểm; bảng ngưỡng
+  một chiều này không tái tạo verdict, vùng xám hay quyết định ưu tiên ML.
+  JSON giữ điểm Deepfake chưa làm tròn để tính trung bình, xếp hạng và so
+  ngưỡng; chữ số hiển thị trên giao diện có thể ít hơn.
+
+Thêm `--model <dip.json>` để
 đánh giá cả nhánh DIP đã học (chỉ trên `test`, đã kiểm tra không trùng dữ liệu
 phát triển). Phân tích một ảnh đơn lẻ qua CLI/GUI bằng
 `--methods deepfake_ensemble` (kết hợp `--deepfake-model` nếu có DIP model).
+
+### Pilot CoC: 16 crop vùng mặt có nhãn
+
+Lượt chạy 2026-11-28 dùng 8 ảnh thật và 8 ảnh giả từ 16 video nguồn khác
+nhau, lấy crop chuẩn bị sẵn của benchmark Caught on Camera. Cả 16 file
+khớp kích thước byte và SHA-256 trong biên nhận tải. Cấu hình và model ONNX
+mặc định được giữ cố định.
+
+| Detector | Có điểm | Ảnh giả: cờ / vùng xám / không cờ | Ảnh thật: cờ / vùng xám / không cờ | AUC điểm |
+|---|---:|---:|---:|---:|
+| DIP heuristic | 16/16 | 0 / 0 / 8 | 1 / 0 / 7 | 0,5000 |
+| GenConViT-ED | 16/16 | 3 / 4 / 1 | 0 / 5 / 3 | 0,8125 |
+| CoC Xception | 16/16 | 7 / 0 / 1 | 0 / 0 / 8 | 0,9688 |
+| Ensemble | 16/16 | 7 / 1 / 0 | 0 / 2 / 6 | 0,9844 |
+
+`classification_at_threshold` đếm 3/8 ảnh giả cho ensemble, còn verdict
+thực tế bật cờ 7/8 vì quy tắc giữ cờ từ thành viên ML. Pilot không dùng để
+chọn ngưỡng và chưa xác minh độc lập với dữ liệu phát triển checkpoint.
+Không suy ra độ chính xác trên ảnh toàn khung hoặc ngoài miền quay lại màn
+hình. SHA-256 báo cáo JSON: `a49b1e3144e3bdf2a236fffcafc608855ac1a1a868d290d575c28deac4174075`.
+
+### Đối chứng đầy đủ 716 ảnh test (2026-11-28, đã kiểm chứng độc lập)
+
+Lượt chạy trên toàn bộ **716 ảnh test** (360 thật, 356 giả, không ảnh nào
+bị loại vì lỗi đọc file) của bộ Caught on Camera đã loại trùng. Manifest,
+cấu hình và model ONNX được đóng băng bằng SHA-256; script độc lập
+`plans/261128-1935-deepfake-onnx-comparison/replay-summaries.py` đã tính lại
+từng chỉ số từ dữ liệu thô và khớp 100% (exit 0), gồm kiểm tra toàn vẹn
+ONNX/YuNet trước-sau và tính lại AUC ghép cặp. Lượt chạy dùng `--workers 8`
+(song song hoá chỉ riêng đánh giá), mất khoảng 39 phút, RAM đỉnh ổn định
+quanh 1,2-1,4 GiB. SHA-256 báo cáo JSON:
+`ebe3d044c815583a0533704939232d624bef05755ed0ed6558e37399322524b9`.
+
+**AUC ghép cặp** trên 712 ảnh cả ba phương pháp cùng chấm được điểm
+(360 thật, 352 giả):
+
+| Detector | AUC ghép cặp |
+|---|---:|
+| GenConViT-ED | 0,6412 |
+| CoC Xception | **0,9847** |
+| Ensemble | 0,9032 |
+
+**Quyết định thực tế lúc chạy** — mỗi ô ghi số ảnh bị cờ kèm số ảnh vùng xám; phần còn lại là không cờ hoặc không chấm được:
+
+| Detector | Ảnh giả (n=356): cờ | Ảnh thật (n=360): cờ nhầm |
+|---|---:|---:|
+| GenConViT-ED | 182/356 (51,1%); 89 vùng xám | **119/360 (33,1%)**; 116 vùng xám |
+| CoC Xception | 308/356 (86,5%); 22 vùng xám | **12/360 (3,3%)**; 12 vùng xám |
+| Ensemble | 320/356 (89,9%); 18 vùng xám | **127/360 (35,3%)**; 45 vùng xám |
+
+AUC ghép cặp trên 712 ảnh cả ba phương pháp cùng chấm được: GenConViT 0,6412,
+CoC Xception **0,9847**, ensemble 0,9032.
+
+**Kết luận quan trọng (đã hiệu chỉnh sau hai vòng phản biện ngoài):** trên bộ
+dữ liệu này ensemble hiện tại **đánh đổi bất lợi cho một công cụ sàng lọc** —
+nó bắt thêm được 12 ảnh giả so với CoC Xception riêng (320 so với 308, tức
++3,4 điểm phần trăm phát hiện) nhưng phải trả 115 cú báo nhầm thêm trên ảnh
+thật (127 so với 12, tức +32 điểm phần trăm). Đây **không phải strict
+dominance**: ensemble vẫn bắt được nhiều ảnh giả hơn, nên lựa chọn cuối cùng
+phụ thuộc chi phí của báo nhầm so với bỏ sót; với công cụ sàng lọc pháp y,
+mức báo nhầm 35,3% là không chấp nhận được trong khi 3,3% của CoC riêng
+khả dụng hơn nhiều.
+
+**Cơ chế đã đo trực tiếp từ artifact** (không còn là giả thuyết): 122/127
+(96%) cú báo nhầm của ensemble trên ảnh thật đi vào qua cơ chế
+`promoted_from_member`, và 119/127 (93,7%) có liên quan cờ của GenConViT;
+chỉ 8 ca không liên quan GenConViT. Phía ảnh giả, 152/320 (47,5%) cờ của
+ensemble cũng đến từ cơ chế promotion này, và ensemble chỉ bắt thêm đúng 12
+ảnh giả mà CoC không cờ. Nghĩa là cơ chế promotion vừa là kênh chính của báo
+nhầm, vừa gánh một nửa lượng phát hiện của ensemble — gỡ bỏ nó một cách đơn
+giản sẽ mất cả phát hiện thật.
+
+**Độ bền theo cụm nguồn** (frames trong cùng video tương quan; bootstrap theo
+20 nhóm nguồn, 10.000 lần): khoảng cách báo nhầm ensemble−CoC là +31,9 điểm
+phần trăm, CI95 [19,4; 46,5], không lần nào dưới +11,1; mức tăng phát hiện
+chỉ +3,4 điểm, CI95 [1,0; 6,4], có lần bằng 0. Leave-one-source-out trên cả 20
+nhóm: khoảng cách báo nhầm luôn trong [27,2; 34,9] điểm, mức tăng phát hiện
+trong [2,2; 3,8] điểm. Chiều của đánh đổi không đảo chiều dưới tương quan cụm;
+phần phát hiện thêm thì nhỏ và đôi khi triệt tiêu.
+
+Hai vòng phản biện độc lập (GLM 5.3 và Mistral Large 4 qua Mistral Vibe CLI,
+chỉ đọc số liệu tổng hợp) xác nhận các khoảng cách đo được là thật, đồng thời
+yêu cầu không dùng từ "strict dominance" (ensemble vẫn bắt nhiều ảnh giả hơn)
+và không kết luận nhân quả khi chưa đo.
+
+**Ablation phản thực tế** (replay deterministic trên frozen member scores ở
+đúng ngưỡng đóng băng, không fit gì; bản replay tự kiểm chứng khớp 716/716
+quyết định của artifact trước khi được tin):
+
+| Biến thể | Ảnh giả bị cờ | Ảnh thật bị cờ nhầm |
+|---|---:|---:|
+| Ensemble hiện tại | 320/356 (89,9%) | 127/360 (35,3%) |
+| Bỏ promotion, giữ cả 3 member | 168/356 (47,2%); 170 vùng xám | 5/360 (1,4%) |
+| Bỏ GenConViT, giữ promotion | 307/356 (86,2%) | 12/360 (3,3%) |
+| Bỏ cả GenConViT lẫn promotion | 83/356 (23,3%) | 1/360 (0,3%) |
+
+Từng frame: bỏ GenConViT chỉ mất 13 phát hiện giả nhưng xoá 115/127 cú báo
+nhầm; bỏ promotion mất 152 phát hiện giả (47,5%) và xoá 122/127 báo nhầm.
+Cơ chế nhân quả giờ **đã đo phản thực tế**, không còn là tương quan: phần
+phát hiện vượt trội của ensemble so với CoC riêng trên benchmark này gần như
+toàn bộ là cờ nhiễu của GenConViT được promotion giữ lại.
+
+**Kỷ luật khoa học bắt buộc:** các số ablation trên tính trên tập test nên
+chỉ là bằng chứng cơ chế về hệ thống hiện tại — tuyệt đối không dùng để chọn
+thiết kế mới. Việc chọn fusion mới (kể cả phương án "bỏ GenConViT") phải quyết
+định trên tập dev theo protocol đăng ký trước, rồi đo test đúng một lần; xem
+mục protocol bên dưới. Sau khi có bằng chứng ablation này, cả hai vòng phản
+biện ngoài đều chốt **VERDICT: SOUND** cho cách diễn giải hiện tại.
+
+Caveat cuối từ vòng review đóng: các delta ablation chưa có khoảng tin cậy
+theo cụm nguồn; việc tính ablation là lần truy vấn thứ ba vào tập test nên
+tường lửa duy nhất là thủ tục (danh sách ứng viên fusion đã được hai reviewer
+viết trước khi ablation được tính — mốc thời gian trong vibe export chứng
+minh điều này); và điểm vận hành của các ablation không chuyển trực tiếp
+sang bất kỳ thiết kế thật nào — chỉ protocol trên dev mới xác lập được.
+
+Bản replay fusion của ứng dụng (`screening_stack`) cho kết quả trùng khớp cờ
+của ensemble (`stack_extra_flags_vs_ensemble` rỗng): 712/716 ảnh có đủ cả ba
+phương pháp usable, **không có ca clear nào chỉ dựa trên một phần phương pháp**
+(`n_clear_with_partial_coverage = 0`). Fusion quyết định được trên 576 ca:
+accuracy 76,6%, specificity 48,8% — con số thấp này chủ yếu do cờ nhầm lan
+vào fusion qua cơ chế promotion đã đo ở trên.
+
+**Giới hạn:** kết quả chỉ áp dụng cho miền ảnh quay lại màn hình của Caught on
+Camera; chưa đo webcam trực tiếp. Không chỉnh ngưỡng hay trọng số theo tập
+test này. Bằng chứng cho thấy GenConViT kéo ensemble xuống trên miền quay lại
+màn hình, nhưng mọi thay đổi trọng số/ngưỡng/fusion trong tương lai phải được
+quyết định và kiểm chứng trên tập dev độc lập, rồi mới đo lại trên test —
+không dùng tập test này để chọn tham số. Lượt chạy dùng song song hoá chỉ
+riêng đánh giá (`--workers 8`); detector, ngưỡng, fusion và dữ liệu không đổi.
+
+### Protocol thiết kế lại fusion trên dev (dự thảo đăng ký trước)
+
+Tổng hợp từ hai vòng tư vấn độc lập (GLM 5.3, Mistral Large 4) — hai protocol
+hội tụ gần như hoàn toàn. Đây là **dự thảo chưa được duyệt**; khi thực hiện
+cần chốt văn bản đăng ký trước khi chạm dữ liệu dev.
+
+1. **Mục tiêu ký trước**: tối đa hoá TPR với ràng buộc FPR ≤ 5% (ngưỡng khả
+   dụng cho triage pháp y; 35,3% của ensemble hiện tại là không dùng được).
+   Ngưỡng cap và tỷ lệ chi phí miss/false-alarm do người dùng kết quả pháp y
+   quyết, không phải người xây model. Metric phụ: partial AUC trên FPR [0, 5%].
+2. **Danh sách ứng viên đóng** (không thêm sau khi bắt đầu): C1 CoC-only;
+   C2 weighted-mean bỏ promotion; C3 promotion có cổng (chỉ khi điểm member
+   đã hiệu chuẩn vượt τ_p); C4 stacked logistic trên điểm member đã hiệu
+   chuẩn; C5 = C4 + dải abstention. Mọi ngưỡng/hiệu chuẩn fit chỉ trong fold
+   train. Tối đa ~6 ứng viên vì winner's curse tăng theo số ứng viên.
+3. **Validation trên dev**: GroupKFold theo nhóm nguồn, không bao giờ tách
+   frame cùng video qua hai fold; hiệu chuẩn/ngưỡng fit bên trong fold train.
+   Chọn theo TPR tại FPR ≤ 5% trên fold held-out, bootstrap theo cụm nguồn
+   (~2.000 lần) cho CI và xác suất challenger thắng baseline. Cấm resample
+   cấp frame vì frame cùng video tương quan.
+4. **Kiểm soát multiplicity**: sau khi chọn xong trên dev, đóng dấu analysis
+   manifest (commit hash, ngưỡng, hiệu chuẩn, thứ tự hoà) trước khi chạm
+   test; đúng **một** lần đánh giá test cho hệ thống đã chốt. Mọi ý tưởng
+   phát sinh sau đó chỉ ghi lại, không test.
+5. **Luật quyết định**: chỉ ship fusion mới nếu trên dev-out TPR tại FPR≤5%
+   thắng C1 ≥ 2 điểm với CI95 không chứa 0, FPR ≤ 5%, và TPR không tụt quá 2
+   điểm so với ensemble hiện tại (promotion đang gánh 47,5% phát hiện). Không
+   đạt thì fallback CoC-only. Báo cáo kết quả test duy nhất kể cả khi xấu.
+6. **Rủi ro cao nhất** (cả hai reviewer đồng thuận): chỉ có 20 cụm nguồn —
+   CI bootstrap có thể lạc quan; dev/test cùng một benchmark nên kết quả cần
+   một bộ dữ liệu ngoài để xác nhận khả năng tổng quát hoá.
 
 ## Học trọng số từ ảnh có nhãn và nạp vào ứng dụng
 
@@ -300,6 +508,33 @@ chữ nhật, tại `tests/test_deepfake_spectral_validity.py`. Chạy:
 .venv/bin/python -m pytest -q tests/test_deepfake_spectral_validity.py
 ```
 
+## Đối chứng DIP trên Caught on Camera (2026-11-28)
+
+Thí nghiệm cục bộ trên crop từ bộ **Caught on Camera / ScreenDeepfakeBench**:
+ảnh thật và ảnh deepfake đều được quay lại từ màn hình. Dùng cùng bộ trích
+đặc trưng và điều kiện chất lượng cho hai nhánh. Trước khi fit, đối chiếu
+CRC và kích thước của 1.836 file với kho gốc, rồi ghi SHA-256 từng file.
+Bỏ 80 bản sao trùng byte chỉ trong dev, cùng nhãn và cùng video nguồn.
+Không thay đổi 716 mẫu test.
+
+Dev có 1.040 mẫu từ 80 video nguồn, 1.019 mẫu đủ điều kiện để fit logistic
+(`L2=1.0`); kiểm tra chéo dev dùng 5 fold theo nhóm, seed `20261127`.
+Test có 716 mẫu từ 20 video nguồn không trùng dev; cả hai nhánh đo được 709
+mẫu (99,0%). Bảy mẫu còn lại không có điểm: sáu không thấy mặt, một vùng mặt
+quá nhỏ.
+
+| Nhánh DIP | ROC AUC trên 709 mẫu | Ảnh thật bật cờ (đủ điều kiện / toàn lớp) | Ảnh giả bật cờ (đủ điều kiện / toàn lớp) |
+| --- | ---: | ---: | ---: |
+| Heuristic mặc định | 0,458 | 30/358 (8,4%) / 30/360 (8,3%) | 19/351 (5,4%) / 19/356 (5,3%) |
+| Logistic, ngưỡng chỉ số 0,5 cố định | 0,329 | 226/358 (63,1%) / 226/360 (62,8%) | 130/351 (37,0%) / 130/356 (36,5%) |
+
+**Không dùng ứng viên này thay heuristic:** nhánh học bật cờ nhiều ảnh giả
+hơn nhưng cũng báo nhầm nhiều ảnh thật hơn và xếp hạng kém hơn. Không chỉnh
+ngưỡng theo kết quả test. Đây là số liệu cấp ảnh trên một miền hẹp; nhiều
+ảnh cùng video không độc lập, tách video không bảo đảm tách danh tính.
+Chưa đo webcam trực tiếp, ảnh gốc chưa quay lại, GenConViT, CoC Xception hay
+ensemble trong phép đối chứng này. Không phân phối ảnh hay trọng số ứng viên.
+
 ## Nội dung nên đưa vào báo cáo và buổi bảo vệ
 
 - Trình bày vai trò của từng phép xử lí ảnh: định vị ROI, median residual,
@@ -318,9 +553,9 @@ chữ nhật, tại `tests/test_deepfake_spectral_validity.py`. Chạy:
   ảnh hiện tại làm nhánh giải thích/đối chứng; không ghép tùy ý một xác suất
   của mạng với điểm heuristic để tạo “độ tin cậy” mới.
 
-**Hiện chưa kèm tập Deepfake có nhãn hay kết quả nhận diện thực nghiệm trong
-bản sửa này.** Kiểm thử dùng ảnh sinh tổng hợp chỉ kiểm tra luồng phần mềm
-và tính đúng của metric, không đại diện cho chất lượng nhận diện thực tế.
+Repo không kèm tập Deepfake có nhãn. Kiểm thử dùng ảnh sinh tổng hợp chỉ
+kiểm tra luồng phần mềm và tính đúng của metric, không đại diện cho chất
+lượng nhận diện thực tế.
 
 ## Tài liệu tham khảo
 
@@ -335,3 +570,42 @@ và tính đúng của metric, không đại diện cho chất lượng nhận d
    <https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.GroupKFold.html>
 4. scikit-learn, *Probability calibration*.
    <https://scikit-learn.org/stable/modules/calibration.html>
+
+
+## Dev-side fusion selection study (1,040 images, 2026-11-28)
+
+Following the pre-registered redesign protocol, all five sealed candidates were
+evaluated on the dev split only (520 fake + 520 real, 80 source groups) with
+nested source-grouped 5-fold validation: every fit (stacked logistic, Platt
+calibration, threshold choice) happened inside training folds only; decisions
+were pooled out-of-fold. Artifact:
+`plans/261128-1935-deepfake-onnx-comparison/fusion-dev-results.json`; driver:
+`fusion_dev_driver.py`; benchmark input `dev-baseline.json` (1,040 rows, exit 0).
+Modules: `fusion_dev_study.py`, `fusion_calibration.py`, `cluster_stats.py`
+(95 focused tests). FPR cap 5% (pre-registered draft default).
+
+| Candidate | Fake flag yield | Real false flags | Decided FPR | Meets cap |
+|---|---:|---:|---:|:---:|
+| C1 CoC-only | 64.8% | 3.3% | 3.41% | yes |
+| C2 no promotion | 31.4% | 1.1% | 1.81% | yes |
+| C3 incumbent ensemble | 74.0% | 25.2% | 28.73% | NO |
+| C4 stacked logistic | 67.7% | 4.8% | 5.05% | NO (marginal) |
+| C5 gated promotion | 64.8% | 3.3% | 3.41% | yes |
+
+Cluster bootstrap (2,000 replicates, source-group level) vs C1: C3 TPR diff
++4.6pt CI95 [2.8; 6.7], FPR diff +10.9pt CI95 [7.5; 14.9]; C4 TPR diff +1.45pt
+CI95 [0.5; 2.5], FPR diff +0.78pt CI95 [0.0; 1.9]; C5 identical to C1 (the
+calibrated 0.8 gate never fired out-of-fold).
+
+Selection outcome per the pre-registered ship gate (beat C1 by >=2pt TPR at the
+cap with CI excluding zero): **no challenger qualifies; the selection falls back
+to C1 CoC-only.** The incumbent ensemble's adverse trade-off is now confirmed on
+data independent of the test set: +4.6pt TPR costs +10.9pt FPR, decisively
+violating the 5% cap. Dev fakes are harder for every method than test fakes
+(CoC fake yield 64.8% dev vs 86.5% test), which also argues against checkpoint
+training-data contamination inflating dev performance.
+
+Caveats: the driver awaits independent replay validation; the C5 gate firing
+zero times is consistent with calibration compression of noisy member scores
+but has not been separately verified on training folds; production semantics
+remain unchanged — the single final test confirmation for C1 has not been run.

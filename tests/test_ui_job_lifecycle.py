@@ -276,3 +276,73 @@ def test_close_waits_for_runnable_after_result_already_reached_gui(
     finally:
         release.set()
         assert screen._pool.waitForDone(10000)
+
+
+@pytest.mark.parametrize("width", [1024, 1440])
+def test_deepfake_cancel_keeps_skipped_methods_and_partial_coverage(
+    qtbot, window, valid_png, monkeypatch, width
+):
+    from imageguard.core.enums import MethodName, Verdict
+    from imageguard.core.models import AlgorithmResult
+    from imageguard.forensics.ml.deepfake_genconvit import DeepfakeGenConViT
+    from imageguard.forensics.ml.deepfake_screen_coc import DeepfakeScreenCoC
+    from imageguard.services.report_service import ReportService
+
+    started, release = threading.Event(), threading.Event()
+    screen_calls = []
+
+    def genconvit(self, doc, cfg, cancel=None):
+        started.set()
+        assert release.wait(5), "test did not release the detector"
+        return AlgorithmResult(MethodName.DEEPFAKE_ML, Verdict.NO_INDICATION, 0.2, "heuristic")
+
+    def coc(self, doc, cfg, cancel=None):
+        screen_calls.append(doc.sha256)
+        return AlgorithmResult(MethodName.DEEPFAKE_SCREEN_COC, Verdict.NO_INDICATION, 0.2, "heuristic")
+
+    monkeypatch.setattr(DeepfakeGenConViT, "analyze", genconvit)
+    monkeypatch.setattr(DeepfakeScreenCoC, "analyze", coc)
+    window.resize(width, 850)
+    screen = window.analyze
+    # Existing GUI checkbox order puts ELA before ML; control only method order
+    # to reproduce a skipped non-Deepfake method between two selected ML methods.
+    monkeypatch.setattr(screen, "_methods", lambda: ["deepfake_ml", "ela", "deepfake_screen"])
+    screen.load_path(valid_png)
+    try:
+        screen.btn_run.click()
+        qtbot.waitUntil(started.is_set, timeout=5000)
+        screen.btn_cancel.click()
+        release.set()
+        qtbot.waitUntil(lambda: screen._worker is None, timeout=10000)
+        assert screen.lbl_status.text() == strings.STATUS_ANALYZE_CANCELLED
+        assert screen.banner._sub.isVisible()
+        assert "Deepfake: có kết quả một phần" in screen.banner._sub.text()
+        report = screen._report
+        assert [m.method for m in report.methods[:3]] == [
+            MethodName.DEEPFAKE_ML,
+            MethodName.ELA,
+            MethodName.DEEPFAKE_SCREEN_COC,
+        ]
+        assert [m.evidence.get("error") for m in report.methods[:3]] == [
+            None,
+            "cancelled",
+            "cancelled",
+        ]
+        assert screen_calls == []
+        reports = ReportService(screen._svc.store)
+        persisted = reports.read_report_json(report.report_id)
+        assert any(
+            line.startswith("Phân tích vùng mặt: có kết quả một phần")
+            for line in persisted["limitations"]
+        )
+        assert persisted["methods"][2]["evidence"]["error"] == "cancelled"
+        markdown = reports.export_markdown(report.report_id)
+        assert "Phân tích vùng mặt: có kết quả một phần" in markdown.read_text(encoding="utf-8")
+
+        screen.btn_run.click()
+        qtbot.waitUntil(lambda: screen._worker is None, timeout=10000)
+        assert screen.banner._sub.text() == "Deepfake: đã sàng lọc vùng mặt."
+        assert screen_calls == [report.image_sha256]
+    finally:
+        release.set()
+        assert screen._pool.waitForDone(10000)

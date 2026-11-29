@@ -95,6 +95,54 @@ def test_method_card_shows_screen_score_and_verdict(qtbot) -> None:
     assert strings.VERDICT_LABEL["suspicious_indication"] in shown
 
 
+def test_face_auto_selection_explains_failure_and_does_not_leak(qtbot, monkeypatch, tmp_path) -> None:
+    import cv2
+    import numpy as np
+
+    from imageguard.forensics.ml import face_detect
+    from imageguard.services.analysis_service import AnalysisService
+    from imageguard.ui.screens.analyze import AnalyzeScreen
+
+    path = tmp_path / "photo.png"
+    assert cv2.imwrite(str(path), np.zeros((128, 128, 3), dtype=np.uint8))
+    screen = AnalyzeScreen(AnalysisService())
+    qtbot.addWidget(screen)
+    monkeypatch.setattr(face_detect, "yunet_integrity_error", lambda: "missing")
+    screen.load_path(path)
+    assert "YuNet" in screen.lbl_status.text()
+    assert not _SCREENING.intersection(screen._methods())
+
+    monkeypatch.setattr(face_detect, "yunet_integrity_error", lambda: None)
+    monkeypatch.setattr(face_detect, "detect_primary_face", lambda *args: ((0, 0, 96, 96), 0.9))
+    screen.load_path(path)
+    assert _SCREENING <= set(screen._methods())
+    screen.chk_dfml.click()
+    screen.chk_dfml.click()  # A deliberate choice must survive the next image.
+    monkeypatch.setattr(face_detect, "detect_primary_face", lambda *args: None)
+    screen.load_path(path)
+    assert _SCREENING.intersection(screen._methods()) == {"deepfake_ml"}
+    assert "khuôn mặt" in screen.lbl_status.text()
+
+
+def test_no_deepfake_method_is_visible_in_report_and_banner(qtbot, tmp_path) -> None:
+    import cv2
+    import numpy as np
+
+    from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
+    from imageguard.ui.screens.analyze import AnalyzeScreen
+
+    path = tmp_path / "photo.png"
+    assert cv2.imwrite(str(path), np.zeros((128, 128, 3), dtype=np.uint8))
+    service = AnalysisService()
+    screen = AnalyzeScreen(service)
+    qtbot.addWidget(screen)
+    screen.load_path(path)
+    report = service.analyze(AnalysisRequest(path=path, methods=["ela"], include_exif=False))
+    assert "Phân tích vùng mặt: chưa phân tích." in report.limitations
+    screen._on_result(report)
+    assert "Deepfake: chưa phân tích." in screen.banner._sub.text()
+
+
 @needs_screening
 def test_analysis_service_flags_local_fake_and_clears_real() -> None:
     from imageguard.services.analysis_service import AnalysisRequest, AnalysisService

@@ -16,6 +16,10 @@ from imageguard.core.errors import ErrorCode
 from imageguard.ingest import folder as folder_mod
 from imageguard.ingest.config import IngestConfig, IngestConfigError, load_ingest_config
 from imageguard.ingest.folder import FolderIngestor, _sha256_file
+from imageguard.services.analysis_service import AnalysisService
+from imageguard.storage.artifacts import ArtifactStore
+from imageguard.storage.db import make_session_factory
+from imageguard.storage.repository import AnalysisRepository, ImageRepository
 
 
 def _encoded_image(seed: int) -> bytes:
@@ -120,3 +124,40 @@ def test_config_rejects_root_relative_or_drive_relative_data_dir(
 
     with pytest.raises(IngestConfigError, match="must stay relative"):
         load_ingest_config(path)
+
+
+def test_replaced_candidate_is_not_published_and_duplicate_can_succeed(tmp_path: Path, monkeypatch) -> None:
+    watch_dir = tmp_path / "watch"
+    watch_dir.mkdir()
+    first, second = watch_dir / "a.jpg", watch_dir / "b.jpg"
+    original = _encoded_image(3)
+    replacement = _encoded_image(4)
+    assert original != replacement
+    first.write_bytes(original)
+    second.write_bytes(original)
+    config = _config(tmp_path / "data")
+    sf = make_session_factory(config.data_dir / "test.db")
+    analyses = AnalysisRepository(sf)
+    store = ArtifactStore(config.data_dir / "artifacts")
+    service = AnalysisService(images=ImageRepository(sf), analyses=analyses, store=store)
+    real_analyze = service.analyze
+
+    def replace_once(request):
+        if request.path == first:
+            first.write_bytes(replacement)
+        return real_analyze(request)
+
+    monkeypatch.setattr(service, "analyze", replace_once)
+    try:
+        summary = FolderIngestor(config, service, "hash", settle_delay=0).scan_once(watch_dir)
+        assert (summary.analyzed, summary.errors, summary.skipped_duplicate) == (1, 1, 0)
+        failed, succeeded = _events(config.custody_path)
+        assert (failed["event"], failed["error_code"], failed["analysis_id"]) == (
+            "error", ErrorCode.FILE_UNREADABLE.value, None,
+        )
+        assert succeeded["event"] == "analyzed"
+        assert [row.id for row in analyses.list()] == [succeeded["analysis_id"]]
+        assert [report.parent.name for report in store.root.glob("*/report.json")] == [succeeded["analysis_id"]]
+        assert first.read_bytes() == replacement and second.read_bytes() == original
+    finally:
+        sf.kw["bind"].dispose()

@@ -16,7 +16,7 @@ Hướng dẫn dành sinh viên chạy đồ án trên **Windows**. Các lệnh 
 cd <repo>
 python -m venv .venv
 .\.venv\Scripts\pip install -e ".[dev]"
-.\.venv\Scripts\python.exe scripts\verify_env.py
+.\.venv\Scripts\python.exe scripts\verify_env.py --check
 ```
 
 - **Không bắt buộc** `activate` venv: luôn gọi trực tiếp `.\.venv\Scripts\python.exe` (hoặc `run_app.bat`).
@@ -36,7 +36,8 @@ $env:PYTHONPATH = '<repo>\src'
 | Đổi nhánh / pull mới | Cài lại editable: `pip install -e ".[dev]"`. |
 | Nhiều bản OpenCV cài chồng | Chỉ dùng một venv; `pip uninstall opencv-python opencv-contrib-python` rồi cài lại qua `pyproject.toml` của dự án. |
 
-**Lệnh kiểm tra môi trường trong phiên làm tài liệu:** `scripts\verify_env.py` — **NOT_RUN** (sinh viên tự chạy trên máy mình; số phiên bản tham chiếu `docs/environment.md`).
+`--check` chỉ in phiên bản trên máy đang dùng. Bỏ `--check` khi cần chủ động
+tạo lại bản ghi tham chiếu `docs/environment.md`.
 
 ---
 

@@ -8,8 +8,8 @@ và gộp điểm theo **trung bình có trọng số minh bạch** (không ph�
 - ``deepfake_ml``    — GenConViT-ED ONNX, ``fake_frac`` 0–1 trên crop mặt;
 - ``deepfake_screen``— CoC Xception ONNX, ``fake_prob`` 0–1 (domain screen-recapture).
 
-Mọi điểm đều đã là hướng "fake" trong [0,1]. Detector không khả dụng cho ảnh
-(nhận diện lỗi, không có mặt, thiếu model) bị loại khỏi trung bình và được
+Mọi điểm đều đã là hướng "fake" trong [0,1]. Detector bị tắt (trọng số 0)
+hoặc không khả dụng cho ảnh bị loại khỏi quyết định và được
 ghi rõ trong ``evidence.members``. Điểm tổng hợp vẫn là **chỉ số heuristic**,
 không phải xác suất đã hiệu chuẩn; verdict theo ``fake_thresh``/``real_thresh``
 của section ``deepfake_ensemble``. Cần tối thiểu ``min_members`` detector khả
@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -31,7 +32,7 @@ from imageguard.core.enums import MethodName, Verdict
 from imageguard.core.models import AlgorithmResult, ImageDocument
 from imageguard.forensics.auxiliary.deepfake_cues import DeepfakeCues
 from imageguard.forensics.auxiliary.learned_deepfake import LearnedDeepfakeCues
-from imageguard.forensics.base import cancelled
+from imageguard.forensics.base import Method, cancelled
 from imageguard.forensics.ml.deepfake_genconvit import DeepfakeGenConViT
 from imageguard.forensics.ml.deepfake_screen_coc import DeepfakeScreenCoC
 
@@ -42,7 +43,7 @@ SCORE_DEF = (
 )
 
 # key evidence → (weight key trong thresholds, factory member)
-MEMBER_SPECS: tuple[tuple[str, str, Any], ...] = (
+MEMBER_SPECS: tuple[tuple[str, str, str], ...] = (
     ("deepfake_cues", "weight_deepfake_cues", "cues"),
     ("deepfake_ml", "weight_deepfake_ml", "ml"),
     ("deepfake_screen", "weight_deepfake_screen", "screen"),
@@ -80,12 +81,10 @@ def combine_members(
     combined = (
         sum(members[key] * used[key] for key in used) / total_w if total_w > 0 else None
     )
-    agreement = (
-        sum(1.0 for s in members.values() if s >= 0.5) / len(members) if members else None
-    )
+    agreement = sum(members[key] >= 0.5 for key in used) / len(used) if used else None
     if combined is None:
         verdict = Verdict.NOT_APPLICABLE
-    elif len(members) < min_members or total_w <= 0:
+    elif len(used) < min_members:
         verdict = Verdict.INCONCLUSIVE
     elif combined >= fake_thresh:
         verdict = Verdict.SUSPICIOUS_INDICATION
@@ -97,7 +96,7 @@ def combine_members(
         "combined": combined,
         "verdict": verdict,
         "agreement_fake_frac": agreement,
-        "members_available": len(members),
+        "members_available": len(used),
         "weights_used": used,
     }
 
@@ -105,9 +104,8 @@ def combine_members(
 def ml_member_suspicious(members_detail: dict[str, Any]) -> str | None:
     """First available ML member that emitted SUSPICIOUS_INDICATION, else None.
 
-    Heuristic cues never conclude; a calibrated-enough ML member that already
-    crossed its own fake threshold must not be diluted below the ensemble bar
-    by those exploratory scores.
+    The existing policy lets an enabled ML member's own alert survive
+    averaging with exploratory scores. Its score is still uncalibrated.
     """
     for key in ("deepfake_ml", "deepfake_screen"):
         entry = members_detail.get(key)
@@ -131,11 +129,13 @@ class DeepfakeEnsemble:
     def __init__(self, model: dict | None = None) -> None:
         self.model = model
 
-    def _build_members(self) -> list[tuple[str, str, Any]]:
+    def _build_members(self) -> list[tuple[str, str, Method]]:
         cues = (
             LearnedDeepfakeCues(self.model) if self.model is not None else DeepfakeCues()
         )
-        factories = {"cues": cues, "ml": DeepfakeGenConViT(), "screen": DeepfakeScreenCoC()}
+        factories: dict[str, Method] = {
+            "cues": cues, "ml": DeepfakeGenConViT(), "screen": DeepfakeScreenCoC(),
+        }
         if self.model is not None:
             return [
                 ("learned_dip", "weight_learned_dip", factories["cues"]),
@@ -149,6 +149,8 @@ class DeepfakeEnsemble:
         doc: ImageDocument,
         cfg: ThresholdSet,
         cancel: threading.Event | None = None,
+        *,
+        run_member: Callable[[str, Method], AlgorithmResult] | None = None,
     ) -> AlgorithmResult:
         t0 = time.perf_counter()
         lim = [
@@ -172,16 +174,18 @@ class DeepfakeEnsemble:
 
         members_detail: dict[str, Any] = {}
         scores: dict[str, float] = {}
-        mask: np.ndarray | None = None
-        mask_from: str | None = None
+        masks: dict[str, np.ndarray] = {}
         built = self._build_members()
         weight_by_member = {key: weights[wkey] for key, wkey, _ in built}
         for key, wkey, instance in built:
+            if weights[wkey] <= 0:
+                members_detail[key] = {"available": False, "reason": "disabled_by_weight", "weight": 0.0}
+                continue
             if cancelled(cancel):
                 members_detail[key] = {"available": False, "reason": "cancelled"}
                 continue
             try:
-                r = instance.analyze(doc, cfg, cancel)
+                r = instance.analyze(doc, cfg, cancel) if run_member is None else run_member(key, instance)
             except Exception as exc:  # noqa: BLE001 - một member crash không được huỷ cả ensemble
                 members_detail[key] = {
                     "available": False, "reason": f"error:{type(exc).__name__}",
@@ -191,19 +195,22 @@ class DeepfakeEnsemble:
             entry: dict[str, Any] = {
                 "available": score is not None,
                 "verdict": r.verdict.value,
-                "score": round(score, 4) if score is not None else None,
-                "weight": weights.get(wkey, 0.0),
+                "score": score,
+                "weight": weights[wkey],
             }
             if score is None:
                 entry["reason"] = (
                     r.verdict.value if r.verdict in {Verdict.ERROR, Verdict.NOT_APPLICABLE}
                     else "invalid_score"
                 )
+                if r.evidence.get("unavailable_reason"):
+                    entry["unavailable_reason"] = r.evidence["unavailable_reason"]
+                elif r.evidence.get("face_detected") is False:
+                    entry["unavailable_reason"] = "no_face"
             else:
                 scores[key] = score
-                if r.mask is not None and mask is None:
-                    mask = r.mask
-                    mask_from = key
+                if r.mask is not None:
+                    masks[key] = r.mask
             members_detail[key] = entry
 
         combined = combine_members(
@@ -214,16 +221,22 @@ class DeepfakeEnsemble:
         score = combined["combined"]
         promoted_from = None
         if (
-            verdict is not Verdict.SUSPICIOUS_INDICATION
+            score is not None
+            and verdict is not Verdict.SUSPICIOUS_INDICATION
             and combined["members_available"] >= min_members
         ):
             promoted_from = ml_member_suspicious(members_detail)
             if promoted_from is not None:
                 verdict = Verdict.SUSPICIOUS_INDICATION
 
+        # An overriding detector owns the overlay; another member's mask may
+        # highlight an entirely different face or only a texture cue.
+        mask_from = promoted_from if promoted_from is not None else next(iter(masks), None)
+        mask = masks.get(mask_from) if mask_from is not None else None
         evidence.update(
             members=members_detail,
             weights=weights,
+            weights_used=combined["weights_used"],
             min_members=min_members,
             fake_thresh=fake_thresh,
             real_thresh=real_thresh,
@@ -232,9 +245,12 @@ class DeepfakeEnsemble:
                 round(combined["agreement_fake_frac"], 4)
                 if combined["agreement_fake_frac"] is not None else None
             ),
-            mask_from=mask_from,
+            mask_from=mask_from if mask is not None else None,
             promoted_from_member=promoted_from,
         )
+        enabled = [entry for entry in members_detail.values() if entry.get("reason") != "disabled_by_weight"]
+        if enabled and all(entry.get("unavailable_reason") == "no_face" for entry in enabled):
+            evidence["face_detected"] = False
         if self.model is not None:
             evidence["model_sha256"] = self.model.get("model_sha256")
 
@@ -270,7 +286,7 @@ class DeepfakeEnsemble:
         return AlgorithmResult(
             method=MethodName.DEEPFAKE_ENSEMBLE,
             verdict=verdict,
-            score=round(score, 4) if score is not None else None,
+            score=score,
             score_definition=SCORE_DEF,
             mask=mask,
             evidence=evidence,

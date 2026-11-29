@@ -57,6 +57,9 @@ có định nghĩa metric.
 2. Fusion và UI trình bày verdict có giúp người dùng **đọc dấu hiệu** mà không
    hiểu nhầm là “ảnh giả”?
 3. Pipeline có **tái lập** được không (seed, config hash, cùng artifact)?
+4. Với vùng mặt quay lại từ màn hình, detector riêng và ensemble khác nhau
+   thế nào về coverage, cờ nghi vấn và vùng xám?
+   Xem [thực nghiệm Deepfake](../deepfake-evaluation.md#pilot-coc-16-crop-vùng-mặt-có-nhãn).
 
 ### Đóng góp (map code)
 

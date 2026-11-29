@@ -46,8 +46,9 @@ Model phải khớp bộ trích đặc trưng và cấu hình đã dùng khi fit
    PNG, BMP, TIFF, WebP (≤100MB, ≤80MP, cạnh ≥64px — ảnh quá lớn/corrupt
    báo lỗi thân thiện, không crash).
 2. **Xem preview + metadata** — kích thước, định dạng, dung lượng, EXIF.
-   Nếu file bị thay đổi sau khi mở, kết quả có hash khác preview sẽ bị từ
-   chối hiển thị; mở lại ảnh rồi phân tích để bảo đảm đúng ảnh/kết quả.
+   Preview và phân tích dùng chung giới hạn đọc ảnh.
+   Nếu app đọc được ảnh có nội dung khác preview, app dừng trước khi chạy
+   detector và không lưu lượt đó. Mở lại ảnh rồi phân tích.
 3. **Chọn phương pháp** —
    - *Copy-Move keypoint (SIFT/ORB)*: tìm vùng nhân đôi trong cùng ảnh.
    - *Copy-Move block (DCT)*: baseline kinh điển, chậm hơn nhưng độc lập.
@@ -58,7 +59,7 @@ Model phải khớp bộ trích đặc trưng và cấu hình đã dùng khi fit
      `docs/third-party-models.md`): classifier học sâu chấm crop khuôn mặt, có thể
      trả *Có dấu hiệu đáng ngờ* khi điểm vượt ngưỡng. Ảnh không có mặt → không áp dụng.
      Chỉ dùng phi thương mại (licence weights CC BY-NC 4.0).
- Mặc định tab Phân tích chạy Copy-Move keypoint + Block DCT + ELA. Mở ảnh có khuôn mặt (YuNet) tự bật GenConViT, CoC Xception và ensemble. Khi chụp từ Camera hoặc bấm *Chế độ Camera / AI*, hệ thống thêm nhiễu cục bộ, phổ, splicing cues, và các detector deepfake đó — Copy-Move và deepfake ML đều có thể trả *Có dấu hiệu nghi vấn*.
+ Mặc định tab Phân tích chạy Copy-Move keypoint + Block DCT + ELA. Mở ảnh đơn có khuôn mặt (YuNet) tự bật GenConViT, CoC Xception và ensemble. Khi chụp từ Camera hoặc bấm *Chế độ Camera / AI*, hệ thống thêm nhiễu cục bộ, phổ, splicing cues, và các detector deepfake đó — Copy-Move và deepfake ML đều có thể trả *Có dấu hiệu nghi vấn*.
 4. **Phân tích** — thanh progress theo stage; nút "Hủy" dừng mềm giữa
    stages (cooperative cancel).
 5. **Đọc kết quả** —
@@ -89,8 +90,18 @@ camera được lưu đúng kể cả khi hai ảnh có chiều rộng khác nha
 thước, tương phản và nền đối chiếu được ưu tiên. Khi thiếu mặt hoặc thiếu
 điều kiện đo, phương pháp hiện *Không đủ bằng chứng*, lý do và không cấp
 điểm. Các số đo vùng trung tâm không có mặt chỉ phục vụ minh họa.
+GenConViT và CoC bỏ qua ảnh ghép hai camera, kể cả khi được chọn qua preset.
+Dùng *Dấu hiệu Deepfake / AI* cho tín hiệu hai camera hoặc phân tích từng
+ảnh riêng nếu cần chạy các model ONNX.
 
 Với ảnh tải lên, bật *Dấu hiệu Deepfake / AI* hoặc chọn *Chế độ Camera / AI*.
+Mở ảnh có mặt YuNet phát hiện được sẽ tự chọn các mục Deepfake ML cho ảnh đó;
+ảnh sau chỉ giữ những mục bạn đã chủ động chọn. Mục *Mặc định* và CLI không
+truyền `--methods` dùng nhóm copy-move/ELA. Dòng `Deepfake:` dưới kết quả tổng
+cho biết đã sàng lọc, chỉ có kết quả một phần hay chưa sàng lọc. Khi một
+detector đang bật trong ensemble không có điểm, dòng này không báo đã sàng
+lọc đầy đủ, ngay cả khi ensemble đủ thành viên để ra verdict. Nếu chọn cả
+model riêng lẫn ensemble, kết quả ONNX được dùng lại trong cùng lần phân tích.
 Điểm chỉ số trên thang 0–1 không phải xác suất ảnh giả. `NO_INDICATION` cũng
 không chứng minh ảnh thật. Muốn đo chất lượng trên dữ liệu có nhãn, dùng
 [hướng dẫn đánh giá Deepfake](deepfake-evaluation.md).
@@ -225,4 +236,3 @@ ingest; `ingest watch` lặp lại hạn mức đó ở mỗi lần quét.
 ## Kiểm chứng camera thật
 
 `PYTHONPATH=src python scripts/validate_camera_burst.py --device 0` chạy một live negative control và một frozen positive control trong thư mục tạm tự xoá. Output chỉ là JSON số/digest, không lưu ảnh hoặc database; kết quả dùng để kiểm tra pipeline, không phải accuracy cohort.
-

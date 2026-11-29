@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -24,20 +24,22 @@ import numpy as np
 from imageguard import __version__
 from imageguard.core.config import ThresholdSet, load_thresholds
 from imageguard.core.enums import MethodName, Verdict
-from imageguard.core.errors import ErrorResult
+from imageguard.core.errors import ErrorCode, ErrorResult
 from imageguard.core.io import safe_open
 from imageguard.core.models import AlgorithmResult, ForensicReport, ImageDocument
 from imageguard.forensics.auxiliary.face_roi_cross_compare import (
     apply_reference_cue,
 )
 from imageguard.forensics.auxiliary.meta_report import audit_exif
-from imageguard.forensics.fusion import combine
+from imageguard.forensics.base import Method
+from imageguard.forensics.fusion import combine, deepfake_screening_detail
 from imageguard.forensics.registry import load_method
 from imageguard.storage.artifacts import ArtifactStore
 from imageguard.storage.repository import AnalysisRepository, ImageRepository
 
 DEFAULT_METHODS = ["keypoint", "block", "ela"]
 ProgressCB = Callable[[float, str], None] | None
+_ONNX_DEEPFAKE_SPECS = {"deepfake_ml", "deepfake_screen"}
 
 
 @dataclass(slots=True)
@@ -50,6 +52,7 @@ class AnalysisRequest:
     reference_path: Path | None = None  # ảnh tham chiếu phiên cho deepfake cue
     deepfake_model_path: Path | None = None  # opt-in model JSON trained on labelled dev
     deepfake_model_sha256: str | None = None  # pin the model selected by the caller
+    expected_image_sha256: str | None = None
 
 
 class _ReferenceOpenError(Exception):
@@ -87,16 +90,46 @@ class AnalysisService:
         doc = safe_open(req.path, self.cfg)
         if isinstance(doc, ErrorResult):
             return doc
+        if req.expected_image_sha256 is not None and doc.sha256 != req.expected_image_sha256:
+            return ErrorResult(
+                ErrorCode.FILE_UNREADABLE,
+                "Image contents changed before analysis",
+                {"reason": "source_changed"},
+            )
 
         report_id = str(uuid.uuid4())
         results: list[AlgorithmResult] = []
+        onnx_results: dict[str, AlgorithmResult] = {}
+
+        def run_member(spec: str, method: Method) -> AlgorithmResult:
+            if spec not in _ONNX_DEEPFAKE_SPECS:
+                return method.analyze(doc, self.cfg, req.cancel)
+            if spec not in onnx_results:
+                try:
+                    onnx_results[spec] = method.analyze(doc, self.cfg, req.cancel)
+                except Exception as exc:  # noqa: BLE001 - cache failures within this request too
+                    onnx_results[spec] = _error_result(spec, exc)
+            return onnx_results[spec]
+
         specs = list(req.methods)
         for i, spec in enumerate(specs):
+            if req.cancel is None or not req.cancel.is_set():
+                _progress(req.progress_cb, 0.1 + 0.7 * i / len(specs), spec)
             if req.cancel is not None and req.cancel.is_set():
-                results.append(_cancelled_result(spec))
+                results.extend(_cancelled_result(skipped) for skipped in specs[i:])
                 break
-            _progress(req.progress_cb, 0.1 + 0.7 * i / len(specs), spec)
+            if spec in onnx_results:
+                previous = onnx_results[spec]
+                results.append(replace(previous, duration_ms=0, evidence={
+                    **previous.evidence, "reused_inference": True,
+                }))
+                continue
             try:
+                if spec == "deepfake_ensemble":
+                    from imageguard.forensics.ml.deepfake_ensemble import (
+                        DeepfakeEnsemble,
+                    )
+
                 method = load_method(spec)
                 if spec in {"deepfake", "deepfake_cues", "deepfake_ensemble"} and req.deepfake_model_path is not None:
                     from imageguard.forensics.auxiliary.deepfake_model import (
@@ -109,10 +142,6 @@ class AnalysisService:
                     if req.deepfake_model_sha256 is not None and model["model_sha256"] != req.deepfake_model_sha256:
                         raise ValueError("deepfake model changed since selection; select it again")
                     if spec == "deepfake_ensemble":
-                        from imageguard.forensics.ml.deepfake_ensemble import (
-                            DeepfakeEnsemble,
-                        )
-
                         method = DeepfakeEnsemble(model)
                     else:
                         from imageguard.forensics.auxiliary.learned_deepfake import (
@@ -120,7 +149,10 @@ class AnalysisService:
                         )
 
                         method = LearnedDeepfakeCues(model)
-                r = method.analyze(doc, self.cfg, req.cancel)
+                if spec == "deepfake_ensemble" and isinstance(method, DeepfakeEnsemble):
+                    r = method.analyze(doc, self.cfg, req.cancel, run_member=run_member)
+                else:
+                    r = run_member(spec, method)
             except Exception as e:  # noqa: BLE001 - method isolation: method crash/cancel không được huỷ pipeline
                 r = _error_result(spec, e)
             if r.method is MethodName.DEEPFAKE_CUES:
@@ -335,6 +367,7 @@ def _build_report(rid: str, doc: ImageDocument,
     limitations = list(dict.fromkeys(
         lim for r in results for lim in r.limitations))
     limitations.extend(warnings)
+    limitations.append(f"Phân tích vùng mặt: {deepfake_screening_detail(results)}")
     return ForensicReport(
         report_id=rid, image_sha256=doc.sha256, image_name=doc.file_name,
         image_width=doc.width, image_height=doc.height,

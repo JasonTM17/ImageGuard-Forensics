@@ -14,6 +14,7 @@ import pytest
 from imageguard.core.config import load_thresholds
 from imageguard.core.enums import MethodName, Verdict
 from imageguard.core.models import AlgorithmResult, ImageDocument
+from imageguard.evaluation.deepfake_ensemble_study import run_deepfake_ensemble_study
 from imageguard.evaluation.deepfake_study import run_deepfake_study
 from imageguard.evaluation.deepfake_training import fit_model
 from imageguard.forensics.auxiliary.deepfake_cues import DeepfakeCues
@@ -24,6 +25,8 @@ from imageguard.forensics.auxiliary.deepfake_model import (
     save_model,
 )
 from imageguard.forensics.auxiliary.learned_deepfake import LearnedDeepfakeCues
+from imageguard.forensics.ml.deepfake_genconvit import DeepfakeGenConViT
+from imageguard.forensics.ml.deepfake_screen_coc import DeepfakeScreenCoC
 from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
 
 
@@ -157,6 +160,30 @@ def test_model_study_exports_comparable_baseline_and_features(tmp_path, dip_mode
     assert report["summary"]["by_class"]["fake"]["n_cued"] == 1
     assert report["heuristic_baseline_summary"]["by_class"]["fake"]["n_cued"] == 0
     assert report["model_sha256"] == dip_model["model_sha256"]
+
+
+def test_ensemble_study_reuses_learned_member_and_reports_its_cue(tmp_path, dip_model, monkeypatch):
+    _image(tmp_path / "test.png")
+    calls = []
+
+    def extract(self, doc, cfg, cancel=None):
+        calls.append(doc.sha256)
+        return _base(0.9)
+
+    monkeypatch.setattr(DeepfakeCues, "analyze", extract)
+    for detector, method in (
+        (DeepfakeGenConViT, MethodName.DEEPFAKE_ML),
+        (DeepfakeScreenCoC, MethodName.DEEPFAKE_SCREEN_COC),
+    ):
+        result = AlgorithmResult(method, Verdict.NO_INDICATION, 0.1, "controlled score")
+        monkeypatch.setattr(detector, "analyze", lambda *_, result=result: result)
+
+    report = run_deepfake_ensemble_study(_manifest(), tmp_path, model=dip_model)
+    assert len(calls) == 1
+    learned = report["samples"][0]["detectors"]["learned_dip"]
+    assert learned["verdict"] == Verdict.INCONCLUSIVE.value
+    assert learned["runtime_decision"] == "flagged"
+    assert report["samples"][0]["detectors"]["deepfake_ensemble"]["members_available"] == 3
 
 
 def test_learned_auc_ranks_raw_margins_even_when_sigmoid_saturates():

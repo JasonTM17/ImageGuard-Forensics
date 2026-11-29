@@ -27,6 +27,71 @@ AUX_METHODS = {
     MethodName.DEEPFAKE_CUES,
 }
 
+DEEPFAKE_METHODS = {
+    MethodName.DEEPFAKE_CUES, MethodName.DEEPFAKE_ML, MethodName.DEEPFAKE_SCREEN_COC,
+    MethodName.DEEPFAKE_ENSEMBLE,
+}
+
+
+def deepfake_screening_detail(results: list[AlgorithmResult]) -> str:
+    """Explain Deepfake coverage independently of the overall forensics verdict."""
+    screening = [r for r in results if r.method in DEEPFAKE_METHODS]
+    if not screening:
+        return "chưa phân tích."
+
+    scored = [
+        r for r in screening
+        if r.score is not None
+        and r.verdict not in {Verdict.ERROR, Verdict.NOT_APPLICABLE}
+        and not r.evidence.get("cue_unavailable")
+    ]
+    ensembles = [r for r in screening if r.method is MethodName.DEEPFAKE_ENSEMBLE]
+    enabled_members = [
+        (name, member)
+        for r in ensembles
+        for name, member in r.evidence.get("members", {}).items()
+        if member.get("reason") != "disabled_by_weight"
+    ]
+    if scored:
+        if (
+            len(scored) < len(screening)
+            or any(not member.get("available") for _, member in enabled_members)
+            or any(
+                r.evidence.get("members_available", 0) < r.evidence.get("min_members", 0)
+                for r in ensembles
+            )
+        ):
+            return "có kết quả một phần; xem từng phương pháp."
+        ml_methods = {MethodName.DEEPFAKE_ML, MethodName.DEEPFAKE_SCREEN_COC}
+        ml_members = {"deepfake_ml", "deepfake_screen"}
+        if not any(r.method in ml_methods for r in scored) and not any(
+            name in ml_members and member.get("available") for name, member in enabled_members
+        ):
+            return "chỉ có dấu hiệu khám phá vùng mặt."
+        return "đã sàng lọc vùng mặt."
+
+    if any(
+        r.verdict is Verdict.ERROR and r.evidence.get("error") != "cancelled"
+        for r in screening
+    ) or any(
+        member.get("verdict") == Verdict.ERROR.value
+        or str(member.get("reason", "")).startswith("error:")
+        for _, member in enabled_members
+    ):
+        return "không hoàn tất; xem lỗi ở từng phương pháp."
+    if any(
+        r.evidence.get("error") == "cancelled"
+        or r.evidence.get("unavailable_reason") == "cancelled"
+        for r in screening
+    ) or any(
+        member.get("reason") == "cancelled" or member.get("unavailable_reason") == "cancelled"
+        for _, member in enabled_members
+    ):
+        return "đã hủy trước khi có kết quả sàng lọc."
+    if all(r.evidence.get("face_detected") is False for r in screening):
+        return "không định vị được khuôn mặt đủ điều kiện."
+    return "không đủ điều kiện sàng lọc; xem từng phương pháp."
+
 
 def combine(
     results: list[AlgorithmResult],

@@ -71,7 +71,7 @@ Khối sau liệt kê **đúng tập khóa** mà CLI xuất; test `tests/test_re
 | `env` | object | không (có thể rỗng trong model nhưng CLI luôn điền) | Môi trường chạy — xem bảng con bên dưới. |
 | `thresholds_hash` | string | có thể `""` | 16 ký tự đầu hash snapshot ngưỡng đã dùng. |
 | `overall_verdict` | string | không | Một giá trị enum `Verdict` (bảng enum). |
-| `limitations` | array of string | có thể `[]` | Cảnh báo gộp từ mọi method + fusion + (nếu có) lỗi persist. |
+| `limitations` | array of string | có thể `[]` | Cảnh báo gộp từ các method, fusion, tình trạng sàng lọc Deepfake và (nếu có) lỗi persist. |
 | `disclaimer` | string | không | Văn bản pháp lý mặc định trên model `ForensicReport`. |
 | `methods` | array of object | có thể `[]` | Kết quả từng phương pháp — xem bảng method. |
 
@@ -98,10 +98,14 @@ Mỗi phần tử tương ứng một `AlgorithmResult` sau khi **loại bỏ** 
 | `evidence` | object | có thể `{}` | Số liệu JSON-serializable; khóa phụ thuộc method (bảng gợi ý bên dưới). |
 | `limitations` | array of string | có thể `[]` | Giới hạn áp dụng riêng cho kết quả method này. |
 | `params_hash` | string | có thể `""` | 16 ký tự đầu hash cấu hình/tham số method. |
-| `duration_ms` | number (int) | không | Thời gian chạy method (ms); **thay đổi theo máy/tải**. |
+| `duration_ms` | number (int) | không | Thời gian chạy method (ms); **thay đổi theo máy/tải**. `0` khi dùng lại đầu ra ONNX trong cùng lượt (`evidence.reused_inference=true`). |
 | `has_mask` | boolean | không | `true` nếu method có mask trong bộ nhớ; mask **không** nhúng trong JSON (chỉ artifact khi persist). |
 
 **Cặp `score` + `score_definition`:** Nếu `score` là số thì `score_definition` phải khác rỗng và giải thích đúng đại lượng (ví dụ inlier RANSAC, phần diện tích mask, p99 heatmap). Caller không được diễn giải `score` mà không đọc `score_definition`.
+
+Điểm Deepfake trong JSON giữ độ chính xác dùng để so ngưỡng; phần hiển thị có
+thể làm tròn. Luôn dùng `verdict` hoặc `evidence.cue_flag` cho quyết định đã
+chạy, vì một ngưỡng điểm đơn lẻ không bao quát mọi quy tắc.
 
 ### `evidence` — khóa thường gặp (không đóng; có thể thêm khóa mới khi đổi detector)
 

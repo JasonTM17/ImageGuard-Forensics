@@ -19,8 +19,8 @@ cd <thư-mục-repo>
 python -m venv .venv
 .\.venv\Scripts\pip install -e ".[dev]"
 
-# Kiểm tra môi trường
-.\.venv\Scripts\python.exe scripts\verify_env.py
+# Kiểm tra môi trường (chỉ đọc)
+.\.venv\Scripts\python.exe scripts\verify_env.py --check
 ```
 
 Gọi trực tiếp `.\.venv\Scripts\python.exe` — không bắt buộc `activate`.

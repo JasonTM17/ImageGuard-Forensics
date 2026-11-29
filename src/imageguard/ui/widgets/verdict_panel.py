@@ -30,7 +30,7 @@ class VerdictBanner(QFrame):
         lay.addWidget(self._sub)
         apply_a11y(self, strings.A11Y_VERDICT_BANNER)
 
-    def set_verdict(self, verdict: Verdict, signals: list[str]) -> None:
+    def set_verdict(self, verdict: Verdict, signals: list[str], *, detail: str = "") -> None:
         v = verdict.value
         self._label.setText(strings.VERDICT_LABEL.get(v, v))
         color = strings.VERDICT_COLOR.get(v, "#444")
@@ -38,8 +38,8 @@ class VerdictBanner(QFrame):
                            "border-radius:6px;")
         self._label.setStyleSheet(
             f"font-size:20px; font-weight:bold; color:{color};")
-        self._sub.setText(
-            strings.VERDICT_SIGNALS_PREFIX + ", ".join(signals) if signals else "")
+        signal_text = strings.VERDICT_SIGNALS_PREFIX + ", ".join(signals) if signals else ""
+        self._sub.setText("\n".join(text for text in (signal_text, detail) if text))
 
 
 class MethodCard(QFrame):
@@ -54,7 +54,11 @@ class MethodCard(QFrame):
         title = strings.METHOD_LABEL.get(result.method.value, result.method.value)
         verdict_txt = strings.VERDICT_LABEL.get(result.verdict.value,
                                                 result.verdict.value)
-        head = QLabel(f"<b>{title}</b> — {verdict_txt} · {result.duration_ms} ms")
+        elapsed = (
+            strings.ANALYZE_REUSED_INFERENCE if result.evidence.get("reused_inference")
+            else f"{result.duration_ms} ms"
+        )
+        head = QLabel(f"<b>{title}</b> — {verdict_txt} · {elapsed}")
         head.setWordWrap(True)
         lay.addWidget(head)
         apply_a11y(self, strings.FMT_A11Y_METHOD_CARD.format(title=title))

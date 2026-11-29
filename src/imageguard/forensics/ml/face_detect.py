@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ import numpy as np
 from imageguard.core.paths import model_root
 
 _LOGGER = logging.getLogger(__name__)
+_DETECTOR_LOCK = threading.RLock()
 
 YUNET_MODEL_PATH = model_root() / "models" / "face_detection_yunet_2023mar.onnx"
 YUNET_MODEL_BYTES = 232_589
@@ -84,7 +86,7 @@ def _detector(width: int, height: int) -> Any:
 def detect_primary_face_details(
     bgr: np.ndarray, detect_max_side: int = DETECT_MAX_SIDE
 ) -> tuple[tuple[int, int, int, int], float, np.ndarray] | None:
-    """Trả bbox, confidence và 5 landmark toạ độ ảnh gốc của mặt lớn nhất.
+    """Trả bbox, confidence và 5 landmark của mặt đủ điều kiện có vùng thấy được lớn nhất.
 
     ``landmarks`` có shape ``(5, 2)`` theo thứ tự mắt-trái, mắt-phải, mũi,
     miệng-trái, miệng-phải **theo vị trí x trong ảnh** (không phải danh tính).
@@ -99,30 +101,43 @@ def detect_primary_face_details(
     else:
         dw, dh, work = w, h, bgr
 
-    _, faces = _detector(dw, dh).detect(work)
+    with _DETECTOR_LOCK:
+        _, faces = _detector(dw, dh).detect(work)
     if faces is None or len(faces) == 0:
         return None
 
-    best = max(faces, key=lambda row: row[2] * row[3])
     inv = 1.0 / scale
-    x, y = round(float(best[0]) * inv), round(float(best[1]) * inv)
-    fw, fh = round(float(best[2]) * inv), round(float(best[3]) * inv)
-    x0, y0 = max(0, x), max(0, y)
-    x1, y1 = min(w, x + fw), min(h, y + fh)
-    if x1 - x0 < _MIN_FACE_SIDE or y1 - y0 < _MIN_FACE_SIDE:
+    best: np.ndarray | None = None
+    rect = (0, 0, 0, 0)
+    best_area = 0
+    for row in faces:
+        if row.shape != (15,) or not np.isfinite(row).all():
+            continue
+        x, y, fw, fh = (round(float(value) * inv) for value in row[:4])
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(w, x + fw), min(h, y + fh)
+        width, height = x1 - x0, y1 - y0
+        if width < _MIN_FACE_SIDE or height < _MIN_FACE_SIDE:
+            continue
+        area = width * height
+        if area > best_area:
+            best, rect, best_area = row, (x0, y0, width, height), area
+    if best is None:
         return None
 
     pts = np.asarray(best[4:14], dtype=np.float64).reshape(5, 2) * inv
     eyes = sorted((pts[0], pts[1]), key=lambda p: float(p[0]))
     mouths = sorted((pts[3], pts[4]), key=lambda p: float(p[0]))
-    ordered = np.asarray([eyes[0], eyes[1], pts[2], mouths[0], mouths[1]], dtype=np.float64)
-    return (x0, y0, x1 - x0, y1 - y0), float(best[14]), ordered
+    ordered = np.asarray(
+        [eyes[0], eyes[1], pts[2], mouths[0], mouths[1]], dtype=np.float64
+    )
+    return rect, float(best[14]), ordered
 
 
 def detect_primary_face(
     bgr: np.ndarray, detect_max_side: int = DETECT_MAX_SIDE
 ) -> tuple[tuple[int, int, int, int], float] | None:
-    """Trả ((x, y, w, h) toạ độ ảnh gốc, confidence) của mặt lớn nhất, hoặc None."""
+    """Trả ((x, y, w, h) toạ độ ảnh gốc, confidence) của mặt đủ điều kiện lớn nhất, hoặc None."""
     details = detect_primary_face_details(bgr, detect_max_side)
     if details is None:
         return None
@@ -130,7 +145,9 @@ def detect_primary_face(
     return rect, confidence
 
 
-def crop_face(bgr: np.ndarray, rect: tuple[int, int, int, int], size: int) -> np.ndarray:
+def crop_face(
+    bgr: np.ndarray, rect: tuple[int, int, int, int], size: int
+) -> np.ndarray:
     """Crop tight face rect rồi resize (size×size) INTER_AREA — đúng pipeline
     train của GenConViT (erprogs/GenConViT ``face_rec``)."""
     x, y, w, h = rect

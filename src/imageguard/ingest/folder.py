@@ -162,11 +162,12 @@ class FolderIngestor:
                 continue
 
             submitted += 1
-            self._seen_hashes.add(image_sha256)
-            self._sha_refs.setdefault(image_sha256, set()).add(path)
             try:
                 result = self.service.analyze(
-                    AnalysisRequest(path=path, methods=list(self.config.methods))
+                    AnalysisRequest(
+                        path=path, methods=list(self.config.methods),
+                        expected_image_sha256=image_sha256,
+                    )
                 )
             except Exception:  # noqa: BLE001 - isolate failures to one folder item
                 self._append_event(
@@ -202,6 +203,8 @@ class FolderIngestor:
                         analysis_id=report_id if isinstance(report_id, str) else None,
                         error_code=sibling_error,
                     )
+                    self._seen_hashes.add(image_sha256)
+                    self._sha_refs.setdefault(image_sha256, set()).add(path)
                     summary.analyzed += 1
                 else:
                     self._append_event(

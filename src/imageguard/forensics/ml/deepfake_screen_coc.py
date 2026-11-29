@@ -165,6 +165,18 @@ class DeepfakeScreenCoC:
             "SUSPICIOUS_INDICATION là dấu hiệu nghi vấn cần đối chiếu — không phải bằng chứng giả mạo",
         ]
         evidence: dict[str, Any] = {"variant": "coc_xception_onnx", "model_available": False}
+        if doc.capture_layout != "single":
+            return self._done(
+                Verdict.NOT_APPLICABLE, None, t0,
+                ["CoC Xception chỉ hỗ trợ ảnh đơn; cần phân tích từng ảnh camera riêng"] + lim,
+                {**evidence, "unavailable_reason": "unsupported_capture_layout"},
+            )
+
+        if cancelled(cancel):
+            return self._done(
+                Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                {**evidence, "unavailable_reason": "cancelled"},
+            )
 
         integrity = model_integrity_error()
         if integrity is not None:
@@ -196,10 +208,19 @@ class DeepfakeScreenCoC:
                 ["thiếu onnxruntime — cài extra 'lama' hoặc 'pip install onnxruntime'"] + lim,
                 evidence,
             )
+
         if cancelled(cancel):
-            return self._done(Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim, evidence)
+            return self._done(
+                Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                {**evidence, "unavailable_reason": "cancelled"},
+            )
 
         detection = detect_primary_face_details(doc.array, int(cfg.value("deepfake_screen_coc", "detect_max_side")))
+        if cancelled(cancel):
+            return self._done(
+                Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                {**evidence, "unavailable_reason": "cancelled"},
+            )
         if detection is None:
             return self._done(
                 Verdict.NOT_APPLICABLE,
@@ -209,8 +230,6 @@ class DeepfakeScreenCoC:
                 {**evidence, "face_detected": False},
             )
         rect, det_conf, landmarks = detection
-        if cancelled(cancel):
-            return self._done(Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim, evidence)
 
         aligned = align_face_coc(doc.array, landmarks, size=256)
         if aligned is None:
@@ -234,7 +253,7 @@ class DeepfakeScreenCoC:
             "detector": "yunet_2023mar",
             "detector_confidence": round(det_conf, 4),
             "alignment": "coc_5point_similarity_scale_1_3",
-            "fake_prob": round(fake_prob, 4),
+            "fake_prob": fake_prob,
             "model_sha256_16": MODEL_SHA256[:16],
             "fake_thresh": fake_thresh,
             "real_thresh": real_thresh,
@@ -248,7 +267,9 @@ class DeepfakeScreenCoC:
             lim.insert(0, f"classifier screen-recapture ghi nhận dấu hiệu mạnh trên vùng mặt (fake_prob={fake_prob:.2f} ≥ {fake_thresh:.2f}) — cần đối chiếu chuyên gia")
         elif verdict is Verdict.INCONCLUSIVE:
             lim.insert(0, f"score vùng xám (fake_prob={fake_prob:.2f} trong ({real_thresh:.2f}, {fake_thresh:.2f})) — không đủ cơ sở kết luận")
-        return self._done(verdict, round(fake_prob, 4), t0, lim, evidence, mask=mask, params_hash=cfg.snapshot_hash())
+        return self._done(
+            verdict, fake_prob, t0, lim, evidence, mask=mask, params_hash=cfg.snapshot_hash(),
+        )
 
     def _done(self, verdict: Verdict, score: float | None, t0: float,
               limitations: list[str], evidence: dict | None = None,

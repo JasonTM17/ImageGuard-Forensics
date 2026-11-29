@@ -128,3 +128,48 @@ def test_analysis_explains_why_dual_reference_is_unavailable(qtbot, tmp_path) ->
 
     assert not screen.btn_set_ref.isEnabled()
     assert screen.lbl_ref.text() == strings.ANALYZE_REFERENCE_DUAL_UNSUPPORTED
+
+
+def test_dual_capture_keeps_onnx_out_of_screening(qtbot, tmp_path, monkeypatch) -> None:
+    from imageguard.core.enums import Verdict
+    from imageguard.forensics.ml import (
+        deepfake_genconvit,
+        deepfake_screen_coc,
+        face_detect,
+    )
+    from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
+    from imageguard.ui.screens.analyze import AnalyzeScreen
+
+    path = camera._save_lossless_png(
+        np.zeros((100, 230, 3), np.uint8), tmp_path, "dual",
+        capture_layout="dual_side_by_side", capture_split_x=90,
+    )
+    checks = []
+
+    def mark_integrity_check():
+        checks.append("checked")
+        return "missing"
+
+    monkeypatch.setattr(face_detect, "yunet_integrity_error", lambda: None)
+    monkeypatch.setattr(face_detect, "detect_primary_face", lambda *_: ((0, 0, 64, 64), 0.9))
+    monkeypatch.setattr(deepfake_genconvit, "model_integrity_error", mark_integrity_check)
+    monkeypatch.setattr(deepfake_screen_coc, "model_integrity_error", mark_integrity_check)
+
+    service = AnalysisService()
+    methods = ["deepfake_ml", "deepfake_screen", "deepfake_ensemble"]
+    report = service.analyze(AnalysisRequest(path, methods=methods, include_exif=False))
+    assert checks == []
+    ml, screen_coc, ensemble = report.methods
+    for result in (ml, screen_coc):
+        assert result.verdict is Verdict.NOT_APPLICABLE
+        assert result.score is None and result.mask is None
+        assert result.evidence["unavailable_reason"] == "unsupported_capture_layout"
+    assert ensemble.evidence["members"]["deepfake_ml"]["unavailable_reason"] == "unsupported_capture_layout"
+    assert ensemble.evidence["members"]["deepfake_screen"]["unavailable_reason"] == "unsupported_capture_layout"
+
+    widget = AnalyzeScreen(service)
+    qtbot.addWidget(widget)
+    widget.show()
+    widget.load_path(path)
+    assert not set(methods).intersection(widget._methods())
+    assert "hai camera" in widget.lbl_status.text()

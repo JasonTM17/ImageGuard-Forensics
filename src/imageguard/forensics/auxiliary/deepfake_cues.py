@@ -939,7 +939,7 @@ class DeepfakeCues:
             "boundary": bool(boundary_support),
         }
         corroborated = sum(support.values()) >= 2
-        score = None if unavailable_reason else round(raw_score, 4)
+        score = None if unavailable_reason else raw_score
 
         # Heatmap tổng hợp đa lớp: suy giảm nhiễu σ + mật độ phẳng LBP trong ROI.
         roi_weight = 0.30 + 0.70 * inside_roi.astype(np.float32)

@@ -5,7 +5,8 @@
 | Threat | Mitigation |
 |---|---|
 | Decompression bomb (ảnh vài KB → hàng gigapixel) | `MAX_PIXELS=80MP` check qua header probe TRƯỚC decode; `MAX_DECODE_SIDE=16384` chặn cạnh đơn; `DecompressionBombError` của Pillow map về `TOO_MANY_PIXELS` |
-| File khổng lồ | `MAX_FILE_BYTES=100MB` reject sớm bằng stat |
+| File khổng lồ | `MAX_FILE_BYTES=100MB` reject sớm bằng stat; nội dung được đọc theo khối giới hạn thay vì cấp phát cả trần cấu hình cho mọi file |
+| Không đủ bộ nhớ khi đọc ảnh | `MemoryError` ở ranh giới `safe_open` trả `FILE_UNREADABLE` với `detail.reason=out_of_memory`, không crash worker |
 | Magic bytes giả (đuôi .png nhưng nội dung khác) | Sniff magic + Pillow header probe — format thật quyết định, không tin extension |
 | Truncated/corrupt | Decode trong try → `ErrorResult` có mã, không crash |
 | Path traversal artifact | ArtifactStore: `analysis_id`/filename sanitize `[a-z0-9_-]` (filename thêm `.ext`), `abs_path` resolve rồi kiểm tra còn trong root |
@@ -14,6 +15,7 @@
 | Unicode path Windows | imencode+write_bytes (không cv2.imwrite trực tiếp) |
 | Qt worker crash | Worker không chạm QWidget; exception → `failed` signal, không chết thread pool |
 | UI error leak host path/URL credential | `ui/error_redaction.py` redact URL hoàn toàn và thay absolute path bằng basename trước khi hiển thị trong Analyze/Enhance/Camera |
+| File bị thay giữa preview/quét thư mục và phân tích | AnalysisService đối chiếu SHA-256 của bytes đã đọc với digest do caller ghim; không chạy detector hay persist khi lệch. Không xác thực camera, người tạo hoặc thời điểm chụp. |
 
 ## Error taxonomy
 

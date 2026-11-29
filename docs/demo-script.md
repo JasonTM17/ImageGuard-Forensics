@@ -10,7 +10,9 @@ Tài liệu cho **bảo vệ đồ án** môn Xử lý ảnh: người trình b�
 | `<python>` | `Python.exe` trong venv đã cài `-e ".[dev]"` |
 | `<scratch>` | Thư mục tạm ngoài repo (ví dụ tạo `mkdir <scratch>` rồi `cd` vào đó) |
 
-**Chuẩn bị (trước buổi bảo vệ):** Cài dependency theo [`README.md`](../README.md). Không chạy `scripts\verify_env.py` trong buổi demo — script đó **ghi đè** `docs/environment.md`. Thay vào đó dùng bước kiểm tra môi trường ở Phần 1.
+**Chuẩn bị (trước buổi bảo vệ):** Cài dependency theo [`README.md`](../README.md).
+Dùng `scripts\verify_env.py --check` để kiểm tra môi trường mà không ghi
+`docs/environment.md`, hoặc chạy các lệnh ở Phần 1.
 
 **Ma trận đã chạy thử (ghi nhận 2026-11-12):**
 

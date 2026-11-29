@@ -11,6 +11,7 @@ svc.analyze(AnalysisRequest(
     reference_path=Path | None,
     deepfake_model_path=Path | None,
     deepfake_model_sha256=str | None,
+    expected_image_sha256=str | None,
 )) -> ForensicReport | ErrorResult
 ```
 
@@ -24,7 +25,13 @@ svc.analyze(AnalysisRequest(
 - `ErrorResult`: `{code: ErrorCode, message, detail}` — `safe_open` trả về
   thay vì raise; lỗi từng method được cô lập thành `AlgorithmResult` với
   verdict `ERROR`.
+- Nếu truyền `expected_image_sha256`, service so SHA-256 của bytes file đã đọc
+  trước khi chạy detector hay ghi lịch sử/artifact. Khi lệch, service trả
+  `FILE_UNREADABLE` với `detail.reason=source_changed`; không tạo báo cáo.
 - `progress_cb` được gọi từ worker thread — UI phải marshal qua signal.
+- Khi hủy giữa các phương pháp, báo cáo giữ kết quả đã thu được và ghi từng
+  phương pháp đã chọn nhưng chưa chạy. Trạng thái sàng lọc không xem các
+  phương pháp bị hủy là đã hoàn tất.
 - `deepfake_model_path` chỉ áp dụng cho spec `deepfake`: nạp JSON đã học,
   kiểm tra feature schema/config/checksum rồi giữ quality gate của DIP.
   `deepfake_model_sha256` tùy chọn ghim file được UI/CLI chọn; mismatch trả

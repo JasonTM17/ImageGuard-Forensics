@@ -141,6 +141,26 @@ def test_unchanged_source_happy_flow(qtbot, services, tmp_path: Path) -> None:
     assert not screen.btn_export.isHidden()
 
 
+def test_preview_and_analysis_use_same_limits(qtbot, tmp_path: Path) -> None:
+    from imageguard.core.config import load_thresholds
+    from imageguard.services.analysis_service import AnalysisService
+    from imageguard.ui.screens.analyze import AnalyzeScreen
+
+    cfg = load_thresholds()
+    cfg.raw["limits"]["min_side"]["value"] = 96
+    service = AnalysisService(cfg=cfg)
+    screen = AnalyzeScreen(service)
+    qtbot.addWidget(screen)
+    path = _write_png(tmp_path / "too-small.png", (80, 80), 30)
+
+    report = service.analyze(AnalysisRequest(path, methods=["ela"], include_exif=False))
+    assert isinstance(report, ErrorResult)
+    screen.load_path(path)
+    assert screen._doc is None
+    assert not screen.btn_run.isEnabled()
+    assert report.code.value in screen.lbl_err.text()
+
+
 def test_deepfake_card_explains_center_only_analysis(qtbot, services, tmp_path, monkeypatch) -> None:
     from PySide6.QtWidgets import QLabel
 
@@ -205,3 +225,39 @@ def test_load_path_error_redacts_host_path(qtbot, services, tmp_path: Path, monk
     assert "secret.png" in screen.lbl_err.text()
     assert "Jane Doe" not in screen.lbl_err.text()
     assert "C:/Users" not in screen.lbl_err.text()
+
+
+@pytest.mark.parametrize("size", [(1024, 768), (1440, 900)])
+def test_changed_source_worker_never_publishes_report(
+    qtbot, services, tmp_path, monkeypatch, size
+) -> None:
+    from imageguard.ingest.session_reference import SessionReferenceStore
+    from imageguard.ui.screens.analyze import AnalyzeScreen
+
+    monkeypatch.setattr(
+        "imageguard.ui.screens.analyze.SessionReferenceStore",
+        lambda: SessionReferenceStore(tmp_path / "reference"),
+    )
+    analysis, history = services
+    screen = AnalyzeScreen(analysis)
+    qtbot.addWidget(screen)
+    screen.resize(*size)
+    screen.show()
+    path = _write_png(tmp_path / "replaced.png", (80, 80), 30)
+    screen.load_path(path)
+    screen._apply_method_preset(["ela"])
+    _write_png(path, (80, 80), 220)
+    screen.btn_run.click()
+    qtbot.waitUntil(lambda: screen._worker is None, timeout=10000)
+    _assert_rejected(screen)
+    assert screen.lbl_err.isVisible()
+    assert history.list() == []
+    assert not list(analysis.store.root.glob("*/report.json"))
+
+    screen.load_path(path)
+    screen.btn_run.click()
+    qtbot.waitUntil(lambda: screen._worker is None, timeout=10000)
+    assert screen._report.image_sha256 == screen._doc.sha256
+    assert screen.banner._sub.isVisible()
+    assert screen.banner._sub.text().startswith("Deepfake: chưa phân tích.")
+    assert [row["id"] for row in history.list()] == [screen._report.report_id]

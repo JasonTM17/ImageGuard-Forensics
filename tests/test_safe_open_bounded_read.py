@@ -126,3 +126,62 @@ def test_safe_open_unreadable_path_returns_file_unreadable(
 
     assert isinstance(result, ErrorResult)
     assert result.code == ErrorCode.FILE_UNREADABLE
+
+
+def test_safe_open_never_requests_configured_max_for_small_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = _tiny_png_bytes()
+    path = tmp_path / "small.png"
+    path.write_bytes(raw)
+    cfg = ThresholdSet(raw={"limits": {"max_file_bytes": {"value": 100 * 1024 * 1024}}})
+    read_sizes: list[int] = []
+    real_open = Path.open
+
+    def counting_open(self: Path, *args: object, **kwargs: object):
+        handle = real_open(self, *args, **kwargs)
+        if self != path:
+            return handle
+        original_read = handle.read
+
+        def counted_read(size: int = -1, /) -> bytes:
+            read_sizes.append(size)
+            return original_read(size)
+
+        handle.read = counted_read  # type: ignore[method-assign]
+        return handle
+
+    monkeypatch.setattr(Path, "open", counting_open)
+
+    result = safe_open(path, cfg)
+
+    assert not isinstance(result, ErrorResult)
+    assert read_sizes
+    assert max(read_sizes) <= 1024 * 1024
+
+
+def test_safe_open_memoryerror_is_an_error_result_not_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "small.png"
+    path.write_bytes(_tiny_png_bytes())
+    real_open = Path.open
+
+    def failing_open(self: Path, *args: object, **kwargs: object):
+        handle = real_open(self, *args, **kwargs)
+        if self != path:
+            return handle
+
+        def failing_read(size: int = -1, /) -> bytes:
+            raise MemoryError
+
+        handle.read = failing_read  # type: ignore[method-assign]
+        return handle
+
+    monkeypatch.setattr(Path, "open", failing_open)
+
+    result = safe_open(path)
+
+    assert isinstance(result, ErrorResult)
+    assert result.code == ErrorCode.FILE_UNREADABLE
+    assert result.detail.get("reason") == "out_of_memory"

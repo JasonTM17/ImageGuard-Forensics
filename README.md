@@ -31,18 +31,24 @@ trong giao diện. Mặc định vẫn dùng heuristic; repo không kèm trọng
 đã huấn luyện. Quy trình học giữ các frame cùng nguồn trong cùng fold,
 chuẩn hóa riêng trên fold train và kiểm tra trùng nguồn/ảnh khi chạy test.
 
-**Chưa có số đo độ chính xác Deepfake trên bộ ảnh thật/giả có nhãn.**
-Để thực nghiệm cho đồ án, dùng [`docs/deepfake-evaluation.md`](docs/deepfake-evaluation.md)
-và `scripts/evaluate_deepfake_cues.py`: báo coverage, tỷ lệ bật cờ riêng trên
-ảnh thật/giả, AUC điểm và toàn bộ lý do mẫu không đủ điều kiện.
+Đã [đối chứng nhánh DIP trên ảnh quay lại màn hình có nhãn](docs/deepfake-evaluation.md#đối-chứng-dip-trên-caught-on-camera-2026-11-28).
+Mô hình DIP thử nghiệm báo nhầm nhiều hơn nên không thay trọng số mặc định.
+Kết quả này chưa đo chất lượng trên webcam trực tiếp hay của toàn bộ hệ thống.
 
-**Bộ nhận diện tổng hợp `deepfake_ensemble`** chạy đồng thời cues/DIP đã học,
+**Bộ nhận diện tổng hợp `deepfake_ensemble`** chạy cues/DIP đã học,
 GenConViT-ED và CoC Xception rồi gộp điểm fake bằng trung bình có trọng số
 (cấu hình ở section `deepfake_ensemble` trong `configs/thresholds.yaml`, xem
 `src/imageguard/forensics/ml/deepfake_ensemble.py`). Chấm điểm từng detector và
 ensemble trên bộ có nhãn bằng `scripts/evaluate_deepfake_ensemble.py` (coverage,
-AUC, accuracy/precision/recall/F1 tại ngưỡng cố định). Chạy một ảnh:
+verdict lúc chạy, ca từ chối đánh giá và AUC điểm). Đã
+[đối chứng trên 716 ảnh test](docs/deepfake-evaluation.md#đối-chứng-đầy-đủ-716-ảnh-test-2026-11-28-đã-kiểm-chứng-độc-lập):
+trên miền quay lại màn hình, ensemble hiện tại đánh đổi bất lợi cho sàng lọc:
+chỉ bắt thêm 3,4% ảnh giả so với CoC Xception riêng nhưng báo nhầm ảnh thật
+tăng từ 3,3% lên 35,3%. Chạy một ảnh:
 `python -m imageguard analyze <ảnh> --methods deepfake_ensemble --no-persist`.
+Để chạy GenConViT và CoC, cài thêm `pip install -e ".[lama]"` và đặt trọng số
+theo [hướng dẫn model](docs/third-party-models.md). Với ảnh ghép hai camera,
+hãy phân tích từng khung riêng để dùng hai model này.
 
 ## Quick start (Windows / PowerShell)
 
@@ -56,8 +62,8 @@ python -m venv .venv
 # hoặc
 .\run_app.bat
 
-# Kiểm tra môi trường
-.\.venv\Scripts\python.exe scripts\verify_env.py
+# Kiểm tra môi trường (chỉ đọc)
+.\.venv\Scripts\python.exe scripts\verify_env.py --check
 ```
 
 Yêu cầu: Python ≥ 3.13 (phát triển trên 3.14). Không cần kích hoạt venv thủ công nếu gọi trực tiếp `\.venv\Scripts\python.exe`.

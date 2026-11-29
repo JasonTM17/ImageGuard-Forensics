@@ -207,7 +207,8 @@ def test_valid_logits_preserve_verdict_and_score(inference_report) -> None:
         == report["overall_verdict"]
         == Verdict.SUSPICIOUS_INDICATION.value
     )
-    assert result["score"] == 1.0
+    assert result["score"] == pytest.approx(1.0 / (1.0 + np.exp(-10.0)))
+    assert result["score"] < 1.0
     assert result["has_mask"] is True
     json.dumps(report, allow_nan=False)
 

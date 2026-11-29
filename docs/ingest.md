@@ -8,10 +8,12 @@ Symlinks and Windows reparse points (junctions) in the watched folder are not
 followed: each link is logged once as an `error` with `PATH_INVALID` and left
 on disk. Before SHA-256 hashing, file size is compared to the shared
 `MAX_FILE_BYTES` limit from `configs/thresholds.yaml` (`limits`); oversize files
-are logged once as `FILE_TOO_LARGE` without reading the full byte stream. After
-analysis, the report `image_sha256` must match the scan-time hash; a mismatch
-is recorded as `FILE_UNREADABLE` instead of `analyzed`. It polls with the
-Python standard library and leaves input files in place.
+are logged once as `FILE_TOO_LARGE` without reading the full byte stream. The
+scanner passes the scan-time SHA-256 to `AnalysisService`. If the service reads
+a valid image with a different hash, it returns `FILE_UNREADABLE` without
+creating a report. The scanner also checks the returned report hash before
+logging `analyzed`. The scanner polls with the Python standard library and
+leaves input files in place.
 
 Use `python -m imageguard ingest once <dir>` for a single scan or
 `python -m imageguard ingest watch <dir>` to keep polling. Add
@@ -43,7 +45,8 @@ ingest once: analyzed=2 errors=0 skipped_duplicate=1 deferred=3
 for scans that had activity. `analyzed` counts files submitted to
 `AnalysisService` and reported without error, `errors` counts submitted files
 that came back as an error, and `skipped_duplicate` counts files whose SHA-256
-was already seen in the same scan.
+matches a successfully analyzed file still tracked by this scanner. An error
+does not mark the hash as analyzed.
 
 `max_pending` in the ingest YAML (top-level key, positive integer, default `1`)
 caps how many files **one scan** submits for analysis. Every remaining

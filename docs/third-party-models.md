@@ -54,7 +54,10 @@ clone `SENSE-Lab-Security/ScreenDeepfakeBench`, tải `ScreenDeepfakeBench_model
 từ `https://zenodo.org/records/23150212`, rồi trong môi trường Python 3.10 có torch 2.2.x chạy:
 
 ```bash
-python scripts/export_coc_xception_onnx.py \n  --repo-root path/to/ScreenDeepfakeBench \n  --checkpoint path/to/checkpoints/coc.pth \n  --output models/coc_xception_screen_deepfake.onnx
+python scripts/export_coc_xception_onnx.py \
+  --repo-root path/to/ScreenDeepfakeBench \
+  --checkpoint path/to/checkpoints/coc.pth \
+  --output models/coc_xception_screen_deepfake.onnx
 ```
 
 Pipeline runtime dùng YuNet chỉ để định vị mặt/landmark, sau đó similarity-align
@@ -83,6 +86,9 @@ curl -L -o models/face_detection_yunet_2023mar.onnx \
 
 YuNet chỉ *định vị* khuôn mặt để crop đưa vào classifier — không nhận diện
 danh tính, không lưu embedding.
+
+Khi có nhiều mặt, YuNet chỉ chuyển vùng mặt đủ kích thước có diện tích nhìn
+thấy lớn nhất cho classifier. Báo cáo không bao phủ các mặt còn lại.
 
 ## 4. NAFNet — deblurring (đã có từ trước)
 

@@ -29,6 +29,24 @@ from imageguard.core.metadata import extract_exif
 from imageguard.core.models import ImageDocument
 
 CAPTURE_LAYOUT_KEY = "ImageGuard.CaptureLayout"
+_READ_CHUNK_BYTES = 1024 * 1024
+
+
+def _read_limited(stream, max_bytes: int) -> tuple[bytes, int]:
+    """Read at most max_bytes + 1 without allocating the configured cap upfront."""
+    chunks: list[bytes] = []
+    total = 0
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = stream.read(min(_READ_CHUNK_BYTES, remaining))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return b"", total
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks), total
 
 
 def _capture_layout(
@@ -100,14 +118,20 @@ def safe_open(
                     f"File {file_size} bytes vượt giới hạn {max_bytes}",
                     size=file_size,
                 )
-            raw = f.read(max_bytes + 1)
+            raw, observed_size = _read_limited(f, max_bytes)
+    except MemoryError:
+        return _err(
+            ErrorCode.FILE_UNREADABLE,
+            "Không đủ bộ nhớ để đọc file an toàn",
+            reason="out_of_memory",
+        )
     except OSError as e:
         return _err(ErrorCode.FILE_UNREADABLE, f"Không đọc được file: {e}")
-    if len(raw) > max_bytes:
+    if observed_size > max_bytes:
         return _err(
             ErrorCode.FILE_TOO_LARGE,
-            f"File {len(raw)} bytes vượt giới hạn {max_bytes}",
-            size=len(raw),
+            f"File {observed_size} bytes vượt giới hạn {max_bytes}",
+            size=observed_size,
         )
     head = raw[: limits.SNIFF_BYTES]
     fmt = _sniff_format(head)

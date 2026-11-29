@@ -161,6 +161,18 @@ class DeepfakeGenConViT:
             "SUSPICIOUS_INDICATION là dấu hiệu nghi vấn cần đối chiếu — không phải bằng chứng giả mạo",
         ]
         evidence: dict[str, Any] = {"variant": "genconvit_ed_onnx", "model_available": False}
+        if doc.capture_layout != "single":
+            return self._done(
+                Verdict.NOT_APPLICABLE, None, t0,
+                ["GenConViT chỉ hỗ trợ ảnh đơn; cần phân tích từng ảnh camera riêng"] + lim,
+                {**evidence, "unavailable_reason": "unsupported_capture_layout"},
+            )
+
+        if cancelled(cancel):
+            return self._done(
+                Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                {**evidence, "unavailable_reason": "cancelled"},
+            )
 
         integrity = model_integrity_error()
         if integrity is not None:
@@ -196,10 +208,18 @@ class DeepfakeGenConViT:
             )
 
         if cancelled(cancel):
-            return self._done(Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim, evidence)
+            return self._done(
+                Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                {**evidence, "unavailable_reason": "cancelled"},
+            )
 
         detect_max = int(cfg.value("deepfake_ml", "detect_max_side"))
         detection = detect_primary_face(doc.array, detect_max)
+        if cancelled(cancel):
+            return self._done(
+                Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                {**evidence, "unavailable_reason": "cancelled"},
+            )
         if detection is None:
             return self._done(
                 Verdict.NOT_APPLICABLE,
@@ -210,8 +230,6 @@ class DeepfakeGenConViT:
             )
 
         rect, det_conf = detection
-        if cancelled(cancel):
-            return self._done(Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim, evidence)
 
         crop = crop_face(doc.array, rect, INPUT_SIZE)
         tensor = preprocess_crop(crop)
@@ -242,7 +260,7 @@ class DeepfakeGenConViT:
                 "roi_rect": [int(v) for v in rect],
                 "detector": "yunet_2023mar",
                 "detector_confidence": round(det_conf, 4),
-                "fake_frac": round(fake_frac, 4),
+                "fake_frac": fake_frac,
                 "mean_sig_fake": round(sig_fake, 4),
                 "mean_sig_real": round(sig_real, 4),
                 "frames_aggregated": 1,
@@ -273,7 +291,7 @@ class DeepfakeGenConViT:
 
         return self._done(
             verdict,
-            round(fake_frac, 4),
+            fake_frac,
             t0,
             lim,
             evidence,

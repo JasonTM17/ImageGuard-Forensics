@@ -1,5 +1,6 @@
-"""Ghi phiên bản môi trường thật vào docs/environment.md — đo, không ghi tay."""
+"""In phiên bản môi trường; dùng --check để không ghi docs/environment.md."""
 
+import argparse
 import platform
 import sys
 from pathlib import Path
@@ -11,6 +12,12 @@ def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check", action="store_true", help="chỉ in kết quả, không ghi tài liệu"
+    )
+    args = parser.parse_args()
 
     import cv2
     import numpy
@@ -41,7 +48,8 @@ def main() -> None:
     except ImportError:
         lines.append("- PySide6: NOT INSTALLED")
 
-    OUT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if not args.check:
+        OUT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
 

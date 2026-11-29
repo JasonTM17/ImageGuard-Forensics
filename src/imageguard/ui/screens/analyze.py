@@ -28,7 +28,8 @@ from PySide6.QtWidgets import (
 )
 
 from imageguard.core.errors import ErrorResult
-from imageguard.core.models import ForensicReport
+from imageguard.core.models import ForensicReport, ImageDocument
+from imageguard.forensics.fusion import deepfake_screening_detail
 from imageguard.forensics.localize.heatmap import overlay_mask
 from imageguard.ingest.session_reference import SessionReferenceStore
 from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
@@ -67,6 +68,7 @@ class AnalyzeScreen(QWidget):
         self._ref_store = SessionReferenceStore()
         self._deepfake_model_path: Path | None = None
         self._deepfake_model_sha256: str | None = None
+        self._automatic_deepfake_checks: set[QCheckBox] = set()
         self._build()
 
     def _build(self) -> None:
@@ -156,6 +158,15 @@ class AnalyzeScreen(QWidget):
         self.chk_dfscreen.setChecked(False)
         self.chk_dfens = QCheckBox(strings.METHOD_LABEL["deepfake_ensemble"])
         self.chk_dfens.setChecked(False)
+        self._deepfake_screening_checks = {
+            "deepfake_ml": self.chk_dfml,
+            "deepfake_screen": self.chk_dfscreen,
+            "deepfake_ensemble": self.chk_dfens,
+        }
+        for check in self._deepfake_screening_checks.values():
+            check.toggled.connect(
+                lambda _checked, check=check: self._automatic_deepfake_checks.discard(check)
+            )
         method_checks = (
             ("copy_move_keypoint", self.chk_kp),
             ("copy_move_block", self.chk_bl),
@@ -371,6 +382,7 @@ class AnalyzeScreen(QWidget):
 
     def _apply_method_preset(self, method_specs: list[str]) -> None:
         selected = set(method_specs)
+        self._automatic_deepfake_checks.clear()
         mapping = {
             "keypoint": self.chk_kp,
             "block": self.chk_bl,
@@ -380,34 +392,38 @@ class AnalyzeScreen(QWidget):
             "freq": self.chk_freq,
             "splicing": self.chk_spl,
             "deepfake": self.chk_df,
-            "deepfake_ml": self.chk_dfml,
-            "deepfake_screen": self.chk_dfscreen,
-            "deepfake_ensemble": self.chk_dfens,
+            **self._deepfake_screening_checks,
         }
         for spec, chk in mapping.items():
             chk.setChecked(spec in selected)
 
-    def _enable_screening_if_face(self, array) -> None:
-        """Turn on ML screening when YuNet finds a face. Does not uncheck other methods."""
+    def _enable_screening_if_face(self, doc: ImageDocument) -> None:
+        """Refresh auto-selected methods for this image, preserving deliberate selections."""
         from imageguard.forensics.ml.face_detect import (
             detect_primary_face,
             yunet_integrity_error,
         )
 
-        if yunet_integrity_error() is not None:
+        while self._automatic_deepfake_checks:
+            self._automatic_deepfake_checks.pop().setChecked(False)
+        if doc.capture_layout != "single":
+            self.lbl_status.setText(strings.DEEPFAKE_AUTO_DUAL)
             return
         try:
-            if detect_primary_face(array) is None:
+            if yunet_integrity_error() is not None:
+                self.lbl_status.setText(strings.DEEPFAKE_AUTO_YUNET)
+                return
+            if detect_primary_face(doc.array) is None:
+                self.lbl_status.setText(strings.DEEPFAKE_AUTO_NO_FACE)
                 return
         except Exception:  # noqa: BLE001 - YuNet/OpenCV inference boundary
+            self.lbl_status.setText(strings.DEEPFAKE_AUTO_FAILED)
             return
-        mapping = {
-            "deepfake_ml": self.chk_dfml,
-            "deepfake_screen": self.chk_dfscreen,
-            "deepfake_ensemble": self.chk_dfens,
-        }
         for spec in DEEPFAKE_SCREENING_METHODS:
-            mapping[spec].setChecked(True)
+            check = self._deepfake_screening_checks[spec]
+            if not check.isChecked():
+                check.setChecked(True)
+                self._automatic_deepfake_checks.add(check)
 
     def _emit_send_to_enhance(self) -> None:
         if self._path is not None and self._worker is None:
@@ -486,10 +502,9 @@ class AnalyzeScreen(QWidget):
         self.lbl_file.setText(path.name)
         self.lbl_meta.setText("")
         # Preview nhanh qua safe_open (header probe + decode đã chặn bomb).
-        from imageguard.core.config import load_thresholds
         from imageguard.core.io import safe_open
 
-        out = safe_open(path, load_thresholds())
+        out = safe_open(path, self._svc.cfg)
         if isinstance(out, ErrorResult):
             self._path = None
             self._doc = None
@@ -507,7 +522,7 @@ class AnalyzeScreen(QWidget):
         self.lbl_meta.setText(
             f"{out.width}×{out.height} · {out.image_format} · "
             f"{out.file_bytes // 1024} KB · EXIF: {ex_txt}")
-        self._enable_screening_if_face(out.array)
+        self._enable_screening_if_face(out)
         self.btn_run.setEnabled(True)
         self.btn_send_enhance.setEnabled(True)
         self._refresh_ref_status()
@@ -540,7 +555,7 @@ class AnalyzeScreen(QWidget):
         return m
 
     def _run(self) -> None:
-        if not self._path or self._worker is not None:
+        if not self._path or self._doc is None or self._worker is not None:
             return
         methods = self._methods()
         if not methods:
@@ -555,7 +570,8 @@ class AnalyzeScreen(QWidget):
             path=self._path, methods=methods, cancel=self._cancel_event,
             reference_path=self._ref_store.get_reference(),
             deepfake_model_path=self._deepfake_model_path,
-            deepfake_model_sha256=self._deepfake_model_sha256)
+            deepfake_model_sha256=self._deepfake_model_sha256,
+            expected_image_sha256=self._doc.sha256)
         self._worker = AnalysisWorker(self._svc, req)
         self._worker.signals.progress.connect(self._on_progress)
         self._worker.signals.result.connect(self._on_result)
@@ -586,20 +602,16 @@ class AnalyzeScreen(QWidget):
         self._set_running(False)
         self.lbl_status.setText("")
         if isinstance(out, ErrorResult):
+            if out.detail.get("reason") == "source_changed":
+                self._reject_changed_source()
+                return
             self._clear_results()
             self.lbl_err.setText(f"{out.code.value}: {redact_paths_in_message(out.message)}")
             return
         doc = self._doc
         if doc is None or getattr(out, "image_sha256", None) != doc.sha256:
             # File đã đổi kể từ preview — không ghép report của ảnh khác lên canvas cũ.
-            self._clear_results()
-            self._doc = None
-            self._path = None
-            self.canvas.clear_image()
-            self.lbl_meta.setText("")
-            self.lbl_err.setText(strings.ERR_SOURCE_CHANGED_REOPEN)
-            self.btn_run.setEnabled(False)
-            self.btn_send_enhance.setEnabled(False)
+            self._reject_changed_source()
             return
         self._clear_results()
         self._report = out
@@ -607,7 +619,9 @@ class AnalyzeScreen(QWidget):
             strings.METHOD_LABEL.get(m.method.value, m.method.value)
             for m in out.methods if m.verdict.value == "suspicious_indication"
         ]
-        self.banner.set_verdict(out.overall_verdict, friendly_signals)
+        self.banner.set_verdict(
+            out.overall_verdict, friendly_signals, detail=f"Deepfake: {deepfake_screening_detail(out.methods)}"
+        )
         self.banner.show()
         self.overlay_box.blockSignals(True)
         self.overlay_box.clear()
@@ -636,6 +650,16 @@ class AnalyzeScreen(QWidget):
         self._apply_overlay()
         if self._cancel_event is not None and self._cancel_event.is_set():
             self.lbl_status.setText(strings.STATUS_ANALYZE_CANCELLED)
+
+    def _reject_changed_source(self) -> None:
+        self._clear_results()
+        self._doc = None
+        self._path = None
+        self.canvas.clear_image()
+        self.lbl_meta.setText("")
+        self.lbl_err.setText(strings.ERR_SOURCE_CHANGED_REOPEN)
+        self.btn_run.setEnabled(False)
+        self.btn_send_enhance.setEnabled(False)
 
     def _export_report(self) -> None:
         if self._report is None:
