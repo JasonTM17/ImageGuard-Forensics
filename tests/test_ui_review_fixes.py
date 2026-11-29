@@ -261,3 +261,71 @@ def test_verdict_banner_uses_scoped_rgba_stylesheet(qtbot) -> None:
     assert "22;" not in qss
     assert "background:transparent" in banner._label.styleSheet()
     assert "background:transparent" in banner._sub.styleSheet()
+
+
+def test_analyze_auto_selects_suspicious_mask_overlay(
+    qtbot, services, valid_png: Path,
+) -> None:
+    import numpy as np
+
+    from imageguard.core.enums import MethodName, Verdict
+    from imageguard.core.models import AlgorithmResult, ForensicReport
+    from imageguard.ui.main_window import MainWindow
+
+    analysis, history = services
+    w = MainWindow(analysis, history)
+    qtbot.addWidget(w)
+    w.analyze.load_path(valid_png)
+    assert w.analyze._doc is not None
+    h, wid = w.analyze._doc.array.shape[:2]
+    mask = np.zeros((h, wid), dtype=np.uint8)
+    mask[4:20, 4:20] = 255
+
+    susp_rep = ForensicReport(
+        report_id="rep-susp",
+        image_sha256=w.analyze._doc.sha256,
+        image_name=valid_png.name,
+        image_width=wid,
+        image_height=h,
+        created_at="2026-11-29T00:00:00Z",
+        tool_version="0.1.0",
+        overall_verdict=Verdict.SUSPICIOUS_INDICATION,
+        methods=[
+            AlgorithmResult(
+                method=MethodName.DEEPFAKE_ENSEMBLE,
+                verdict=Verdict.SUSPICIOUS_INDICATION,
+                score=0.85,
+                score_definition="ensemble",
+                mask=mask,
+            )
+        ],
+        thresholds_hash="cfg",
+    )
+    w.analyze._on_result(susp_rep)
+    assert w.analyze.overlay_box.currentIndex() > 0
+    assert w.analyze.overlay_box.currentData()[0] == "mask"
+    assert w.analyze.canvas._overlay is not None
+
+    clean_rep = ForensicReport(
+        report_id="rep-clean",
+        image_sha256=w.analyze._doc.sha256,
+        image_name=valid_png.name,
+        image_width=wid,
+        image_height=h,
+        created_at="2026-11-29T00:00:00Z",
+        tool_version="0.1.0",
+        overall_verdict=Verdict.NO_INDICATION,
+        methods=[
+            AlgorithmResult(
+                method=MethodName.DEEPFAKE_ML,
+                verdict=Verdict.NO_INDICATION,
+                score=0.05,
+                score_definition="ml",
+                mask=mask,
+            )
+        ],
+        thresholds_hash="cfg",
+    )
+    w.analyze._on_result(clean_rep)
+    assert w.analyze.overlay_box.currentIndex() == 0
+    assert w.analyze.canvas._overlay is None

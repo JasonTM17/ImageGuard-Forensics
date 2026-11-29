@@ -638,15 +638,28 @@ class AnalyzeScreen(QWidget):
         self.overlay_box.blockSignals(True)
         self.overlay_box.clear()
         self.overlay_box.addItem(strings.OVERLAY_NONE, None)
+        mask_priority = {
+            "deepfake_ensemble": 0,
+            "deepfake_screen_coc": 1,
+            "deepfake_ml": 2,
+        }
+        best_mask_idx: int | None = None
+        best_mask_rank = 99
         for m in out.methods:
             self.cards_layout.addWidget(MethodCard(m))
             method_label = strings.METHOD_LABEL.get(
                 m.method.value, m.method.value
             )
             if m.mask is not None:
+                idx = self.overlay_box.count()
                 self.overlay_box.addItem(
                     strings.OVERLAY_MASK_FMT.format(label=method_label),
                     ("mask", m))
+                if m.verdict.value == "suspicious_indication" and bool(m.mask.any()):
+                    rank = mask_priority.get(m.method.value, 3)
+                    if rank < best_mask_rank:
+                        best_mask_rank = rank
+                        best_mask_idx = idx
             if m.heatmap is not None:
                 self.overlay_box.addItem(
                     strings.OVERLAY_HEATMAP_FMT.format(label=method_label),
@@ -656,6 +669,8 @@ class AnalyzeScreen(QWidget):
                     strings.OVERLAY_PAIRS_FMT.format(label=method_label),
                     ("pairs", m))
         self.cards_layout.addStretch(1)
+        if best_mask_idx is not None:
+            self.overlay_box.setCurrentIndex(best_mask_idx)
         self.overlay_box.blockSignals(False)
         self.overlay_box.show()
         self.btn_export.show()
