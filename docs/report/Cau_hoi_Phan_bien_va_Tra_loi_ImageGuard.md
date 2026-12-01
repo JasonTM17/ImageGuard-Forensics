@@ -16,7 +16,8 @@ Tổng hợp **12 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 - Thực nghiệm đối chứng trên **716 ảnh test Caught on Camera** và **12 video số FF++/DFDC** chứng minh hai miền vật lý hoàn toàn khác nhau:
   - Trên video số thuần (`FF++/DFDC`), `GenConViT-ED` bắt **`6/6` giả (`0,915–1,000`)** và `0/6` thật, trong khi `CoC Xception` trả `0,0000–0,0025` vì ảnh số không có moiré màn hình.
   - Ngược lại, khi quay lại qua màn hình bằng camera thật (*Caught on Camera*), `CoC Xception` đạt **`AUC = 0,9847` (`86,5%` giả, chỉ `3,3%` báo nhầm)**, còn `GenConViT-ED` bị nhiễu quang học màn hình làm lệch nặng (`33,1%` báo nhầm ảnh thật).
-- Hiện tại, quy tắc `promoted_from_member` trong `deepfake_ensemble` đang đẩy **`122/127` (96%)** báo nhầm trên 716 ảnh *CoC test*, và nghiên cứu chọn lọc trên 1.040 ảnh *dev* (`5-fold GroupKFold`, trần $FPR \le 5\%$) chốt khuyến nghị tách nhánh **`C1 CoC-only`** cho miền quay màn hình.
+- Hiện tại, bản `v0.2` đã khắc phục báo nhầm quay màn hình bằng cơ chế **Domain-Gated Promotion** (`promotion_ml_thresh = 0,90`, `screen_clear_veto = 0,50`) dựa trên nghiên cứu 1.040 ảnh *dev* (`5-fold GroupKFold`, đạt `decided TPR = 82,93%`, `decided FPR = 4,97% <= 5%`), giúp giảm tỷ lệ báo nhầm trên 716 ảnh *CoC test* từ **`35,3%` (`127/360`) xuống còn `3,89%` (`14/360`)** trong khi giữ `flag_yield` ảnh giả ở **`87,36%`** (cao hơn cả `CoC-only` `86,5%`).
+- **Đánh đổi minh bạch giữa miền số thuần và quay màn hình:** Vì `CoC Xception` chỉ học dấu vết quay màn hình và thường trả gần `0,00–0,14` trên ảnh số thuần (`FF++/DFDC`, *Poisson Face-Swap* trực tiếp không có moiré), `screen_clear_veto = 0,50` cố ý chặn `deepfake_ensemble` tự động nâng verdict (`INCONCLUSIVE`, ghi rõ `promotion_blocked_reason = "screen_clear_veto"` trong `limitations[]`) để bảo toàn ngưỡng `FPR <= 5%` trên ảnh thật. Do đó khi chạy preset *Chế độ Camera / AI*, người dùng vẫn thấy **`deepfake_ml` (`GenConViT-ED`)** cảnh báo `SUSPICIOUS_INDICATION` độc lập trong `fusion.combine()` (tổng thể `overall_verdict = SUSPICIOUS_INDICATION`).
 
 ---
 
@@ -29,15 +30,15 @@ Tổng hợp **12 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 
 ### Câu 4. Chuẩn hóa năng lượng đỉnh phổ `2D FFT` mới khắc phục sai lệch theo kích thước ROI ($32^2 \rightarrow 256^2$) bằng cách nào?
 **Trả lời:**
-- Trước đây, phép đếm cố định 3 đỉnh cao nhất và ngưỡng `1e-12` khiến nhiễu Gaussian trắng thuần trên ROI nhỏ ($32 \times 32$) bị chuẩn hóa phình to (`0,283165` điểm báo giả), trong khi ROI lớn ($256 \times 256$) bị làm loãng đỉnh lưới tuần hoàn (`0,103114`).
-- Bản sửa kết hợp 2 cải tiến: (1) dùng **cửa sổ Hann 2 chiều** $W(x,y) = w_H(x)w_H(y)$ triệt tiêu rò rỉ phổ chữ thập biên; (2) tính tỉ lệ mật độ cực trị **top 1% bin** bất biến diện tích ($k = \max(3, \lfloor 0{,}01 \cdot |\mathcal{M}_{>r_{\min}}| \rfloor)$) và hệ số nén logarit $1 - \ln q$ thay cho chuẩn hóa tuyến tính. Kết quả kiểm chứng 50 seed/kích thước hạ điểm nhiễu giả tại $32^2$ từ `0,2832` xuống **`0,000051`** và đẩy độ nhạy lưới tại $256^2$ từ `0,1031` lên **`1,000000`**.
+- Trước đây, phép đếm cố định **top-8 bin** cao nhất (`hf_conc8`) khiến nhiễu Gaussian trắng thuần trên ROI nhỏ ($32 \times 32$) bị chuẩn hóa phình to (`0,283165` điểm báo giả), trong khi ROI lớn ($256 \times 256$) bị làm loãng đỉnh lưới tuần hoàn (`0,103114`).
+- Bản sửa kết hợp 2 cải tiến: (1) dùng **cửa sổ Hann 2 chiều** $W(x,y) = w_H(x)w_H(y)$ triệt tiêu rò rỉ phổ chữ thập biên; (2) tính tỉ lệ năng lượng phổ $|\text{FFT}|^2$ trên **top 1% bin** bất biến diện tích ($k = \max(1, \lceil 0{,}01 \cdot |\mathcal{M}_{>r_{\min}}| \rceil)$) chuẩn hóa theo tham chiếu nhiễu trắng $1 - \ln q$. Kết quả kiểm chứng 50 seed/kích thước hạ điểm nhiễu giả tại $32^2$ từ `0,2832` xuống **`0,000051`** và đẩy độ nhạy lưới tại $256^2$ từ `0,1031` lên **`1,000000`**.
 
 ---
 
 ### Câu 5. Hai nhánh `Copy-Move Keypoint (SIFT + RANSAC)` và `Copy-Move Block-DCT` khác nhau ra sao về toán học và ứng dụng thực tế?
 **Trả lời:**
-- **`Keypoint (SIFT/ORB)`:** Dựa trên bất biến không gian tỷ lệ (DoG) và vector 128 chiều hướng gradient, kèm **RANSAC 2 pha** lọc phép biến đổi *affine* $\mathbf{A}\mathbf{x}+\mathbf{t}$. Do đó bắt được vùng copy có **xoay, đổi tỷ lệ** (`94/103` trên CASIA-CMFD, `Macro IoU = 0,4607`), nhưng dễ báo nhầm ở vùng tán lá/kiến trúc lặp tự nhiên (`10/20` trên tập gốc `CoMoFoD`, `22/103` trên CASIA) và tốn **`47,60 s`** tại ảnh `2048 px` do `BFMatcher` vét cạn.
-- **`Block-DCT`:** Chia cửa sổ trượt $16 \times 16$ chồng lấn, tính DCT-II 2 chiều lượng tử hóa, trích $16$ hệ số tần số thấp nhất rồi sắp xếp từ điển (`lexicographical sort`) + *Shift Voting*. Tuy nhạy với xoay/co giãn lớn (`37/103` trên CASIA), nhưng trên ảnh tự nhiên không nén mất dữ liệu như PNG (`CoMoFoD 20 cặp`), Block-DCT đạt **`Macro IoU = 0,7074` (`median 0,8243`)** và giữ sạch **`17/20`** ảnh gốc, chạy ổn định **`6,89 s`** nhờ khóa `max_side = 768 px`.
+- **`Keypoint (SIFT/ORB)`:** Dựa trên bất biến không gian tỷ lệ (DoG) và vector 128 chiều hướng gradient, kèm **RANSAC 2 pha** lọc phép biến đổi *affine* $\mathbf{A}\mathbf{x}+\mathbf{t}$ (có kiểm tra điều kiện kỳ dị SVD và hub-collapse từ 3 inlier ở bản `v0.2`). Do đó bắt được vùng copy có **xoay, đổi tỷ lệ** (`94/103` trên CASIA-CMFD ở `v0.1`, `Macro IoU = 0,4607`), nhưng dễ báo nhầm ở vùng tán lá/kiến trúc lặp tự nhiên; bản `v0.2` dùng **chunked OpenCV `BFMatcher` (an toàn cancel, không mất độ chính xác dấu chấm động ở norm lớn) + giới hạn top `8.000` điểm SIFT** rút thời gian tại `2048 px` từ `47,60 s` xuống còn **`0,91 s`**, đồng thời bộ lọc SVD + hub-collapse giảm báo nhầm `CoMoFoD-200` từ **`88/200` xuống `74/200`** (giữ nguyên `168/200 = 84,0%` recall, nâng `Micro IoU` lên `0,4531`) và giảm ảnh gốc `INCONCLUSIVE` trên CASIA-103 từ **`60 → 34`**.
+- **`Block-DCT`:** Chia cửa sổ trượt $16 \times 16$ chồng lấn, tính DCT-II 2 chiều lượng tử hóa, trích $24$ hệ số tần số thấp nhất theo đường quét zigzag (`n_coeffs = 24`) rồi sắp xếp từ điển (`lexicographical sort`) + *Shift Voting*. Tuy nhạy với xoay/co giãn lớn (`37/103` trên CASIA), nhưng trên ảnh tự nhiên không nén mất dữ liệu như PNG (`CoMoFoD 20 cặp`), Block-DCT đạt **`Macro IoU = 0,7074` (`median 0,8243`)** và giữ sạch **`17/20`** ảnh gốc, chạy **`2,70 s`** tại `2048 px` nhờ khóa `max_side = 768 px` và phép chiếu trực tiếp không gian con 24 chiều.
 
 ---
 
@@ -51,7 +52,7 @@ Tổng hợp **12 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 ### Câu 7. Khi ảnh bị AI xóa hẳn vật thể nguồn (`LaMa inpainting`: `erase`, `move`), `Copy-Move` không bắt được thì hệ thống xử lý thế nào?
 **Trả lời:**
 - Về bản chất vật lý, khi vật thể nguồn bị xóa/vá bằng AI sinh tổng hợp (`LaMa`), không tồn tại cặp vùng giống nhau để SIFT hay Block-DCT bắt (`0,0`).
-- Lúc này tín hiệu phụ **`noise_local` (bộ lọc 2 tầng MAD)** phát hiện độ lệch chuẩn nhiễu phần dư $r = f - G_\sigma * f$ sụt giảm đột ngột bên trong vùng vá (`2,62–3,30` so với `10,49–11,15` ngoài nền, kiểm định Mann–Whitney U $p < 10^{-10}$), định vị đạt **`IoU = 0,665` (`bF1@8 = 0,888`)** cho `erase` và **`IoU = 0,376` (`bF1@8 = 0,655`)** cho `move`. Tuy nhiên do vẫn có thể kích hoạt nhẹ trên ảnh trơn (`1/6` ảnh gốc holdout với `0,586%` mask), nó được xếp nhóm `AUX_METHODS` (tối đa `INCONCLUSIVE`).
+- Lúc này tín hiệu phụ **`noise_local` (bộ lọc 2 tầng MAD)** phát hiện độ lệch chuẩn nhiễu phần dư trung vị $r = I - \mathrm{median}_5(I)$ sụt giảm đột ngột bên trong vùng vá (`2,62–3,30` so với `10,49–11,15` ngoài nền, kiểm định Mann–Whitney U $p < 10^{-10}$), định vị đạt **`IoU = 0,665` (`bF1@8 = 0,888`)** cho `erase` và **`IoU = 0,376` (`bF1@8 = 0,655`)** cho `move`. Tuy nhiên do vẫn có thể kích hoạt nhẹ trên ảnh trơn (`1/6` ảnh gốc holdout với `0,586%` mask), nó được xếp nhóm `AUX_METHODS` (tối đa `INCONCLUSIVE`).
 
 ---
 
@@ -84,4 +85,4 @@ Tổng hợp **12 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 
 ### Câu 12. Nút thắt hiệu năng lớn nhất hiện nay của hệ thống nằm ở đâu và hướng tối ưu?
 **Trả lời:**
-- Qua đo *wall-clock* và hồ sơ `cProfile` từ `256²` đến `2048²`: các bộ dò phụ trợ đều chạy dưới `0,5 s` tại `2048 px`, `Block-DCT` bão hòa quanh `6,89 s` nhờ `max_side = 768 px`, nhưng **`copy_move_keypoint` (`BFMatcher.knnMatch` với `nfeatures = 0`) tăng nhảy vọt $\times 29{,}46$ lên `47,60 s`** tại `2048 px`. Hướng phát triển tiếp theo là thay `BFMatcher` bằng chỉ mục xấp xỉ **FLANN / KD-Tree** kèm đánh giá lại trên toàn bộ cohort CASIA (kể cả 34 cặp *held-aside* chưa mở).
+- Qua đo *wall-clock* và hồ sơ `cProfile` từ `256²` đến `2048²`: trước tối ưu, `copy_move_keypoint` (`BFMatcher.knnMatch`, `nfeatures = 0`) vọt lên `47,60 s` tại `2048 px`. Ở bản `v0.2`, nhóm giới hạn top **`8.000` điểm SIFT** + **chunked OpenCV `BFMatcher` (hỗ trợ `cancel`, không sai số cancellation như SGEMM float32)** hạ thời gian `2048 px` xuống còn **`0,91 s` (`52,4×` nhanh hơn)** và tối ưu `Block-DCT` chỉ chiếu 24 hệ số zigzag xuống **`2,70 s`**, đưa toàn pipeline mặc định `AnalysisService` từ `51,22 s` xuống **`3,34 s` (`15,3×` nhanh hơn)**.

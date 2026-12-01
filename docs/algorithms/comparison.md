@@ -90,11 +90,13 @@ Các verdict ở đây là trên ảnh synth n=12; không phải accuracy trên 
 | splicing cues | cross-cue noise×ELA | suy giảm trên non-JPEG | ~0.05s |
 
 **Cost:** cột cost là ước lượng thô ở 512², không phải số đo chuẩn hoá và có thể
-lệch so với bảng `median_s`. Ở ảnh lớn chi phí tăng mạnh —
+lệch so với bảng `median_s`. Ở ảnh lớn trước tối ưu (`v0.1`, `nfeatures = 0`),
 [`docs/performance.md`](../performance.md) ghi `median_s` của `keypoint` là
 **1.6158136000012746 s** tại 1024 px và **47.603493499998876 s** tại 2048 px
 (một máy, seed 424242, 3 lần lặp); `analysis_service` tại 2048 px là
-51.22097900000517 s.
+51.22097900000517 s. *(Sau tối ưu `v0.2` ngày 2026-11-30 với `nfeatures = 8000`
+và chunked OpenCV `BFMatcher`, `keypoint` ở 2048 px còn **0.9078 s** và
+`analysis_service` còn **3.3411 s** — xem bảng cập nhật cuối [`docs/performance.md`](../performance.md).)*
 
 ## Takeaway cho báo cáo
 

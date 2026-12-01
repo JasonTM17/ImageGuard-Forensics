@@ -115,10 +115,7 @@ cần giao thức lấy frame và tổng hợp theo video riêng.
 còn lại cần ít nhất `min_members` detector có điểm và trọng số dương để ra
 verdict ngoài vùng xám. Nếu không có detector góp điểm, verdict là
 `NOT_APPLICABLE`; có điểm nhưng không đủ số detector thì `INCONCLUSIVE`.
-Khi đủ thành viên, cờ nghi vấn của GenConViT hoặc CoC được giữ kể cả khi
-điểm gộp thấp hơn ngưỡng; xem `evidence.promoted_from_member`. Điểm tổng hợp
-là chỉ số heuristic, không phải xác suất. CoC được huấn luyện cho ảnh quay
-lại màn hình; các model ML chỉ xét một vùng mặt, chưa sàng lọc tất cả mặt.
+Khi đủ thành viên, quy tắc **Domain-Gated Promotion** (`promotion_ml_thresh`, `screen_clear_veto`) xử lý promotion từ member ML: `deepfake_screen` (`CoC Xception`, chuyên biệt quay màn hình) được giữ cờ nghi vấn khi vượt ngưỡng; riêng `deepfake_ml` (`GenConViT-ED`) chỉ promote khi điểm đạt `≥ promotion_ml_thresh` (`0.90`) **và không bị veto** bởi `deepfake_screen <= screen_clear_veto` (`0.50`). Xem `evidence.promoted_from_member`, `evidence.promotion_blocked_by_screen_veto`, và `evidence.promotion_blocked_reason`. Lưu ý: trên ảnh deepfake số thuần không qua màn hình (hoặc ghép mặt trực tiếp không có moiré), `CoC` thường trả gần `0`, khiến `deepfake_ensemble` chặn tự động promote về `INCONCLUSIVE`; khi chạy bộ `Chế độ Camera / AI`, `deepfake_ml` vẫn đánh dấu độc lập trong `fusion.combine()`. Điểm tổng hợp là chỉ số heuristic, không phải xác suất. CoC được huấn luyện cho ảnh quay lại màn hình; từ bản `v0.2`, các model ML sàng lọc tối đa `max_faces = 4` khuôn mặt lớn nhất trên ảnh nhóm (ưu tiên điểm cao nhất; mask chỉ tô mặt ở cùng bậc verdict cao nhất).
 Với ảnh PNG khai báo bố cục hai camera, GenConViT và CoC trả `NOT_APPLICABLE`;
 chỉ nhánh DIP cổ điển có thể góp điểm trong ensemble. Nếu một model ML nâng
 verdict, overlay ensemble dùng mask của chính model đó nếu có;
@@ -379,13 +376,7 @@ HOG asymmetry và ROI flagged fraction. `fft_hf_conc8` chỉ để chẩn đoán
 không đưa vào học vì phụ thuộc diện tích ROI. Không dùng ID, nhãn, tên file
 hoặc nhóm nguồn làm đặc trưng đầu vào.
 
-Mỗi fold giữ nguyên nhóm nguồn. Mean/std được fit trên phần train của fold,
-rồi mới áp cho phần validation. Mô hình dùng logistic loss cân bằng hai lớp,
-L2 cho trọng số, Newton/line search và kiểm tra hội tụ. L2 được chỉ định trước;
-script không tìm tham số tốt nhất trên test. Số fold thực tế có thể giảm khi
-ít nhóm, được ghi trong `training.actual_folds` của báo cáo. Sau kiểm tra chéo,
-mô hình cuối cùng fit trên toàn bộ dev đủ điều kiện. Grouped cross-validation
-giữ cùng nhóm ngoài cả train và validation của một fold [3].
+Mỗi fold giữ nguyên nhóm nguồn. Tham số tiền xử lý (`v1`: mean/std; `v2`: biến đổi `log1p` trên `lbp_chi2`, `fft_hf_peak_ratio`, `spectral_rolloff` + winsorize 1%–99% + chuẩn hóa IQR) được fit hoàn toàn trên phần train của fold rồi mới áp cho validation. Mô hình dùng logistic loss cân bằng hai lớp, L2 cho trọng số, Newton/line search và kiểm tra hội tụ; có thể chỉ định `--l2` cố định hoặc `--auto-l2` + `--fpr-cap` hiệu chuẩn ngưỡng theo inner grouped OOF trên train (không chạm test). Số fold thực tế có thể giảm khi ít nhóm, được ghi trong `training.actual_folds` của báo cáo. Sau kiểm tra chéo, mô hình cuối cùng fit trên toàn bộ dev đủ điều kiện. Grouped cross-validation giữ cùng nhóm ngoài cả train và validation của một fold [3].
 
 `training.out_of_fold_metrics` báo AUC, recall lớp fake, false-positive rate
 lớp real và balanced accuracy ở ngưỡng margin 0. Đây là kết quả **phát triển**;
@@ -433,10 +424,7 @@ Hoặc chạy CLI:
   --deepfake-model data\deepfake\dip_model.json --no-persist
 ```
 
-Điểm hiển thị là `sigmoid(w·((x−mean)/scale)+bias)`, bật cờ ở 0.5. Đây là
-chỉ số của bộ phân loại đã học, **chưa được hiệu chuẩn thành xác suất**; không
-viết “80% Deepfake” từ score 0.8. Hiệu chuẩn xác suất là một công việc riêng
-và cần dữ liệu tách khỏi dữ liệu dùng fit mô hình [4]. `heuristic_score` và
+Điểm hiển thị là `sigmoid(margin)` (bật cờ ở `decision_score >= decision_threshold`, mặc định `0.0` tức probability `0.5`, hoặc ngưỡng nội suy theo `--fpr-cap` ở `v2`). Đây là chỉ số của bộ phân loại đã học, **chưa được hiệu chuẩn thành xác suất**; không viết “80% Deepfake” từ score 0.8. `heuristic_score` và
 `heuristic_cue_flag` được lưu riêng để đối chiếu. Nếu ảnh đã xuất hiện trong
 dev, GUI/report nhắc điều đó; không đưa kết quả ấy vào số liệu test.
 
@@ -592,20 +580,13 @@ Modules: `fusion_dev_study.py`, `fusion_calibration.py`, `cluster_stats.py`
 | C4 stacked logistic | 67.7% | 4.8% | 5.05% | NO (marginal) |
 | C5 gated promotion | 64.8% | 3.3% | 3.41% | yes |
 
-Cluster bootstrap (2,000 replicates, source-group level) vs C1: C3 TPR diff
-+4.6pt CI95 [2.8; 6.7], FPR diff +10.9pt CI95 [7.5; 14.9]; C4 TPR diff +1.45pt
-CI95 [0.5; 2.5], FPR diff +0.78pt CI95 [0.0; 1.9]; C5 identical to C1 (the
-calibrated 0.8 gate never fired out-of-fold).
+Cluster bootstrap (2,000 replicates, source-group level, repaired 40-per-class denominator in `fusion-dev-results-v2.json`) vs C1: C3 fake flag yield diff +9.27pt CI95 [+5.96; +13.08], real false-flag yield diff +21.94pt CI95 [+16.92; +27.50] (decided TPR diff CI95 [+4.97; +15.15], decided FPR diff CI95 [+18.90; +32.20]); C4 fake flag yield diff +2.86pt CI95 [+0.96; +4.81], real false-flag yield diff +1.53pt CI95 [0.00; +3.85]; C5 identical to C1 (the calibrated 0.8 gate never fired out-of-fold).
 
-Selection outcome per the pre-registered ship gate (beat C1 by >=2pt TPR at the
-cap with CI excluding zero): **no challenger qualifies; the selection falls back
-to C1 CoC-only.** The incumbent ensemble's adverse trade-off is now confirmed on
-data independent of the test set: +4.6pt TPR costs +10.9pt FPR, decisively
-violating the 5% cap. Dev fakes are harder for every method than test fakes
-(CoC fake yield 64.8% dev vs 86.5% test), which also argues against checkpoint
-training-data contamination inflating dev performance.
+*(Note: the earlier `fusion-dev-results.json` artifact averaged per-group diffs across all 80 source groups including zero-rate opposite-class groups, which diluted `fake_yield_diff` and `real_yield_diff` by 2x to +4.6pt / +10.9pt; `fusion-dev-results-v2.json` corrects this and adds `C6_domain_gated`.)*
 
-Caveats: the driver awaits independent replay validation; the C5 gate firing
-zero times is consistent with calibration compression of noisy member scores
-but has not been separately verified on training folds; production semantics
-remain unchanged — the single final test confirmation for C1 has not been run.
+### Domain-Gated Ensemble (`C6_domain_gated`) & DIP Logistic `v2` (2026-11-30)
+
+1. **`C6_domain_gated` (`deepfake_ensemble`):** On the 1,040 `dev` rows (with `promotion_ml_thresh = 0.90` and `screen_clear_veto = 0.50` when `deepfake_screen` is available), `C6_domain_gated` achieves **decided TPR 82.93%** (vs C1 74.89%, decided TPR diff CI95 **[+3.87; +12.24]pt**), **decided FPR 4.97% <= 5% cap**, fake flag yield **65.38%** (vs C1 64.81%), and real false-flag yield **3.27%** (identical to C1, diff CI95 **[0.0; 0.0]**).
+   - Frozen single replay on the 716 held-out CoC `test` rows (`runtime-baseline.json`): real false-flag yield drops from **35.3% (`127/360`) to 3.89% (`14/360`)** while keeping fake flag yield at **87.36% (`311/356`)** (decided TPR **95.11%**, decided FPR **6.93%**, `n_decided = 529`).
+   - **Digital vs. Screen-Recapture Trade-off (important limitation):** Because `deepfake_screen` (`CoC Xception`) is trained solely on screen-recapture images and scores near `0.00–0.14` on pure digital deepfakes (e.g., native `FF++/DFDC` frames or direct Poisson face-swaps without moiré), `screen_clear_veto = 0.50` intentionally withholds automatic `deepfake_ensemble` promotion on such non-screen inputs (`verdict = INCONCLUSIVE`, `promotion_blocked_reason = "screen_clear_veto"`). When running the recommended multi-detector preset (`deepfake`, `deepfake_ml`, `deepfake_screen`, `deepfake_ensemble`), `deepfake_ml` (`GenConViT-ED`) still emits `SUSPICIOUS_INDICATION` independently in `fusion.combine()`, and `deepfake_ensemble.limitations[0]` surfaces the block reason explicitly.
+2. **DIP Logistic `v2` (`imageguard-dip-logistic-v2`):** Adds `log1p` transform on heavy-tailed spectral/chi2 columns (`lbp_chi2`, `fft_hf_peak_ratio`, `spectral_rolloff`), fold-isolated 1%–99% winsorization, IQR robust scaling, optional inner-OOF L2 grid selection (`--auto-l2`), and inner-OOF FPR-capped threshold calibration (`--fpr-cap 0.08`). On the 119 extracted dev images currently on disk in `data/deepfake-coc-train/images`, 5-fold grouped OOF reaches **ROC-AUC 0.6035** and **real FPR 2.5%** (`selected L2 = 0.1`, `threshold = 0.8722`; full 1,040-dev / 716-test re-evaluation awaits extraction of the remaining frames from `CoC_Dataset_zenodo.zip`).

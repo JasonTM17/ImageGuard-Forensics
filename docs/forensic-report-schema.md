@@ -7,7 +7,7 @@ Lệnh `analyze` ghi **một dòng JSON** ra stdout (UTF-8, `indent=1`). Caller 
 | **ForensicReport** | Mở ảnh thành công và pipeline phân tích chạy xong (kể cả verdict `error` ở từng method) | `0` |
 | **ErrorResult** | Không tạo được báo cáo (thường lỗi `safe_open` trước pipeline) | `1` |
 
-Lỗi **cú pháp CLI / tham số** trên lệnh `eval` hoặc `ingest` dùng mã thoát `2` (không in ForensicReport/ErrorResult JSON kiểu trên). Lệnh `analyze` không dùng mã `2`.
+Lỗi **cú pháp CLI / tham số / cấu hình** (`--config`, `--methods`, `--deepfake-model`) trên `analyze`, `eval` hoặc `ingest` dùng mã thoát `2` (không in ForensicReport/ErrorResult JSON kiểu trên).
 
 Nguồn sự thật trong mã: `report_to_dict()` (`imageguard.services.analysis_service`), payload ErrorResult trong `imageguard.cli._run_analyze_command`, enum `Verdict` / `ErrorCode`, model `ForensicReport` / `AlgorithmResult`.
 
@@ -98,7 +98,7 @@ Mỗi phần tử tương ứng một `AlgorithmResult` sau khi **loại bỏ** 
 | `evidence` | object | có thể `{}` | Số liệu JSON-serializable; khóa phụ thuộc method (bảng gợi ý bên dưới). |
 | `limitations` | array of string | có thể `[]` | Giới hạn áp dụng riêng cho kết quả method này. |
 | `params_hash` | string | có thể `""` | 16 ký tự đầu hash cấu hình/tham số method. |
-| `duration_ms` | number (int) | không | Thời gian chạy method (ms); **thay đổi theo máy/tải**. `0` khi dùng lại đầu ra ONNX trong cùng lượt (`evidence.reused_inference=true`). |
+| `duration_ms` | number (int) | không | Thời gian chạy method (ms); **thay đổi theo máy/tải**. `0` khi dùng lại kết quả detector đã chạy trong cùng lượt (`evidence.reused_inference=true`). |
 | `has_mask` | boolean | không | `true` nếu method có mask trong bộ nhớ; mask **không** nhúng trong JSON (chỉ artifact khi persist). |
 
 **Cặp `score` + `score_definition`:** Nếu `score` là số thì `score_definition` phải khác rỗng và giải thích đúng đại lượng (ví dụ inlier RANSAC, phần diện tích mask, p99 heatmap). Caller không được diễn giải `score` mà không đọc `score_definition`.
@@ -112,10 +112,10 @@ chạy, vì một ngưỡng điểm đơn lẻ không bao quát mọi quy tắc.
 | Method (giá trị `method`) | Khóa evidence điển hình | Ghi chú |
 |---------------------------|-------------------------|---------|
 | `copy_move_keypoint` | `n_keypoints`, `n_pairs_raw`, `n_pairs_filtered`, `n_verified`, `n_clusters`, `backend`, `pairs_image` | `pairs_image` luôn `null` trên stdout (ảnh chỉ khi persist). |
-| `copy_move_block` | `n_blocks`, `n_candidate_pairs`, `n_shifts_kept`, `top_shift_votes`, `work_size` | `work_size` là `[height, width]`. |
+| `copy_move_block` | `n_blocks`, `n_candidate_pairs`, `n_shifts_kept`, `top_shift_votes`, `work_size` | `work_size` là `[width, height]`. |
 | `ela` | `qualities`, `p99`, `per_quality_p99` | Heatmap không có trong JSON. |
 | `exif_audit` | `findings`, `exif_present`, `exif_missing` | Không có `score`. |
-| Các method khác (`noise_inconsistency`, `noise_local`, `frequency_analysis`, `splicing_cues`, `deepfake_cues`, `deepfake_ml`, `deepfake_screen_coc`) | khóa riêng từng pipeline | Cùng quy tắc: không ndarray trên JSON. Với burst camera, `deepfake_cues` có thể có `temporal_manifest_sha256` làm digest provenance của sidecar đã ảnh hưởng cue. |
+| Các method khác (`noise_inconsistency`, `noise_local`, `frequency_analysis`, `splicing_cues`, `deepfake_cues`, `deepfake_ml`, `deepfake_screen_coc`, `deepfake_ensemble`) | khóa riêng từng pipeline | Cùng quy tắc: không ndarray trên JSON. Với burst camera, `deepfake_cues` có thể có `temporal_manifest_sha256` làm digest provenance của sidecar đã ảnh hưởng cue. |
 
 Giá trị `null` trong evidence có nghĩa field không áp dụng hoặc không xuất được trên kênh JSON.
 
@@ -338,4 +338,4 @@ Thông báo có thể chứa địa chỉ đối tượng Python trong traceback
 |----|-----------|--------|
 | `0` | Có | JSON ForensicReport, kể cả method `verdict: "error"`. |
 | `1` | Có | JSON ErrorResult hoặc fallback INTERNAL. |
-| `2` | Không | Dành cho `eval` / `ingest` khi tham số không hợp lệ. |
+| `2` | Có | Lỗi tham số CLI, `--config`, `--methods` hoặc `--deepfake-model` không hợp lệ (`analyze` / `eval` / `ingest`). |

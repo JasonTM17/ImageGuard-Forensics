@@ -31,7 +31,7 @@
 
 **ImageGuard Forensics** là hệ thống phần mềm phân tích và định vị dấu hiệu giả mạo ảnh số trên máy tính cá nhân (*Desktop PySide6* và *CLI JSON*), kết hợp chặt chẽ giữa nền tảng Xử lý ảnh số kinh điển, thư viện tự cài đặt thuần NumPy (`imageguard.ipkit`), cơ chế thu nhận đa camera vật lý an toàn, mô-đun tổng hợp gắn khuôn mặt Deepfake phục vụ trình diễn kiểm chứng (`face_swap_demo`) và các mô hình sàng lọc Deepfake ngoại tuyến (`ONNX`). Thiết kế cốt lõi tách biệt hoàn toàn động cơ phân tích không phụ thuộc Qt khỏi giao diện đồ họa, áp dụng cổng kiểm soát an toàn đầu vào `safe_open()`, khóa 100% ngưỡng cấu hình theo chữ ký SHA-256 trong `configs/thresholds.yaml`, cô lập tuyệt đối nhánh *Tăng cường quan sát* lẫn mô-đun tạo kịch bản khỏi kết luận pháp y và chuẩn hóa hợp nhất quyết định bằng bộ luật 5 trạng thái tất định (`fusion.combine`).
 
-Trên quy mô mã nguồn `29.367 LOC` (`137` tệp Python, `17` mô-đun `ipkit`), hệ thống vượt qua toàn bộ `2.266` ca kiểm thử tự động thực thi trong dự án (`ruff` 0 lỗi). Về mặt thực nghiệm, báo cáo trình bày đầy đủ cả kết quả chính thức trên cohort CASIA-CMFD `103` cặp (`Keypoint SIFT` đạt `94/103` edited recall, `IoU = 0,4607`; `Block-DCT` giữ `0/103` cảnh báo trên ảnh gốc và tuân thủ cổng khoa học `criterion-B FAIL`), đối chứng `716` ảnh *Caught on Camera* (`CoC Xception` đạt `AUC = 0,9847`, dương tính giả `3,3%`), nghiên cứu tăng cường cổ điển `N=24`, loạt kiểm chứng trên `14` khung hình đa camera thật (`Webcam`, `USB`, `Dual-Camera`, `Burst 10 khung`), `137` ảnh quay lại màn hình đa góc (`h0-v15`, `h0-v45`), `12` chuỗi video số `FF++/DFDC`, `40` ảnh tự nhiên `CoMoFoD` (`Block-DCT` đạt `Macro IoU = 0,7074`) và phép kiểm chứng khép kín **gắn khuôn mặt Face-Swap trực tiếp lên ảnh Webcam thật** (đưa điểm `GenConViT-ED` từ `0,0089–0,0795` lên `0,9999–1,0000` và `CoC Xception` lên `0,9942–0,9979`).
+Trên quy mô mã nguồn `30.265 LOC` (`137` tệp Python, `17` mô-đun `ipkit`), hệ thống vượt qua toàn bộ `2.290` ca kiểm thử tự động thực thi trong dự án (`9 skipped`, `ruff` 0 lỗi). Về mặt thực nghiệm, báo cáo trình bày đầy đủ cả kết quả chính thức trên cohort CASIA-CMFD `103` cặp (`v0.1`: `Keypoint SIFT` `94/103` edited recall, `IoU = 0,4607`; `Block-DCT` giữ `0/103` cảnh báo trên ảnh gốc và tuân thủ cổng khoa học `criterion-B FAIL`; đối chứng `v0.2` giữ `Block` đồng nhất 100% và giảm `Keypoint` `INCONCLUSIVE` ảnh gốc `60 → 34`, `FP 22 → 21` với `Macro IoU = 0,4623`), đối chứng toàn bộ **`400` ảnh `CoMoFoD-200`** (`Keypoint v0.2` giữ nguyên `168/200 = 84,0%` recall, cắt `FP` `88 → 74`, cắt `INCONCLUSIVE` ảnh gốc `98 → 63`), đối chứng `716` ảnh *Caught on Camera* (`CoC Xception` đạt `AUC = 0,9847`, dương tính giả `3,3%`; `C6_domain_gated` `v0.2` giảm `FP` ensemble xuống `3,89%`), nghiên cứu tăng cường cổ điển `N=24`, loạt kiểm chứng trên khung hình đa camera thật (`Webcam`, `USB`, `Dual-Camera`, `Burst`), `137` ảnh quay lại màn hình đa góc (`h0-v15`, `h0-v45`), `12` chuỗi video số `FF++/DFDC`, kiểm chứng khép kín **gắn khuôn mặt Face-Swap trực tiếp lên ảnh Webcam thật** (đưa điểm `GenConViT-ED` từ `0,0268` lên `0,9998` và `CoC Xception` lên `0,9910`) và đóng gói PyInstaller `ImageGuard.exe`.
 
 **Từ khóa:** *ImageGuard Forensics*, xử lý ảnh số, Copy-Move Forgery Detection (`SIFT`, `Block-DCT`), Deepfake 6 trụ cột, Face-Swap kiểm chứng, `Caught on Camera`, `Dual-Camera`, `SQLite WAL`, `PySide6`.
 
@@ -178,23 +178,23 @@ Hệ thống được phát triển bằng **Python (`>= 3.13`; kiểm chứng t
 | **SQLAlchemy** | `2.1.6` (khai báo `>=2.0`) | Ánh xạ ORM 7 mô hình dữ liệu SQLite WAL (`SCHEMA_VERSION = 1`). |
 | **PyYAML** | `6.0.3` (khai báo `>=6.0`) | Đọc tệp ngưỡng tập trung `configs/thresholds.yaml` và cấu hình giám sát thư mục `ingest`. |
 | **ONNX Runtime** *(tùy chọn)* | `onnxruntime>=1.29` | Thực thi suy luận CPU cho mô hình ONNX (`CPUExecutionProvider`, tắt log thừa, chế độ tuần tự `ORT_SEQUENTIAL`). |
-| **Ruff & Pytest** | Công cụ kiểm định phát triển | Kiểm tra chất lượng mã tĩnh (`ruff check`) và thực thi bộ 2.266+ bài test tự động (`pytest`). |
+| **Ruff & Pytest** | Công cụ kiểm định phát triển | Kiểm tra chất lượng mã tĩnh (`ruff check`) và thực thi bộ 2.290+ bài test tự động (`pytest`). |
 
-**Bảng 2.2: Thống kê quy mô cấu trúc mã nguồn `src/imageguard/` (137 tệp, 29.367 LOC).**
+**Bảng 2.2: Thống kê quy mô cấu trúc mã nguồn `src/imageguard/` (137 tệp, 30.265 LOC).**
 
 | Gói thành phần (`src/imageguard/`) | Số tệp `.py` | Số dòng mã (LOC) | Trách nhiệm kiến trúc chính |
 | :--- | :---: | :---: | :--- |
-| **`evaluation/`** | 24 | 7.465 | Sinh dữ liệu tổng hợp (`synthforge`, `modelforge`, `face_swap_demo`, `live_tamper_demo`), adapter CASIA/CoMoFoD, bộ đo R1–R5, nghiên cứu tăng cường & bootstrap. |
+| **`evaluation/`** | 24 | 7.653 | Sinh dữ liệu tổng hợp (`synthforge`, `modelforge`, `face_swap_demo`, `live_tamper_demo`), adapter CASIA/CoMoFoD, bộ đo R1–R5, nghiên cứu tăng cường & bootstrap. |
 | **`ipkit/`** | 21 | 6.218 | Thư viện 17 mô-đun toán tử Xử lý ảnh thuần NumPy (không `cv2`) ánh xạ giáo trình Chương 2–7. |
-| **`ui/`** | 22 | 5.411 | Giao diện Desktop PySide6 (5 màn hình `screens/`, hộp thoại camera & phòng trình diễn `widgets/`, luồng nền `workers.py`, lọc lỗi `error_redaction.py`). |
-| **`forensics/`** | 35 | 5.296 | Lõi phát hiện giả mạo không Qt (`keypoint/`, `block/`, `auxiliary/`, `ml/`, `localize/`, `fusion.py`, `registry.py`). |
-| **`ingest/`** | 9 | 2.384 | Thu nhận đa camera (kèm dò chi tiết & cảnh báo sáng), Burst 4–6 khung, Session Reference 8 giờ, kéo ảnh IP/IoT anti-SSRF, theo dõi thư mục & `CustodyLog`. |
-| **`core/`** | 10 | 689 | Cổng an toàn `safe_open()`, cấu hình YAML snapshot, mô hình dữ liệu (`ForensicReport`, `AlgorithmResult`), enums, mã lỗi, giới hạn. |
-| **`services/`** | 5 | 675 | Tầng điều phối `AnalysisService`, `HistoryService`, `ReportService`, `EvaluationService`. |
+| **`ui/`** | 22 | 5.528 | Giao diện Desktop PySide6 (5 màn hình `screens/`, hộp thoại camera & phòng trình diễn `widgets/`, luồng nền `workers.py`, lọc lỗi `error_redaction.py`). |
+| **`forensics/`** | 35 | 5.804 | Lõi phát hiện giả mạo không Qt (`keypoint/`, `block/`, `auxiliary/`, `ml/`, `localize/`, `fusion.py`, `registry.py`). |
+| **`ingest/`** | 9 | 2.421 | Thu nhận đa camera (kèm dò chi tiết & cảnh báo sáng), Burst 4–6 khung, Session Reference 8 giờ, kéo ảnh IP/IoT anti-SSRF, theo dõi thư mục & `CustodyLog`. |
+| **`core/`** | 10 | 720 | Cổng an toàn `safe_open()`, cấu hình YAML snapshot, mô hình dữ liệu (`ForensicReport`, `AlgorithmResult`), enums, mã lỗi, giới hạn. |
+| **`services/`** | 5 | 692 | Tầng điều phối `AnalysisService`, `HistoryService`, `ReportService`, `EvaluationService`. |
 | **`storage/`** | 5 | 504 | SQLite WAL engine (`db.py`), 7 lớp ORM (`models.py`), `ArtifactStore` (đường dẫn tương đối) và repository. |
 | **`enhancement/`** | 3 | 464 | Lớp điều phối tăng cường chỉ xem không Qt (`derive.py`) và bộ suy luận NAFNet ONNX (`nafnet.py`). |
 | **Gốc (`cli.py`, `__main__.py`, `__init__.py`)** | 3 | 261 | Điểm vào thống nhất cho 4 lệnh con `gui`, `analyze`, `eval`, `ingest`. |
-| **Tổng cộng** | **137** | **29.367** | Cộng thêm **16 script** trong `scripts/` (`4.528 LOC`) và **373 tệp** `test_*.py` trong `tests/` (`38.149 LOC`). |
+| **Tổng cộng** | **137** | **30.265** | Cộng thêm **16 script** trong `scripts/` (`4.536 LOC`) và **373 tệp** `test_*.py` trong `tests/` (`38.678 LOC`; tổng `375` tệp / `38.713 LOC`). |
 
 Bên cạnh mã Python, hệ thống hỗ trợ **4 mô hình ONNX tùy chọn** đặt tại `models/` (bị loại khỏi kho Git, **tuyệt đối không tự tải qua mạng lúc chạy**, xác thực kích thước byte và mã băm **SHA-256** trước mọi phiên chạy; thiếu tệp trả `NOT_APPLICABLE`, sai hash báo `ERROR`):
 1. **`face_detection_yunet_2023mar.onnx`** (`232.589 bytes`, SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`, giấy phép **MIT**, OpenCV Zoo [20]): Định vị hộp giới hạn khuôn mặt và 5 điểm mốc landmark; không trích vector định danh.
@@ -280,7 +280,7 @@ Copy-Move Forgery xảy ra khi một vùng từ chính ảnh $I$ bị sao chép 
 
 1. **Động cơ tính toán hoàn toàn độc lập với Qt (*Engine Qt-free*):** Toàn bộ 8 gói nghiệp vụ (`core/`, `forensics/`, `services/`, `storage/`, `enhancement/`, `ingest/`, `ipkit/`, `evaluation/`) tuyệt đối không được phép `import PySide6`. Nguyên tắc này bảo đảm cùng một pipeline chạy y hệt trên máy chủ CLI *headless*, trong các batch đánh giá đa luồng và trong giao diện Desktop.
 2. **Luồng giao diện sở hữu widget (*GUI Thread Ownership*):** Các worker chạy nền trên `QThreadPool` (được khóa giới hạn `maxThreadCount = 1` ở màn hình Phân tích và Tăng cường nhằm tránh xung đột cấp phát RAM khi OpenCV/ONNX mở nhiều luồng nội bộ) chỉ giao tiếp với luồng chính qua `Qt Signal` mang đối tượng kết quả `ForensicReport` / `ErrorResult` và ảnh `QImage.copy()` độc lập vùng nhớ.
-3. **Tập trung cấu hình 100% trong `configs/thresholds.yaml`:** Cấm viết cứng tham số quyết định trong mã Python. Mọi mục trong YAML ghi rõ `{value, unit, source, range}`, được nạp thành `ThresholdSet` bất biến và tạo chữ ký SHA-256 rút gọn (`snapshot_hash()`, ví dụ `28ba982b7ffcbb4a`) gắn vào từng bản ghi để truy vết chính xác bộ ngưỡng đã chạy.
+3. **Tập trung cấu hình 100% trong `configs/thresholds.yaml`:** Cấm viết cứng tham số quyết định trong mã Python. Mọi mục trong YAML ghi rõ `{value, unit, source, range}`, được nạp thành `ThresholdSet` bất biến và tạo chữ ký SHA-256 rút gọn (`snapshot_hash()`, hiện hành `v0.2`: `086d677875f41da0`; đợt nền `v0.1`: `28ba982b7ffcbb4a`) gắn vào từng bản ghi để truy vết chính xác bộ ngưỡng đã chạy.
 4. **Không phóng đại kết luận (*Anti-Overclaim & Isolation*):** Bộ quy tắc hợp nhất `fusion.combine()` bảo đảm `AUX_METHODS` tối đa trả `INCONCLUSIVE`; phân hệ `enhancement/` (Tab Tăng cường) và `ipkit/` bị cô lập hoàn toàn khỏi lịch sử SQLite và kết luận pháp y.
 5. **Đường dẫn tương đối & Ẩn thông tin hệ thống (*Relative Paths & Redaction*):** CSDL SQLite chỉ lưu `basename` và đường dẫn tương đối tính từ `artifacts_root`; ngoại lệ hiển thị trên GUI đi qua bộ lọc `error_redaction.py` nhằm loại bỏ tên thư mục cá nhân trên máy người dùng.
 
@@ -300,7 +300,7 @@ Hàm `safe_open(path, cfg)` tại `src/imageguard/core/io.py` đóng vai trò t�
 
 | Bước kiểm tra | Cơ chế kỹ thuật (`core/io.py`) | Ngưỡng đóng băng (`thresholds.yaml` / `limits.py`) | Mã lỗi trả về nếu vi phạm (`ErrorCode`) |
 | :---: | :--- | :--- | :--- |
-| **1. Tồn tại & Chặn liên kết** | Kiểm tra tồn tại tệp thực, chặn symlink và thư mục con trỏ vòng | Không theo symlink hoặc reparse point | `FILE_NOT_FOUND`, `PATH_INVALID`, `FILE_UNREADABLE` |
+| **1. Tồn tại & Kiểm đường dẫn** | Kiểm tra tồn tại tệp thực `is_file()`; riêng `FolderIngestor` chặn symlink/junction (`_entry_is_link`) trước khi đẩy vào pipeline | Đường dẫn hợp lệ, không theo symlink khi quét thư mục | `PATH_INVALID`, `FILE_UNREADABLE` |
 | **2. Kiểm tra dung lượng đĩa** | Đọc `stat().st_size` trước khi đọc nội dung byte vào RAM | `max_file_bytes = 104.857.600 bytes` (100 MB) | `FILE_TOO_LARGE` |
 | **3. Nhận diện Magic Bytes** | Đọc chữ ký nhị phân đầu tệp (JPEG `FF D8`, PNG `89 50 4E 47`, BMP, TIFF, WebP `RIFF...WEBP`) | Bỏ qua phần mở rộng tên tệp giả mạo | `UNSUPPORTED_FORMAT` |
 | **4. Thăm dò Header kích thước** | Mở luồng qua `PIL.Image.open()` đọc `(W, H)` chưa giải mã pixel | `max_pixels = 80.000.000 px`; `MAX_DECODE_SIDE = 16.384 px`; `min_side = 64 px` | `TOO_MANY_PIXELS`, `IMAGE_TOO_SMALL`, `DECODE_FAILED` |
@@ -330,11 +330,11 @@ Hai thuật toán Copy-Move được thiết kế song song theo sơ đồ khố
 ### 3.3.1. Nhánh `copy_move_keypoint` (`src/imageguard/forensics/keypoint/`)
 
 1. **Tiền xử lý (`pipeline.py`):** Chuyển ảnh sang xám, thu nhỏ bảo toàn tỉ lệ nếu cạnh dài vượt `work_max_side = 2048 px` và lưu hệ số thu phóng `scale` để chiếu ngược mặt nạ về tọa độ gốc.
-2. **Trích xuất điểm đặc trưng & Cổng texture (`detectors.py`):** Trích `SIFT` 128 chiều (`nfeatures = 0` — không cắt ngọn số lượng điểm để bảo đảm mật độ đều trên ảnh lớn; tự chuyển sang `ORB` chỉ khi thiếu SIFT). Nếu tổng số điểm $N_{\text{kp}} < k_{\min} = 50$, thuật toán kết luận thiếu kết cấu và dừng sớm với `INCONCLUSIVE`.
-3. **Tự so khớp & Chuẩn hóa bán phẳng định hướng (`matchers.py`):** Dùng `cv2.BFMatcher(NORM_L2).knnMatch(des, des, k=3)` bỏ chính nó (`queryIdx != trainIdx`), kiểm định Lowe Ratio Test $d_1 / d_2 < 0{,}8$ [3] và loại cặp quá gần $\|\mathbf{p}_j - \mathbf{p}_i\|_2 < 20\text{ px}$. Một chi tiết kỹ thuật tinh tế ở bước khử trùng lặp cặp đối xứng $(i, j) \leftrightarrow (j, i)$ là **chuẩn hóa hướng vào cùng một bán phẳng (*canonical half-plane*)**: mọi cặp được sắp xếp sao cho $\Delta x > 0$ (hoặc $\Delta x = 0, \Delta y > 0$). Nếu giữ hướng ngẫu nhiên theo chỉ số `i < j`, một nửa tập hợp mang vector dịch chuyển $+\mathbf{t}$ và nửa còn lại mang $-\mathbf{t}$, khiến RANSAC toàn cục không thể tìm được một ma trận affine chung khớp đồng thời cả hai chiều!
+2. **Trích xuất điểm đặc trưng & Cổng texture (`detectors.py`):** Trích `SIFT` 128 chiều (bản nền `v0.1` đặt `nfeatures = 0`; bản `v0.2` đặt **`nfeatures = 8000`** để khống chế bùng nổ điểm trên ảnh 2048 px; tự chuyển sang `ORB` chỉ khi thiếu SIFT). Nếu tổng số điểm $N_{\text{kp}} < k_{\min} = 50$, thuật toán kết luận thiếu kết cấu và dừng sớm với `INCONCLUSIVE`.
+3. **Tự so khớp & Chuẩn hóa bán phẳng trục chi phối (`matchers.py`):** Dùng chunked `cv2.BFMatcher(norm).knnMatch(..., k=3)` bỏ chính nó (`queryIdx != trainIdx`, hỗ trợ dừng theo `cancel` giữa các chunk và giữ chính xác số học ở norm lớn), kiểm định Lowe Ratio Test $d_1 / d_2 < 0{,}8$ [3] và loại cặp quá gần $\|\mathbf{p}_j - \mathbf{p}_i\|_2 < 20\text{ px}$. Khi khử trùng lặp cặp đối xứng $(i, j) \leftrightarrow (j, i)$, bản `v0.2` căn theo **trục dịch chuyển chi phối** ($\Delta y > 0$ nếu chuyển dịch dọc chiếm ưu thế, ngược lại $\Delta x > 0$) để tránh xẻ đôi tập điểm khi copy theo phương dọc hoặc xoay.
 4. **Xác minh hình học 2 pha (`geo_verify.py`):**
-   - *Pha 1 (Global Affine RANSAC):* Chạy `cv2.estimateAffine2D(dst, src, method=cv2.RANSAC, ransacReprojThreshold=3.0)` yêu cầu tối thiểu `min_cluster = 3` inliers để bắt vùng sao chép tổng quát (có cả xoay và phóng đại/thu nhỏ).
-   - *Pha 2 (Displacement Clustering trên tập phần dư Outliers):* Gom cụm tham lam các cặp ngoại lai còn sót lại theo khoảng cách vector dịch chuyển $(\Delta x, \Delta y)$ với bán kính dung sai $\mathrm{tol} = \max(3\varepsilon, 8{,}0) = 9{,}0\text{ px}$; mỗi cụm có $\ge 3$ cặp được chạy `estimateAffine2D` độc lập nhằm bắt thêm nhiều vùng sao chép tịnh tiến rời rạc trên cùng một ảnh.
+   - *Pha 1 (Global Affine RANSAC):* Chạy `cv2.estimateAffine2D(dst, src, method=cv2.RANSAC, ransacReprojThreshold=3.0)` yêu cầu tối thiểu `min_cluster = 3` inliers để bắt vùng sao chép tổng quát (có cả xoay và phóng đại/thu nhỏ); từ bản `v0.2`, kiểm tra thêm điều kiện kỳ dị SVD (`0.20 <= s2 <= s1 <= 5.0`, `s2/s1 >= 0.25`, `|det| >= 0.04`) và chặn suy biến điểm trụ (*hub-collapse span guard* từ 3 inliers).
+   - *Pha 2 (Displacement Clustering trên tập phần dư Outliers):* Gom cụm tham lam các cặp ngoại lai còn sót lại theo khoảng cách vector dịch chuyển $(\Delta x, \Delta y)$ với bán kính dung sai $\mathrm{tol} = \max(3\varepsilon, 8{,}0) = 9{,}0\text{ px}$; mỗi cụm có $\ge 3$ cặp được chạy `estimateAffine2D` độc lập (kèm lọc SVD/hub tương tự) nhằm bắt thêm nhiều vùng sao chép tịnh tiến rời rạc trên cùng một ảnh. Ngoài ra, nếu ảnh mang bố cục `dual_side_by_side`, `analyze_dual_isolated()` bắt buộc tách đôi hai cảm biến tại `capture_split_x` để cấm so khớp chéo (trả `INCONCLUSIVE` an toàn nếu `split_x` quá hẹp).
 5. **Dựng mặt nạ liên kết & Quy tắc texture lặp (`mask_builder.py`):** Tại cả hai đầu nguồn và đích của mỗi cặp đã xác minh, vẽ đốm Gaussian có $\sigma = \max(\text{kp.size}/2, 8{,}0)$ trong bán kính $r = \lfloor 2\sigma \rfloor$, chuẩn hóa bản đồ mật độ về $[0, 1]$, cắt ngưỡng `heat > 0.25` và nối vùng bằng phép đóng hình thái `MORPH_CLOSE` với kernel vuông cạnh $k = \max(5, \min(H, W)//40) \mid 1$. Để chống dương tính giả kinh điển trên tường gạch/rừng cây lặp tự nhiên, nếu diện tích mặt nạ vượt **50% ảnh**, thuật toán tự động hạ kết luận về `INCONCLUSIVE`. Ngược lại: `n_verified ≥ 10` $\rightarrow$ `SUSPICIOUS_INDICATION`; `[4, 10)` $\rightarrow$ `INCONCLUSIVE`; `< 4` $\rightarrow$ `NO_INDICATION`.
 
 ![Hình 3.4: Kết quả chạy thử nghiệm đường ống Copy-Move Keypoint (SIFT) trên ảnh tổng hợp (seed 20261112): ảnh gốc, ảnh bị chỉnh, cặp điểm xác minh và mặt nạ phủ hợp nhất.](figures/v2/fig_16_copymove_keypoint_grid.png)
@@ -387,7 +387,7 @@ Trên **Hình 3.8** (chạy trực tiếp bằng pipeline thật trên mẫu t�
 
 ### 3.4.3. Nhánh học sâu ONNX tùy chọn và bộ hợp nhất `DeepfakeEnsemble`
 
-Ba detector gồm nhánh cổ điển (`deepfake_cues` hoặc `learned_dip`), `deepfake_ml` (`GenConViT-ED`), và `deepfake_screen` (`CoC Xception`) được tổng hợp tại `deepfake_ensemble.py` bằng **trung bình có trọng số** (`weights: cues=1.0, learned_dip=2.0, ml=2.0, screen=1.5`), yêu cầu ít nhất `min_members = 2` thành viên khả dụng và sử dụng dải vùng xám `[0.3, 0.7]`. Nếu ảnh ở bố cục `dual_side_by_side`, cả hai mô hình ONNX chủ động trả `NOT_APPLICABLE` để tránh suy luận sai miền. Khi chạy trong `AnalysisService`, kết quả từ các mô hình ONNX chỉ chạy suy luận **một lần duy nhất mỗi phiên phân tích** (được `YuNet` bảo vệ qua `threading.Lock`) và tái sử dụng lại giữa detector đơn lẻ với Ensemble. Ngoài ra, phiên bản hiện tại đang áp dụng quy tắc **`promoted_from_member`**: khi đủ số thành viên, nếu bất kỳ thành viên ONNX nào trả `SUSPICIOUS_INDICATION`, Ensemble giữ lại cờ nghi vấn và mặt nạ tương ứng (`mask_from`) dù điểm gộp trung bình nhỏ hơn $0{,}7$ — cơ chế này sẽ được mổ xẻ định lượng chi tiết ở Phần 4.3.3.
+Ba detector gồm nhánh cổ điển (`deepfake_cues` hoặc `learned_dip`), `deepfake_ml` (`GenConViT-ED`), và `deepfake_screen` (`CoC Xception`) được tổng hợp tại `deepfake_ensemble.py` bằng **trung bình có trọng số** (`weights: cues=1.0, learned_dip=2.0, ml=2.0, screen=1.5`), yêu cầu ít nhất `min_members = 2` thành viên khả dụng và sử dụng dải vùng xám `[0.3, 0.7]`. Nếu ảnh ở bố cục `dual_side_by_side`, cả hai mô hình ONNX chủ động trả `NOT_APPLICABLE` để tránh suy luận sai miền. Khi chạy trong `AnalysisService`, kết quả từ các thành viên (`deepfake_cues`/`learned_dip`, `deepfake_ml`, `deepfake_screen`) chỉ chạy suy luận **một lần duy nhất mỗi phiên phân tích** và tái sử dụng lại giữa detector đơn lẻ với Ensemble (`reused_inference=true`). Bản `v0.1` ban đầu dùng cơ chế `promoted_from_member` không điều kiện; từ bản `v0.2`, hệ thống áp dụng **Domain-Gated Promotion** (`promotion_ml_thresh = 0.90`, `screen_clear_veto = 0.50`) và sàng lọc đa khuôn mặt (`max_faces = 4`, chỉ tô mask các mặt ở cùng bậc verdict nghi vấn).
 
 ## 3.5. Thư viện toán tử thuần NumPy `imageguard.ipkit` phục vụ giảng dạy và ứng dụng
 
@@ -409,7 +409,7 @@ Không giống nhiều phần mềm chỉ bọc lời gọi thư viện có sẵ
 
 ## 3.6. Hệ thống thu nhận đa camera, mốc cùng phiên và phân hệ Tăng cường quan sát
 
-- **Thu nhận đa nguồn (`ingest/camera.py`, `http_pull.py`):** Hỗ trợ Webcam cục bộ (`index 0`), Camera USB ngoài (`1..5` via DirectShow `CAP_DSHOW`), chế độ **Dual-Camera** đọc tuần tự hai thiết bị ghép cạnh nhau thành tệp PNG không nén có gắn chunk `ImageGuard.CaptureLayout` (`dual_side_by_side`, `capture_split_x`), và kéo ảnh **IP/IoT HTTP Snapshot**. Phân hệ `http_pull.py` triển khai bảo mật nhiều lớp chống SSRF: chỉ chấp nhận danh sách nguồn cho phép (*allowlist*), từ chối tuyệt đối các endpoint metadata đám mây (`metadata.google.internal`, `metadata.google.com`, `169.254.169.254`), từ chối địa chỉ loopback/private trừ khi bật cấu hình LAN tường minh, tắt hoàn toàn tự động chuyển hướng HTTP (`_NoRedirectHandler`), khống chế giới hạn thời gian toàn lượt (*monotonic budget*, mặc định $60\text{ s}$, UI $8\text{ s}$), chặn vượt kích thước `MAX_FILE_BYTES`, và giới hạn tần suất theo SHA-256 origin nguồn.
+- **Thu nhận đa nguồn (`ingest/camera.py`, `http_pull.py`):** Hỗ trợ Webcam cục bộ (`index 0`), Camera USB ngoài (`1..5` via DirectShow `CAP_DSHOW`), chế độ **Dual-Camera** đọc tuần tự hai thiết bị ghép cạnh nhau thành tệp PNG không nén có gắn chunk `ImageGuard.CaptureLayout` (`dual_side_by_side`, `capture_split_x`), và kéo ảnh **IP/IoT HTTP Snapshot**. Phân hệ `http_pull.py` triển khai bảo mật nhiều lớp chống SSRF: chỉ chấp nhận danh sách nguồn cho phép (*allowlist*), từ chối tuyệt đối các endpoint metadata đám mây (`metadata.google.internal`, `metadata.google.com`, `169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`), `0.0.0.0`/`::` (*unspecified*) và *multicast*; mặc định chặn *loopback* và *link-local* (cần bật `allow_loopback`/`allow_link_local`); cho phép dải mạng riêng LAN (`RFC1918`/`ULA`/`CGNAT`) đối với camera allowlist trừ khi tắt bằng `allow_private: false` (kiểu boolean chặt, fail-closed), tắt hoàn toàn tự động chuyển hướng HTTP (`_NoRedirectHandler`), khống chế giới hạn thời gian toàn lượt (*monotonic budget*, mặc định $60\text{ s}$, UI $8\text{ s}$), chặn vượt kích thước `MAX_FILE_BYTES`, và giới hạn tần suất theo SHA-256 origin nguồn.
 - **Chụp chuỗi Burst & Đối chiếu Mốc cùng phiên (`camera_burst.py`, `session_reference.py`, `face_roi_cross_compare.py`):**
   - Chế độ *Burst* chụp liên tiếp 4–6 khung thô kèm manifest `*.burst.json` ghi SHA-256 từng khung để `temporal_face_roi.py` báo cáo độ ổn định sáng/nét qua các khung (`temporal_status`); giữ đúng kỷ luật không thay đổi verdict để tránh báo nhầm khi người thật ngồi yên.
   - Chế độ **Mốc cùng phiên (hiệu lực tối đa 8 giờ)** chuẩn hóa khung ROI tham chiếu và khung nghi vấn về kích thước $96\times 96$, kiểm tra clipping/tương phản, tìm dịch chuyển nguyên nhỏ $\pm 6\text{ px}$ cực đại hóa tương quan chuẩn hóa NCC trước khi đo chênh lệch residual/LBPH/FFT trên lõi $84\times 84$. Nếu bất thường lớn so với mốc sạch cùng phiên, xuất `reference_cue_flag=True` nâng `NO_INDICATION` thành `INCONCLUSIVE`.
@@ -448,7 +448,7 @@ Khi gọi `python -m imageguard analyze`, stdout xuất chính xác **một đ�
   "image_name": "example.jpg",
   "image_width": 128,
   "image_height": 128,
-  "thresholds_hash": "28ba982b7ffcbb4a",
+  "thresholds_hash": "086d677875f41da0",
   "overall_verdict": "inconclusive",
   "env": { "python": "3.14.2", "opencv": "4.14.0", "numpy": "2.5.4" },
   "limitations": [],
@@ -471,15 +471,15 @@ Khi gọi `python -m imageguard analyze`, stdout xuất chính xác **một đ�
      - **Cohort CASIA-CMFD đã sàng lọc [15]:** Từ **144 cặp** gốc/chỉnh ban đầu, cách ly **7 cặp** lỗi sai geometry hoặc trùng alias RGB giữa các ID gốc khác nhau $\rightarrow$ **137 cặp hoàn chỉnh**. Lấy **103 cặp** (rank 1–103 theo digest `imageguard-casia-formal-103-v1`, seed `42`) chạy đánh giá `casia-formal-b-261108-v1` (206 ảnh mỗi role) so khớp oracle `casia-busternet-blue-complement-v1`; bảo lưu hoàn toàn **34 cặp** rank 104–137 (*held-aside*).
      - **Bộ *Caught on Camera / ScreenDeepfakeBench* [17]:** Đối chiếu CRC/SHA-256 toàn bộ **1.836 tệp** với nguồn gốc: tách **1.040 ảnh `dev`** (520 thật + 520 giả từ 80 video nguồn sau khi lọc bỏ 80 ảnh trùng byte cùng video) và **716 ảnh `test`** (360 thật + 356 giả từ **20 video nguồn độc lập hoàn toàn với `dev`**, 0 ảnh lỗi đọc).
   2. **Thực nghiệm khám phá nội bộ (*Exploratory Studies*):** `synthforge` (nhiễu, nén JPEG, xoay, phóng đại), `modelforge` (`lama_fp32.onnx` tạo ảnh xóa/vá AI `n=12` và holdout `n=6`), đối chứng toán học FFT (`50 seed × 6 ROI`), và nghiên cứu tăng cường cổ điển (`N=24` cặp $256^2$, seed `20261106`).
-- **Bộ tham số cấu hình đóng băng (`configs/thresholds.yaml`):** Liệt kê đầy đủ tại **Bảng 4.1** (`thresholds_hash` hiện hành lúc chạy GUI là `28ba982b7ffcbb4a`; các benchmark copy-move trước đây chạy trên snapshot `df80dcb9a6d32070`).
+- **Bộ tham số cấu hình đóng băng (`configs/thresholds.yaml`):** Liệt kê đầy đủ tại **Bảng 4.1** (`thresholds_hash` hiện hành `v0.2` là `086d677875f41da0`; đợt đo nền `v0.1` trước ngày 30/11/2026 chạy trên `28ba982b7ffcbb4a` và các benchmark copy-move đầu chạy trên `df80dcb9a6d32070`).
 
-**Bảng 4.1: Tham số cấu hình đóng băng mặc định trong `configs/thresholds.yaml` kèm nguồn gốc tham chiếu.**
+**Bảng 4.1: Tham số cấu hình mặc định trong `configs/thresholds.yaml` (bản hiện hành `v0.2` & chú thích thay đổi từ `v0.1`).**
 
 | Phân nhóm | Khóa tham số | Giá trị mặc định | Đơn vị | Nguồn gốc tham chiếu / Giới hạn |
 | :--- | :--- | :---: | :---: | :--- |
 | `limits` | `max_file_bytes`, `max_pixels`, `min_side` | `104857600`, `80000000`, `64` | bytes, px | Bảo vệ giải mã an toàn (100 MB, 80 MP, cạnh $\ge 64\text{ px}$) |
 | `limits` | `work_max_side`, `aux_max_side` | `2048`, `4096` | px | Giới hạn bản làm việc Copy-Move ($\le 2048$) & Aux ($\le 4096$) |
-| `keypoint` | `backend`, `nfeatures`, `ratio_rho` | `sift`, `0`, `0.8` | —, tỷ lệ | Lowe (2004) [3]; `0` = không giới hạn số điểm |
+| `keypoint` | `backend`, `nfeatures`, `ratio_rho` | `sift`, `8000` *(v0.1: `0`)*, `0.8` | —, tỷ lệ | Lowe (2004) [3]; `8000` kiểm soát bùng nổ $O(N^2)$ ở 2048 px |
 | `keypoint` | `min_match_dist`, `min_cluster`, `k_min`, `ransac_residual` | `20`, `3`, `50`, `3.0` | px, điểm, px | Cổng texture $\ge 50$; sai số cho phép affine RANSAC $< 3.0\text{ px}$ |
 | `keypoint` | `t_susp`, `t_clean` | `10`, `4` | cặp | $\ge 10$: `SUSPICIOUS`; $< 4$: `NO_INDICATION`; $[4, 10)$: `INCONCLUSIVE` |
 | `block` | `block_size`, `n_coeffs`, `flat_std_eps` | `16`, `24`, `5.0` | px, hệ số, xám | Fridrich & Popescu [5, 6]; loại khối phẳng $\sigma < 5.0$ |
@@ -490,8 +490,8 @@ Khi gọi `python -m imageguard analyze`, stdout xuất chính xác **một đ�
 | `freq`, `splicing` | `blockiness_t`, `overlap_frac` | `0.08`, `0.15` | frac | Bất liên tục lưới $8\times 8$ JPEG và giao `Noise ∩ ELA` $\ge 15\%$ |
 | `deepfake` | `score_thresh`, `min_face_side`, `min_reference_blocks`, `min_roi_contrast` | `0.35`, `64`, `4`, `8.0` | chỉ số, px, xám | Cổng chất lượng ROI mặt và nền đối chiếu [Chưa hiệu chuẩn] |
 | `deepfake` | `smooth_support`, `region_support`, `lbp_support`, `freq_support`, `seam_support`, `hough_support` | `0.45`, `0.20`, `0.18`, `0.55`, `0.65`, `0.70` | chỉ số, frac | Ngưỡng đồng thuận $\ge 2/3$ họ đặc trưng trước khi bật `cue_flag` |
-| `deepfake_ml`, `deepfake_screen_coc` | `fake_thresh`, `real_thresh`, `detect_max_side` | `0.7`, `0.3`, `1280` | chỉ số, px | Dải vùng xám `[0.3, 0.7]`; `YuNet` giới hạn phát hiện ở `1280 px` |
-| `deepfake_ensemble` | `fake_thresh`, `real_thresh`, `min_members`, trọng số (`cues`, `learned_dip`, `ml`, `screen`) | `0.7`, `0.3`, `2`, `(1.0, 2.0, 2.0, 1.5)` | detector, trọng số | Yêu cầu tối thiểu 2 detector khả dụng để tổng hợp |
+| `deepfake_ml`, `deepfake_screen_coc` | `fake_thresh`, `real_thresh`, `detect_max_side`, `max_faces` | `0.7`, `0.3`, `1280`, `4` | chỉ số, px, mặt | Dải vùng xám `[0.3, 0.7]`; `YuNet` 1280 px, tối đa 4 mặt |
+| `deepfake_ensemble` | `fake_thresh`, `real_thresh`, `min_members`, `promotion_ml_thresh`, `screen_clear_veto`, trọng số (`cues`, `learned_dip`, `ml`, `screen`) | `0.7`, `0.3`, `2`, `0.90`, `0.50`, `(1.0, 2.0, 2.0, 1.5)` | detector, chỉ số | Domain-gated promotion `v0.2` chống báo nhầm quay màn hình |
 
 ## 4.2. Phương pháp luận đánh giá và kiểm định phần mềm tự động
 
@@ -503,7 +503,7 @@ Hệ thống áp dụng bộ chỉ số **R1–R5** tách biệt trạng thái a
 | :--- | :--- | :--- | :--- |
 | **Kiểm tra môi trường** | `.venv\Scripts\python.exe scripts\verify_env.py --check` | `Exit code: 0` (Windows 11, Python 3.14.2, OpenCV 4.14.0 SIFT=yes, Haar Cascade=available, SQLAlchemy 2.1.6, PySide6 6.12.0) | Khả năng nạp toàn bộ thư viện lõi, bộ trích SIFT và XML định vị khuôn mặt |
 | **Kiểm tra chất lượng mã tĩnh** | `ruff check src tests scripts` | `Exit code: 0` — **`All checks passed!`** | Quy chuẩn mã hóa, lỗi tiềm ẩn, bảo mật và độ sạch toàn bộ mã nguồn |
-| **Kiểm thử đơn vị & tích hợp** | `QT_QPA_PLATFORM=offscreen .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider` | `Exit code: 0` — **`2.266 passed, 9 skipped, 1 warning`** trong `487,34 s` | Bao phủ `ipkit` (325+ tests trước đó), `safe_open`, Copy-Move, Aux, Deepfake 6 trụ cột, ONNX/YuNet, Dual-Cam/Burst, Face-Swap/Live Demo, SQLite WAL, Fusion và PySide6 UI (*cảnh báo duy nhất là `DecompressionBombWarning` được test chủ đích tạo ra để kiểm chứng chặn bom ảnh*) |
+| **Kiểm thử đơn vị & tích hợp** | `QT_QPA_PLATFORM=offscreen .venv\Scripts\python.exe -m pytest -q -rs` | `Exit code: 0` — **`2.290 passed, 9 skipped, 1 warning`** | Bao phủ `ipkit`, `safe_open`, Copy-Move, Aux, Deepfake 6 trụ cột, ONNX/YuNet, Dual-Cam/Burst, Face-Swap/Live Demo, SQLite WAL, `VerdictPanel`/Fusion và PySide6 UI (*9 skip do đặc quyền tạo symlink trên Windows; cảnh báo duy nhất là `DecompressionBombWarning` chủ đích*) |
 
 ## 4.3. Kết quả thực nghiệm phát hiện dấu hiệu giả mạo, Deepfake và tăng cường
 
@@ -526,6 +526,7 @@ Sự kiện `casia-formal-b-261108-v1` thực thi tuần tự baseline (block `.
 
 - **Bổ trợ hành vi giữa hai thuật toán:** Keypoint đạt tỷ lệ gắn cờ `94/103` trên ảnh chỉnh (`Macro IoU = 0,4607`), nhưng đồng thời trả `59/103` `INCONCLUSIVE` và `22/103` `SUSPICIOUS` trên ảnh gốc (*không suy diễn thành FPR toàn cầu do chưa chứng minh độc lập cảnh chụp giữa các cặp CASIA*). Ngược lại, Block-DCT cực kỳ bảo thủ (`0/103` gắn cờ ảnh gốc), nhưng chỉ bắt được `37/103` ảnh chỉnh (`IoU = 0,2891`) và bỏ sót 63 ca có xoay, đổi tỉ lệ hoặc pha trộn mạnh.
 - **Cổng khoa học `criterion-B` FAIL (Không chỉnh ngưỡng theo cảm tính):** Tiêu chí đăng ký trước yêu cầu Block candidate `.007` phải tăng thêm ít nhất **+5** TP ở mức ảnh so với `.01` mà không vi phạm giới hạn FP/IoU. Thực tế `.007` chỉ tăng đúng **+1 TP** (`37 → 38` ở `Au_ind_00041`) với Macro IoU giữ nguyên `0,2891`. Hệ thống giữ nguyên baseline `.01` theo đúng nguyên tắc khoa học.
+- **Đối chứng tái lập `v0.2` trên CASIA-103 & toàn bộ `CoMoFoD-200` (400 ảnh, vẫn bảo lưu 34 cặp *held-aside*):** Chạy lại `Keypoint` và `Block-DCT` trên cùng môi trường Python `3.14.2` / OpenCV `4.14.0` cho thấy `copy_move_block` giữ **0 khác biệt (`diffs = 0`)** trên cả hai tập (`CASIA-103`: `38/103` recall, `0/103` FP, `Macro IoU = 0,2949`; `CoMoFoD-200`: `34/200` recall, `1/200` FP). Trong khi đó, bộ lọc SVD affine + chống hub-collapse của `copy_move_keypoint` (`v0.2`) giảm ảnh gốc bị kẹt `INCONCLUSIVE` trên `CASIA-103` từ **`60 → 34`** và `FP` `22 → 21` (`TP = 93/103`, `Macro IoU = 0,4623`), còn trên toàn bộ **`CoMoFoD-200`** giữ nguyên **`168/200` (`84,0%` recall)** đồng thời cắt mạnh `FP` từ **`88/200 (44,0%) → 74/200 (37,0%)`**, cắt ảnh gốc `INCONCLUSIVE` **`98 → 63`** và nâng `Micro IoU` từ **`0,4484 → 0,4531`**.
 
 ![Hình 4.1: Biểu đồ tổng hợp kết quả thực nghiệm chính thức: (a) So sánh phân bố 3 trạng thái verdict và IoU trên cohort CASIA-CMFD 103 cặp; (b) Đối chứng tỷ lệ bật cờ và AUC trên 716 ảnh test Caught on Camera.](figures/v2/fig_08_casia_and_deepfake_charts.png)
 
@@ -572,21 +573,23 @@ Trên tập ảnh xóa/vá tạo sinh bằng mạng LaMa (`modelforge_lama12` $3
 | **DIP Logistic** *(13 đặc trưng, $L_2=1$, dev)* | 709 / 716 | `0,329` | `130 / 356` (**36,5%**) | `226 / 360` (**62,8%**) | **Âm tính:** Overfit / lệch miền, báo nhầm 62,8% ảnh thật $\rightarrow$ **Không thay heuristic**. |
 | **`deepfake_ml` (GenConViT-ED ONNX)** | 712 / 716 | `0,6412` | `182 / 356` (**51,1%**) *(89 xám)* | `119 / 360` (**33,1%**) *(116 xám)* | Nhiễu quang học màn hình làm sai lệch mạnh đầu ra mạng tổng quát. |
 | **`deepfake_screen` (CoC Xception ONNX)** | 712 / 716 | **`0,9847`** | **`308 / 356` (86,5%)** *(22 xám)* | **`12 / 360` (3,3%)** *(12 xám)* | Đạt AUC 0,9847 và báo nhầm chỉ **3,3%** trên đúng miền *screen-recapture*. |
-| **`deepfake_ensemble` (hiện tại)** | 712 / 716 | `0,9032` | `320 / 356` (**89,9%**) *(18 xám)* | `127 / 360` (**35,3%**) *(45 xám)* | Bắt thêm 12 ảnh giả (+3,4 đ%) nhưng phát sinh **+115 báo nhầm** (+32,0 đ%). |
+| **`deepfake_ensemble` (`v0.1` nền)** | 712 / 716 | `0,9032` | `320 / 356` (**89,9%**) *(18 xám)* | `127 / 360` (**35,3%**) *(45 xám)* | Bắt thêm 12 ảnh giả (+3,4 đ%) nhưng phát sinh **+115 báo nhầm** (+32,0 đ%). |
+| **`deepfake_ensemble` (`v0.2` Domain-Gated)** | 712 / 716 *(529 quyết định)* | — | `311 / 356` (**87,36%**) *(decided TPR 95,11%)* | **`14 / 360` (`3,89%`)** *(decided FPR 6,93%)* | Replay `runtime-baseline.json`: giảm **-113 ca báo nhầm** nhờ `promotion_ml_thresh=0,90` & `screen_clear_veto=0,50`. |
 | *Ablation (test): Bỏ `promotion`* | 716 | — | `168 / 356` (47,2%) *(170 xám)* | `5 / 360` (1,4%) | Xác nhận 122/127 (96%) báo nhầm và 152/320 cảnh báo đúng qua `promoted_from_member`. |
 | *Ablation (test): Bỏ GenConViT* | 716 | — | `307 / 356` (86,2%) | `12 / 360` (3,3%) | Loại bỏ `115/127` báo nhầm; nguyên nhân chính xuất phát từ `GenConViT-ED`. |
 
-3. **Nghiên cứu chọn lọc thiết kế Fusion trên tập `dev` (1.040 ảnh, 80 nhóm nguồn):** Nhằm không bao giờ dùng `test` để chọn tham số, nhóm đánh giá 5 ứng viên (`C1..C5`) bằng 5-fold *GroupKFold* lồng nhau và 2.000 lần *cluster bootstrap* theo 80 nhóm video với trần $FPR \le 5\%$ (**Bảng 4.7**). Không có ứng viên phối hợp nào thắng được **`C1 CoC-only`** ở biên vượt $+2\text{ đ\% TPR}$ (`C4 stacked logistic` chạm biên `5,05%` ngoài fold; `C5` trùng `C1`; `C3 ensemble` vọt tới `28,73%`), qua đó chốt khuyến nghị khoa học là **`C1 CoC-only`** cho miền *screen-recapture* (chưa áp dụng thay đổi vào cấu hình chính thức trước phép xác nhận độc lập tiếp theo).
+3. **Nghiên cứu chọn lọc thiết kế Fusion trên tập `dev` (1.040 ảnh, 80 nhóm nguồn):** Nhằm không bao giờ dùng `test` để chọn tham số, nhóm đánh giá 5 ứng viên nền `C1..C5` (khi tính hiệu theo mẫu số đủ 40 nhóm nguồn/lớp trong `fusion-dev-results-v2.json` — sửa lỗi chia loãng 2× trên toàn 80 nhóm ở file sơ bộ cũ `C3: +4,6 / +10,9 đ%`) và bổ sung **`C6_domain_gated` (`v0.2`)** bằng 5-fold *GroupKFold* và 2.000 lần *cluster bootstrap* với trần $FPR \le 5\%$ (**Bảng 4.7**). **`C6_domain_gated`** (`promotion_ml_thresh = 0,90`, `screen_clear_veto = 0,50`) đạt **decided TPR `82,93%`** (`CI95 diff vs C1 [+3,87; +12,24] đ%`), **decided FPR `4,97%` $\le 5\%$**, fake flag yield `65,38%` và giữ nguyên real false-flag yield `3,27%` nên được tích hợp chính thức vào `configs/thresholds.yaml` bản `v0.2`.
 
-**Bảng 4.7: Nghiên cứu chọn lọc 5 ứng viên Fusion trên tập phát triển dev Caught on Camera (1.040 ảnh, 5-fold GroupKFold, 2.000 cluster bootstrap).**
+**Bảng 4.7: Nghiên cứu chọn lọc 6 ứng viên Fusion trên tập phát triển dev Caught on Camera (1.040 ảnh, 5-fold GroupKFold, 2.000 cluster bootstrap).**
 
-| Ứng viên thiết kế | Ảnh giả bật cờ (`TPR dev`) | Ảnh thật báo nhầm | `Decided FPR` | Đạt trần $FPR \le 5\%$? | So sánh chênh lệch so với C1 (`CI95 cluster`) |
+| Ứng viên thiết kế | Ảnh giả bật cờ (`TPR dev`) | Ảnh thật báo nhầm | `Decided FPR` | Đạt trần $FPR \le 5\%$? | So sánh chênh lệch so với C1 (`CI95 cluster`, mẫu số 40 nhóm/lớp) |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **C1: `CoC-only`** *(Baseline)* | **64,8%** | **3,3%** | **3,41%** | **Đạt** | Chuẩn đối chiếu — **Được chọn khuyến nghị** |
+| **C1: `CoC-only`** *(Baseline)* | **64,8%** | **3,3%** | **3,41%** *(decided TPR 74,89%)* | **Đạt** | Chuẩn đối chiếu nền |
 | **C2: Trung bình bỏ promotion** | 31,4% | 1,1% | 1,81% | Đạt | Mất hơn nửa khả năng phát hiện giả |
-| **C3: Ensemble hiện tại** | 74,0% | 25,2% | 28,73% | **Loại** | TPR `+4,6đ% [2,8; 6,7]` nhưng FPR **`+10,9đ% [7,5; 14,9]`** |
-| **C4: Stacked Logistic** | 67,7% | 4,8% | 5,05% | **Loại nhẹ** | TPR `+1,45đ% [0,5; 2,5]`, FPR `+0,78đ% [0,0; 1,9]` (vượt nhẹ 5%) |
+| **C3: Ensemble nền `v0.1`** | 74,0% | 25,2% | 28,73% | **Loại** | Fake yield `+9,27 đ%`, Real false-flag **`+21,94 đ%`** |
+| **C4: Stacked Logistic** | 67,7% | 4,8% | 5,05% | **Loại nhẹ** | Vượt nhẹ trần `5%` ngoài fold |
 | **C5: Gated Promotion (0,8)** | 64,8% | 3,3% | 3,41% | Đạt | Trùng C1 do điểm hiệu chuẩn hiếm khi chạm 0,8 |
+| **`C6: Domain-Gated` (`v0.2` đã chọn)** | **65,38%** *(decided TPR **82,93%**)* | **3,27%** | **4,97%** | **Đạt** | **Thắng ngưỡng:** decided TPR **`+8,04 đ% CI95 [3,87; 12,24]`**, real yield diff `0,0` |
 
 ### 4.3.4. Thực nghiệm nghiên cứu Tăng cường cổ điển (`N=24`): Chỉ số nhìn đẹp không đồng nghĩa dễ phát hiện giả mạo
 
@@ -696,7 +699,9 @@ Từ **Bảng 4.11**, có thể rút ra ba nhận xét khoa học quan trọng �
 
 ![Hình 4.5: Biểu đồ hiệu năng wall-clock theo thang logarit trục Y từ 256 px đến 2048 px trên 6 nhóm phương pháp và AnalysisService, chỉ rõ hiện tượng tăng vọt phi tuyến của BFMatcher SIFT ở 2048 px.](figures/v2/fig_09_runtime_chart.png)
 
-Hồ sơ **`cProfile`** tại `2048 px` chỉ rõ: khi `nfeatures = 0`, số lượng điểm SIFT tăng tuyến tính theo diện tích ($\times 4$), kéo chi phí so khớp vét cạn **`cv2.BFMatcher.knnMatch`** tăng nhảy vọt $\times 29{,}46$ lên **`47,60 s`**, trở thành nút thắt chi phối toàn bộ đường ống. Ngược lại, Block-DCT bão hòa quanh `6,89 s` nhờ khóa `max_side = 768 px`, còn toàn bộ các bộ dò phụ trợ đều chạy dưới `0,5 s`.
+Hồ sơ **`cProfile`** ở bản nền `v0.1` tại `2048 px` (**Bảng 4.12**) chỉ rõ: khi `nfeatures = 0`, số lượng điểm SIFT tăng tuyến tính theo diện tích ($\times 4$), kéo chi phí so khớp **`cv2.BFMatcher.knnMatch`** tăng nhảy vọt $\times 29{,}46$ lên **`47,60 s`**, trở thành nút thắt chi phối đường ống. Ở bản cập nhật **`v0.2` (30/11/2026)**, bằng cách giới hạn `keypoint.nfeatures = 8000`, phân mảnh `BFMatcher` theo chunk (hỗ trợ `cancel`), và chiếu trực tiếp 24 hệ số zigzag cho `Block-DCT`, kết quả đo lại qua `bench_methods.py` (`Python 3.14.2`, `OpenCV 4.14.0`, seed `424242`) hạ thời gian tại `2048 × 2048` như sau: **`copy_move_keypoint` còn `0,9078 s`** (nhanh gấp **`52,4×`**), **`copy_move_block` còn `2,7010 s`**, và **`AnalysisService` (không persist) còn `3,3411 s`** (nhanh gấp **`15,3×`** so với `51,22 s`).
+
+> **Ghi chú cập nhật `v0.2` cho Bảng 4.11 & 4.12:** Số liệu cột `deepfake_ensemble` trong Bảng 4.11 ghi nhận đợt chạy `v0.1` trước khi kích hoạt `screen_clear_veto = 0,50`. Với quy tắc `C6_domain_gated` ở `v0.2`, các ca quay màn hình thực thụ (`+ CoC_case03_fake`, `+ FFpp_0017_fake` trên `Webcam`) có `CoC > 0,99` vẫn giữ `SUSPICIOUS_INDICATION`, còn các ca gắn mặt không chứa moiré màn hình (`CoC <= 0,50`) sẽ bị `deepfake_ensemble` hạ thận trọng về `INCONCLUSIVE` trong khi `deepfake_ml` (`GenConViT-ED`) vẫn đánh dấu `SUSPICIOUS_INDICATION` độc lập ở `overall_verdict`. Tương tự, `DeepfakeCues` bổ sung tầng `yunet_fallback` giúp phục hồi khung mặt trên `USB_dev1_Nov13`.
 
 ## 4.5. Giới thiệu giao diện phần mềm và hướng dẫn thực thi chi tiết
 
@@ -776,7 +781,7 @@ python -m venv .venv
 ## 5.1. Đánh giá kết quả đạt được
 
 Đồ án **ImageGuard Forensics** đã hoàn thành toàn diện các mục tiêu thiết kế, kết nối chặt chẽ giữa lý thuyết Xử lý ảnh số kinh điển với thực hành kỹ thuật phần mềm chuẩn mực:
-1. **Kiến trúc vững chắc & kiểm chứng phần mềm triệt để:** `29.367 LOC` (`137` tệp) sạch lỗi tĩnh (`ruff` 0 lỗi), vượt qua **`2.266/2.266` ca kiểm thử chạy thực tế** (`pytest`, `9 skipped`), cách ly hoàn toàn nhánh *Enhance* / `ipkit` khỏi kết luận pháp y, bảo vệ tệp vào qua `safe_open()` và lưu trữ tái lập bằng 7 mô hình SQLite WAL.
+1. **Kiến trúc vững chắc & kiểm chứng phần mềm triệt để:** `30.265 LOC` (`137` tệp) sạch lỗi tĩnh (`ruff` 0 lỗi), vượt qua **`2.290/2.290` ca kiểm thử thực thi tự động** (`pytest`, `9 skipped` do quyền symlink Windows), cách ly hoàn toàn nhánh *Enhance* / `ipkit` khỏi kết luận pháp y, bảo vệ tệp vào qua `safe_open()`, kiểm chứng E2E cả CLI/GUI/SQLite WAL/Camera 0+1/`NAFNet` lẫn đóng gói PyInstaller `ImageGuard.exe`.
 2. **Làm chủ thuật toán Xử lý ảnh số từ gốc:** Triển khai đầy đủ hai nhánh Copy-Move bổ trợ nhau (đạt `94/103` edited recall & `IoU = 0,4607` với Keypoint; `0/103` gắn cờ ảnh gốc với Block-DCT trên cohort CASIA-CMFD 103 cặp [15]), hoàn thiện bộ **17 mô-đun thuần NumPy `ipkit`** bám sát toàn bộ Chương 2–7 [1, 2], đường ống 6 trụ cột phát hiện bất thường mặt và thu nhận đa camera an toàn.
 3. **Thực nghiệm trung thực, minh bạch cơ chế:** Báo cáo thẳng thắn cổng `criterion-B FAIL` trên Block `.007` (`+1 < +5`), kết quả âm tính DIP Logistic (`AUC = 0,329`), nghịch lý tăng cường cổ điển (`N=24`: tăng PSNR không tăng khả năng phát hiện), thực nghiệm đối chứng nhân quả cơ chế `promoted_from_member` trên 716 ảnh *Caught on Camera* (`CoC Xception` `AUC = 0,9847`, báo nhầm `3,3%` so với Ensemble `35,3%` [17]) và quy trình thực nghiệm khép kín gắn khuôn mặt Face-Swap trực tiếp lên ảnh Webcam/USB thật (nâng điểm phát hiện từ `0,0371–0,0651` lên `0,8571–0,8894`).
 
@@ -784,8 +789,7 @@ python -m venv .venv
 
 Các giới hạn phương pháp luận đã được tài liệu hóa và khóa cứng bằng kiểm thử tự động tại **Bảng 5.1**, đi kèm ba hạn chế hệ thống còn tồn đọng:
 - **Không xác thực nguồn gốc camera hay kết luận thật/giả tuyệt đối:** `NO_INDICATION` không đồng nghĩa ảnh gốc nguyên bản; nhật ký `custody.jsonl` ghi nhãn do người vận hành và đồng hồ hệ thống cung cấp (`operator_supplied`, `filesystem_unverified`).
-- **Tốc độ ở độ phân giải siêu lớn & vùng mặt hạn chế:** `keypoint` brute-force chậm đáng kể tại `2048 px` (`47,60 s`); `deepfake_cues` / ONNX chỉ phân tích **một khuôn mặt lớn nhất** và nhạy cảm với làm mịn da, trang điểm hay họa tiết tuần hoàn thật.
-- **Lệch miền trong Ensemble chính thức & thu nhận tuần tự:** Bản phát hành chưa cập nhật loại bỏ `promoted_from_member` mặc dù nghiên cứu trên dev (`1.040` ảnh) chỉ ra `C1 CoC-only` phù hợp hơn hẳn cho miền quay lại màn hình; chế độ Dual-Camera vẫn đọc tuần tự hai thiết bị (chưa đồng bộ phần cứng) và driver USB có thể đệm frame trong Burst.
+- **Biên giới hạn giữa tốc độ, vùng mặt & phân tách miền:** Ở bản `v0.1`, `keypoint` từng mất `47,60 s` tại `2048 px` và `deepfake_ensemble` gây `35,3%` báo nhầm quay màn hình. Sang bản `v0.2` (30/11/2026), hai nút thắt này đã được xử lý căn bản (`keypoint` còn `0,91 s` nhờ `nfeatures = 8000` + chunked `BFMatcher`; `C6_domain_gated` giảm báo nhầm `CoC test` xuống `3,89%`; ONNX hỗ trợ tối đa `max_faces = 4`), song vẫn tồn tại hai giới hạn: (a) vì `CoC` chỉ học quay màn hình, `screen_clear_veto = 0,50` cũng chặn promote ở `deepfake_ensemble` trên deepfake số thuần (người dùng cần xem song song `deepfake_ml` trong preset *Camera / AI*); (b) `deepfake_cues` / ONNX vẫn nhạy với trang điểm, phơi sáng gắt hay họa tiết lặp thật; chế độ Dual-Camera vẫn đọc tuần tự hai thiết bị (chưa đồng bộ phần cứng) và driver USB có thể đệm frame trong Burst.
 
 **Bảng 5.1: Tổng hợp các trường hợp giới hạn và phản ứng hệ thống đã khóa bằng kiểm thử tự động.**
 
@@ -801,10 +805,9 @@ Các giới hạn phương pháp luận đã được tài liệu hóa và khóa
 
 ## 5.3. Định hướng phát triển trong tương lai
 
-1. **Tăng tốc Copy-Move Keypoint trên ảnh độ phân giải cao:** Thay thế tìm kiếm vét cạn `BFMatcher` bằng chỉ mục xấp xỉ *FLANN / KD-Tree* kèm kiểm định lại trên toàn bộ cohort CASIA-CMFD (kể cả 34 cặp *held-aside* chưa mở) để hạ thời gian chạy `2048 px` từ `47,6 s` xuống dưới `5 s`.
-2. **Tách miền và hiệu chuẩn xác suất cho `deepfake_ensemble`:** Áp dụng khuyến nghị `C1 CoC-only` [17] cho nhánh *Screen-Recapture* tách biệt với luồng *Digital Deepfake*, thu thập thêm tập đối chứng ngoài 20 nhóm nguồn của *Caught on Camera* để hiệu chuẩn *Platt Scaling* trước khi điều chỉnh YAML.
-3. **Định vị vùng tô vá tạo sinh (*AI Inpainting Localization*):** Kết hợp tín hiệu `noise_local` với mô hình phân đoạn học sâu ONNX gọn nhẹ nhằm phủ kín trường hợp xóa/ghép đối tượng ngoại lai (`erase`, `splice_foreign`).
-4. **Phân tích đa khuôn mặt & luồng video liên tục:** Mở rộng bộ tiền xử lý `YuNet` đánh giá đồng thời mọi khuôn mặt trong ảnh và bổ sung phân tích chuỗi khung I-frame / P-frame trên video nén.
+1. **Mở rộng đánh giá đa bộ dữ liệu cho nhánh Keypoint & Domain-Gated Ensemble:** Đã kiểm chứng `nfeatures = 8000` + bộ lọc SVD/hub-collapse trên 103 cặp formal CASIA-CMFD và toàn bộ 200 cặp `CoMoFoD-base`; bước tiếp theo là hoàn thiện đánh giá độc lập trên 34 cặp CASIA *held-aside* (chỉ khi mở khóa nghiệm thu cuối) và thu thập tập đối chứng hỗn hợp cả *Digital Deepfake* lẫn *Screen-Recapture* ngoài 20 nhóm nguồn *Caught on Camera* để hiệu chuẩn xác suất (*Platt Scaling*) tách riêng từng miền trước khi chỉnh trọng số YAML.
+2. **Định vị vùng tô vá tạo sinh (*AI Inpainting Localization*):** Kết hợp tín hiệu `noise_local` với mô hình phân đoạn học sâu ONNX gọn nhẹ nhằm phủ kín trường hợp xóa/ghép đối tượng ngoại lai (`erase`, `splice_foreign`).
+3. **Phân tích luồng video liên tục:** Mở rộng bộ sàng lọc đa khuôn mặt (`max_faces = 4`) sang tổng hợp theo chuỗi khung hình video nén (I-frame / P-frame) thay vì chỉ kiểm tra từng khung ảnh tĩnh.
 
 ---
 

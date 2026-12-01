@@ -16,8 +16,7 @@ SIFT là backend chính của detector copy-move; ORB là fallback.
 
 - Xuất hiện: `src/imageguard/forensics/keypoint/detectors.py`,
   `docs/algorithms/02-keypoint.md`
-- Config: `keypoint.backend` (`sift`), `keypoint.nfeatures` (`0` = để OpenCV
-  quyết định).
+- Config: `keypoint.backend` (`sift`), `keypoint.nfeatures` (`8000` để khống chế chi phí khớp ở ảnh 2048 px; trước bản v0.2 là `0`).
 
 ### Keypoint — điểm đặc trưng
 

@@ -32,7 +32,7 @@
 
 ## Ingest HTTP snapshots
 
-- Chỉ kéo ảnh từ host có trong allowlist; mọi redirect được kiểm tra lại. Loopback cần bật `allow_loopback`; link-local và metadata cần bật `allow_link_local`. RFC1918 vẫn được phép khi host hoặc IP nằm trong allowlist.
+- Chỉ kéo ảnh từ host có trong allowlist; mọi redirect được kiểm tra lại. Loopback và link-local mặc định bị từ chối (cần bật tường minh `allow_loopback` / `allow_link_local`); địa chỉ metadata đám mây (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`), `0.0.0.0`/`::` (unspecified) và multicast luôn bị chặn vô điều kiện. Dải mạng riêng LAN (`RFC1918`, `ULA`, `CGNAT 100.64.0.0/10`) mặc định cho phép camera nội bộ trong allowlist trừ khi đặt `allow_private: false` (kiểu boolean chặt, fail-closed nếu sai kiểu).
 - Mật khẩu chỉ đọc từ tên biến môi trường đã cấu hình hoặc từ tệp secrets tuyệt đối nằm ngoài repository. Không đặt userinfo trong URL. Log và kết quả không chứa URL hay thông tin xác thực. Cấu hình thông tin đăng nhập không xác minh danh tính camera.
 - `urllib` chuẩn phân giải DNS trước khi kết nối, nhưng DNS rebinding giữa lần kiểm tra và TCP connect vẫn là rủi ro còn lại.
 - Snapshot tải về được giữ lại cho đến khi operator xóa; ứng dụng không tải ảnh lên dịch vụ khác.
