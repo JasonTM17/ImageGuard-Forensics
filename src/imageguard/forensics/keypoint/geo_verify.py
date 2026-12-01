@@ -58,7 +58,23 @@ def _ransac_affine(
     # A degenerate fit can report inliers even when its affine is unusable.
     if model is None or inliers is None or not np.isfinite(model).all():
         return None, None
-    return model, inliers.ravel().astype(bool)
+    a_mat = model[:, :2]
+    try:
+        svals = np.linalg.svd(a_mat, compute_uv=False)
+    except np.linalg.LinAlgError:
+        return None, None
+    s1, s2 = float(svals[0]), float(svals[1])
+    det = float(np.linalg.det(a_mat))
+    if not (0.20 <= s2 <= s1 <= 5.0) or (s2 / max(s1, 1e-12)) < 0.25 or abs(det) < 0.04:
+        return None, None
+    mask = inliers.ravel().astype(bool)
+    if int(mask.sum()) >= 3:
+        src_inl, dst_inl = src[mask], dst[mask]
+        src_span = float(np.hypot(*(src_inl.max(axis=0) - src_inl.min(axis=0))))
+        dst_span = float(np.hypot(*(dst_inl.max(axis=0) - dst_inl.min(axis=0))))
+        if (src_span >= 20.0 and dst_span < 4.0) or (dst_span >= 20.0 and src_span < 4.0):
+            return None, None
+    return model, mask
 
 
 def geometric_verify(

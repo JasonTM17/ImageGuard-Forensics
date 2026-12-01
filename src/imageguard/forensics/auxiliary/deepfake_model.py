@@ -23,6 +23,11 @@ FEATURE_NAMES = (
 FEATURE_SCHEMA = "imageguard-dip-features-v1"
 EXTRACTOR_VARIANT = "dip_6pillar_deepfake_cues_v3"
 MODEL_FORMAT = "imageguard-dip-logistic-v1"
+MODEL_FORMAT_V2 = "imageguard-dip-logistic-v2"
+SUPPORTED_FORMATS = (MODEL_FORMAT, MODEL_FORMAT_V2)
+LOG1P_FEATURES = ("lbp_chi2", "fft_hf_peak_ratio", "spectral_rolloff")
+LOG1P_INDICES = tuple(FEATURE_NAMES.index(name) for name in LOG1P_FEATURES)
+V2_TRANSFORM = "log1p_heavy_tails_winsor_iqr_v2"
 SCORE_DEFINITION = "signed logistic decision score; positive is the fake training class; not a calibrated probability"
 MAX_MODEL_BYTES = 8 * 1024 * 1024
 MAX_TRAINING_SAMPLES = 20000
@@ -33,6 +38,7 @@ _MODEL_KEYS = {
     "label_mapping", "score_definition", "normalization", "weights", "intercept",
     "training", "model_sha256",
 }
+_MODEL_KEYS_V2 = _MODEL_KEYS | {"decision_threshold"}
 _TRAINING_KEYS = {
     "algorithm", "objective", "l2", "seed", "folds", "manifest_sha256",
     "feature_records_sha256", "samples", "source_groups", "image_hashes", "sample_ids",
@@ -115,10 +121,15 @@ def validate_training_sample(sample: dict, *, included: bool) -> dict:
     }
 
 
-def _validate_training(training: dict) -> None:
+def _validate_training(training: dict, *, model_format: str = MODEL_FORMAT) -> None:
     if not isinstance(training, dict) or set(training) != _TRAINING_KEYS:
         raise ValueError("training provenance keys do not match the model schema")
-    if training["algorithm"] != "numpy-newton-logistic-v1":
+    expected_algos = (
+        {"numpy-newton-logistic-v1"}
+        if model_format == MODEL_FORMAT
+        else {"numpy-newton-logistic-v2"}
+    )
+    if training["algorithm"] not in expected_algos:
         raise ValueError("unsupported training algorithm")
     if training["objective"] != "class-balanced mean logistic loss + l2/2 * squared weight norm":
         raise ValueError("unsupported training objective")
@@ -165,14 +176,34 @@ def _validate_training(training: dict) -> None:
             raise ValueError(f"inconsistent training {key}")
 
 
+def apply_v2_transform(
+    matrix: np.ndarray,
+    clip_low: np.ndarray | None = None,
+    clip_high: np.ndarray | None = None,
+) -> np.ndarray:
+    """Apply log1p on heavy-tailed DIP columns and optional fold winsor bounds."""
+    out = np.asarray(matrix, dtype=np.float64).copy()
+    idx = np.asarray(LOG1P_INDICES, dtype=np.intp)
+    out[..., idx] = np.log1p(np.maximum(out[..., idx], 0.0))
+    if clip_low is not None and clip_high is not None:
+        out = np.clip(out, clip_low, clip_high)
+    return out
+
+
 def validate_model(model: dict, expected_config_sha256: str | None = None) -> dict:
     """Reject unsupported schema, malformed numbers, wrong config and edits.
 
     The digest detects accidental alteration; it is not a publisher signature.
     """
-    if not isinstance(model, dict) or set(model) != _MODEL_KEYS:
+    if not isinstance(model, dict):
+        raise ValueError("model keys do not match the supported JSON schema")  # noqa: TRY004 - one validation error contract
+    fmt = model.get("format")
+    if fmt not in SUPPORTED_FORMATS:
+        raise ValueError("model format, feature schema or extractor variant mismatch")
+    expected_keys = _MODEL_KEYS if fmt == MODEL_FORMAT else _MODEL_KEYS_V2
+    if set(model) != expected_keys:
         raise ValueError("model keys do not match the supported JSON schema")
-    if (model["format"] != MODEL_FORMAT or model["feature_schema"] != FEATURE_SCHEMA
+    if (model["feature_schema"] != FEATURE_SCHEMA
             or model["feature_names"] != list(FEATURE_NAMES)
             or model["extractor_variant"] != EXTRACTOR_VARIANT):
         raise ValueError("model format, feature schema or extractor variant mismatch")
@@ -185,8 +216,28 @@ def validate_model(model: dict, expected_config_sha256: str | None = None) -> di
     if expected_config_sha256 is not None and config != _hash(expected_config_sha256, "expected_config_sha256"):
         raise ValueError("model configuration does not match the current extractor configuration")
     normalization = model["normalization"]
-    if not isinstance(normalization, dict) or set(normalization) != {"mean", "scale"}:
-        raise ValueError("invalid model normalization")
+    if fmt == MODEL_FORMAT:
+        if not isinstance(normalization, dict) or set(normalization) != {"mean", "scale"}:
+            raise ValueError("invalid model normalization")
+    else:
+        if (
+            not isinstance(normalization, dict)
+            or set(normalization) != {"transform", "log1p_features", "clip_low", "clip_high", "mean", "scale"}
+            or normalization.get("transform") != V2_TRANSFORM
+            or normalization.get("log1p_features") != list(LOG1P_FEATURES)
+        ):
+            raise ValueError("invalid model normalization")
+        for bound_key in ("clip_low", "clip_high"):
+            bvals = normalization[bound_key]
+            if not isinstance(bvals, list) or len(bvals) != len(FEATURE_NAMES):
+                raise ValueError(f"{bound_key} must have one number per feature")
+            for value in bvals:
+                _number(value, bound_key, 0.0, 1e15)
+        for lo, hi in zip(normalization["clip_low"], normalization["clip_high"], strict=True):
+            if float(lo) > float(hi):
+                raise ValueError("clip_low cannot exceed clip_high")
+        _number(model["decision_threshold"], "decision_threshold", -1e12, 1e12)
+
     for key, values, low, high in (
         ("mean", normalization["mean"], 0.0, 1e15),
         ("scale", normalization["scale"], 1e-12, 1e15),
@@ -197,7 +248,7 @@ def validate_model(model: dict, expected_config_sha256: str | None = None) -> di
         for value in values:
             _number(value, key, low, high)
     _number(model["intercept"], "intercept", -1e12, 1e12)
-    _validate_training(model["training"])
+    _validate_training(model["training"], model_format=fmt)
     expected_hash = config_digest({key: value for key, value in model.items() if key != "model_sha256"})
     if _hash(model["model_sha256"], "model_sha256") != expected_hash:
         raise ValueError("model SHA-256 mismatch")
@@ -205,11 +256,20 @@ def validate_model(model: dict, expected_config_sha256: str | None = None) -> di
 
 
 def decision_function(model: dict, features: dict) -> float:
-    """Return w·((x-mean)/scale)+intercept; never an authenticity probability."""
+    """Return calibrated signed decision margin; never an authenticity probability."""
     validate_model(model)
     vector = _feature_vector(features)
-    normalized = (vector - np.asarray(model["normalization"]["mean"])) / np.asarray(model["normalization"]["scale"])
-    score = float(normalized @ np.asarray(model["weights"]) + model["intercept"])
+    norm = model["normalization"]
+    if model["format"] == MODEL_FORMAT_V2:
+        vector = apply_v2_transform(
+            vector,
+            np.asarray(norm["clip_low"], dtype=np.float64),
+            np.asarray(norm["clip_high"], dtype=np.float64),
+        )
+    normalized = (vector - np.asarray(norm["mean"], dtype=np.float64)) / np.asarray(norm["scale"], dtype=np.float64)
+    score = float(normalized @ np.asarray(model["weights"], dtype=np.float64) + model["intercept"])
+    if model["format"] == MODEL_FORMAT_V2:
+        score -= float(model["decision_threshold"])
     if not math.isfinite(score):
         raise ValueError("model decision score is nonfinite")
     return score

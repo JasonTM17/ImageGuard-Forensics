@@ -21,7 +21,7 @@ from imageguard.core.config import ThresholdSet
 from imageguard.core.enums import MethodName, Verdict
 from imageguard.core.models import AlgorithmResult, ImageDocument
 from imageguard.core.preprocess import preprocess_keypoint
-from imageguard.forensics.base import cancelled
+from imageguard.forensics.base import analyze_dual_isolated, cancelled
 from imageguard.forensics.keypoint.detectors import create_backend
 from imageguard.forensics.keypoint.geo_verify import geometric_verify
 from imageguard.forensics.keypoint.mask_builder import build_mask, upscale_mask
@@ -29,6 +29,7 @@ from imageguard.forensics.keypoint.matchers import self_match
 from imageguard.forensics.keypoint.viz import draw_pairs
 
 SCORE_DEF = "số cặp keypoint match qua geometric verify (RANSAC affine inliers)"
+_DEFAULT_SELF_MATCH = self_match
 
 
 class KeypointCopyMove:
@@ -50,6 +51,9 @@ class KeypointCopyMove:
         texture). Mask phủ >50% ảnh → hạ xuống INCONCLUSIVE (limitation).
         """
         t0 = time.perf_counter()
+        dual_res = analyze_dual_isolated(self, doc, cfg, cancel)
+        if dual_res is not None:
+            return dual_res
         limitations: list[str] = []
 
         gray = preprocess_keypoint(doc, cfg)
@@ -73,7 +77,11 @@ class KeypointCopyMove:
                 evidence={"n_keypoints": n_kp},
             )
 
-        matches = self_match(kps, desc, cfg, backend.norm)
+        matches = (
+            self_match(kps, desc, cfg, backend.norm, cancel=cancel)
+            if self_match is _DEFAULT_SELF_MATCH
+            else self_match(kps, desc, cfg, backend.norm)
+        )
         if cancelled(cancel):
             return self._result(Verdict.INCONCLUSIVE, 0, t0, ["cancelled after match"])
 

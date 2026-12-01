@@ -37,10 +37,13 @@ from imageguard.core.models import AlgorithmResult, ImageDocument
 from imageguard.core.paths import model_root
 from imageguard.forensics.base import cancelled
 from imageguard.forensics.ml.face_detect import (
+    detect_faces_details,
     detect_primary_face_details,
     sha256_file,
     yunet_integrity_error,
 )
+
+_DEFAULT_DETECT_PRIMARY_FACE_DETAILS = detect_primary_face_details
 
 MODEL_PATH = model_root() / "models" / "coc_xception_screen_deepfake.onnx"
 MODEL_BYTES = 83_165_816
@@ -216,13 +219,20 @@ class DeepfakeScreenCoC:
                 {**evidence, "unavailable_reason": "cancelled"},
             )
 
-        detection = detect_primary_face_details(doc.array, int(cfg.value("deepfake_screen_coc", "detect_max_side")))
+        detect_max = int(cfg.value("deepfake_screen_coc", "detect_max_side"))
+        coc_raw = cfg.raw.get("deepfake_screen_coc", {})
+        max_faces = int(cfg.value("deepfake_screen_coc", "max_faces")) if "max_faces" in coc_raw else 4
+        if detect_primary_face_details is not _DEFAULT_DETECT_PRIMARY_FACE_DETAILS or max_faces <= 1:
+            single = detect_primary_face_details(doc.array, detect_max)
+            detections = [single] if single is not None else []
+        else:
+            detections = detect_faces_details(doc.array, detect_max, max_faces=max_faces)
         if cancelled(cancel):
             return self._done(
                 Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
                 {**evidence, "unavailable_reason": "cancelled"},
             )
-        if detection is None:
+        if not detections:
             return self._done(
                 Verdict.NOT_APPLICABLE,
                 None,
@@ -230,23 +240,42 @@ class DeepfakeScreenCoC:
                 ["không phát hiện khuôn mặt đủ lớn — model chỉ áp dụng cho ảnh có mặt người"] + lim,
                 {**evidence, "face_detected": False},
             )
-        rect, det_conf, landmarks = detection
-
-        aligned = align_face_coc(doc.array, landmarks, size=256)
-        if aligned is None:
-            return self._done(Verdict.NOT_APPLICABLE, None, t0,
-                ["không căn chỉnh được 5 landmark theo preprocessing CoC"] + lim,
-                {**evidence, "face_detected": True, "alignment": "failed"})
-        try:
-            fake_prob = infer_fake_prob(preprocess_aligned(aligned))
-        except Exception as exc:  # noqa: BLE001 - inference boundary: hide backend details
-            return self._done(Verdict.ERROR, None, t0,
-                ["CoC Xception không trả được đầu ra hợp lệ"] + lim,
-                {**evidence, "error_stage": "inference", "error_type": type(exc).__name__})
 
         fake_thresh = float(cfg.value("deepfake_screen_coc", "fake_thresh"))
         real_thresh = float(cfg.value("deepfake_screen_coc", "real_thresh"))
-        verdict = verdict_for_score(fake_prob, fake_thresh, real_thresh)
+
+        scored_faces: list[tuple[float, float, tuple[int, int, int, int], float, Verdict]] = []
+        for idx, (f_rect, f_conf, f_landmarks) in enumerate(detections):
+            if idx > 0 and cancelled(cancel):
+                return self._done(
+                    Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                    {**evidence, "unavailable_reason": "cancelled"},
+                )
+            aligned = align_face_coc(doc.array, f_landmarks, size=256)
+            if aligned is None:
+                continue
+            try:
+                f_prob = infer_fake_prob(preprocess_aligned(aligned))
+            except Exception as exc:  # noqa: BLE001 - inference boundary: hide backend details
+                return self._done(
+                    Verdict.ERROR, None, t0,
+                    ["CoC Xception không trả được đầu ra hợp lệ"] + lim,
+                    {**evidence, "error_stage": "inference", "error_type": type(exc).__name__},
+                )
+            f_verdict = verdict_for_score(f_prob, fake_thresh, real_thresh)
+            scored_faces.append((f_prob, float(idx), f_rect, f_conf, f_verdict))
+
+        if not scored_faces:
+            return self._done(
+                Verdict.NOT_APPLICABLE, None, t0,
+                ["không căn chỉnh được 5 landmark theo preprocessing CoC"] + lim,
+                {**evidence, "face_detected": True, "alignment": "failed"},
+            )
+
+        best = max(scored_faces, key=lambda item: (item[0], -item[1]))
+        fake_prob, _idx, rect, det_conf, verdict = best
+        n_suspicious_faces = sum(1 for item in scored_faces if item[4] is Verdict.SUSPICIOUS_INDICATION)
+
         evidence.update({
             "model_available": True,
             "face_detected": True,
@@ -255,6 +284,8 @@ class DeepfakeScreenCoC:
             "detector_confidence": round(det_conf, 4),
             "alignment": "coc_5point_similarity_scale_1_3",
             "fake_prob": fake_prob,
+            "faces_evaluated": len(scored_faces),
+            "faces_suspicious": n_suspicious_faces,
             "model_sha256_16": MODEL_SHA256[:16],
             "fake_thresh": fake_thresh,
             "real_thresh": real_thresh,
@@ -262,8 +293,15 @@ class DeepfakeScreenCoC:
         mask = None
         if verdict in {Verdict.SUSPICIOUS_INDICATION, Verdict.INCONCLUSIVE}:
             mask = np.zeros(doc.array.shape[:2], dtype=np.uint8)
-            x, y, w, h = rect
-            mask[y:y + h, x:x + w] = 255
+            allowed = (
+                {Verdict.SUSPICIOUS_INDICATION}
+                if verdict is Verdict.SUSPICIOUS_INDICATION
+                else {Verdict.INCONCLUSIVE}
+            )
+            for _fp, _i, f_rect, _fc, f_verdict in scored_faces:
+                if f_verdict in allowed:
+                    x, y, w, h = f_rect
+                    mask[y:y + h, x:x + w] = 255
         if verdict is Verdict.SUSPICIOUS_INDICATION:
             lim.insert(0, f"classifier screen-recapture ghi nhận dấu hiệu mạnh trên vùng mặt (fake_prob={fake_prob:.2f} ≥ {fake_thresh:.2f}) — cần đối chiếu chuyên gia")
         elif verdict is Verdict.INCONCLUSIVE:

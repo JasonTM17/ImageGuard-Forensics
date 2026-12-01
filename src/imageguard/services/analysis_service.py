@@ -24,7 +24,7 @@ import numpy as np
 from imageguard import __version__
 from imageguard.core.config import ThresholdSet, load_thresholds
 from imageguard.core.enums import MethodName, Verdict
-from imageguard.core.errors import ErrorCode, ErrorResult
+from imageguard.core.errors import ErrorCode, ErrorResult, redact_paths_in_message
 from imageguard.core.io import safe_open
 from imageguard.core.models import AlgorithmResult, ForensicReport, ImageDocument
 from imageguard.forensics.auxiliary.face_roi_cross_compare import (
@@ -40,6 +40,15 @@ from imageguard.storage.repository import AnalysisRepository, ImageRepository
 DEFAULT_METHODS = ["keypoint", "block", "ela"]
 ProgressCB = Callable[[float, str], None] | None
 _ONNX_DEEPFAKE_SPECS = {"deepfake_ml", "deepfake_screen"}
+_CUES_CACHE_SPECS = {"deepfake", "deepfake_cues", "learned_dip"}
+
+
+def _member_cache_key(spec: str) -> str | None:
+    if spec in _ONNX_DEEPFAKE_SPECS:
+        return spec
+    if spec in _CUES_CACHE_SPECS:
+        return "deepfake_cues"
+    return None
 
 
 @dataclass(slots=True)
@@ -99,17 +108,30 @@ class AnalysisService:
 
         report_id = str(uuid.uuid4())
         results: list[AlgorithmResult] = []
-        onnx_results: dict[str, AlgorithmResult] = {}
+        member_cache: dict[str, AlgorithmResult] = {}
+
+        def _enrich_cues(res: AlgorithmResult) -> AlgorithmResult:
+            if res.method is MethodName.DEEPFAKE_CUES and res.verdict is not Verdict.ERROR:
+                if req.reference_path is not None:
+                    res = _with_reference_cue(res, doc, req.reference_path, self.cfg)
+                manifest = req.path.with_name(f"{req.path.stem}.burst.json")
+                if manifest.is_file():
+                    res = _with_temporal_cue(res, manifest, doc.sha256)
+            return res
 
         def run_member(spec: str, method: Method) -> AlgorithmResult:
-            if spec not in _ONNX_DEEPFAKE_SPECS:
-                return method.analyze(doc, self.cfg, req.cancel)
-            if spec not in onnx_results:
+            ck = _member_cache_key(spec)
+            if ck is None:
+                return method.analyze(replace(doc), self.cfg, req.cancel)
+            if ck not in member_cache:
                 try:
-                    onnx_results[spec] = method.analyze(doc, self.cfg, req.cancel)
+                    res = method.analyze(replace(doc), self.cfg, req.cancel)
                 except Exception as exc:  # noqa: BLE001 - cache failures within this request too
-                    onnx_results[spec] = _error_result(spec, exc)
-            return onnx_results[spec]
+                    res = _error_result(spec, exc)
+                else:
+                    res = _enrich_cues(res)
+                member_cache[ck] = res
+            return member_cache[ck]
 
         specs = list(req.methods)
         for i, spec in enumerate(specs):
@@ -118,8 +140,9 @@ class AnalysisService:
             if req.cancel is not None and req.cancel.is_set():
                 results.extend(_cancelled_result(skipped) for skipped in specs[i:])
                 break
-            if spec in onnx_results:
-                previous = onnx_results[spec]
+            ck = _member_cache_key(spec)
+            if ck is not None and ck in member_cache:
+                previous = member_cache[ck]
                 results.append(replace(previous, duration_ms=0, evidence={
                     **previous.evidence, "reused_inference": True,
                 }))
@@ -150,17 +173,11 @@ class AnalysisService:
 
                         method = LearnedDeepfakeCues(model)
                 if spec == "deepfake_ensemble" and isinstance(method, DeepfakeEnsemble):
-                    r = method.analyze(doc, self.cfg, req.cancel, run_member=run_member)
+                    r = method.analyze(replace(doc), self.cfg, req.cancel, run_member=run_member)
                 else:
                     r = run_member(spec, method)
             except Exception as e:  # noqa: BLE001 - method isolation: method crash/cancel không được huỷ pipeline
                 r = _error_result(spec, e)
-            if r.method is MethodName.DEEPFAKE_CUES:
-                if req.reference_path is not None:
-                    r = _with_reference_cue(r, doc, req.reference_path, self.cfg)
-                manifest = req.path.with_name(f"{req.path.stem}.burst.json")
-                if manifest.is_file():
-                    r = _with_temporal_cue(r, manifest, doc.sha256)
             results.append(r)
         if req.include_exif:
             results.append(audit_exif(doc, self.cfg))
@@ -349,7 +366,7 @@ def _try_method_value(spec: str) -> MethodName:
 def _error_result(spec: str, e: Exception) -> AlgorithmResult:
     return AlgorithmResult(
         method=_SPEC_TO_METHOD.get(spec, _try_method_value(spec)),
-        verdict=Verdict.ERROR, evidence={"spec": spec, "error": str(e)},
+        verdict=Verdict.ERROR, evidence={"spec": spec, "error": redact_paths_in_message(str(e))},
         limitations=["method crashed — xem evidence.error"])
 
 

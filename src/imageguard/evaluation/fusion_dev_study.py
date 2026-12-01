@@ -301,9 +301,8 @@ def replay_candidate(rows: list[dict], spec: dict) -> list[str]:
     ``verdicts`` required here). Returns one decision per row, in row order:
     ``flagged`` when the fused mean clears ``fake_thresh`` or promotion fires,
     ``not_flagged`` when it is at most ``real_thresh``, ``abstained`` in the
-    gray zone or with fewer than ``min_members`` available members, and
-    ``unavailable`` when no included member is available — mirroring the
-    production verdicts.
+    gray zone, and ``unavailable`` when no included member is available or
+    fewer than ``min_members`` members are available.
     """
     decisions, _ranking = _replay(rows, spec)
     return decisions
@@ -488,21 +487,34 @@ def _available_mean(
 
 
 def _promotion_fires(
-    candidate: CandidateSpec, effective: dict[str, float | None], verdicts: dict
+    candidate: CandidateSpec,
+    effective: dict[str, float | None],
+    verdicts: dict,
+    *,
+    promotion_ml_thresh: float = 0.0,
+    screen_clear_veto: float = -1.0,
 ) -> bool:
     """Production rule: an included, enabled, available ML member emitted
-    'suspicious_indication'. Only called with members_available >= min_members."""
+    'suspicious_indication', respecting optional domain-gate thresholds.
+    Only called with members_available >= min_members."""
+    screen_score = effective.get("deepfake_screen")
     for member in candidate.members:
         if member not in ML_MEMBER_KEYS:
             continue
         if candidate.weights.get(member, 0.0) <= 0.0:
             continue  # disabled members never promote
-        if effective[member] is None:
+        score = effective[member]
+        if score is None:
             continue  # unavailable members never promote
         verdict = verdicts.get(member)
         if verdict is not None and not isinstance(verdict, str):
             raise ValueError(f"verdict for member {member!r} must be a str or None")
         if verdict == SUSPICIOUS_INDICATION:
+            if member == "deepfake_ml":
+                if score < promotion_ml_thresh:
+                    continue
+                if screen_score is not None and screen_score <= screen_clear_veto:
+                    continue
             return True
     return False
 

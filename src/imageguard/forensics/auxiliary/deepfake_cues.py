@@ -21,6 +21,7 @@ Contract bắt buộc: thuộc ``AUX_METHODS`` — chỉ trả ``INCONCLUSIVE``,
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from numbers import Real
@@ -89,8 +90,13 @@ def _capture_split(doc: ImageDocument) -> int | None:
     return split
 
 
+_ORIG_CASCADE_CLS = getattr(cv2, "CascadeClassifier", None)
+_HAAR_LOCK = threading.Lock()
+_HAAR_CACHE: dict[tuple[int, str], object] = {}
+
+
 def _load_haar_cascade():
-    """Return a usable detector and explicit status for custom OpenCV builds."""
+    """Return a cached detector and explicit status for custom OpenCV builds."""
     cascade_cls = getattr(cv2, "CascadeClassifier", None)
     if not callable(cascade_cls):
         return None, "missing_classifier"
@@ -100,12 +106,21 @@ def _load_haar_cascade():
     cascade_path = Path(haar_dir) / "haarcascade_frontalface_default.xml"
     if not cascade_path.is_file():
         return None, "missing_cascade_data"
+    cache_key = (id(cascade_cls), str(cascade_path))
+    if cascade_cls is _ORIG_CASCADE_CLS:
+        with _HAAR_LOCK:
+            cached = _HAAR_CACHE.get(cache_key)
+            if cached is not None:
+                return cached, "available"
     try:
         cascade = cascade_cls(str(cascade_path))
         if cascade.empty():
             return None, "cascade_load_failed"
     except (cv2.error, OSError, ValueError):
         return None, "cascade_load_failed"
+    if cascade_cls is _ORIG_CASCADE_CLS:
+        with _HAAR_LOCK:
+            _HAAR_CACHE[cache_key] = cascade
     return cascade, "available"
 
 # 8 láng giềng ngược/cùng chiều kim đồng hồ khớp quy tắc ipkit/features_basic.py.
@@ -247,14 +262,15 @@ def _detect_face_roi(
 
     # Tầng 1: OpenCV Haar Cascade (nếu bản build hỗ trợ và tìm được file XML).
     haar_rect = None
-    cascade, _status = _load_haar_cascade()
+    cascade, _haar_status = _load_haar_cascade()
     if cascade is not None:
-        faces = cascade.detectMultiScale(
-            gray_u8,
-            scaleFactor=1.1,
-            minNeighbors=4,
-            minSize=(min_dim, min_dim),
-        )
+        with _HAAR_LOCK:
+            faces = cascade.detectMultiScale(
+                gray_u8,
+                scaleFactor=1.1,
+                minNeighbors=4,
+                minSize=(min_dim, min_dim),
+            )
         if len(faces) > 0:
             candidates = [
                 _clip_half_roi(tuple(int(value) for value in rect), (h, w))
@@ -316,6 +332,28 @@ def _detect_face_roi(
         # Preserve a genuine cascade detection when no candidate is usable;
         # the analysis reports its exact quality failure instead of a score.
         return haar_rect, True, "haar_cascade"
+
+    # Tầng 2.5: YuNet ONNX fallback cho mặt nghiêng/chói sáng khi Haar + da bỏ sót.
+    cascade_cls = getattr(cv2, "CascadeClassifier", None)
+    if (
+        cascade_cls is _ORIG_CASCADE_CLS
+        and work_arr.ndim == 3
+        and work_arr.shape[2] >= 3
+    ):
+        try:
+            from imageguard.forensics.ml.face_detect import (
+                detect_primary_face,
+                yunet_integrity_error,
+            )
+
+            if yunet_integrity_error() is None:
+                y_det = detect_primary_face(work_arr[:, :, :3])
+                if y_det is not None:
+                    y_rect = _clip_half_roi(y_det[0], (h, w))
+                    if candidate_key(y_rect)[0]:
+                        return y_rect, True, "yunet_fallback"
+        except Exception:
+            logging.getLogger(__name__).debug("YuNet fallback unavailable", exc_info=True)
 
     # Tầng 3: Fallback về vùng trung tâm khi ảnh xám hoặc không có khuôn mặt.
     return (w // 4, h // 4, max(1, w // 2), max(1, h // 2)), False, "central_fallback"
@@ -516,8 +554,10 @@ def _facial_hog_symmetry_cue(roi_gray_u8: np.ndarray) -> tuple[float, float]:
     if int(np.sum(left)) == 0 or int(np.sum(right_flip)) == 0:
         hu_asym = 0.0 if int(np.sum(left)) == int(np.sum(right_flip)) else 1.0
     else:
-        hu_l = np.log10(np.abs(features_basic.hu_moments(left)) + 1e-12)
-        hu_r = np.log10(np.abs(features_basic.hu_moments(right_flip)) + 1e-12)
+        raw_l = features_basic.hu_moments(left)
+        raw_r = features_basic.hu_moments(right_flip)
+        hu_l = np.sign(raw_l) * np.log10(1.0 + np.abs(raw_l) / 1e-12)
+        hu_r = np.sign(raw_r) * np.log10(1.0 + np.abs(raw_r) / 1e-12)
         hu_asym = float(np.mean(np.abs(hu_l - hu_r)) / (np.mean(np.abs(hu_l)) + 1.0))
 
     sym_cue = float(np.clip((0.70 * hog_asym + 0.30 * hu_asym - 0.28) / 0.42, 0.0, 1.0))
@@ -1025,6 +1065,13 @@ class DeepfakeCues:
                 "OpenCV không cung cấp Haar Cascade dùng được; chỉ còn định vị màu da/cấu trúc "
                 "thận trọng, có thể bỏ sót vùng mặt. Cài môi trường OpenCV 4 theo pyproject.toml.",
             )
+        roi_source = str((evidence or {}).get("roi_source", ""))
+        if "yunet_fallback" in roi_source:
+            backend_label = "yunet_fallback"
+        elif haar_status == "available":
+            backend_label = "haar_with_skin_fallback"
+        else:
+            backend_label = "skin_fallback_only"
         return AlgorithmResult(
             method=MethodName.DEEPFAKE_CUES,
             verdict=verdict,
@@ -1035,9 +1082,7 @@ class DeepfakeCues:
             evidence={
                 "variant": "dip_6pillar_deepfake_cues_v3",
                 "haar_cascade_status": haar_status,
-                "face_detector_backend": (
-                    "haar_with_skin_fallback" if haar_status == "available" else "skin_fallback_only"
-                ),
+                "face_detector_backend": backend_label,
                 "calibration_status": "uncalibrated",
                 "score_is_probability": False,
                 "cue_flag": False,

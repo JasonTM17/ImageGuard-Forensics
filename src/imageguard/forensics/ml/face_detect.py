@@ -83,16 +83,18 @@ def _detector(width: int, height: int) -> Any:
     )
 
 
-def detect_primary_face_details(
-    bgr: np.ndarray, detect_max_side: int = DETECT_MAX_SIDE
-) -> tuple[tuple[int, int, int, int], float, np.ndarray] | None:
-    """Trả bbox, confidence và 5 landmark của mặt đủ điều kiện có vùng thấy được lớn nhất.
+def detect_faces_details(
+    bgr: np.ndarray,
+    detect_max_side: int = DETECT_MAX_SIDE,
+    max_faces: int = 4,
+) -> list[tuple[tuple[int, int, int, int], float, np.ndarray]]:
+    """Trả danh sách tối đa ``max_faces`` mặt hợp lệ, xếp theo diện tích thấy được giảm dần.
 
-    ``landmarks`` có shape ``(5, 2)`` theo thứ tự mắt-trái, mắt-phải, mũi,
-    miệng-trái, miệng-phải **theo vị trí x trong ảnh** (không phải danh tính).
-    YuNet trả 5 điểm nhưng thứ tự danh nghĩa phụ thuộc tài liệu OpenCV; sắp
-    xếp lại từng cặp theo x giữ output ổn định cho alignment.
+    Mặt đầu tiên ``[0]`` luôn khớp hoàn toàn kết quả của ``detect_primary_face_details``
+    (giữ nguyên tie-breaking ``(-area, original_index)``).
     """
+    if max_faces < 1:
+        return []
     h, w = bgr.shape[:2]
     scale = min(1.0, detect_max_side / max(w, h))
     if scale < 1.0:
@@ -104,13 +106,11 @@ def detect_primary_face_details(
     with _DETECTOR_LOCK:
         _, faces = _detector(dw, dh).detect(work)
     if faces is None or len(faces) == 0:
-        return None
+        return []
 
     inv = 1.0 / scale
-    best: np.ndarray | None = None
-    rect = (0, 0, 0, 0)
-    best_area = 0
-    for row in faces:
+    candidates: list[tuple[int, int, tuple[int, int, int, int], np.ndarray]] = []
+    for idx, row in enumerate(faces):
         if row.shape != (15,) or not np.isfinite(row).all():
             continue
         x, y, fw, fh = (round(float(value) * inv) for value in row[:4])
@@ -119,19 +119,31 @@ def detect_primary_face_details(
         width, height = x1 - x0, y1 - y0
         if width < _MIN_FACE_SIDE or height < _MIN_FACE_SIDE:
             continue
-        area = width * height
-        if area > best_area:
-            best, rect, best_area = row, (x0, y0, width, height), area
-    if best is None:
-        return None
+        candidates.append((width * height, idx, (x0, y0, width, height), row))
+    candidates.sort(key=lambda item: (-item[0], item[1]))
 
-    pts = np.asarray(best[4:14], dtype=np.float64).reshape(5, 2) * inv
-    eyes = sorted((pts[0], pts[1]), key=lambda p: float(p[0]))
-    mouths = sorted((pts[3], pts[4]), key=lambda p: float(p[0]))
-    ordered = np.asarray(
-        [eyes[0], eyes[1], pts[2], mouths[0], mouths[1]], dtype=np.float64
-    )
-    return rect, float(best[14]), ordered
+    results: list[tuple[tuple[int, int, int, int], float, np.ndarray]] = []
+    for _area, _idx, rect, row in candidates[:max_faces]:
+        pts = np.asarray(row[4:14], dtype=np.float64).reshape(5, 2) * inv
+        eyes = sorted((pts[0], pts[1]), key=lambda p: float(p[0]))
+        mouths = sorted((pts[3], pts[4]), key=lambda p: float(p[0]))
+        ordered = np.asarray(
+            [eyes[0], eyes[1], pts[2], mouths[0], mouths[1]], dtype=np.float64
+        )
+        results.append((rect, float(row[14]), ordered))
+    return results
+
+
+def detect_primary_face_details(
+    bgr: np.ndarray, detect_max_side: int = DETECT_MAX_SIDE
+) -> tuple[tuple[int, int, int, int], float, np.ndarray] | None:
+    """Trả bbox, confidence và 5 landmark của mặt đủ điều kiện có vùng thấy được lớn nhất.
+
+    ``landmarks`` có shape ``(5, 2)`` theo thứ tự mắt-trái, mắt-phải, mũi,
+    miệng-trái, miệng-phải **theo vị trí x trong ảnh** (không phải danh tính).
+    """
+    faces = detect_faces_details(bgr, detect_max_side, max_faces=1)
+    return faces[0] if faces else None
 
 
 def detect_primary_face(

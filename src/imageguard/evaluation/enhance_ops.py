@@ -460,9 +460,22 @@ def restore(image: np.ndarray, kind: str, params: dict) -> tuple[np.ndarray, dic
         h, w = source.shape[:2]
         y_ch, ycrcb = _luma_channel(source, "cam_calibrate")
 
-        dual_matched = w >= int(2.1 * h) and w >= 64
-        if dual_matched:
+        layout = params.get("capture_layout")
+        raw_split = params.get("split_x")
+        if layout == "dual_side_by_side" and w >= 2:
+            dual_matched = True
+            mid = (
+                raw_split
+                if isinstance(raw_split, int) and not isinstance(raw_split, bool) and 0 < raw_split < w
+                else w // 2
+            )
+        elif layout in {"dual_side_by_side", "single"}:
+            dual_matched = False
             mid = w // 2
+        else:
+            dual_matched = w >= int(2.1 * h) and w >= 64
+            mid = w // 2
+        if dual_matched:
             left_y, right_y = y_ch[:, :mid], y_ch[:, mid:]
             if abs(float(left_y.mean()) - 128.0) <= abs(float(right_y.mean()) - 128.0):
                 right_y = ip_hist.match_histogram(right_y, left_y)

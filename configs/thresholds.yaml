@@ -12,7 +12,7 @@ limits:
 
 keypoint:
   backend: { value: sift, source: "default — SIFT mainline từ OpenCV 4.4; orb là fallback" }
-  nfeatures: { value: 0, source: "default — 0 = không giới hạn, để OpenCV quyết định" }
+  nfeatures: { value: 8000, source: "calibrated:perf-20261130 — giữ top 8000 điểm SIFT tương phản DoG cao nhất, tránh bùng nổ O(N^2) ở 2048px" }
   ratio_rho: { value: 0.8, unit: ratio, source: "literature — Lowe 2004, ratio test d1/d2", range: [0.6, 0.9] }
   min_match_dist: { value: 20, unit: px, source: "default — loại cặp keypoint quá sát nhau" }
   min_cluster: { value: 3, source: "default — cluster tối thiểu để đưa vào geometric verify" }
@@ -56,11 +56,13 @@ deepfake_ml:
   fake_thresh: { value: 0.7, source: "provisional - ngưỡng thử nghiệm; chưa hiệu chuẩn hoặc xác nhận trên bộ độc lập có nhãn", range: [0.5, 1.0] }
   real_thresh: { value: 0.3, source: "provisional — ngưỡng dưới của vùng xám; đối xứng fake_thresh quanh quy tắc argmax gốc 0.5", range: [0.0, 0.5] }
   detect_max_side: { value: 1280, unit: px, source: "default — cap cỡ ảnh cho YuNet detection; crop vẫn từ pixel gốc" }
+  max_faces: { value: 4, unit: faces, source: "default — số khuôn mặt tối đa sàng lọc trên ảnh nhóm (ưu tiên diện tích lớn nhất)", range: [1, 16] }
 
 deepfake_screen_coc:
   fake_thresh: { value: 0.7, source: "provisional — ngưỡng thận trọng cho CoC Xception; benchmark tác giả dùng >0.5 nhưng chưa hiệu chuẩn ngoài benchmark", range: [0.5, 1.0] }
   real_thresh: { value: 0.3, source: "provisional — ngưỡng dưới của vùng xám; giữ kết quả trung lập thay vì phán đoán mạnh", range: [0.0, 0.5] }
   detect_max_side: { value: 1280, unit: px, source: "default — cap cỡ ảnh cho YuNet detection; alignment/crop vẫn từ pixel gốc" }
+  max_faces: { value: 4, unit: faces, source: "default — số khuôn mặt tối đa sàng lọc trên ảnh nhóm (ưu tiên diện tích lớn nhất)", range: [1, 16] }
 
 # Ensemble nhận diện deepfake: trung bình có trọng số các điểm fake [0,1] của
 # các detector khả dụng (cues hoặc DIP đã học, GenConViT-ED, CoC Xception).
@@ -74,6 +76,8 @@ deepfake_ensemble:
   weight_learned_dip: { value: 2.0, source: "default — trọng số mô hình DIP học từ dữ liệu có nhãn của nhóm; chưa hiệu chuẩn ngoài dev", range: [0.0, 10.0] }
   weight_deepfake_ml: { value: 2.0, source: "default — trọng số GenConViT-ED; chưa hiệu chuẩn ngoài domain train", range: [0.0, 10.0] }
   weight_deepfake_screen: { value: 1.5, source: "default — trọng số CoC Xception (chỉ đúng domain screen-recapture); chưa hiệu chuẩn", range: [0.0, 10.0] }
+  promotion_ml_thresh: { value: 0.90, source: "calibrated:fusion-dev-v2 — ngưỡng tối thiểu để GenConViT tự promote khi CoC không xác nhận; giữ FPR <= 5% trên dev", range: [0.5, 1.01] }
+  screen_clear_veto: { value: 0.50, source: "calibrated:fusion-dev-v2 — khi CoC Xception khả dụng và <= ngưỡng này, chặn promote đơn lẻ từ GenConViT do nhiễu quay màn hình", range: [0.0, 0.7] }
 
 splicing:
   overlap_frac: { value: 0.15, unit: frac, source: "default — (noise_outlier ∩ ELA_hot)/ELA_hot ≥ ngưỡng → corroboration" }

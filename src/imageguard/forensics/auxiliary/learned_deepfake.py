@@ -71,8 +71,10 @@ class LearnedDeepfakeCues:
         seen = any(sample.get("sha256") == doc.sha256
                    for sample in model["training"]["samples"])
         evidence.update(
-            model_status="applied", cue_flag=flagged, model_decision_score=margin,
+            model_status="applied", model_format=model["format"],
+            cue_flag=flagged, model_decision_score=margin,
             model_in_training_data=seen, decision_threshold=0.5,
+            decision_threshold_raw=model.get("decision_threshold", 0.0),
             decision_rule="sigmoid(linear_margin) >= 0.5",
             calibration_status="not_probability_calibrated", score_is_probability=False,
             heatmap_scope="heuristic_texture_diagnostic_only",

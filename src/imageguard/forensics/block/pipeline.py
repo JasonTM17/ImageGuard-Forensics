@@ -22,12 +22,13 @@ from imageguard.core.config import ThresholdSet
 from imageguard.core.enums import MethodName, Verdict
 from imageguard.core.models import AlgorithmResult, ImageDocument
 from imageguard.core.preprocess import to_gray
-from imageguard.forensics.base import cancelled
+from imageguard.forensics.base import analyze_dual_isolated, cancelled
 from imageguard.forensics.block.dct_blocks import extract_features
 from imageguard.forensics.block.voting import match_pairs, vote_mask
 from imageguard.forensics.keypoint.mask_builder import upscale_mask
 
 SCORE_DEF = "matched_area_fraction = diện tích mask / diện tích ảnh (shift-voted)"
+_DEFAULT_EXTRACT_FEATURES = extract_features
 
 
 class BlockCopyMove:
@@ -53,6 +54,9 @@ class BlockCopyMove:
         NO_INDICATION nếu không có shift nào vượt voting.
         """
         t0 = time.perf_counter()
+        dual_res = analyze_dual_isolated(self, doc, cfg, cancel)
+        if dual_res is not None:
+            return dual_res
         limitations: list[str] = []
 
         max_side = int(cfg.value("block", "max_side"))
@@ -75,9 +79,17 @@ class BlockCopyMove:
                 [f"working copy {gw}×{gh} < block {B}px — không trích được block"],
             )
 
-        feats, pos = extract_features(
-            gray, B, int(cfg.value("block", "n_coeffs")),
-            flat_std_eps=float(cfg.value("block", "flat_std_eps")),
+        feats, pos = (
+            extract_features(
+                gray, B, int(cfg.value("block", "n_coeffs")),
+                flat_std_eps=float(cfg.value("block", "flat_std_eps")),
+                cancel=cancel,
+            )
+            if extract_features is _DEFAULT_EXTRACT_FEATURES
+            else extract_features(
+                gray, B, int(cfg.value("block", "n_coeffs")),
+                flat_std_eps=float(cfg.value("block", "flat_std_eps")),
+            )
         )
         if cancelled(cancel):
             return self._done(Verdict.INCONCLUSIVE, 0.0, t0, ["cancelled after DCT"])

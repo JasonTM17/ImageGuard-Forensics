@@ -43,10 +43,13 @@ from imageguard.core.paths import model_root
 from imageguard.forensics.base import cancelled
 from imageguard.forensics.ml.face_detect import (
     crop_face,
+    detect_faces_details,
     detect_primary_face,
     sha256_file,
     yunet_integrity_error,
 )
+
+_DEFAULT_DETECT_PRIMARY_FACE = detect_primary_face
 
 MODEL_PATH = model_root() / "models" / "genconvit_ed_inference.onnx"
 MODEL_BYTES = 122_433_215
@@ -219,13 +222,21 @@ class DeepfakeGenConViT:
             )
 
         detect_max = int(cfg.value("deepfake_ml", "detect_max_side"))
-        detection = detect_primary_face(doc.array, detect_max)
+        ml_raw = cfg.raw.get("deepfake_ml", {})
+        max_faces = int(cfg.value("deepfake_ml", "max_faces")) if "max_faces" in ml_raw else 4
+        if detect_primary_face is not _DEFAULT_DETECT_PRIMARY_FACE or max_faces <= 1:
+            single = detect_primary_face(doc.array, detect_max)
+            detections = [single] if single is not None else []
+        else:
+            detections = [
+                (r, c) for r, c, _lm in detect_faces_details(doc.array, detect_max, max_faces=max_faces)
+            ]
         if cancelled(cancel):
             return self._done(
                 Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
                 {**evidence, "unavailable_reason": "cancelled"},
             )
-        if detection is None:
+        if not detections:
             return self._done(
                 Verdict.NOT_APPLICABLE,
                 None,
@@ -234,29 +245,39 @@ class DeepfakeGenConViT:
                 {**evidence, "face_detected": False},
             )
 
-        rect, det_conf = detection
-
-        crop = crop_face(doc.array, rect, INPUT_SIZE)
-        tensor = preprocess_crop(crop)
-        try:
-            sigmoids = infer_sigmoids(tensor)
-        except Exception as exc:  # noqa: BLE001 - inference boundary: hide backend details
-            return self._done(
-                Verdict.ERROR,
-                None,
-                t0,
-                ["GenConViT-ED không trả được đầu ra hợp lệ"] + lim,
-                {
-                    **evidence,
-                    "error_stage": "inference",
-                    "error_type": type(exc).__name__,
-                },
-            )
-        fake_frac, sig_fake, sig_real = aggregate_fake_frac(sigmoids)
-
         fake_thresh = float(cfg.value("deepfake_ml", "fake_thresh"))
         real_thresh = float(cfg.value("deepfake_ml", "real_thresh"))
-        verdict = verdict_for_score(fake_frac, fake_thresh, real_thresh)
+
+        scored_faces: list[tuple[float, float, float, float, tuple[int, int, int, int], float, Verdict]] = []
+        for idx, (f_rect, f_conf) in enumerate(detections):
+            if idx > 0 and cancelled(cancel):
+                return self._done(
+                    Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                    {**evidence, "unavailable_reason": "cancelled"},
+                )
+            crop = crop_face(doc.array, f_rect, INPUT_SIZE)
+            tensor = preprocess_crop(crop)
+            try:
+                sigmoids = infer_sigmoids(tensor)
+            except Exception as exc:  # noqa: BLE001 - inference boundary: hide backend details
+                return self._done(
+                    Verdict.ERROR,
+                    None,
+                    t0,
+                    ["GenConViT-ED không trả được đầu ra hợp lệ"] + lim,
+                    {
+                        **evidence,
+                        "error_stage": "inference",
+                        "error_type": type(exc).__name__,
+                    },
+                )
+            f_frac, f_sig_fake, f_sig_real = aggregate_fake_frac(sigmoids)
+            f_verdict = verdict_for_score(f_frac, fake_thresh, real_thresh)
+            scored_faces.append((f_frac, f_sig_fake, f_sig_real, float(idx), f_rect, f_conf, f_verdict))
+
+        best = max(scored_faces, key=lambda item: (item[0], -item[3]))
+        fake_frac, sig_fake, sig_real, _idx, rect, det_conf, verdict = best
+        n_suspicious_faces = sum(1 for item in scored_faces if item[6] is Verdict.SUSPICIOUS_INDICATION)
 
         evidence.update(
             {
@@ -269,6 +290,8 @@ class DeepfakeGenConViT:
                 "mean_sig_fake": round(sig_fake, 4),
                 "mean_sig_real": round(sig_real, 4),
                 "frames_aggregated": 1,
+                "faces_evaluated": len(scored_faces),
+                "faces_suspicious": n_suspicious_faces,
                 "model_sha256_16": MODEL_SHA256[:16],
                 "fake_thresh": fake_thresh,
                 "real_thresh": real_thresh,
@@ -278,8 +301,15 @@ class DeepfakeGenConViT:
         mask = None
         if verdict in {Verdict.SUSPICIOUS_INDICATION, Verdict.INCONCLUSIVE}:
             mask = np.zeros(doc.array.shape[:2], dtype=np.uint8)
-            x, y, w, h = rect
-            mask[y : y + h, x : x + w] = 255
+            allowed = (
+                {Verdict.SUSPICIOUS_INDICATION}
+                if verdict is Verdict.SUSPICIOUS_INDICATION
+                else {Verdict.INCONCLUSIVE}
+            )
+            for _ff, _sf, _sr, _i, f_rect, _fc, f_verdict in scored_faces:
+                if f_verdict in allowed:
+                    x, y, w, h = f_rect
+                    mask[y : y + h, x : x + w] = 255
 
         if verdict is Verdict.SUSPICIOUS_INDICATION:
             lim.insert(

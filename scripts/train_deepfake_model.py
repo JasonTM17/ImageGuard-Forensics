@@ -47,6 +47,10 @@ def main() -> int:
     parser.add_argument("--folds", type=int, default=5, help="number of source-group folds within dev")
     parser.add_argument("--seed", type=int, default=20261127)
     parser.add_argument("--l2", type=float, default=1.0, help="fixed regularization; never tuned on test")
+    parser.add_argument("--model-version", choices=("v1", "v2"), default="v2",
+                        help="v2 adds log1p/winsor/IQR scaling and inner-OOF FPR-cap threshold")
+    parser.add_argument("--fpr-cap", type=float, default=0.08, help="dev inner-OOF FPR cap for v2 threshold calibration")
+    parser.add_argument("--auto-l2", action="store_true", help="select L2 via inner grouped CV on dev (v2 only)")
     parser.add_argument("--output", type=Path, required=True, help="new model JSON file")
     parser.add_argument("--report", type=Path, required=True, help="new dev/OOF audit JSON file")
     args = parser.parse_args()
@@ -65,9 +69,12 @@ def main() -> int:
             else:
                 excluded.append({**row, "exclusion_reason": row["exclusion_reason"]
                                  or row["feature_exclusion_reason"] or "missing_features"})
+        l2_grid = (0.1, 1.0, 5.0, 20.0, 50.0) if (args.auto_l2 and args.model_version == "v2") else None
         model, training = fit_model(
             included, config_sha256=study["config_sha256"], manifest_sha256=study["manifest_sha256"],
             folds=args.folds, seed=args.seed, l2=args.l2, excluded_dev=excluded,
+            model_version=args.model_version, l2_grid=l2_grid,
+            fpr_cap=args.fpr_cap if args.model_version == "v2" else None,
         )
         report = {"study": study, "training": training,
                   "scope": "development only; grouped OOF is not an independent final test"}

@@ -101,18 +101,43 @@ def combine_members(
     }
 
 
-def ml_member_suspicious(members_detail: dict[str, Any]) -> str | None:
-    """First available ML member that emitted SUSPICIOUS_INDICATION, else None.
+def ml_member_suspicious(
+    members_detail: dict[str, Any],
+    *,
+    promotion_ml_thresh: float = 0.7,
+    screen_clear_veto: float = -1.0,
+) -> str | None:
+    """First available ML member eligible to promote SUSPICIOUS_INDICATION, else None.
 
-    The existing policy lets an enabled ML member's own alert survive
-    averaging with exploratory scores. Its score is still uncalibrated.
+    Checks ``deepfake_screen`` first (higher specificity on screen recapture),
+    then ``deepfake_ml`` subject to ``score >= promotion_ml_thresh`` and not
+    vetoed by an available ``deepfake_screen`` score <= ``screen_clear_veto``.
     """
-    for key in ("deepfake_ml", "deepfake_screen"):
-        entry = members_detail.get(key)
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("available") and entry.get("verdict") == Verdict.SUSPICIOUS_INDICATION.value:
-            return key
+    screen = members_detail.get("deepfake_screen")
+    if (
+        isinstance(screen, dict)
+        and screen.get("available")
+        and screen.get("verdict") == Verdict.SUSPICIOUS_INDICATION.value
+    ):
+        return "deepfake_screen"
+
+    ml = members_detail.get("deepfake_ml")
+    if (
+        isinstance(ml, dict)
+        and ml.get("available")
+        and ml.get("verdict") == Verdict.SUSPICIOUS_INDICATION.value
+    ):
+        ml_score = ml.get("score")
+        if ml_score is None or float(ml_score) < promotion_ml_thresh:
+            return None
+        if (
+            isinstance(screen, dict)
+            and screen.get("available")
+            and screen.get("score") is not None
+            and float(screen["score"]) <= screen_clear_veto
+        ):
+            return None
+        return "deepfake_ml"
     return None
 
 
@@ -171,6 +196,17 @@ class DeepfakeEnsemble:
         min_members = int(cfg.value("deepfake_ensemble", "min_members"))
         fake_thresh = float(cfg.value("deepfake_ensemble", "fake_thresh"))
         real_thresh = float(cfg.value("deepfake_ensemble", "real_thresh"))
+        ens_raw = cfg.raw.get("deepfake_ensemble", {})
+        promotion_ml_thresh = (
+            float(cfg.value("deepfake_ensemble", "promotion_ml_thresh"))
+            if "promotion_ml_thresh" in ens_raw
+            else 0.90
+        )
+        screen_clear_veto = (
+            float(cfg.value("deepfake_ensemble", "screen_clear_veto"))
+            if "screen_clear_veto" in ens_raw
+            else 0.50
+        )
 
         members_detail: dict[str, Any] = {}
         scores: dict[str, float] = {}
@@ -220,14 +256,39 @@ class DeepfakeEnsemble:
         verdict = combined["verdict"]
         score = combined["combined"]
         promoted_from = None
+        promotion_blocked = False
+        promotion_blocked_reason: str | None = None
+        ml_val: float | None = None
+        screen_val: float | None = None
         if (
             score is not None
             and verdict is not Verdict.SUSPICIOUS_INDICATION
             and combined["members_available"] >= min_members
         ):
-            promoted_from = ml_member_suspicious(members_detail)
+            promoted_from = ml_member_suspicious(
+                members_detail,
+                promotion_ml_thresh=promotion_ml_thresh,
+                screen_clear_veto=screen_clear_veto,
+            )
             if promoted_from is not None:
                 verdict = Verdict.SUSPICIOUS_INDICATION
+            else:
+                ml_entry = members_detail.get("deepfake_ml")
+                screen_entry = members_detail.get("deepfake_screen")
+                ml_susp = (
+                    isinstance(ml_entry, dict)
+                    and ml_entry.get("available")
+                    and ml_entry.get("verdict") == Verdict.SUSPICIOUS_INDICATION.value
+                )
+                if ml_susp and ml_entry.get("score") is not None:
+                    ml_val = float(ml_entry["score"])
+                    if isinstance(screen_entry, dict) and screen_entry.get("available") and screen_entry.get("score") is not None:
+                        screen_val = float(screen_entry["score"])
+                    if ml_val < promotion_ml_thresh:
+                        promotion_blocked_reason = "below_promotion_ml_thresh"
+                    elif screen_val is not None and screen_val <= screen_clear_veto:
+                        promotion_blocked = True
+                        promotion_blocked_reason = "screen_clear_veto"
 
         # An overriding detector owns the overlay; otherwise prefer ML face masks
         # over coarse texture-cue masks so UI overlays highlight the face box.
@@ -253,6 +314,10 @@ class DeepfakeEnsemble:
             ),
             mask_from=mask_from if mask is not None else None,
             promoted_from_member=promoted_from,
+            promotion_blocked_by_screen_veto=promotion_blocked,
+            promotion_blocked_reason=promotion_blocked_reason,
+            promotion_ml_thresh=promotion_ml_thresh,
+            screen_clear_veto=screen_clear_veto,
         )
         enabled = [entry for entry in members_detail.values() if entry.get("reason") != "disabled_by_weight"]
         if enabled and all(entry.get("unavailable_reason") == "no_face" for entry in enabled):
@@ -282,6 +347,13 @@ class DeepfakeEnsemble:
                     f"(combined={score:.2f} ≥ {fake_thresh:.2f}, agreement={combined['agreement_fake_frac']:.2f}) "
                     "— cần đối chiếu chuyên gia",
                 )
+        elif promotion_blocked and ml_val is not None and screen_val is not None:
+            lim.insert(
+                0,
+                f"GenConViT-ED nghi vấn cao ({ml_val:.2f} ≥ {promotion_ml_thresh:.2f}) nhưng "
+                f"CoC Xception thấp ({screen_val:.2f} ≤ {screen_clear_veto:.2f}) nên chặn promote tự động "
+                "(giảm báo nhầm quay màn hình); nếu ảnh không phải quay lại màn hình, xem kết quả deepfake_ml",
+            )
         elif verdict is Verdict.INCONCLUSIVE:
             lim.insert(
                 0,
