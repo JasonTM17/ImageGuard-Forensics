@@ -1,10 +1,10 @@
 @echo off
-title ImageGuard Forensics — Khoi dong Trinh dien Bao ve
+title ImageGuard Forensics - Khoi dong Trinh dien Bao ve
 chcp 65001 >nul
 set PYTHONUTF8=1
 cd /d "%~dp0"
 echo ========================================================
-echo    ImageGuard Forensics - Kiem tra & Khoi dong Demo
+echo    ImageGuard Forensics - Kiem tra ^& Khoi dong Demo
 echo ========================================================
 echo.
 
@@ -14,10 +14,17 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-".venv\Scripts\python.exe" scripts\demo_preflight.py
+echo Dang kiem tra Camera va mo hinh ONNX (cho 3-5 giay)...
+".venv\Scripts\python.exe" -u scripts\demo_preflight.py
+if errorlevel 1 (
+    echo.
+    echo [CANH BAO] Tien kiem tra demo_preflight phat hien loi. Vui long kiem tra lai truoc khi mo GUI!
+    pause
+    exit /b 1
+)
 echo.
 echo Dang mo giao dien Desktop ImageGuard Forensics...
-".venv\Scripts\python.exe" -m imageguard gui
+".venv\Scripts\python.exe" -u -m imageguard gui
 
 if errorlevel 1 (
     echo.

@@ -19,7 +19,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install ruff==0.17.3 pytest==9.2.0 pytest-qt==4.5.0 pytest-cov==7.0.0
-          python -m pip install -e .
+          python -m pip install -e ".[lama]"
       - name: Ruff
         run: python -m ruff check src tests scripts
       - name: Pytest
@@ -42,7 +42,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install ruff==0.17.3 pytest==9.2.0 pytest-qt==4.5.0
-          python -m pip install -e .
+          python -m pip install -e ".[lama]"
       - name: Ruff
         run: python -m ruff check src tests scripts
       - name: Pytest
@@ -106,7 +106,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install ruff==0.17.3 pytest==9.2.0 pytest-qt==4.5.0
-          python -m pip install -e .
+          python -m pip install -e ".[lama]"
       - name: Ruff
         run: python -m ruff check src tests scripts
       - name: Pytest
