@@ -46,8 +46,7 @@ trên miền quay lại màn hình, ensemble hiện tại đánh đổi bất l�
 chỉ bắt thêm 3,4% ảnh giả so với CoC Xception riêng nhưng báo nhầm ảnh thật
 tăng từ 3,3% lên 35,3%. Chạy một ảnh:
 `python -m imageguard analyze <ảnh> --methods deepfake_ensemble --no-persist`.
-Để chạy GenConViT và CoC, cài thêm `pip install -e ".[lama]"` và đặt trọng số
-theo [hướng dẫn model](docs/third-party-models.md). Với ảnh ghép hai camera,
+Để chạy GenConViT, CoC, NAFNet hoặc LaMa, cài thêm `pip install -e ".[lama]"` và tải trọng số từ GitHub Release `models-v0.2` bằng `python scripts/download_models.py` (xem chi tiết [hướng dẫn model](docs/third-party-models.md)). Với ảnh ghép hai camera,
 hãy phân tích từng khung riêng để dùng hai model này.
 
 ## Quick start (Windows / PowerShell)
@@ -64,6 +63,9 @@ python -m venv .venv
 
 # Kiểm tra môi trường (chỉ đọc)
 .\.venv\Scripts\python.exe scripts\verify_env.py --check
+
+# Tải & kiểm tra SHA-256 các file trọng số ONNX tùy chọn vào models/ (nếu chưa có)
+.\.venv\Scripts\python.exe scripts\download_models.py
 
 # Kiểm tra phần cứng Camera USB/Webcam + ONNX & chạy GUI trình diễn một chạm
 .\Chay_Demo_Bao_Ve.bat

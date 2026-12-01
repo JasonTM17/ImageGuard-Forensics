@@ -1,8 +1,19 @@
 # Model bên thứ ba (tùy chọn, pin SHA-256)
 
-ImageGuard không bundle weights vào repo (`models/` đã gitignore). Mỗi model
-là tùy chọn, tải thủ công, và method tương ứng tự trả `NOT_APPLICABLE` khi
-thiếu file — không bao giờ tải lúc runtime, không gọi network lúc phân tích.
+ImageGuard không bundle weights vào nhánh Git (`models/` đã gitignore để tránh phình lịch sử Git vượt giới hạn `100 MB/file` và giữ ranh giới licence `MIT` vs trọng số `CC BY-NC 4.0`). Toàn bộ **5 file `.onnx`** được lưu trữ làm asset tại GitHub Release **`models-v0.2`** ([`JasonTM17/ImageGuard-Forensics/releases/tag/models-v0.2`](https://github.com/JasonTM17/ImageGuard-Forensics/releases/tag/models-v0.2)). Mỗi model đều kiểm tra kích thước byte và SHA-256 trước khi chạy; method tương ứng tự trả `NOT_APPLICABLE` khi thiếu file — không bao giờ tải lúc runtime hay gọi network khi phân tích.
+
+## Tải nhanh toàn bộ 5 model từ GitHub Release (`models-v0.2`)
+
+```powershell
+# Tải & kiểm tra SHA-256 toàn bộ 5 file vào thư mục models/ (bỏ qua nếu file đã khớp)
+.\.venv\Scripts\python.exe scripts\download_models.py
+
+# Hoặc bỏ qua lama_fp32.onnx (~208 MB, chỉ dùng sinh ảnh thử nghiệm ModelForge)
+.\.venv\Scripts\python.exe scripts\download_models.py --skip-lama
+
+# Chỉ kiểm tra SHA-256 các file hiện có (không kết nối mạng)
+.\.venv\Scripts\python.exe scripts\download_models.py --verify-only
+```
 
 ## 1. GenConViT-ED — deepfake face detection (`deepfake_ml`)
 
@@ -90,6 +101,20 @@ danh tính, không lưu embedding.
 Khi có nhiều mặt, YuNet chỉ chuyển vùng mặt đủ kích thước có diện tích nhìn
 thấy lớn nhất cho classifier. Báo cáo không bao phủ các mặt còn lại.
 
-## 4. NAFNet — deblurring (đã có từ trước)
+## 4. NAFNet — deblurring (Tab Tăng cường / chỉ xem)
 
-Xem `docs/packaging.md` — pin `07263f41…` trong `enhancement/nafnet.py`.
+| Mục | Giá trị |
+| --- | --- |
+| File | `models/deblurring_nafnet_2025may.onnx` |
+| Kích thước | 91 736 251 bytes (~87,5 MB) |
+| SHA-256 | `07263f416febecce10193dd648e950b22e397cf521eedab1a114ef77b2bc9587` |
+| Nguồn / Licence | OpenCV Zoo (`MIT`) — pin trong `src/imageguard/enhancement/nafnet.py`, xem `docs/enhancement-study.md` |
+
+## 5. LaMa — inpainting cho tạo mẫu thử nghiệm (`evaluation/modelforge.py`)
+
+| Mục | Giá trị |
+| --- | --- |
+| File | `models/lama_fp32.onnx` |
+| Kích thước | 208 044 816 bytes (~198,4 MB) |
+| SHA-256 | `1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6` |
+| Vai trò | Chỉ dùng sinh ảnh xóa/vá tổng hợp (`evaluation/modelforge.py`), không tham gia kết luận forensics; xem `docs/modelforge.md` |

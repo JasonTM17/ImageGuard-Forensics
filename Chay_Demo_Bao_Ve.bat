@@ -4,7 +4,7 @@ chcp 65001 >nul
 set PYTHONUTF8=1
 cd /d "%~dp0"
 echo ========================================================
-echo    ImageGuard Forensics - Kiem tra ^& Khoi dong Demo
+echo    ImageGuard Forensics - Kiem tra va Khoi dong Demo
 echo ========================================================
 echo.
 
@@ -14,7 +14,7 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
-echo Dang kiem tra Camera va mo hinh ONNX (cho 3-5 giay)...
+echo Dang kiem tra Camera va mo hinh ONNX (doi 3-5 giay)...
 ".venv\Scripts\python.exe" -u scripts\demo_preflight.py
 if errorlevel 1 (
     echo.
