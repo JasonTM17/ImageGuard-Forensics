@@ -67,6 +67,9 @@ python -m venv .venv
 # Tải & kiểm tra SHA-256 các file trọng số ONNX tùy chọn vào models/ (nếu chưa có)
 .\.venv\Scripts\python.exe scripts\download_models.py
 
+# Tải dữ liệu tổng hợp & báo cáo benchmark sạch bản quyền (từ Release research-data-v0.2)
+.\.venv\Scripts\python.exe scripts\download_research_data.py
+
 # Kiểm tra phần cứng Camera USB/Webcam + ONNX & chạy GUI trình diễn một chạm
 .\Chay_Demo_Bao_Ve.bat
 # hoặc chạy smoke test khép kín camera thật trước khi lên trình bày:

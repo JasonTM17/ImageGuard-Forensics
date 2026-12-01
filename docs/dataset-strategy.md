@@ -11,6 +11,18 @@
   0.85–1.15. Vùng dán chiếm 15–30% mỗi cạnh ở cả ba tier.
 - KHÔNG phải benchmark công bố — chỉ dev/regression nội bộ.
 
+## Tải bộ dữ liệu tổng hợp & báo cáo benchmark cho đồng nghiệp (`research-data-v0.2`)
+
+Repo Git công khai giữ `data/` và `reports/` trong `.gitignore` để không vi phạm điều khoản không tái phân phối của bộ ảnh bên thứ ba (`CoMoFoD`, `CASIA-CMFD`, `Caught on Camera`) và không đẩy ảnh webcam cá nhân (`data/captures/`) lên mạng. Phần dữ liệu tổng hợp do ImageGuard tự sinh (`synth_eval`, `modelforge_audit_train_fixed`, `modelforge_audit_holdout_fixed`, ~`17,6 MB`) và toàn bộ báo cáo JSON/CSV/Markdown (`reports/`, `docs/evidence/`) được lưu kèm mã băm SHA-256 tại GitHub Release **`research-data-v0.2`**:
+
+```powershell
+# Tải & giải nén dữ liệu tổng hợp + báo cáo nghiên cứu vào đúng data/ và reports/
+.\.venv\Scripts\python.exe scripts\download_research_data.py
+
+# Hoặc kiểm tra lại SHA-256 / tải bản đã giải nén vào thư mục chỉ định
+.\.venv\Scripts\python.exe scripts\download_research_data.py --dest-root .
+```
+
 ## CoMoFoD (external)
 
 - Tralic et al., ELMAR-2013 — copy-move dataset có GT mask.
