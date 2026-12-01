@@ -76,6 +76,6 @@ Runtime ghi nhận: Windows, Python **3.14.2**, OpenCV **5.0.0.93**, NumPy **2.5
 
 - Tóm tắt định tính cho người đọc repo: [`README.md`](../README.md), [`limitations.md`](limitations.md).
 - Phân tích fusion khám phá trên cùng artifact baseline: [`fusion-offline-analysis.md`](fusion-offline-analysis.md).
-- Bản nháp báo cáo: [`report/capstone-draft.md`](report/capstone-draft.md).
+- Báo cáo cuối kỳ chính thức: [`report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx).
 
 Qualification CoMoFoD dev **không** được coi là bằng chứng chuyển sang cohort này.

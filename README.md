@@ -4,7 +4,7 @@
 
 > **Ranh giới khoa học:** Công cụ chỉ báo *dấu hiệu có thể liên quan tới chỉnh sửa copy-move hoặc bất thường nén/metadata* — **không** khẳng định ảnh giả, **không** chứng minh ảnh nguyên bản. ELA/EXIF/noise là bằng chứng khám phá; khi không đủ tín hiệu, verdict là `INCONCLUSIVE`. Báo cáo tổng hợp mang tính *gợi ý điều tra*, không thay thế phân tích chuyên gia.
 
-Khung báo cáo đồ án: [`docs/report/capstone-skeleton.md`](docs/report/capstone-skeleton.md).
+Báo cáo cuối kỳ chính thức: [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx).
 
 ### Phần Deepfake hiện làm được gì?
 
@@ -132,13 +132,11 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/keypoint-calibration-study.md`](docs/keypoint-calibration-study.md) | Nghiên cứu offline false-cue keypoint (không đổi ngưỡng shipped) |
 | [`docs/reading-list.md`](docs/reading-list.md) | Tài liệu tham khảo |
 | [`docs/course-coverage.md`](docs/course-coverage.md) | Bản đồ đối chiếu thuật toán → mã nguồn, kiểm thử |
-| [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.md`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.md) | Báo cáo cuối kỳ hoàn chỉnh (hệ Tiếng Việt HCMUTE) |
+| [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx) | Báo cáo cuối kỳ hoàn chỉnh (33 trang, hệ Tiếng Việt HCMUTE) |
+| [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.pdf`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.pdf) | Bản PDF xuất đồng bộ từ file Word báo cáo cuối kỳ |
+| [`docs/report/Slide_Bao_cao_ImageGuard_Forensics.pptx`](docs/report/Slide_Bao_cao_ImageGuard_Forensics.pptx) | Bộ slide thuyết trình bảo vệ đồ án |
 | [`docs/report/Kich_ban_Demo_5_phut_ImageGuard.md`](docs/report/Kich_ban_Demo_5_phut_ImageGuard.md) | Kịch bản trình diễn trực tiếp 5 phút (Camera USB & Deepfake) |
 | [`docs/report/Cau_hoi_Phan_bien_va_Tra_loi_ImageGuard.md`](docs/report/Cau_hoi_Phan_bien_va_Tra_loi_ImageGuard.md) | Bộ 12 câu hỏi phản biện chuyên sâu & trả lời chuẩn số liệu |
-| [`docs/report/capstone-skeleton.md`](docs/report/capstone-skeleton.md) | Khung báo cáo kỹ thuật |
-| [`docs/report/capstone-draft.md`](docs/report/capstone-draft.md) | Bản nháp báo cáo đầy đủ (Chương 1–7) |
-| [`docs/report/figures.md`](docs/report/figures.md) | Hình minh họa synthetic cho báo cáo |
-| [`docs/report/slides-outline.md`](docs/report/slides-outline.md) | Dàn ý slide thuyết trình |
 | [`docs/demo-script.md`](docs/demo-script.md) | Kịch bản demo trực tiếp và Q&A hội đồng |
 | [`docs/glossary.md`](docs/glossary.md) | Thuật ngữ và vị trí trong mã nguồn |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | Khắc phục sự cố trên Windows |

@@ -414,4 +414,4 @@ Chi tiết: [user-guide.md](user-guide.md), [testing-strategy.md](testing-strate
 - [algorithms/comparison.md](algorithms/comparison.md) — so sánh keypoint vs block
 - [limitations.md](limitations.md) — giới hạn đã biết
 - [failure-cases.md](failure-cases.md) — mẫu thất bại
-- [report/capstone-skeleton.md](report/capstone-skeleton.md) — khung báo cáo
+- [report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx](report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx) — báo cáo cuối kỳ chính thức

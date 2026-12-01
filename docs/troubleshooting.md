@@ -49,7 +49,7 @@ tạo lại bản ghi tham chiếu `docs/environment.md`.
 | --- | --- | --- |
 | GUI desktop (dùng app thật) | **Không đặt** hoặc mặc định **windows** | Cần màn hình / session Windows bình thường. |
 | `pytest` + UI (`pytest-qt`) | **offscreen** | Theo `docs/testing-strategy.md`. |
-| Script chụp figure GUI có chữ Việt | **Không** dùng offscreen | `docs/report/figures.md` — offscreen thiếu font hệ thống. |
+| Script chụp figure GUI có chữ Việt | **Không** dùng offscreen | `scripts/make_report_figures.py` — offscreen thiếu font hệ thống. |
 
 ### Triệu chứng
 
@@ -107,7 +107,7 @@ ORB vẫn là fallback trong backend; thiếu SIFT không làm crash import như
 - **GUI:** Qt lấy font hệ thống. Trên Windows nên có **Segoe UI** hoặc **Tahoma**. Script báo cáo thử lần lượt `Segoe UI`, `Tahoma`, `Arial` (`scripts/make_report_figures.py`).
 - **offscreen + pytest:** không đại diện cho font GUI thật — đừng kết luận lỗi font chỉ từ test headless.
 - **Console PowerShell:** CLI cấu hình stdout/stderr UTF-8 (`cli.py`); nếu terminal cũ (cp1252) vẫn có thể hỏng ký tự khi copy log — ưu tiên Windows Terminal hoặc `chcp 65001`.
-- **matplotlib/OpenCV figure:** dùng font có glyph Latin + Việt; nếu grab GUI cho báo cáo, làm theo `docs/report/figures.md` (platform **windows**, không offscreen).
+- **matplotlib/OpenCV figure:** dùng font có glyph Latin + Việt; nếu grab GUI cho báo cáo, chạy trên platform **windows**, không offscreen.
 
 ---
 

@@ -290,7 +290,7 @@ Câu trả lời ngắn, bám [`limitations.md`](limitations.md) và [`README.md
    Không. Module tách biệt, không gọi từ detector ([`docs/image-processing-toolkit.md`](image-processing-toolkit.md)).
 
 8. **Dữ liệu demo có vi phạm riêng tư không?**  
-   Không. synthforge sinh ảnh procedural trong repo; không dùng ảnh cá nhân ([`docs/report/figures.md`](report/figures.md)).
+   Không. synthforge sinh ảnh procedural trong repo; không dùng ảnh cá nhân (`docs/report/figures/v2/`).
 
 9. **Giới hạn copy-move xoay/phóng to?**  
    Block DCT yếu khi biến đổi hình học lớn; tier `hard` synthforge có rotate/scale — có thể `NO_INDICATION` dù vùng copy-move có thật (mask GT).

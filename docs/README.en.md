@@ -110,7 +110,7 @@ splicing cues, resource limits) are listed in [`limitations.md`](limitations.md)
 | [`packaging.md`](packaging.md) | PyInstaller; `.exe` build limits |
 | [`ingest.md`](ingest.md) | Directory scanning, custody |
 | [`course-coverage.md`](course-coverage.md) | Course topics mapped to source and tests |
-| [`report/capstone-skeleton.md`](report/capstone-skeleton.md) | Capstone report skeleton |
+| [`report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx) | Final Vietnamese capstone report (DOCX) |
 
 ## Repository layout (abridged)
 
