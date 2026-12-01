@@ -329,3 +329,31 @@ def test_model_and_features_are_not_mutated_by_prediction():
     assert model == before
     assert features == feature_before
     json.dumps(model, allow_nan=False)
+
+
+def test_v2_model_handles_extreme_spectral_outliers_and_fpr_cap(tmp_path):
+    rows = _rows(8)
+    for idx, row in enumerate(rows):
+        if idx == 0:
+            row["features"]["fft_hf_peak_ratio"] = 1e6  # heavy-tailed outlier in dev
+    model, report = _fit(
+        rows, folds=4, seed=99, l2=1.0,
+        model_version="v2", l2_grid=(0.5, 1.0, 5.0), fpr_cap=0.05,
+    )
+    assert model["format"] == runtime.MODEL_FORMAT_V2
+    assert model["normalization"]["transform"] == runtime.V2_TRANSFORM
+    assert report["out_of_fold_metrics"]["roc_auc"] >= 0.95
+    assert report["out_of_fold_metrics"]["real_false_positive_rate_at_zero"] <= 0.15
+
+    path = tmp_path / "model_v2.json"
+    runtime.save_model(path, model)
+    loaded = runtime.load_model(path, CONFIG)
+    assert loaded == model
+    assert runtime.decision_function(loaded, _features(0.9)) > runtime.decision_function(loaded, _features(0.1))
+
+    # Corrupting clip bounds must be rejected even if re-sealed.
+    bad = copy.deepcopy(model)
+    bad["normalization"]["clip_low"][0] = bad["normalization"]["clip_high"][0] + 1.0
+    _reseal(bad)
+    with pytest.raises(ValueError, match="clip_low"):
+        runtime.validate_model(bad)

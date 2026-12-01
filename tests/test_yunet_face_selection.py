@@ -122,3 +122,52 @@ def test_yunet_detect_calls_are_serialized_across_threads(monkeypatch) -> None:
 
     assert all(result is not None for result in results)
     assert state["peak"] == 1
+
+
+def test_yunet_detect_faces_details_returns_sorted_capped_faces(monkeypatch) -> None:
+    small = _row(5, 5, 36, 36, 0.9)
+    medium = _row(50, 10, 48, 48, 0.85)
+    large = _row(90, 20, 60, 60, 0.8)
+    _mock_yunet(monkeypatch, [small, medium, large])
+
+    faces = face_detect.detect_faces_details(np.zeros((160, 200, 3), np.uint8), max_faces=2)
+    assert len(faces) == 2
+    assert faces[0][0] == (90, 20, 60, 60)
+    assert faces[1][0] == (50, 10, 48, 48)
+    assert face_detect.detect_primary_face_details(np.zeros((160, 200, 3), np.uint8))[0] == faces[0][0]
+
+
+def test_genconvit_multiface_mask_highlights_only_suspicious_faces(monkeypatch) -> None:
+    from imageguard.core.config import load_thresholds
+    from imageguard.core.enums import Verdict
+    from imageguard.core.models import ImageDocument
+    from imageguard.forensics.ml import deepfake_genconvit as gc_mod
+
+    f1 = (10, 10, 40, 40)
+    f2 = (80, 10, 40, 40)
+    monkeypatch.setattr(gc_mod, "model_integrity_error", lambda: None)
+    monkeypatch.setattr(gc_mod, "yunet_integrity_error", lambda: None)
+    monkeypatch.setattr(
+        gc_mod,
+        "detect_faces_details",
+        lambda bgr, detect_max_side=1280, max_faces=4: [
+            (f1, 0.9, np.zeros((5, 2), np.float32)),
+            (f2, 0.8, np.zeros((5, 2), np.float32)),
+        ],
+    )
+    scores_iter = iter([[0.95, 0.05], [0.45, 0.55]])
+    monkeypatch.setattr(
+        gc_mod,
+        "infer_sigmoids",
+        lambda _tensor: np.array([next(scores_iter)], dtype=np.float32),
+    )
+    arr = np.full((120, 160, 3), 120, dtype=np.uint8)
+    doc = ImageDocument(
+        array=arr, width=160, height=120, channels=3, image_format="png",
+        sha256="a" * 64, file_bytes=0, file_name="group.png",
+    )
+    res = gc_mod.DeepfakeGenConViT().analyze(doc, load_thresholds())
+    assert res.verdict is Verdict.SUSPICIOUS_INDICATION
+    assert res.mask is not None
+    assert int(res.mask[25, 25]) == 255
+    assert int(res.mask[25, 100]) == 0

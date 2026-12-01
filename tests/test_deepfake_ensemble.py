@@ -774,3 +774,85 @@ def test_ensemble_prefers_ml_mask_over_cues_mask_without_promotion(monkeypatch) 
     assert res.evidence["promoted_from_member"] is None
     assert res.evidence["mask_from"] == "deepfake_ml"
     assert res.mask is ml_mask
+
+
+def test_ensemble_vetoes_genconvit_promotion_when_screen_is_clear(monkeypatch) -> None:
+    _patch_members(
+        monkeypatch,
+        cues=_FakeMember(_result(0.20, Verdict.NO_INDICATION)),
+        ml=_FakeMember(_result(0.95, Verdict.SUSPICIOUS_INDICATION, method=MethodName.DEEPFAKE_ML)),
+        screen=_FakeMember(_result(0.10, Verdict.NO_INDICATION, method=MethodName.DEEPFAKE_SCREEN_COC)),
+    )
+    res = DeepfakeEnsemble().analyze(_doc(_synthetic_face_frame()), load_thresholds())
+    assert res.verdict is Verdict.INCONCLUSIVE
+    assert res.evidence["promoted_from_member"] is None
+    assert res.evidence["promotion_blocked_by_screen_veto"] is True
+    assert res.evidence["promotion_blocked_reason"] == "screen_clear_veto"
+    assert "GenConViT-ED" in res.limitations[0]
+    assert "deepfake_ml" in res.limitations[0]
+
+
+def test_ensemble_allows_genconvit_promotion_when_screen_unavailable_and_above_gate(monkeypatch) -> None:
+    _patch_members(
+        monkeypatch,
+        cues=_FakeMember(_result(0.15, Verdict.NO_INDICATION)),
+        ml=_FakeMember(_result(0.95, Verdict.SUSPICIOUS_INDICATION, method=MethodName.DEEPFAKE_ML)),
+        screen=_FakeMember(_result(None, Verdict.NOT_APPLICABLE, method=MethodName.DEEPFAKE_SCREEN_COC)),
+    )
+    res = DeepfakeEnsemble().analyze(_doc(_synthetic_face_frame()), load_thresholds())
+    assert res.verdict is Verdict.SUSPICIOUS_INDICATION
+    assert res.evidence["promoted_from_member"] == "deepfake_ml"
+    assert res.evidence["promotion_blocked_by_screen_veto"] is False
+    assert res.evidence["promotion_blocked_reason"] is None
+
+
+def test_ensemble_blocks_low_confidence_genconvit_promotion_even_without_screen(monkeypatch) -> None:
+    _patch_members(
+        monkeypatch,
+        cues=_FakeMember(_result(0.20, Verdict.NO_INDICATION)),
+        ml=_FakeMember(_result(0.75, Verdict.SUSPICIOUS_INDICATION, method=MethodName.DEEPFAKE_ML)),
+        screen=_FakeMember(_result(None, Verdict.NOT_APPLICABLE, method=MethodName.DEEPFAKE_SCREEN_COC)),
+    )
+    res = DeepfakeEnsemble().analyze(_doc(_synthetic_face_frame()), load_thresholds())
+    assert res.verdict is Verdict.INCONCLUSIVE
+    assert res.evidence["promoted_from_member"] is None
+    assert res.evidence["promotion_blocked_by_screen_veto"] is False
+    assert res.evidence["promotion_blocked_reason"] == "below_promotion_ml_thresh"
+
+
+def test_service_caches_deepfake_cues_across_standalone_and_ensemble(
+    monkeypatch, tmp_path
+) -> None:
+    from collections import Counter
+
+    from imageguard.forensics.auxiliary.deepfake_cues import DeepfakeCues
+    from imageguard.forensics.ml.deepfake_genconvit import DeepfakeGenConViT
+    from imageguard.forensics.ml.deepfake_screen_coc import DeepfakeScreenCoC
+
+    calls = Counter()
+
+    def count_call(method, score, verdict):
+        def analyze(self, doc, cfg, cancel=None):
+            calls[method] += 1
+            return _result(score, verdict, method=method)
+
+        return analyze
+
+    monkeypatch.setattr(
+        DeepfakeCues, "analyze", count_call(MethodName.DEEPFAKE_CUES, 0.2, Verdict.NO_INDICATION)
+    )
+    monkeypatch.setattr(
+        DeepfakeGenConViT, "analyze", count_call(MethodName.DEEPFAKE_ML, 0.2, Verdict.NO_INDICATION)
+    )
+    monkeypatch.setattr(
+        DeepfakeScreenCoC,
+        "analyze",
+        count_call(MethodName.DEEPFAKE_SCREEN_COC, 0.1, Verdict.NO_INDICATION),
+    )
+    path = tmp_path / "face.png"
+    assert cv2.imwrite(str(path), _synthetic_face_frame())
+    rep = AnalysisService().analyze(
+        AnalysisRequest(path=path, methods=["deepfake", "deepfake_ensemble"], include_exif=False)
+    )
+    assert calls[MethodName.DEEPFAKE_CUES] == 1
+    assert rep.overall_verdict is Verdict.NO_INDICATION

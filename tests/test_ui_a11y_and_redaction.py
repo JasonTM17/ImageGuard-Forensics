@@ -147,3 +147,10 @@ def test_redact_mixed_separator_windows_path():
     out = redact_paths_in_message(r"cannot open C:/Users/Jane Doe\secret.png")
     assert out == "cannot open secret.png"
     assert "Jane Doe" not in out
+
+
+def test_redact_preserves_slash_prose_while_redacting_posix_paths():
+    from imageguard.ui.error_redaction import redact_paths_in_message
+
+    out = redact_paths_in_message("open/read/write failed on /home/alice/secret/frame.png")
+    assert out == "open/read/write failed on frame.png"

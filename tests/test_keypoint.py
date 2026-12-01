@@ -133,3 +133,103 @@ def test_cancel_after_geometric_verify_returns_inconclusive(ts, monkeypatch) -> 
     assert cancel.is_set()
     assert result.verdict == Verdict.INCONCLUSIVE
     assert "n_verified" not in result.evidence
+
+
+def test_dual_camera_keypoint_and_block_isolate_sensors(ts) -> None:
+    from imageguard.forensics.block.pipeline import BlockCopyMove
+
+    rng = np.random.default_rng(99)
+    half = rng.integers(30, 225, (480, 320, 3), dtype=np.uint8)
+    dual_clean = np.hstack([half, half.copy()])
+    doc_clean = ImageDocument(
+        array=dual_clean, width=640, height=480, channels=3, image_format="png",
+        sha256="d" * 64, file_bytes=0, file_name="dual.png",
+        capture_layout="dual_side_by_side", capture_split_x=320,
+    )
+    kp_clean = KeypointCopyMove().analyze(doc_clean, ts)
+    bl_clean = BlockCopyMove().analyze(doc_clean, ts)
+    assert kp_clean.evidence["dual_camera_isolated"] is True
+    assert bl_clean.evidence["dual_camera_isolated"] is True
+    assert kp_clean.verdict is not Verdict.SUSPICIOUS_INDICATION
+    assert bl_clean.verdict is not Verdict.SUSPICIOUS_INDICATION
+
+    # Genuine copy-move inside left camera half alone must still be detected.
+    left_tampered = half.copy()
+    left_tampered[260:350, 170:260] = left_tampered[40:130, 30:120]
+    doc_tampered = ImageDocument(
+        array=np.hstack([left_tampered, half.copy()]),
+        width=640, height=480, channels=3, image_format="png",
+        sha256="e" * 64, file_bytes=0, file_name="dual_tampered.png",
+        capture_layout="dual_side_by_side", capture_split_x=320,
+    )
+    kp_tampered = KeypointCopyMove().analyze(doc_tampered, ts)
+    bl_tampered = BlockCopyMove().analyze(doc_tampered, ts)
+    assert kp_tampered.verdict is Verdict.SUSPICIOUS_INDICATION
+    assert bl_tampered.verdict is Verdict.SUSPICIOUS_INDICATION
+    assert kp_tampered.mask is not None and kp_tampered.mask.shape == (480, 640)
+    assert bl_tampered.mask is not None and bl_tampered.mask.shape == (480, 640)
+    assert np.count_nonzero(bl_tampered.mask[:, 320:]) == 0
+
+
+def test_self_match_high_norm_near_duplicates_and_dual_error_isolation(ts) -> None:
+    from types import SimpleNamespace
+
+    import cv2
+
+    from imageguard.core.enums import MethodName
+    from imageguard.forensics.base import analyze_dual_isolated
+    from imageguard.forensics.keypoint.matchers import _exact_l2_self_match, self_match
+
+    rng = np.random.default_rng(7)
+    d_big = np.full((300, 128), 1000.0, dtype=np.float32)
+    d_big += rng.normal(0.0, 0.01, d_big.shape).astype(np.float32)
+    d_big[100] = d_big[0].copy()
+    d_big[100, 0] += 0.05
+    pts = np.column_stack([np.arange(300) * 30.0, np.zeros(300)]).astype(np.float32)
+    kps = [cv2.KeyPoint(float(x), float(y), 8.0) for x, y in pts]
+
+    sg_pairs = _exact_l2_self_match(d_big, pts, 0.8, 20.0)
+    sm_pairs = self_match(kps, d_big, ts, norm=cv2.NORM_L2).pairs.tolist()
+    assert (0, 100) in sg_pairs or (100, 0) in sg_pairs
+    assert [0, 100] in sm_pairs
+
+    # Narrow split_x on dual layout must never bypass isolation back to cross-sensor matching.
+    narrow_doc = ImageDocument(
+        array=np.zeros((120, 120, 3), dtype=np.uint8), width=120, height=120, channels=3,
+        image_format="png", sha256="f" * 64, file_bytes=0, file_name="narrow.png",
+        capture_layout="dual_side_by_side", capture_split_x=16,
+    )
+    narrow_res = analyze_dual_isolated(KeypointCopyMove(), narrow_doc, ts)
+    assert narrow_res is not None
+    assert narrow_res.verdict is Verdict.INCONCLUSIVE
+    assert narrow_res.evidence["dual_camera_isolated"] is False
+
+    # Right-sensor ERROR must never be masked by left-sensor NO_INDICATION.
+    ok_left = SimpleNamespace(
+        method=MethodName.COPY_MOVE_KEYPOINT, verdict=Verdict.NO_INDICATION, score=0.0,
+        score_definition="pairs", mask=None, heatmap=None, evidence={"n_keypoints": 40, "n_verified": 0},
+        limitations=[],
+    )
+    err_right = SimpleNamespace(
+        method=MethodName.COPY_MOVE_KEYPOINT, verdict=Verdict.ERROR, score=None,
+        score_definition="pairs", mask=None, heatmap=None, evidence={"error": "boom"},
+        limitations=["method crashed"],
+    )
+    seq = iter([ok_left, err_right])
+
+    class _FakeDualMethod:
+        name = MethodName.COPY_MOVE_KEYPOINT.value
+
+        def analyze(self, sub, cfg, cancel=None):
+            return next(seq)
+
+    doc_ok = ImageDocument(
+        array=np.zeros((160, 200, 3), dtype=np.uint8), width=200, height=160, channels=3,
+        image_format="png", sha256="1" * 64, file_bytes=0, file_name="err_dual.png",
+        capture_layout="dual_side_by_side", capture_split_x=100,
+    )
+    combined_res = analyze_dual_isolated(_FakeDualMethod(), doc_ok, ts)
+    assert combined_res is not None
+    assert combined_res.verdict is Verdict.ERROR
+    assert combined_res.evidence["n_keypoints"] == 40
+    assert combined_res.evidence["n_verified"] == 0

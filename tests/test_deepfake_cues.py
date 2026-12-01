@@ -322,3 +322,44 @@ def test_dual_camera_uses_single_detected_face_over_smooth_background(face_side:
     assert res.evidence["face_detected"] is True
     assert res.verdict is Verdict.NO_INDICATION
     assert res.mask is None
+
+
+def test_continuous_log_hu_symmetry_and_yunet_fallback_backend(monkeypatch) -> None:
+    from imageguard.forensics.auxiliary import deepfake_cues as dc
+    from imageguard.ipkit import features_basic
+
+    # Near-zero Hu moments with opposite signs must not jump by +/-24.
+    monkeypatch.setattr(
+        features_basic,
+        "hu_moments",
+        lambda half: np.array([1e-16 if half[0, 0] % 2 == 0 else -1e-16] * 7, dtype=np.float64),
+    )
+    face = _synthetic_face_frame()[:288]
+    gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)
+    gray[0, 0] = 2
+    gray[0, -1] = 3
+    sym_cue, _ = dc._facial_hog_symmetry_cue(gray)
+    assert sym_cue < 0.1
+
+    # When YuNet succeeds (e.g., Haar & skin return nothing), backend reflects yunet_fallback.
+    from types import SimpleNamespace
+
+    from imageguard.forensics.ml import face_detect as fd
+
+    rng = np.random.default_rng(11)
+    blue_frame = rng.integers(80, 160, size=(320, 320, 3), dtype=np.uint8)
+    blue_frame[:, :, 2] = 20  # suppress R so YCrCb/HSV skin segmentation finds nothing
+    monkeypatch.setattr(
+        dc,
+        "_load_haar_cascade",
+        lambda: (SimpleNamespace(detectMultiScale=lambda *a, **kw: ()), "available"),
+    )
+    monkeypatch.setattr(fd, "yunet_integrity_error", lambda: None)
+    monkeypatch.setattr(
+        fd,
+        "detect_primary_face",
+        lambda _bgr: ((60, 40, 120, 140), 0.95, np.zeros((5, 2), dtype=np.float32)),
+    )
+    res = DeepfakeCues().analyze(_doc(blue_frame), load_thresholds())
+    assert res.evidence["roi_source"] == "yunet_fallback"
+    assert res.evidence["face_detector_backend"] == "yunet_fallback"

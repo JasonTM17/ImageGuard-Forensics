@@ -169,3 +169,117 @@ def test_one_attempt_rejects_non_positive_timeout(tmp_path: Path) -> None:
             max_bytes=1024,
             secret_values=(),
         )
+
+
+def test_private_ip_blocked_when_allow_private_false_and_ipv6_metadata_always_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        http_pull.socket,
+        "getaddrinfo",
+        lambda host, port, type: [
+            (http_pull.socket.AF_INET, http_pull.socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))
+        ],
+    )
+    with pytest.raises(http_pull._Refusal) as exc_priv:
+        http_pull._validate_target(
+            "http://cam.local/shot.jpg",
+            {"cam.local"},
+            allow_loopback=False,
+            allow_link_local=False,
+            allow_private=False,
+        )
+    assert exc_priv.value.reason == "private_ip_blocked"
+
+    monkeypatch.setattr(
+        http_pull.socket,
+        "getaddrinfo",
+        lambda host, port, type: [
+            (http_pull.socket.AF_INET6, http_pull.socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", port, 0, 0))
+        ],
+    )
+    with pytest.raises(http_pull._Refusal) as exc_meta:
+        http_pull._validate_target(
+            "http://meta.local/shot.jpg",
+            {"meta.local"},
+            allow_loopback=True,
+            allow_link_local=True,
+            allow_private=True,
+        )
+    assert exc_meta.value.reason == "metadata_blocked"
+
+
+@pytest.mark.parametrize(
+    ("ip_str", "expected_reason", "allow_priv"),
+    [
+        ("0.0.0.0", "unspecified_blocked", True),
+        ("::", "unspecified_blocked", True),
+        ("::ffff:0.0.0.0", "unspecified_blocked", True),
+        ("224.0.0.1", "multicast_blocked", True),
+        ("100.64.0.1", "private_ip_blocked", False),
+    ],
+)
+def test_unspecified_multicast_and_cgnat_blocked(
+    monkeypatch: pytest.MonkeyPatch, ip_str: str, expected_reason: str, allow_priv: bool
+) -> None:
+    family = http_pull.socket.AF_INET6 if ":" in ip_str else http_pull.socket.AF_INET
+    addr = (ip_str, 80, 0, 0) if family == http_pull.socket.AF_INET6 else (ip_str, 80)
+    monkeypatch.setattr(
+        http_pull.socket,
+        "getaddrinfo",
+        lambda host, port, type: [(family, http_pull.socket.SOCK_STREAM, 6, "", addr)],
+    )
+    with pytest.raises(http_pull._Refusal) as exc_info:
+        http_pull._validate_target(
+            "http://target.local/shot.jpg",
+            {"target.local"},
+            allow_loopback=False,
+            allow_link_local=False,
+            allow_private=allow_priv,
+        )
+    assert exc_info.value.reason == expected_reason
+
+
+def test_ingest_config_rejects_non_bool_http_security_flags(tmp_path) -> None:
+    from imageguard.ingest.config import IngestConfigError, load_ingest_config
+
+    cfg_path = tmp_path / "ingest.yaml"
+    cfg_path.write_text(
+        'camera_label: "Gate"\n'
+        "max_pending: 2\n"
+        "methods: [keypoint]\n"
+        "data_dir: data\n"
+        "http:\n"
+        "  enabled: true\n"
+        '  allow_private: "false"\n'
+        "  hosts: [target.local]\n"
+        "  urls: [https://target.local/shot.jpg]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(IngestConfigError, match="http.allow_private must be a boolean"):
+        load_ingest_config(cfg_path)
+
+
+def test_pull_due_fails_closed_on_non_bool_allow_private(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        http_pull.socket,
+        "getaddrinfo",
+        lambda host, port, type: [
+            (http_pull.socket.AF_INET, http_pull.socket.SOCK_STREAM, 6, "", ("10.0.0.8", port))
+        ],
+    )
+    res = http_pull.pull_due(
+        {
+            "enabled": True,
+            "interval_s": 5,
+            "timeout_s": 5,
+            "max_retries": 0,
+            "allow_private": "false",
+            "hosts": ["cam.local"],
+            "urls": ["http://cam.local/shot.jpg"],
+        },
+        tmp_path,
+        now=100.0,
+        last_at=0.0,
+    )
+    assert res == [{"status": "refused", "reason": "private_ip_blocked"}]
