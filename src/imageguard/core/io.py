@@ -24,7 +24,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from imageguard.core import limits
 from imageguard.core.config import ThresholdSet, load_thresholds
 from imageguard.core.enums import Verdict
-from imageguard.core.errors import ErrorCode, ErrorResult
+from imageguard.core.errors import ErrorCode, ErrorResult, redact_paths_in_message
 from imageguard.core.metadata import extract_exif
 from imageguard.core.models import ImageDocument
 
@@ -126,7 +126,7 @@ def safe_open(
             reason="out_of_memory",
         )
     except OSError as e:
-        return _err(ErrorCode.FILE_UNREADABLE, f"Không đọc được file: {e}")
+        return _err(ErrorCode.FILE_UNREADABLE, f"Không đọc được file: {redact_paths_in_message(str(e))}")
     if observed_size > max_bytes:
         return _err(
             ErrorCode.FILE_TOO_LARGE,

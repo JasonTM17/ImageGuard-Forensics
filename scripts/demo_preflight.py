@@ -146,13 +146,14 @@ def _run_smoke_live(camera_index: int) -> bool:
             rep_orig = svc.analyze(AnalysisRequest(path=orig_path, methods=methods))
             rep_fake = svc.analyze(AnalysisRequest(path=fake_path, methods=methods))
         finally:
-            engine = getattr(getattr(svc, "store", None), "engine", None) or getattr(
-                getattr(svc, "store", None), "_engine", None
-            )
-            if engine is not None:
-                engine.dispose()
+            sf = getattr(getattr(svc, "analyses", None), "_sf", None)
+            bind = getattr(sf, "kw", {}).get("bind") if sf is not None else None
+            if bind is not None:
+                bind.dispose()
 
     def _scores(rep) -> dict[str, str]:
+        if hasattr(rep, "code") and hasattr(rep, "message"):
+            return {"error": f"{rep.code.value}: {rep.message}"}
         out: dict[str, str] = {"overall": rep.overall_verdict.value}
         for m in rep.methods:
             out[m.method.value] = "null" if m.score is None else f"{m.score:.4f}"
@@ -162,7 +163,7 @@ def _run_smoke_live(camera_index: int) -> bool:
     print(f"Camera index={camera_index} | mask_area_frac={meta['mask_area_frac']:.5f}")
     print("  1. Ảnh gốc :", _scores(rep_orig))
     print("  2. FaceSwap:", _scores(rep_fake))
-    return True
+    return hasattr(rep_orig, "overall_verdict") and hasattr(rep_fake, "overall_verdict")
 
 
 def main() -> int:

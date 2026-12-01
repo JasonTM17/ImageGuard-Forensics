@@ -40,6 +40,12 @@ _SAFE_BASENAME = re.compile(r"[A-Za-z0-9._-]+\Z")
 _METADATA_HOSTS = {"metadata.google.internal", "metadata.google.com"}
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _METADATA_IP = ipaddress.ip_address("169.254.169.254")
+_METADATA_IPS = frozenset({
+    _METADATA_IP,
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
+})
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 # Upper bound when callers do not pass an explicit per-attempt timeout (seconds).
 _DEFAULT_ATTEMPT_DEADLINE_S = 60.0
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -238,6 +244,7 @@ def _validate_target(
     *,
     allow_loopback: bool,
     allow_link_local: bool,
+    allow_private: bool = True,
 ) -> tuple[urllib.parse.SplitResult, str, int]:
     parsed, host, port = _parse_url(url)
     if host not in allowed_hosts:
@@ -261,12 +268,23 @@ def _validate_target(
             raise _Refusal("dns_resolution_failed") from None
         if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
             address = address.ipv4_mapped
-        if address == _METADATA_IP:
+        if address in _METADATA_IPS:
             raise _Refusal("metadata_blocked")
+        if address.is_unspecified:
+            raise _Refusal("unspecified_blocked")
+        if address.is_multicast:
+            raise _Refusal("multicast_blocked")
         if address.is_loopback and not allow_loopback:
             raise _Refusal("loopback_blocked")
         if address.is_link_local and not allow_link_local:
             raise _Refusal("link_local_blocked")
+        if (
+            not allow_private
+            and (address.is_private or address in _CGNAT_NETWORK)
+            and not address.is_loopback
+            and not address.is_link_local
+        ):
+            raise _Refusal("private_ip_blocked")
     return parsed, host, port
 
 
@@ -555,6 +573,7 @@ def _one_attempt(
     initial_origin: tuple[str, str, int],
     max_bytes: int,
     secret_values: tuple[str, ...],
+    allow_private: bool = True,
 ) -> str:
     current_url = url
     redirected = False
@@ -573,6 +592,7 @@ def _one_attempt(
                 allowed_hosts,
                 allow_loopback=allow_loopback,
                 allow_link_local=allow_link_local,
+                allow_private=allow_private,
             )
         except _Refusal as refusal:
             if redirected:
@@ -723,6 +743,8 @@ def pull_due(
 
     allow_loopback = http.get("allow_loopback") is True
     allow_link_local = http.get("allow_link_local") is True
+    raw_allow_private = http.get("allow_private")
+    allow_private = True if raw_allow_private is None else (raw_allow_private is True)
     results: list[dict[str, str]] = []
     for url in urls:
         try:
@@ -740,6 +762,7 @@ def pull_due(
                     allowed_hosts=allowed_hosts,
                     allow_loopback=allow_loopback,
                     allow_link_local=allow_link_local,
+                    allow_private=allow_private,
                     timeout_s=timeout,
                     authorization=authorization,
                     initial_origin=initial_origin,

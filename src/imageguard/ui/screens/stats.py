@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 from imageguard.services.history_service import HistoryService
 from imageguard.ui import strings
 from imageguard.ui.a11y import apply_a11y
+from imageguard.ui.error_redaction import sanitize_exception_text
 from imageguard.ui.screens.history import _table_cell
 
 
@@ -61,7 +62,7 @@ class StatsScreen(QWidget):
         except Exception as e:  # noqa: BLE001 - ranh giới UI: báo lỗi cho người dùng, không crash
             QMessageBox.warning(
                 self, "Lỗi cơ sở dữ liệu",
-                f"Không đọc được thống kê phiên: {type(e).__name__}: {e}")
+                f"Không đọc được thống kê phiên: {sanitize_exception_text(e)}")
             return
         self.lbl_head.setText(strings.FMT_STATS_SUMMARY.format(
             n=s["n_analyses"],

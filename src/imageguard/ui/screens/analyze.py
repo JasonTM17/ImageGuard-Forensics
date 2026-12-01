@@ -37,7 +37,10 @@ from imageguard.ingest.session_reference import SessionReferenceStore
 from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
 from imageguard.ui import strings
 from imageguard.ui.a11y import apply_a11y
-from imageguard.ui.error_redaction import redact_paths_in_message
+from imageguard.ui.error_redaction import (
+    redact_paths_in_message,
+    sanitize_exception_text,
+)
 from imageguard.ui.method_presets import (
     ALL_ANALYZE_METHODS,
     CAMERA_AI_METHODS,
@@ -744,8 +747,11 @@ class AnalyzeScreen(QWidget):
         try:
             res = rep_svc.export_markdown(self._report.report_id, Path(save_path))
         except Exception as e:  # noqa: BLE001 - ranh giới UI: báo lỗi cho người dùng, không crash
-            QMessageBox.warning(self, "Xuất thất bại",
-                                f"Không xuất được báo cáo:\n{type(e).__name__}: {e}")
+            QMessageBox.warning(
+                self,
+                "Xuất thất bại",
+                f"Không xuất được báo cáo:\n{sanitize_exception_text(e)}",
+            )
             return
         if not res:
             QMessageBox.warning(self, "Xuất thất bại",

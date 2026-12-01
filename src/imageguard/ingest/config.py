@@ -12,7 +12,20 @@ import yaml
 DEFAULT_CONFIG_PATH = Path("data") / "ingest" / "config.yaml"
 DEFAULT_METHODS = ("keypoint", "block", "ela")
 _ALLOWED_METHODS = frozenset(
-    {"keypoint", "block", "ela", "noise", "noise_local", "freq", "splicing"}
+    {
+        "keypoint",
+        "block",
+        "ela",
+        "noise",
+        "noise_local",
+        "freq",
+        "splicing",
+        "deepfake",
+        "deepfake_ml",
+        "deepfake_screen",
+        "deepfake_ensemble",
+        "exif",
+    }
 )
 _ABSOLUTE_PATH_TEXT = re.compile(
     r"(?i)(?:[A-Z]:[\\/]|\\\\[^\\\s]+\\|(?:^|\s)/(?:[A-Za-z0-9._~-]+)(?:/|\\|$))"
@@ -123,8 +136,9 @@ def load_ingest_config(path: Path | str | None = None) -> IngestConfig:
     if http is not None:
         if not isinstance(http, dict):
             raise IngestConfigError("http must be a mapping")
-        if "enabled" in http and not isinstance(http["enabled"], bool):
-            raise IngestConfigError("http.enabled must be a boolean")
+        for flag in ("enabled", "allow_loopback", "allow_link_local", "allow_private"):
+            if flag in http and not isinstance(http[flag], bool):
+                raise IngestConfigError(f"http.{flag} must be a boolean")
 
     enhance_sibling = raw.get("enhance_sibling", False)
     if not isinstance(enhance_sibling, bool):

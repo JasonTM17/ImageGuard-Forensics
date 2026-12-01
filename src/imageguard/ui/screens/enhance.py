@@ -405,11 +405,16 @@ class EnhanceScreen(QWidget):
                 "amount": self._field(kind, "amount").value(),
             }
         if kind == "cam_calibrate":
-            return {
+            params: dict = {
                 "gamma": self._field(kind, "gamma").value(),
                 "clip_limit": self._field(kind, "clip_limit").value(),
                 "boost_k": self._field(kind, "boost_k").value(),
             }
+            if self._doc is not None:
+                params["capture_layout"] = self._doc.capture_layout
+                if self._doc.capture_split_x is not None:
+                    params["split_x"] = int(self._doc.capture_split_x)
+            return params
         if kind == "freq_sharpen":
             return {
                 "d0": self._field(kind, "d0").value(),

@@ -2,8 +2,39 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
+
+_RE_URL = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"']+")
+_RE_QUOTED_PATH = re.compile(
+    r'"(?:[A-Za-z]:[\\/]|\\\\|/)[^"]*"|'
+    r"'(?:[A-Za-z]:[\\/]|\\\\|/)[^']*'"
+)
+_RE_UNC_PATH = re.compile(r"\\\\[^\\]+(?:\\[^\\\"'\n\r]+)+")
+_RE_WIN_ABS_PATH = re.compile(r"[A-Za-z]:(?:[\\/][^\\/\"'\n\r]+)+")
+_RE_POSIX_ABS_PATH = re.compile(r"(?<![A-Za-z0-9._-])/(?:[^/\\\"'\n\r]+(?:/[^/\\\"'\n\r]+)+)")
+
+
+def _path_match_to_basename(match: re.Match[str]) -> str:
+    token = match.group(0).strip("\"'")
+    return Path(token.replace("\\", "/")).name
+
+
+def redact_paths_in_message(raw: str) -> str:
+    """Thay URL và đường dẫn tuyệt đối bằng placeholder/tên file an toàn (Qt-free)."""
+    if raw is None:
+        raise ValueError("message must be a string")
+    out = _RE_URL.sub("<url>", raw)
+    for pattern in (
+        _RE_QUOTED_PATH,
+        _RE_UNC_PATH,
+        _RE_WIN_ABS_PATH,
+        _RE_POSIX_ABS_PATH,
+    ):
+        out = pattern.sub(_path_match_to_basename, out)
+    return out
 
 
 class ErrorCode(str, Enum):

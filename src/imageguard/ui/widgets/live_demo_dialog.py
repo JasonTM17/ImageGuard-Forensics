@@ -186,6 +186,7 @@ class LiveDemoStudioDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._svc = analysis_service
+        self._demo_svc = AnalysisService(cfg=analysis_service.cfg)
         self._out_dir = Path(out_dir) if out_dir is not None else data_root() / "demo_samples"
         self._capture_fn = capture_fn
         self._worker: _StudioWorker | None = None
@@ -205,6 +206,9 @@ class LiveDemoStudioDialog(QDialog):
         self._compare_result: dict[str, Any] | None = None
         self._compare_mode: str = "faceswap"
         self._dual_result_path: Path | None = None
+        self._temp_paths: set[Path] = set()
+        self._temp_lock = threading.Lock()
+        self._swap_error_msg: str = ""
 
         self.selected_path: Path | None = None
         self.recommended_methods: list[str] = []
@@ -559,6 +563,7 @@ class LiveDemoStudioDialog(QDialog):
             inst = 1.0 / dt
             self._live_fps = inst if self._live_fps <= 0 else 0.75 * self._live_fps + 0.25 * inst
 
+        self._swap_error_msg = ""
         display_bgr = frame
         if self.chk_live_swap.isChecked():
             try:
@@ -569,8 +574,7 @@ class LiveDemoStudioDialog(QDialog):
                         frame, prep, blend_mode=mode, smooth_skin=smooth, detect_max_side=640
                     )
             except ValueError as exc:
-                self.lbl_warning.setText(str(exc))
-                self.lbl_warning.show()
+                self._swap_error_msg = str(exc)
 
         if self.chk_hud.isChecked() and self._live_tick_count % 3 == 1:
             try:
@@ -588,10 +592,11 @@ class LiveDemoStudioDialog(QDialog):
         clip_hi = float(np.mean(gray >= 240) * 100.0)
         sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
         warn = detect_exposure_warning(frame)
-        if warn:
-            self.lbl_warning.setText(warn)
+        banner_warn = warn or self._swap_error_msg
+        if banner_warn:
+            self.lbl_warning.setText(banner_warn)
             self.lbl_warning.show()
-        elif not self.chk_live_swap.isChecked():
+        else:
             self.lbl_warning.hide()
 
         if self.chk_hud.isChecked():
@@ -657,8 +662,28 @@ class LiveDemoStudioDialog(QDialog):
 
     @Slot(int, str)
     def _on_worker_progress(self, pct: int, msg: str) -> None:
+        if self._closed:
+            return
         self.progress.setValue(pct)
         self.lbl_compare_status.setText(msg)
+
+    def _track_temp_path(self, path: Path) -> None:
+        with self._temp_lock:
+            self._temp_paths.add(path)
+
+    def _cleanup_unselected_temp_paths(self) -> None:
+        keep = self.selected_path.resolve() if self.selected_path is not None else None
+        with self._temp_lock:
+            paths = list(self._temp_paths)
+            self._temp_paths.clear()
+        for p in paths:
+            try:
+                if keep is not None and p.resolve() == keep:
+                    continue
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                continue
 
     def refresh_cameras(self) -> None:
         self.stop_live_preview()
@@ -699,6 +724,7 @@ class LiveDemoStudioDialog(QDialog):
                 raise RuntimeError("Không mã hóa được ảnh gốc PNG.")
             orig_path = self._out_dir / f"demo_live_orig_{secrets.token_hex(4)}.png"
             orig_path.write_bytes(enc.tobytes())
+            self._track_temp_path(orig_path)
 
             emit_prog(35, "Bước 2/4 — Tổng hợp gắn khuôn mặt Deepfake (Face-Swap)…")
             fake_path, meta = synthesize_face_swap_file(
@@ -708,20 +734,21 @@ class LiveDemoStudioDialog(QDialog):
                 blend_mode=blend_mode,
                 smooth_skin=smooth_skin,
             )
+            self._track_temp_path(fake_path)
             fake_raw = np.fromfile(str(fake_path), dtype=np.uint8)
             fake_bgr = cv2.imdecode(fake_raw, cv2.IMREAD_COLOR)
             if fake_bgr is None:
                 raise RuntimeError("Không đọc lại được ảnh Face-Swap vừa tạo.")
 
             emit_prog(55, "Bước 3/4 — Kiểm chứng 4 bộ dò Deepfake trên ảnh gốc…")
-            orig_report = self._svc.analyze(
+            orig_report = self._demo_svc.analyze(
                 AnalysisRequest(path=orig_path, methods=list(_DEMO_COMPARE_METHODS), cancel=cancel_ev)
             )
             if isinstance(orig_report, ErrorResult):
                 raise RuntimeError(f"{orig_report.code.value}: {orig_report.message}")  # noqa: TRY004
 
             emit_prog(80, "Bước 4/4 — Kiểm chứng 4 bộ dò Deepfake trên ảnh sau gắn mặt…")
-            fake_report = self._svc.analyze(
+            fake_report = self._demo_svc.analyze(
                 AnalysisRequest(path=fake_path, methods=list(_DEMO_COMPARE_METHODS), cancel=cancel_ev)
             )
             if isinstance(fake_report, ErrorResult):
@@ -753,6 +780,7 @@ class LiveDemoStudioDialog(QDialog):
         def _task(emit_prog: Callable[[int, str], None], _c: threading.Event) -> dict[str, Any]:
             emit_prog(40, f"Đang thu khung hình Webcam 0 và Camera {usb_idx}…")
             dual_path = capture_dual_device_frames(0, usb_idx, out_dir=self._out_dir)
+            self._track_temp_path(dual_path)
             raw = dual_path.read_bytes()
             bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
             if bgr is None:
@@ -798,9 +826,10 @@ class LiveDemoStudioDialog(QDialog):
                 raise RuntimeError("Không mã hóa được khung hình quay màn hình PNG.")
             cap_path = self._out_dir / f"demo_usb_screen_{secrets.token_hex(4)}.png"
             cap_path.write_bytes(enc.tobytes())
+            self._track_temp_path(cap_path)
 
             emit_prog(60, "Bước 2/2 — Phân tích CoC Xception, 2D FFT & 6 trụ cột…")
-            rep = self._svc.analyze(
+            rep = self._demo_svc.analyze(
                 AnalysisRequest(path=cap_path, methods=list(_DEMO_SCREEN_METHODS), cancel=cancel_ev)
             )
             if isinstance(rep, ErrorResult):
@@ -843,23 +872,25 @@ class LiveDemoStudioDialog(QDialog):
                 raise RuntimeError("Không mã hóa được ảnh gốc PNG.")
             orig_path = self._out_dir / f"demo_cm_orig_{secrets.token_hex(4)}.png"
             orig_path.write_bytes(enc.tobytes())
+            self._track_temp_path(orig_path)
 
             emit_prog(35, "Bước 2/4 — Tự động nhân bản vùng Copy-Move trên ảnh…")
             fake_path, meta = synthesize_live_copymove_file(orig_path, self._out_dir)
+            self._track_temp_path(fake_path)
             fake_raw = np.fromfile(str(fake_path), dtype=np.uint8)
             fake_bgr = cv2.imdecode(fake_raw, cv2.IMREAD_COLOR)
             if fake_bgr is None:
                 raise RuntimeError("Không đọc lại được ảnh Copy-Move vừa tạo.")
 
             emit_prog(55, "Bước 3/4 — Chạy SIFT Keypoint / Block-DCT / ELA trên ảnh gốc…")
-            orig_report = self._svc.analyze(
+            orig_report = self._demo_svc.analyze(
                 AnalysisRequest(path=orig_path, methods=list(_DEMO_COPYMOVE_METHODS), cancel=cancel_ev)
             )
             if isinstance(orig_report, ErrorResult):
                 raise RuntimeError(f"{orig_report.code.value}: {orig_report.message}")  # noqa: TRY004
 
             emit_prog(80, "Bước 4/4 — Chạy SIFT Keypoint / Block-DCT / ELA trên ảnh Copy-Move…")
-            fake_report = self._svc.analyze(
+            fake_report = self._demo_svc.analyze(
                 AnalysisRequest(path=fake_path, methods=list(_DEMO_COPYMOVE_METHODS), cancel=cancel_ev)
             )
             if isinstance(fake_report, ErrorResult):
@@ -1066,11 +1097,17 @@ class LiveDemoStudioDialog(QDialog):
 
         m_orig = _method_map(orig_report).get("deepfake_ensemble")
         m_fake = _method_map(fake_report).get("deepfake_ensemble")
+        ml_fake = _method_map(fake_report).get("deepfake_ml")
         if m_orig and m_orig.score is not None and m_fake and m_fake.score is not None:
             delta = float(m_fake.score) - float(m_orig.score)
             area_frac = float(comp["swap_meta"].get("mask_area_frac", 0.0)) * 100.0
+            ml_note = (
+                f" · GenConViT-ED: {ml_fake.score:.4f}"
+                if ml_fake is not None and ml_fake.score is not None
+                else ""
+            )
             self.lbl_delta.setText(
-                f"Biến thiên Ensemble: {m_orig.score:.4f} → {m_fake.score:.4f} (Δ = {delta:+.4f}) · "
+                f"Biến thiên Ensemble: {m_orig.score:.4f} → {m_fake.score:.4f} (Δ = {delta:+.4f}){ml_note} · "
                 f"Vùng ghép mặt: {area_frac:.2f}% khung hình · Trạng thái: {v0} → {v1}"
             )
             self.lbl_delta.show()
@@ -1122,7 +1159,11 @@ class LiveDemoStudioDialog(QDialog):
         if not ok:
             self._show_error("Không mã hóa được tệp ảnh đối chứng PNG.")
             return
-        Path(save_path).write_bytes(buf.tobytes())
+        try:
+            Path(save_path).write_bytes(buf.tobytes())
+        except OSError as exc:
+            self._show_error(f"Không lưu được ảnh ghép đối chứng: {sanitize_exception_text(exc)}")
+            return
         self.lbl_compare_status.setText(f"Đã lưu ảnh ghép đối chứng: {Path(save_path).name}")
 
     def _accept_orig(self) -> None:
@@ -1166,6 +1207,7 @@ class LiveDemoStudioDialog(QDialog):
         self.stop_live_preview()
         if self._worker is not None:
             self._worker.cancelled.set()
+        self._cleanup_unselected_temp_paths()
         super().done(result)
 
     def closeEvent(self, event) -> None:
@@ -1173,4 +1215,5 @@ class LiveDemoStudioDialog(QDialog):
         self.stop_live_preview()
         if self._worker is not None:
             self._worker.cancelled.set()
+        self._cleanup_unselected_temp_paths()
         super().closeEvent(event)
