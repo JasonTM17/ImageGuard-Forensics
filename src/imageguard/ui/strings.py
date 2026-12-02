@@ -26,9 +26,9 @@ VERDICT_LABEL = {
 }
 
 VERDICT_COLOR = {  # trung tính có chủ đích — không đỏ/xanh phán quyết
-    "suspicious_indication": "#d97706",   # cam
-    "no_indication": "#6b7280",           # xám
-    "inconclusive": "#b7791f",            # vàng đất trung tính
+    "suspicious_indication": "#d97706",  # cam
+    "no_indication": "#6b7280",  # xám
+    "inconclusive": "#b7791f",  # vàng đất trung tính
     "not_applicable": "#9ca3af",
     "error": "#7c3aed",
 }
@@ -45,6 +45,8 @@ METHOD_LABEL = {
     "deepfake_cues": "Dấu hiệu Deepfake / AI (biên khuôn mặt & phổ)",
     "deepfake_ml": "Deepfake ML — GenConViT (model học sâu)",
     "deepfake_screen_coc": "Deepfake qua màn hình — CoC Xception",
+    "deepfake_physics": "Deepfake Vật lý Cảm biến — CFA/SRM & Phổ FFT",
+    "deepfake_multicam": "Đối chiếu Đa Camera — Danh tính & Cảm biến chéo",
     "deepfake_ensemble": "Nhận diện Deepfake tổng hợp (ensemble nhiều mô hình)",
     "aigen_cues": "Dấu hiệu ảnh sinh bởi AI (phổ & nhiễu)",
     "deepfake": "Dấu hiệu Deepfake / AI",
@@ -87,15 +89,25 @@ BTN_PRESET_ALL = "Tất cả"
 BTN_DEEPFAKE_MODEL = "Nạp mô hình DIP…"
 BTN_DEEPFAKE_MODEL_CLEAR = "Dùng trọng số mặc định"
 DEEPFAKE_MODEL_DEFAULT = "Dấu hiệu vùng mặt: đang dùng trọng số heuristic mặc định."
-DEEPFAKE_MODEL_SELECTED = "Mô hình đã học: {name}. Chỉ áp dụng khi chọn Dấu hiệu Deepfake / AI."
+DEEPFAKE_MODEL_SELECTED = (
+    "Mô hình đã học: {name}. Chỉ áp dụng khi chọn Dấu hiệu Deepfake / AI."
+)
 DEEPFAKE_MODEL_LOAD_ERROR = "Không dùng được mô hình: {reason}"
-DEEPFAKE_MODEL_APPLIED = "Đang dùng trọng số học từ dữ liệu dev; chỉ số 0–1 chưa hiệu chuẩn xác suất."
-DEEPFAKE_MODEL_UNAVAILABLE = "Đã chọn mô hình học từ dữ liệu nhưng khung này chưa đủ điều kiện áp dụng."
-DEEPFAKE_MODEL_TRAINING_OVERLAP = "Ảnh này có trong dữ liệu phát triển; không dùng để báo cáo kết quả test."
+DEEPFAKE_MODEL_APPLIED = (
+    "Đang dùng trọng số học từ dữ liệu dev; chỉ số 0–1 chưa hiệu chuẩn xác suất."
+)
+DEEPFAKE_MODEL_UNAVAILABLE = (
+    "Đã chọn mô hình học từ dữ liệu nhưng khung này chưa đủ điều kiện áp dụng."
+)
+DEEPFAKE_MODEL_TRAINING_OVERLAP = (
+    "Ảnh này có trong dữ liệu phát triển; không dùng để báo cáo kết quả test."
+)
 DEEPFAKE_AUTO_YUNET = "Deepfake tự động: YuNet chưa sẵn sàng."
 DEEPFAKE_AUTO_FAILED = "Deepfake tự động: lỗi định vị khuôn mặt."
 DEEPFAKE_AUTO_NO_FACE = "Deepfake tự động: chưa định vị được khuôn mặt."
-DEEPFAKE_AUTO_DUAL = "Ảnh ghép hai camera: GenConViT và CoC chỉ phân tích từng ảnh riêng."
+DEEPFAKE_AUTO_DUAL = (
+    "Ảnh ghép hai camera: GenConViT và CoC chỉ phân tích từng ảnh riêng."
+)
 DEEPFAKE_AUTO_ENABLED = (
     "Deepfake tự động: phát hiện khuôn mặt, đã bật sàng lọc ML "
     "(bấm 'Mặc định (3)' để chạy nhanh hơn)."
@@ -164,9 +176,7 @@ LBL_BLEND_ORIGIN = "Gốc"
 LBL_BLEND_ENHANCED = "Tăng cường"
 FMT_BLEND_VALUE = "{value} %"
 
-CANVAS_PLACEHOLDER = (
-    "Kéo thả ảnh vào đây hoặc bấm 'Mở ảnh…' để bắt đầu"
-)
+CANVAS_PLACEHOLDER = "Kéo thả ảnh vào đây hoặc bấm 'Mở ảnh…' để bắt đầu"
 
 MSG_HISTORY_NO_SELECTION = "Chọn một dòng trong bảng lịch sử trước."
 MSG_BUSY_CANNOT_OPEN = "Đang xử lý — chưa thể mở ảnh khác."
@@ -190,9 +200,7 @@ ARTIFACT_KIND_LABEL = {
     "heatmap": "Bản đồ nhiệt",
     "pairs": "Cặp điểm nối",
 }
-FMT_HIST_DETAIL_SUMMARY = (
-    "{n} phương pháp · {ms} ms · cấu hình `{cfg}`"
-)
+FMT_HIST_DETAIL_SUMMARY = "{n} phương pháp · {ms} ms · cấu hình `{cfg}`"
 MSG_EXPORT_OVERWRITE_IMAGE = "Ảnh đích đã tồn tại:\n{name}\nGhi đè?"
 MSG_EXPORT_OVERWRITE_SIDECAR = (
     "Tệp siêu dữ liệu đi kèm đã tồn tại:\n{name}\nBạn có muốn ghi đè không?"
@@ -297,9 +305,7 @@ CAMERA_DUAL_HINT = (
     "Phát hiện thêm một camera. Có thể chụp song song để so hai cảm biến. "
     "Một webcam vẫn phân tích được."
 )
-CAMERA_SINGLE_LIMIT = (
-    "Một camera: sáu trụ cột trên khung gốc, không so chéo cảm biến."
-)
+CAMERA_SINGLE_LIMIT = "Một camera: sáu trụ cột trên khung gốc, không so chéo cảm biến."
 DEEPFAKE_PREVIEW_LIVE_TEXTURE = (
     "Tín hiệu làm mịn và biến đổi vi kết cấu ở vùng mặt đều thấp."
 )
@@ -327,7 +333,9 @@ LIVE_DEMO_DISCLAIMER = (
     "rồi tổng hợp ghép mặt Deepfake trên chính khung hình đó để đối chiếu phản ứng của mô hình. "
     "Kết quả mang tính sàng lọc dấu hiệu kỹ thuật, không khẳng định danh tính hay kết luận pháp lý."
 )
-DEMO_LIVE_COPYMOVE_RADIO = "6. Sao chép vùng tự động trên ảnh thật / Camera USB (Live Copy-Move)"
+DEMO_LIVE_COPYMOVE_RADIO = (
+    "6. Sao chép vùng tự động trên ảnh thật / Camera USB (Live Copy-Move)"
+)
 DEMO_LIVE_COPYMOVE_DESC = (
     "Tự động chọn vùng giàu chi tiết trên ảnh đang mở (hoặc ảnh chụp Camera USB) để nhân bản "
     "dịch vị trí, phục vụ kiểm chứng trực tiếp SIFT Keypoint và Block-DCT."
@@ -337,12 +345,16 @@ LIVE_DEMO_COPYMOVE_BTN = "Chụp && Tạo Copy-Move trên ảnh thật"
 
 # --- Đối chứng Burst N khung trên đa Camera (gắn deepfake từng khung rồi dò lại) ---
 LIVE_DEMO_BURST_BTN = "Đối chứng Burst đa Camera (N khung)"
-A11Y_LIVE_DEMO_BURST = "Chụp burst N khung từ mọi camera đang mở, gắn mặt Deepfake từng khung rồi dò lại"
+A11Y_LIVE_DEMO_BURST = (
+    "Chụp burst N khung từ mọi camera đang mở, gắn mặt Deepfake từng khung rồi dò lại"
+)
 LIVE_DEMO_BURST_FRAMES_LBL = "Số khung/camera"
 LIVE_DEMO_BURST_RUNNING = "Đang chạy đối chứng burst trên: {devices}…"
 LIVE_DEMO_BURST_NO_CAMERA = "Không camera nào mở được để chạy burst."
 LIVE_DEMO_BURST_DONE_FMT = "Burst xong {ok}/{n} camera · evidence: {evidence}"
-LIVE_DEMO_BURST_LEG_FMT = "dev {idx}: gốc {a}/{na} ({pa}) vs deepfake {b}/{nb} ({pb}) khung nghi vấn"
+LIVE_DEMO_BURST_LEG_FMT = (
+    "dev {idx}: gốc {a}/{na} ({pa}) vs deepfake {b}/{nb} ({pb}) khung nghi vấn"
+)
 LIVE_DEMO_BURST_STATUS_FMT = "Burst đối chứng: {legs}"
 
 # --- Quét Deepfake trên file Video (bắt từng khung + cảnh báo dấu hiệu) ---
@@ -364,9 +376,13 @@ VIDEO_SUMMARY_FMT = "{susp}/{n} khung có dấu hiệu ({pct}) — {verdict}"
 VIDEO_STATUS_FMT = "Khung {i}/{n} ({t}s)"
 VIDEO_STATUS_DONE = "Quét xong {n} khung trong {ms}s"
 VIDEO_SELECT_FILE_FIRST = "Chưa chọn file video."
-VIDEO_MODEL_MISSING = "Chưa cài model ({spec}) — cài theo docs/third-party-models.md để bật lại."
+VIDEO_MODEL_MISSING = (
+    "Chưa cài model ({spec}) — cài theo docs/third-party-models.md để bật lại."
+)
 VIDEO_BTN_CONTROL = "Đối chứng khép kín (gốc vs Deepfake)…"
-A11Y_VIDEO_CONTROL = "Chạy đối chứng khép kín trên video: quét bản gốc, gắn mặt deepfake, quét lại"
+A11Y_VIDEO_CONTROL = (
+    "Chạy đối chứng khép kín trên video: quét bản gốc, gắn mặt deepfake, quét lại"
+)
 VIDEO_CONTROL_PICK_FACE = "Chọn ảnh chân dung làm mặt nguồn gắn Deepfake…"
 VIDEO_CONTROL_FACE_MISSING = (
     "Chưa tìm thấy ảnh mặt nguồn mặc định — chọn ảnh chân dung qua {btn}."

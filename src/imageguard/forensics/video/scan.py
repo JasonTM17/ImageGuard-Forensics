@@ -49,6 +49,7 @@ from imageguard.forensics.ml.face_detect import detect_faces_details
 from imageguard.forensics.registry import METHOD_SPECS, load_method
 
 DEFAULT_VIDEO_METHODS: tuple[str, ...] = (
+    "deepfake_physics",
     "deepfake",
     "deepfake_ml",
     "deepfake_screen",
@@ -147,6 +148,7 @@ class VideoScanReport:
     overall_screening: Verdict = Verdict.INCONCLUSIVE
     limitations: list[str] = field(default_factory=list)
     disclaimer: str = VIDEO_DISCLAIMER
+    temporal_summary: dict[str, Any] = field(default_factory=dict)
     created_at: str = ""
     tool_version: str = __version__
     thresholds_hash: str = ""
@@ -157,11 +159,15 @@ class VideoScanReport:
         summary: dict[str, dict[str, Any]] = {}
         for spec in self.methods:
             scores = [
-                o.score for fr in self.frame_results for o in fr.outcomes
+                o.score
+                for fr in self.frame_results
+                for o in fr.outcomes
                 if o.spec == spec and o.score is not None
             ]
             verdicts = [
-                o.verdict for fr in self.frame_results for o in fr.outcomes
+                o.verdict
+                for fr in self.frame_results
+                for o in fr.outcomes
                 if o.spec == spec
             ]
             summary[spec] = {
@@ -175,9 +181,7 @@ class VideoScanReport:
                 "inconclusive_frames": sum(
                     1 for v in verdicts if v is Verdict.INCONCLUSIVE
                 ),
-                "errors": sum(
-                    1 for v in verdicts if v is Verdict.ERROR
-                ),
+                "errors": sum(1 for v in verdicts if v is Verdict.ERROR),
             }
         return summary
 
@@ -198,13 +202,12 @@ class VideoScanReport:
             "methods": list(self.methods),
             "overall_screening": self.overall_screening.value,
             "suspicious_frames": n_susp,
-            "suspicious_ratio": round(
-                n_susp / self.sampled_frames, 4
-            ) if self.sampled_frames else 0.0,
+            "suspicious_ratio": round(n_susp / self.sampled_frames, 4)
+            if self.sampled_frames
+            else 0.0,
             "suspicious_timestamps_s": [
-                round(
-                    fr.timestamp_s, 3
-                ) for fr in self.frame_results
+                round(fr.timestamp_s, 3)
+                for fr in self.frame_results
                 if fr.verdict is Verdict.SUSPICIOUS_INDICATION
             ],
             "face_coverage": round(self.face_coverage, 4),
@@ -216,6 +219,7 @@ class VideoScanReport:
             "thresholds_hash": self.thresholds_hash,
             "wall_ms": self.wall_ms,
             "per_method": self.per_method_summary(),
+            "temporal": dict(self.temporal_summary),
             "frame_results": [fr.to_dict() for fr in self.frame_results],
         }
 
@@ -234,8 +238,13 @@ def _spec_availability(spec: str) -> tuple[bool, str]:
     """``(available, reason)`` — method ONNX thiếu/hỏng model thì bỏ khỏi quét.
 
     ``deepfake_ml`` / ``deepfake_screen`` cần file ONNX pin sha256; thiếu thì
-    auto-degrade thay vì ERROR trên mọi khung. Method khác luôn available.
+    auto-degrade thay vì ERROR trên mọi khung. ``deepfake_physics`` cần YuNet ONNX.
     """
+    if spec == "deepfake_physics":
+        from imageguard.forensics.ml.face_detect import yunet_integrity_error
+
+        issue = yunet_integrity_error()
+        return (True, "") if issue is None else (False, str(issue))
     module = _ONNX_AVAILABILITY.get(spec)
     if module is None:
         return True, ""
@@ -288,10 +297,18 @@ def _outcome_from_result(spec: str, res: AlgorithmResult) -> MethodOutcome:
         score_definition=res.score_definition,
         limitations=list(res.limitations),
         evidence_summary={
-            k: res.evidence[k] for k in (
-                "cue_unavailable", "fake_prob", "ensemble_score", "reason",
-                "flags", "spectral_peaks",
-            ) if k in res.evidence
+            k: res.evidence[k]
+            for k in (
+                "cue_unavailable",
+                "fake_prob",
+                "ensemble_score",
+                "reason",
+                "flags",
+                "spectral_peaks",
+                "chroma_420_detected",
+                "sensor_intact",
+            )
+            if k in res.evidence
         },
         duration_ms=res.duration_ms,
     )
@@ -310,6 +327,61 @@ def _frame_sharpness(bgr: np.ndarray) -> float:
     """Laplacian variance của khung — thước đo độ nét (thấp = mờ)."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+_CLASSIFIER_SPECS = frozenset({"deepfake_ml"})
+
+
+def _apply_physics_corroboration(
+    outcomes: list[MethodOutcome],
+    frame_verdict: Verdict,
+) -> tuple[Verdict, list[tuple[str, float | None]], bool]:
+    """Hậu kiểm cảnh báo/nhiễu của classifier ngoài phân phối bằng deepfake_physics.
+
+    - Luật B (Intact-Sensor Clearance): khi ``deepfake_physics`` trả ``NO_INDICATION``
+      với ``sensor_intact=True`` và ``score <= 0.10``, đồng thời mọi method chưa sạch
+      còn lại chỉ là ``deepfake_ml`` với điểm ``< 0.90``, trả ``NO_INDICATION`` để không
+      biến nhiễu vùng xám OOD thành khung ``INCONCLUSIVE``.
+    - Luật A (Corroboration Gate): khi ``deepfake_physics`` trả ``NO_INDICATION`` hoặc
+      ``INCONCLUSIVE`` và khung đang ``SUSPICIOUS_INDICATION`` chỉ do ``deepfake_ml``,
+      hạ khung xuống ``INCONCLUSIVE``.
+    Không tác động khi thiếu ``deepfake_physics`` hoặc physics trả ``NOT_APPLICABLE`` / ``ERROR``.
+    """
+    phys = next((o for o in outcomes if o.spec == "deepfake_physics"), None)
+    if phys is None or phys.verdict not in {
+        Verdict.NO_INDICATION,
+        Verdict.INCONCLUSIVE,
+    }:
+        return frame_verdict, [], False
+
+    if (
+        phys.verdict is Verdict.NO_INDICATION
+        and bool(phys.evidence_summary.get("sensor_intact"))
+        and phys.score is not None
+        and phys.score <= 0.10
+    ):
+        unresolved = [
+            o
+            for o in outcomes
+            if o.verdict not in {Verdict.NO_INDICATION, Verdict.NOT_APPLICABLE}
+        ]
+        if unresolved and all(
+            o.spec in _CLASSIFIER_SPECS and (o.score is None or o.score < 0.90)
+            for o in unresolved
+        ):
+            demoted = [
+                (o.spec, o.score)
+                for o in unresolved
+                if o.verdict is Verdict.SUSPICIOUS_INDICATION
+            ]
+            return Verdict.NO_INDICATION, demoted, True
+
+    if frame_verdict is not Verdict.SUSPICIOUS_INDICATION:
+        return frame_verdict, [], False
+    susp = [o for o in outcomes if o.verdict is Verdict.SUSPICIOUS_INDICATION]
+    if not susp or not all(o.spec in _CLASSIFIER_SPECS for o in susp):
+        return frame_verdict, [], False
+    return Verdict.INCONCLUSIVE, [(o.spec, o.score) for o in susp], False
 
 
 class VideoDeepfakeScanner:
@@ -375,9 +447,9 @@ class VideoDeepfakeScanner:
             if not available:
                 degraded.append(f"{spec}: {reason}")
         if degraded:
-            specs = [s for s in specs if s not in {
-                d.split(":", 1)[0] for d in degraded
-            }]
+            specs = [
+                s for s in specs if s not in {d.split(":", 1)[0] for d in degraded}
+            ]
         if not specs:
             return _err(
                 ErrorCode.UNSUPPORTED_FORMAT,
@@ -444,6 +516,12 @@ class VideoDeepfakeScanner:
             frames_with_face = 0
             was_cancelled = False
             yunet_limited = False
+            demoted_any = False
+            cleared_any = False
+            prev_hp_y: np.ndarray | None = None
+            prev_box: tuple[int, int, int, int] | None = None
+            flicker_ratios: list[float] = []
+            phys_scores: list[float] = []
 
             for i, target in enumerate(indices):
                 if cancelled(cancel):
@@ -472,30 +550,40 @@ class VideoDeepfakeScanner:
                 # Sharpness-aware sampling: khung mờ làm detector chấm sai cả
                 # hai phía — đọc thêm tối đa `sharp_retries` khung kế và chọn
                 # khung nét nhất; vẫn mờ thì ghi limitation để đọc điểm đúng.
+                #
+                # Ngân sách retry bị chặn bởi khung kế hoạch kế tiếp: không
+                # bao giờ consume mất một khung mà vòng lặp còn cần quét (nếu
+                # không, `cur` vượt `target` và scanner đọc nhầm khung trong
+                # khi vẫn ghi index cũ — bug lệch index/timestamp).
+                picked_index = target
                 sharpness = _frame_sharpness(frame)
-                if min_sharpness > 0.0 and sharpness < min_sharpness and sharp_retries > 0:
-                    best_s, best_f = sharpness, frame
-                    for _ in range(sharp_retries):
+                next_target = indices[i + 1] if i + 1 < len(indices) else total
+                retry_budget = max(0, min(sharp_retries, next_target - target - 1))
+                if min_sharpness > 0.0 and sharpness < min_sharpness:
+                    # retry_budget == 0 (video sát đuôi/không còn khung kế) chỉ
+                    # bỏ qua vòng đọc thêm — limitation "còn mờ" vẫn phải ghi.
+                    best_s, best_f, best_i = sharpness, frame, target
+                    for _ in range(retry_budget):
                         ok2, cand = cap.read()
                         if not ok2 or cand is None or not isinstance(cand, np.ndarray):
                             break
+                        cand_index = cur
                         cur += 1
                         s2 = _frame_sharpness(cand)
                         if s2 > best_s:
-                            best_s, best_f = s2, cand
+                            best_s, best_f, best_i = s2, cand, cand_index
                         if best_s >= min_sharpness:
                             break
-                    sharpness, frame = best_s, best_f
+                    sharpness, frame, picked_index = best_s, best_f, best_i
                     if sharpness < min_sharpness:
                         report.limitations.append(
-                            f"khung ~{target} còn mờ (sharpness={sharpness:.0f} "
+                            f"khung ~{picked_index} còn mờ (sharpness={sharpness:.0f} "
                             f"< {min_sharpness:.0f}) — điểm khung này kém tin cậy"
                         )
 
                 if progress_cb is not None:
                     stage = (
-                        f"khung {i + 1}/{len(indices)} "
-                        f"({self._ts(target, fps)}s)"
+                        f"khung {i + 1}/{len(indices)} ({self._ts(picked_index, fps)}s)"
                     )
                     progress_cb(
                         _PROGRESS_BASE + _PROGRESS_SPAN * (i + 1) / len(indices),
@@ -505,11 +593,11 @@ class VideoDeepfakeScanner:
                 fh, fw = frame.shape[:2]
                 if min(fw, fh) < min_side:
                     report.limitations.append(
-                        f"khung {target} cạnh {min(fw, fh)}px < min_side={min_side}px — bỏ qua"
+                        f"khung {picked_index} cạnh {min(fw, fh)}px < min_side={min_side}px — bỏ qua"
                     )
                     continue
 
-                doc = _frame_document(frame, target, p.name)
+                doc = _frame_document(frame, picked_index, p.name)
                 try:
                     faces = detect_faces_details(
                         frame,
@@ -545,22 +633,80 @@ class VideoDeepfakeScanner:
                     outcomes.append(outcome)
                     if res.verdict is Verdict.SUSPICIOUS_INDICATION:
                         score_txt = (
-                            f"điểm {res.score:.2f}" if res.score is not None else "không điểm"
+                            f"điểm {res.score:.2f}"
+                            if res.score is not None
+                            else "không điểm"
                         )
                         warnings.append(
                             f"{spec}: {score_txt} — dấu hiệu nghi vấn trên khung "
-                            f"{target} ({self._ts(target, fps)}s)"
+                            f"{picked_index} ({self._ts(picked_index, fps)}s)"
                         )
                         frame_verdict = Verdict.SUSPICIOUS_INDICATION
-                    elif res.verdict is Verdict.INCONCLUSIVE or res.verdict is Verdict.ERROR and frame_verdict is not Verdict.SUSPICIOUS_INDICATION:
+                    elif (
+                        res.verdict in {Verdict.INCONCLUSIVE, Verdict.ERROR}
+                        and frame_verdict is not Verdict.SUSPICIOUS_INDICATION
+                    ):
                         frame_verdict = Verdict.INCONCLUSIVE
                 if cancelled(cancel) and not outcomes:
                     was_cancelled = True
                     break
 
+                frame_verdict, demoted, cleared_intact = _apply_physics_corroboration(
+                    outcomes, frame_verdict
+                )
+                if demoted:
+                    demoted_any = True
+                    warnings = [
+                        (
+                            f"{spec}: điểm {score:.2f} — classifier ngoài phân phối, "
+                            f"chưa được vật lý cảm biến xác nhận (khung {picked_index})"
+                            if score is not None
+                            else f"{spec}: classifier ngoài phân phối, chưa được vật lý cảm biến xác nhận (khung {picked_index})"
+                        )
+                        for spec, score in demoted
+                    ]
+                elif cleared_intact:
+                    cleared_any = True
+                    warnings = []
+
+                phys_o = next(
+                    (o for o in outcomes if o.spec == "deepfake_physics"), None
+                )
+                if phys_o is not None and phys_o.score is not None:
+                    phys_scores.append(float(phys_o.score))
+
+                cur_y = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                cur_hp = cur_y - cv2.GaussianBlur(cur_y, (5, 5), 0.0)
+                if face_boxes:
+                    cur_box = face_boxes[0]
+                    if (
+                        prev_hp_y is not None
+                        and prev_box is not None
+                        and prev_hp_y.shape == cur_hp.shape
+                    ):
+                        bx, by, bw, bh = cur_box
+                        x0 = max(0, bx)
+                        y0 = max(0, by)
+                        x1 = min(fw, bx + bw)
+                        y1 = min(fh, by + bh)
+                        if x1 - x0 >= 16 and y1 - y0 >= 16:
+                            face_mask_t = np.zeros((fh, fw), dtype=bool)
+                            face_mask_t[y0:y1, x0:x1] = True
+                            delta_hp = np.abs(cur_hp - prev_hp_y)
+                            r_face = float(np.mean(delta_hp[face_mask_t]))
+                            bg_mask_t = ~face_mask_t
+                            if np.any(bg_mask_t):
+                                r_bg = float(np.mean(delta_hp[bg_mask_t]))
+                                flicker_ratios.append(r_face / max(r_bg, 0.25))
+                    prev_hp_y = cur_hp
+                    prev_box = cur_box
+                else:
+                    prev_hp_y = None
+                    prev_box = None
+
                 fr = FrameScanResult(
-                    frame_index=target,
-                    timestamp_s=self._ts_value(target, fps),
+                    frame_index=picked_index,
+                    timestamp_s=self._ts_value(picked_index, fps),
                     frame_sha256=doc.sha256,
                     width=fw,
                     height=fh,
@@ -581,6 +727,36 @@ class VideoDeepfakeScanner:
                 report.limitations.append(
                     f"quét bị huỷ sau {report.sampled_frames}/{len(indices)} khung"
                 )
+            if demoted_any:
+                report.limitations.append(
+                    "cảnh báo đơn lẻ của classifier (deepfake_ml/deepfake_screen) chưa được "
+                    "deepfake_physics xác nhận trên một số khung — hạ xuống inconclusive"
+                )
+            if cleared_any:
+                report.limitations.append(
+                    "vật lý cảm biến nguyên bản (CFA/chroma lattice intact, score≤0.10) "
+                    "phủ quyết nhiễu vùng xám ngoài phân phối của deepfake_ml"
+                )
+
+            report.temporal_summary = {
+                "pairs": len(flicker_ratios),
+                "temporal_flicker_ratio": (
+                    round(float(np.mean(flicker_ratios)), 4) if flicker_ratios else None
+                ),
+                "physics_std": (
+                    round(float(np.std(phys_scores)), 4)
+                    if len(phys_scores) >= 2
+                    else None
+                ),
+                "physics_iqr": (
+                    round(
+                        float(np.percentile(phys_scores, 75) - np.percentile(phys_scores, 25)),
+                        4,
+                    )
+                    if len(phys_scores) >= 2
+                    else None
+                ),
+            }
 
             sampled = max(len(report.frame_results), 1)
             report.face_coverage = frames_with_face / sampled
@@ -612,14 +788,14 @@ class VideoDeepfakeScanner:
         any_susp = any(fr.verdict is Verdict.SUSPICIOUS_INDICATION for fr in frames)
         if any_susp:
             report.suspicious_frame_indices = [
-                fr.frame_index for fr in frames
+                fr.frame_index
+                for fr in frames
                 if fr.verdict is Verdict.SUSPICIOUS_INDICATION
             ]
             return Verdict.SUSPICIOUS_INDICATION
         all_na = report.face_coverage == 0.0 and all(
-            fr.outcomes and all(
-                o.verdict is Verdict.NOT_APPLICABLE for o in fr.outcomes
-            )
+            fr.outcomes
+            and all(o.verdict is Verdict.NOT_APPLICABLE for o in fr.outcomes)
             for fr in frames
         )
         if all_na:
@@ -627,9 +803,7 @@ class VideoDeepfakeScanner:
                 "không có mặt nào trên các khung lấy mẫu — bộ dò vùng mặt không áp dụng"
             )
             return Verdict.NOT_APPLICABLE
-        any_inconclusive = any(
-            fr.verdict is Verdict.INCONCLUSIVE for fr in frames
-        )
+        any_inconclusive = any(fr.verdict is Verdict.INCONCLUSIVE for fr in frames)
         if any_inconclusive or report.cancelled:
             return Verdict.INCONCLUSIVE
         return Verdict.NO_INDICATION
@@ -640,7 +814,6 @@ class VideoDeepfakeScanner:
             return int(self.cfg.value("deepfake_ml", "detect_max_side"))
         except KeyError:
             return 1280
-
 
 
 def video_scan_report_to_dict(report: VideoScanReport) -> dict[str, Any]:

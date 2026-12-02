@@ -49,20 +49,57 @@ def main() -> int:
     )
     ap.add_argument("video", type=Path, help="file video đầu vào (mp4/avi/mkv…)")
     ap.add_argument(
-        "--source-face", type=Path, default=None,
+        "--source-face",
+        type=Path,
+        default=None,
         help="ảnh chân dung làm mặt nguồn gắn vào (mặc định: CoC case-03 nếu có)",
     )
     ap.add_argument(
-        "--out", type=Path, default=None,
+        "--out",
+        type=Path,
+        default=None,
         help="thư mục xuất evidence pack (mặc định: data/video_demo)",
     )
     ap.add_argument(
-        "--methods", default="deepfake,deepfake_ml,deepfake_screen",
-        help="bộ dò quét từng khung (mặc định: cues + GenConViT + CoC)",
+        "--methods",
+        default="deepfake_physics,deepfake,deepfake_ml,deepfake_screen",
+        help="bộ dò quét từng khung (mặc định: physics + cues + GenConViT + CoC)",
     )
     ap.add_argument(
-        "--max-frames", type=int, default=16,
+        "--max-frames",
+        type=int,
+        default=16,
         help="số khung lấy mẫu mỗi chân (mặc định 16 để demo nhanh)",
+    )
+    ap.add_argument(
+        "--engine",
+        choices=("auto", "neural", "poisson"),
+        default="auto",
+        help="engine ghép mặt (mặc định auto: ưu tiên neural full-face nếu đã tải model)",
+    )
+    ap.add_argument(
+        "--neural",
+        action="store_true",
+        help="ép dùng engine neural (tương thích ngược cho --engine neural)",
+    )
+    ap.add_argument(
+        "--boost",
+        type=int,
+        default=2,
+        choices=(1, 2, 4),
+        help="pixel-boost neural (2 = mặc định cân bằng; 4 = tối đa; 1 = nhanh)",
+    )
+    ap.add_argument(
+        "--enhance",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="GFPGAN 1.4 phục hồi 512px (mặc định tự bật nếu có model)",
+    )
+    ap.add_argument(
+        "--lossless",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="xuất FFV1 (.mkv) không nén mất mát (mặc định tự bật khi video đầu vào là .mkv)",
     )
     args = ap.parse_args()
 
@@ -78,10 +115,30 @@ def main() -> int:
         print("Chưa có ảnh mặt nguồn — dùng --source-face <ảnh chân dung>")
         return 2
 
+    from imageguard.evaluation.neural_swap import gfpgan_available, neural_swap_error
     from imageguard.evaluation.video_deepfake_demo import (
         run_video_deepfake_control,
     )
 
+    engine = (
+        "neural"
+        if args.neural
+        else (
+            ("neural" if neural_swap_error() is None else "poisson")
+            if args.engine == "auto"
+            else args.engine
+        )
+    )
+    enhance_flag = (
+        (engine == "neural" and gfpgan_available())
+        if args.enhance is None
+        else bool(args.enhance)
+    )
+    lossless_flag = (
+        (args.video.suffix.lower() == ".mkv")
+        if args.lossless is None
+        else bool(args.lossless)
+    )
     out_dir = args.out or (data_root() / "video_demo")
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
     print(f"Video    : {args.video.name}")
@@ -94,10 +151,15 @@ def main() -> int:
 
     try:
         payload = run_video_deepfake_control(
-            args.video, out_dir,
+            args.video,
+            out_dir,
             source_bgr=_load_face(source_path),
             methods=methods,
             max_frames=args.max_frames,
+            engine=engine,
+            boost=args.boost,
+            enhance=enhance_flag,
+            lossless=lossless_flag,
             progress_cb=_progress,
         )
     except ValueError as exc:

@@ -5,6 +5,41 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
 
 ## [Unreleased]
 
+### Deepface Full-Face & Chuyên sâu Nhận diện — đối chứng camera trực tiếp 2026-12-02
+
+- **Engine ghép mặt NEURAL full-face** (`hyperswap_1a_256` + ArcFace w600k,
+  fallback `inswapper_128_fusion`): mask **giải phẫu 68 điểm 2DFAN-4 + phân
+  đoạn ngữ nghĩa BiSeNet 19 lớp + occlusion XSeg**, hòa trộn kim tự tháp
+  Laplacian 4 tầng, khớp shading CIELab cục bộ, lọc mốc One-Euro chống rung
+  video; sửa thứ tự kênh RGB theo spec model và bỏ lỗi bình phương mask khi
+  composite. Đo cross-swap trên ảnh camera thật: `cos_src=+0,656`,
+  landmark drift `6,2px (2,1%)`, SSIM khung `0,982`, mask phủ trọn mặt —
+  regression `tests/test_neural_swap.py::test_neural_swap_identity_and_pose_transfer`.
+- **`deepfake_physics` (method mới, SUSPICIOUS-capable):** Bayer CFA KV-SRM
+  gap + Color-Difference SRM ratio trên **pixel gốc chưa warp**, dốc phổ
+  2D-FFT Durall, lệch lưới sắc độ, guard 4:2:0 chống báo nhầm ảnh nén. Kiểm
+  chứng độc lập ca trực: 5/5 khung webcam thật `no_indication`
+  (`cfa_gap 0,009–0,017`), 5/5 ảnh neural full-face swap `suspicious`
+  0,83–0,85 (`cfa_gap 0,159–0,286`) — bắt đúng swap mà GenConViT bỏ
+  (0,054). Ngưỡng `calibrated:native-cfa-srm-20261202` trong
+  `configs/thresholds.yaml`.
+- **`deepfake_multicam` (method mới):** đối chứng chéo hai cảm biến — ArcFace
+  identity cosine giữa khung dev0↔dev1 + EAR/MAR 68 điểm + sàng lọc physics/ML
+  từng luồng; phát hiện deepfake một-camera bằng bất đồng bộ danh tính
+  (0,677 cặp thật vs ≤0,134 khi một luồng bị ghép).
+- **Camera sống đa thiết bị:** burst `--camera 0 1` engine neural — webcam
+  laptop `0/6 → 6/6 khung nghi vấn (physics TB 0,827)`; kịch bản quay→ghép→quét
+  video `2/10 → 10/10 (physics TB 0,819)`; lane USB trên footage 720p được ghi
+  trung thực: re-encode mp4v (4:2:0) làm guard abstain — khuyến nghị nguồn
+  lossless FFV1. Thiết bị mở ở 720p MJPG + floor khung theo **tốc độ cấp thực**
+  của camera (sửa lỗi "Video quá ngắn" trên webcam thiếu sáng chỉ cấp ~3,4fps).
+- **Sửa scanner video:** khung mờ ở đuôi video vẫn ghi limitation khi ngân
+  sách retry = 0 (regression `test_scan_sharpness_field_and_retry_limitation`),
+  index/timestamp khớp khung thật đã chọn; `demo_video_deepfake.py` mặc định
+  quét cả `deepfake_physics`.
+- **Tài liệu đối chứng ca trực:** `docs/deepfake-facefit-validation-2026-12-02.md`
+  (toàn bộ số liệu ở trên tái hiện được bằng lệnh ghi trong file).
+
 ### Package B + Hardening (`DeepfakeEnsemble` Domain-Gated, `DIP v2`, Multi-Face YuNet, Fast Chunked Keypoint & Dual-Camera Isolation) — 2026-11-30
 
 - **Domain-Gated `DeepfakeEnsemble`:** Bổ sung `promotion_ml_thresh = 0.90` và `screen_clear_veto = 0.50` trong `configs/thresholds.yaml` + `deepfake_ensemble.py` (sửa lỗi chia đôi mẫu cụm ở `fusion_dev_driver.py` trong `fusion-dev-results-v2.json`), tách chính xác `promotion_blocked_by_screen_veto` và `promotion_blocked_reason` (`screen_clear_veto` vs `below_promotion_ml_thresh`) kèm giải thích tường minh trong `limitations[0]`. Trên 1.040 ảnh `dev`, `C6_domain_gated` đạt `decided TPR = 82.93%` và `decided FPR = 4.97% <= 5%`; replay một lần trên 716 ảnh `test` CoC giảm báo nhầm từ `35.3%` xuống `3.89%` (`flag_yield_fake = 87.36%`). Lưu ý: trên deepfake số thuần (`CoC <= 0.50`), `deepfake_ml` vẫn cảnh báo độc lập trong `Chế độ Camera / AI`.

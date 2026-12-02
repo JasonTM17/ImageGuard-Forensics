@@ -92,3 +92,30 @@ def test_record_device_video_camera_not_opened(tmp_path: Path, monkeypatch) -> N
     _install_fake(monkeypatch, frame, opened=False)
     with pytest.raises(RuntimeError, match="Không mở được"):
         camera_mod.record_device_video(0, tmp_path / "x.mp4", duration_s=0.3)
+
+
+def test_record_device_video_slow_device_passes_adaptive_floor(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Regression (đo thật 2026-12-02): webcam 720p thiếu sáng chỉ cấp ~3,4 fps.
+
+    Fake clock tiến 0,3 s mỗi lần read (thiết bị chậm hơn fps yêu cầu). Sàn cũ
+    ``duration*fps*0.5`` sẽ raise oan (27 < 48 khung); sàn mới tính theo TỐC
+    CUNG CẤP THỰC của thiết bị nên clip hợp lệ vẫn được trả về.
+    """
+    frame = np.full((64, 64, 3), 100, np.uint8)
+    _install_fake(monkeypatch, frame)
+    ticks = {"t": 0.0}
+    monkeypatch.setattr(camera_mod.time, "monotonic", lambda: ticks["t"])
+
+    def _slow_read(self):
+        ticks["t"] += 0.3
+        self.reads += 1
+        return True, self._frame.copy()
+
+    monkeypatch.setattr(_FakeCapture, "read", _slow_read)
+    out = tmp_path / "slow.mp4"
+    path = camera_mod.record_device_video(
+        0, out, duration_s=12.0, fps=8.0, warmup_frames=1,
+    )
+    assert path == out and path.is_file()

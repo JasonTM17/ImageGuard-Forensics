@@ -5,7 +5,11 @@ from __future__ import annotations
 import pytest
 
 from imageguard.evaluation import deepfake_ensemble_study as study
-from imageguard.ui.method_presets import DEEPFAKE_SCREENING_METHODS
+
+# Nghiên cứu replay lại giao thức ba lane đã đăng ký trước khi
+# `deepfake_physics` tồn tại; vì vậy fixture ánh xạ theo lane của study,
+# không theo preset UI (preset có thể mở rộng).
+STUDY_LANES = tuple(study.SCREENING_METHODS)
 
 
 def _row(label, group, *verdicts):
@@ -19,7 +23,7 @@ def _row(label, group, *verdicts):
     }
     scores = {"flagged": 0.9, "not_flagged": 0.1, "abstained": 0.5, "unavailable": None}
     detectors = {}
-    for key, verdict in zip(DEEPFAKE_SCREENING_METHODS, verdicts, strict=True):
+    for key, verdict in zip(STUDY_LANES, verdicts, strict=True):
         decision = decisions[verdict]
         detectors[key] = {
             "verdict": verdict,
@@ -60,7 +64,7 @@ def test_stack_retains_standalone_flags_and_does_not_treat_missing_results_as_cl
 
     result = study.summarize_screening_stack(rows)
 
-    assert tuple(result["methods"]) == DEEPFAKE_SCREENING_METHODS
+    assert tuple(result["methods"]) == STUDY_LANES
     assert result["decision_field"] == "fused_verdict"
     assert result["n_decided"] == 3
     assert result["n_abstained"] == result["n_unavailable"] == 1

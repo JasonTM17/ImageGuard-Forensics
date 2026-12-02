@@ -43,6 +43,8 @@ from imageguard.evaluation.face_swap_demo import (
 from imageguard.forensics.ml.face_detect import yunet_integrity_error
 from imageguard.forensics.registry import load_method
 from imageguard.forensics.video.scan import (
+    MethodOutcome,
+    _apply_physics_corroboration,
     _spec_availability,
 )
 
@@ -60,9 +62,14 @@ def _frame_doc(bgr: np.ndarray, index: int) -> ImageDocument:
     h, w = bgr.shape[:2]
     digest = hashlib.sha256(np.ascontiguousarray(bgr)).hexdigest()
     return ImageDocument(
-        array=bgr, width=w, height=h, channels=3,
-        image_format="camera-frame", sha256=digest,
-        file_bytes=int(bgr.nbytes), file_name=f"camera_burst_f{index:02d}",
+        array=bgr,
+        width=w,
+        height=h,
+        channels=3,
+        image_format="camera-frame",
+        sha256=digest,
+        file_bytes=int(bgr.nbytes),
+        file_name=f"camera_burst_f{index:02d}",
         exif={},
     )
 
@@ -71,6 +78,8 @@ _SPEC_TO_METHOD = {
     "deepfake": MethodName.DEEPFAKE_CUES,
     "deepfake_ml": MethodName.DEEPFAKE_ML,
     "deepfake_screen": MethodName.DEEPFAKE_SCREEN_COC,
+    "deepfake_physics": MethodName.DEEPFAKE_PHYSICS,
+    "deepfake_multicam": MethodName.DEEPFAKE_MULTICAM,
     "deepfake_ensemble": MethodName.DEEPFAKE_ENSEMBLE,
     "aigen_cues": MethodName.AIGEN_CUES,
 }
@@ -99,13 +108,16 @@ def scan_frame_outcomes(
         try:
             results.append(load_method(spec).analyze(doc, cfg, cancel))
         except Exception as exc:  # noqa: BLE001 - method isolation per-frame
-            results.append(AlgorithmResult(
-                method=_method_enum(spec),
-                verdict=Verdict.ERROR,
-                score=None, score_definition="",
-                evidence={"error": type(exc).__name__},
-                limitations=["method lỗi trên khung camera này"],
-            ))
+            results.append(
+                AlgorithmResult(
+                    method=_method_enum(spec),
+                    verdict=Verdict.ERROR,
+                    score=None,
+                    score_definition="",
+                    evidence={"error": type(exc).__name__},
+                    limitations=["method lỗi trên khung camera này"],
+                )
+            )
     return results
 
 
@@ -130,11 +142,23 @@ def _leg_stats(
     for i, bgr in enumerate(frames):
         outcomes = scan_frame_outcomes(bgr, methods, cfg, cancel)
         frame_verdict = Verdict.NO_INDICATION
+        norm_outcomes: list[MethodOutcome] = []
         entry: dict[str, Any] = {"index": i, "methods": {}}
         for res in outcomes:
             # AlgorithmResult.method là giá trị ENUM (vd deepfake_cues);
             # chuẩn hoá về registry spec (vd deepfake) cho khớp keys.
             spec = _SPEC_BY_METHOD.get(res.method.value, res.method.value)
+            norm_outcomes.append(
+                MethodOutcome(
+                    spec=spec,
+                    verdict=res.verdict,
+                    score=res.score,
+                    evidence_summary={
+                        "sensor_intact": bool(res.evidence.get("sensor_intact")),
+                        "chroma_420_detected": res.evidence.get("chroma_420_detected"),
+                    },
+                )
+            )
             entry["methods"][spec] = {
                 "verdict": res.verdict.value,
                 "score": None if res.score is None else round(float(res.score), 4),
@@ -148,6 +172,9 @@ def _leg_stats(
                 and frame_verdict is not Verdict.SUSPICIOUS_INDICATION
             ):
                 frame_verdict = Verdict.INCONCLUSIVE
+        frame_verdict, _demoted, _cleared = _apply_physics_corroboration(
+            norm_outcomes, frame_verdict
+        )
         if frame_verdict is Verdict.SUSPICIOUS_INDICATION:
             suspicious += 1
         entry["verdict"] = frame_verdict.value
@@ -181,17 +208,19 @@ def _markdown(payload: dict[str, Any], legs: list[dict[str, Any]]) -> str:
         "",
         f"- Thời điểm: {payload['created_at']}",
         f"- Công cụ: ImageGuard Forensics v{__version__}",
-        (f"- Camera: device {payload['device_index']} · {payload['frame_count']} khung "
-         f"cách nhau {payload['frame_interval_s']}s"),
+        (
+            f"- Camera: device {payload['device_index']} · {payload['frame_count']} khung "
+            f"cách nhau {payload['frame_interval_s']}s"
+        ),
         f"- Mặt nguồn gắn: {payload['source_face']}",
         f"- Bộ dò: {', '.join(payload['methods'])}",
         "",
         "## Kết quả hai chân",
         "",
-        "| Chân | Khung nghi vấn | " + " | ".join(
-            f"TB {m}" for m in payload["methods"]
-        ) + " |",
-        "| --- | --- " * (2 + len(payload["methods"])) + "|",
+        "| Chân | Khung nghi vấn | "
+        + " | ".join(f"TB {m}" for m in payload["methods"])
+        + " |",
+        "| --- " * (2 + len(payload["methods"])) + "|",
     ]
     for leg in legs:
         cells = [
@@ -210,15 +239,17 @@ def _markdown(payload: dict[str, Any], legs: list[dict[str, Any]]) -> str:
     for i in range(max(len(clean["per_frame"]), len(fake["per_frame"]))):
         a = clean["per_frame"][i] if i < len(clean["per_frame"]) else None
         b = fake["per_frame"][i] if i < len(fake["per_frame"]) else None
-        # TB của method kết luận đầu tiên để bảng gọn (GenConViT nếu có).
+
+        # Điểm đại diện của method chính (ưu tiên vật lý cảm biến nếu có).
         def _ml(entry: dict | None) -> str:
             if entry is None:
                 return "—"
-            for spec in ("deepfake_ml", "deepfake_screen", "deepfake"):
+            for spec in ("deepfake_physics", "deepfake_ml", "deepfake_screen", "deepfake"):
                 info = entry["methods"].get(spec)
                 if info and info["score"] is not None:
                     return _fmt(info["score"])
             return "—"
+
         lines.append(f"| f{i:02d} | {_ml(a)} | {_ml(b)} |")
     lines += [
         "",
@@ -245,6 +276,8 @@ def run_camera_deepfake_control(
     blend_mode: str = "poisson",
     smooth_skin: bool = True,
     engine: str = "poisson",
+    boost: int = 1,
+    enhance: bool | None = None,
     source_face_label: str = "",
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
@@ -254,7 +287,7 @@ def run_camera_deepfake_control(
     Raise ``ValueError`` cho lỗi hạ tầng (YuNet/mặt nguồn/camera) —
     caller (CLI/GUI) quyết định cách hiển thị. Chạy được với webcam nội bộ
     (index 0) lẫn camera USB ngoài (index ≥ 1). ``engine="neural"`` dùng
-    inswapper_128+arcface (phủ trọn khuôn mặt) thay Poisson classical.
+    hyperswap/inswapper + arcface (phủ trọn khuôn mặt) thay Poisson classical.
     """
     yunet_err = yunet_integrity_error()
     if yunet_err is not None:
@@ -270,7 +303,12 @@ def run_camera_deepfake_control(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    chosen = methods or ["deepfake", "deepfake_ml", "deepfake_screen"]
+    chosen = methods or [
+        "deepfake_physics",
+        "deepfake",
+        "deepfake_ml",
+        "deepfake_screen",
+    ]
     degraded: list[str] = []
     specs: list[str] = []
     for spec in chosen:
@@ -281,8 +319,7 @@ def run_camera_deepfake_control(
             degraded.append(f"{spec}: {reason}")
     if not specs:
         raise ValueError(
-            "mọi bộ dò chọn đều cần model chưa cài — "
-            "chạy scripts/download_models.py"
+            "mọi bộ dò chọn đều cần model chưa cài — chạy scripts/download_models.py"
         )
 
     def _p(frac: float, stage: str) -> None:
@@ -295,7 +332,10 @@ def run_camera_deepfake_control(
     _p(0.05, f"mở camera {device_index} và chụp burst {frame_count} khung")
     try:
         frames, _times = _read_spaced_frame_burst_from_device(
-            device_index, warmup_frames, frame_count, frame_interval_s,
+            device_index,
+            warmup_frames,
+            frame_count,
+            frame_interval_s,
         )
     except (RuntimeError, TypeError, ValueError) as exc:
         raise ValueError(f"camera {device_index} không chụp được: {exc}") from exc
@@ -303,12 +343,17 @@ def run_camera_deepfake_control(
         raise ValueError("camera không trả về khung nào")
 
     # --- 2. gắn mặt deepfake từng khung ---
+    enhance_flag = False
     if engine == "neural":
-        _p(0.35, "gắn mặt Deepfake NEURAL (inswapper_128 + arcface) từng khung")
-        from imageguard.evaluation.neural_swap import NeuralFaceSwapper
+        _p(0.35, "gắn mặt Deepfake NEURAL (full-face 68-pt + BiSeNet/XSeg) từng khung")
+        from imageguard.evaluation.neural_swap import (
+            NeuralFaceSwapper,
+            gfpgan_available,
+        )
 
         swapper = NeuralFaceSwapper()
         neural_prepared = swapper.prepare_source(source_bgr)
+        enhance_flag = gfpgan_available() if enhance is None else bool(enhance)
         prepared = None
     else:
         _p(0.35, "gắn mặt Deepfake (YuNet + CIELab + Poisson) từng khung")
@@ -321,11 +366,18 @@ def run_camera_deepfake_control(
             raise ValueError("đã huỷ giữa lúc gắn mặt")
         try:
             if swapper is not None:
-                fake_frame, _meta = swapper.swap(frame, neural_prepared)
+                fake_frame, _meta = swapper.swap(
+                    frame,
+                    neural_prepared,
+                    boost=boost,
+                    enhance=enhance_flag,
+                )
             else:
                 fake_frame, _meta = synthesize_face_swap_prepared(
-                    frame, prepared,
-                    blend_mode=blend_mode, smooth_skin=smooth_skin,
+                    frame,
+                    prepared,
+                    blend_mode=blend_mode,
+                    smooth_skin=smooth_skin,
                 )
         except ValueError:
             continue  # khung không có mặt — loại khỏi chân deepfake
@@ -346,6 +398,11 @@ def run_camera_deepfake_control(
 
     legs = [clean_leg, fake_leg]
     fh, fw = frames[0].shape[:2]
+    src_label = (
+        source_face_label
+        or (prepared.label if prepared is not None else "neural-source")
+        or "source"
+    )
     payload: dict[str, Any] = {
         "kind": "camera_deepfake_control",
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -356,10 +413,12 @@ def run_camera_deepfake_control(
         "frame_height": int(fh),
         "frame_interval_s": frame_interval_s,
         "warmup_frames": warmup_frames,
-        "source_face": source_face_label or prepared.label or "source",
+        "source_face": src_label,
         "blend_mode": blend_mode,
         "smooth_skin": smooth_skin,
         "engine": engine,
+        "boost": boost,
+        "enhance": enhance_flag,
         "methods": specs,
         "legs": legs,
         "disclaimer": CAMERA_CONTROL_DISCLAIMER,
@@ -376,19 +435,28 @@ def run_camera_deepfake_control(
         _save_png(frame, out / f"camera_deepfake_f{i:02d}.png")
     json_path = out / "camera_control.json"
     json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8",
+        json.dumps(payload, ensure_ascii=False, indent=1),
+        encoding="utf-8",
     )
     (out / "camera_control.md").write_text(
-        _markdown(payload, legs), encoding="utf-8",
+        _markdown(payload, legs),
+        encoding="utf-8",
     )
     plate_path = None
     if sample_orig is not None and sample_fake is not None:
         plate = render_before_after_comparison_plate(
-            sample_orig, sample_fake,
-            [f"Verdict: {clean_leg['suspicious_frames']}/{clean_leg['frames']} khung nghi vấn",
-             f"GenConViT TB: {_fmt(clean_leg['mean_scores'].get('deepfake_ml'))}"],
-            [f"Verdict: {fake_leg['suspicious_frames']}/{fake_leg['frames']} khung nghi vấn",
-             f"GenConViT TB: {_fmt(fake_leg['mean_scores'].get('deepfake_ml'))}"],
+            sample_orig,
+            sample_fake,
+            [
+                f"Verdict: {clean_leg['suspicious_frames']}/{clean_leg['frames']} khung nghi vấn",
+                f"Physics CFA TB: {_fmt(clean_leg['mean_scores'].get('deepfake_physics'))}",
+                f"GenConViT TB: {_fmt(clean_leg['mean_scores'].get('deepfake_ml'))}",
+            ],
+            [
+                f"Verdict: {fake_leg['suspicious_frames']}/{fake_leg['frames']} khung nghi vấn",
+                f"Physics CFA TB: {_fmt(fake_leg['mean_scores'].get('deepfake_physics'))}",
+                f"GenConViT TB: {_fmt(fake_leg['mean_scores'].get('deepfake_ml'))}",
+            ],
             title="ImageGuard — Đối chứng Camera sống: khung gốc vs gắn mặt Deepfake",
         )
         plate_path = out / "camera_control_plate.png"
@@ -401,7 +469,8 @@ def run_camera_deepfake_control(
         "frames_dir": str(out),
     }
     json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8",
+        json.dumps(payload, ensure_ascii=False, indent=1),
+        encoding="utf-8",
     )
     _p(1.0, "done")
     return payload
@@ -415,14 +484,16 @@ def _multi_markdown(combined: dict[str, Any]) -> str:
         "",
         f"- Thời điểm: {combined['created_at']}",
         f"- Công cụ: ImageGuard Forensics v{__version__}",
-        (f"- Thiết bị: {', '.join(f'device {d}' for d in combined['device_indices'])} · "
-         f"{combined['frame_count']} khung/camera cách {combined['frame_interval_s']}s"),
+        (
+            f"- Thiết bị: {', '.join(f'device {d}' for d in combined['device_indices'])} · "
+            f"{combined['frame_count']} khung/camera cách {combined['frame_interval_s']}s"
+        ),
         f"- Mặt nguồn gắn: {combined['source_face']}",
         f"- Bộ dò: {', '.join(methods)}",
         "",
-        "| Camera | Chân | Khung nghi vấn | " + " | ".join(
-            f"TB {m}" for m in methods
-        ) + " |",
+        "| Camera | Chân | Khung nghi vấn | "
+        + " | ".join(f"TB {m}" for m in methods)
+        + " |",
         "| --- " * (3 + len(methods)) + "|",
     ]
     for device in combined["devices"]:
@@ -496,36 +567,48 @@ def run_multi_camera_deepfake_control(
             break
         lo, hi = slot / n, (slot + 1) / n
 
-        def _cb(frac: float, stage: str, _lo: float = lo, _hi: float = hi,
-                _idx: int = idx) -> None:
+        def _cb(
+            frac: float, stage: str, _lo: float = lo, _hi: float = hi, _idx: int = idx
+        ) -> None:
             if progress_cb is not None:
                 progress_cb(_lo + (_hi - _lo) * frac, f"[camera {_idx}] {stage}")
 
         try:
             payload = run_camera_deepfake_control(
-                idx, source_bgr, out / f"dev{idx}",
-                frame_count=frame_count, frame_interval_s=frame_interval_s,
-                warmup_frames=warmup_frames, methods=methods, cfg=cfg,
-                blend_mode=blend_mode, smooth_skin=smooth_skin,
+                idx,
+                source_bgr,
+                out / f"dev{idx}",
+                frame_count=frame_count,
+                frame_interval_s=frame_interval_s,
+                warmup_frames=warmup_frames,
+                methods=methods,
+                cfg=cfg,
+                blend_mode=blend_mode,
+                smooth_skin=smooth_skin,
                 engine=engine,
                 source_face_label=source_face_label,
-                progress_cb=_cb, cancel=cancel,
+                progress_cb=_cb,
+                cancel=cancel,
             )
         except ValueError as exc:
-            failures.append({
-                "device_index": idx,
-                "status": "error",
-                "message": str(exc),
-            })
+            failures.append(
+                {
+                    "device_index": idx,
+                    "status": "error",
+                    "message": str(exc),
+                }
+            )
             continue
-        devices.append({
-            "device_index": idx,
-            "status": "ok",
-            "frame_width": payload["frame_width"],
-            "frame_height": payload["frame_height"],
-            "legs": payload["legs"],
-            "evidence_dir": f"dev{idx}",
-        })
+        devices.append(
+            {
+                "device_index": idx,
+                "status": "ok",
+                "frame_width": payload["frame_width"],
+                "frame_height": payload["frame_height"],
+                "legs": payload["legs"],
+                "evidence_dir": f"dev{idx}",
+            }
+        )
 
     combined: dict[str, Any] = {
         "kind": "camera_multi_deepfake_control",
@@ -535,15 +618,145 @@ def run_multi_camera_deepfake_control(
         "frame_count": frame_count,
         "frame_interval_s": frame_interval_s,
         "source_face": source_face_label or "source",
-        "methods": methods or ["deepfake", "deepfake_ml", "deepfake_screen"],
+        "methods": methods
+        or ["deepfake_physics", "deepfake", "deepfake_ml", "deepfake_screen"],
         "devices": devices,
         "failures": failures,
         "disclaimer": CAMERA_CONTROL_DISCLAIMER,
     }
     (out / "camera_multi_control.json").write_text(
-        json.dumps(combined, ensure_ascii=False, indent=1), encoding="utf-8",
+        json.dumps(combined, ensure_ascii=False, indent=1),
+        encoding="utf-8",
     )
     (out / "camera_multi_control.md").write_text(
-        _multi_markdown(combined), encoding="utf-8",
+        _multi_markdown(combined),
+        encoding="utf-8",
     )
     return combined
+
+
+def run_cross_camera_deepfake_control(
+    primary_index: int,
+    secondary_index: int,
+    source_bgr: np.ndarray,
+    out_dir: str | Path,
+    *,
+    engine: str = "neural",
+    enhance: bool | None = None,
+    cfg: ThresholdSet | None = None,
+    progress_cb: ProgressCB = None,
+    cancel: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Đối chứng đa camera đồng bộ: chụp (devA, devB) thật → tráo mặt devB → dò chéo ArcFace & Physics."""
+    from imageguard.forensics.ml.multi_camera_forensics import (
+        analyze_dual_camera_pair,
+        render_multicam_verification_plate,
+    )
+    from imageguard.ingest.camera import capture_dual_device_frames
+
+    yunet_err = yunet_integrity_error()
+    if yunet_err is not None:
+        raise ValueError(f"Mô hình YuNet chưa sẵn sàng ({yunet_err}).")
+    cfg = cfg or load_thresholds()
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def _p(frac: float, stage: str) -> None:
+        if progress_cb is not None:
+            progress_cb(frac, stage)
+
+    _p(0.1, f"chụp đồng bộ 2 camera dev {primary_index} & dev {secondary_index}")
+    dual_path = capture_dual_device_frames(primary_index, secondary_index, out_dir=out)
+    raw = dual_path.read_bytes()
+    dual_bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if dual_bgr is None:
+        raise ValueError("Không giải mã được ảnh Dual-Camera.")
+    split_x = dual_bgr.shape[1] // 2
+    from io import BytesIO
+
+    from PIL import Image
+
+    from imageguard.core.io import _capture_layout
+
+    with Image.open(BytesIO(raw)) as im:
+        _ly, sp = _capture_layout(im.info, im.size, im.getexif().get(274, 1))
+        if isinstance(sp, int) and 0 < sp < dual_bgr.shape[1]:
+            split_x = sp
+
+    left_real = dual_bgr[:, :split_x].copy()
+    right_real = dual_bgr[:, split_x:].copy()
+
+    _p(0.35, "tổng hợp gắn mặt Deepfake lên Camera phụ")
+    if engine == "neural":
+        from imageguard.evaluation.neural_swap import (
+            NeuralFaceSwapper,
+            gfpgan_available,
+        )
+
+        sw = NeuralFaceSwapper()
+        prep = sw.prepare_source(source_bgr)
+        enh = gfpgan_available() if enhance is None else bool(enhance)
+        right_fake, _ = sw.swap(right_real, prep, boost=1, enhance=enh)
+    else:
+        prep_c = prepare_source_face(source_bgr, label="cross-cam-source")
+        right_fake, _ = synthesize_face_swap_prepared(right_real, prep_c)
+
+    _p(0.65, "chạy đối chiếu chéo ArcFace Identity + Physics CFA/SRM cho 2 cặp")
+    real_pair = analyze_dual_camera_pair(
+        left_real,
+        right_real,
+        cfg,
+        cancel,
+        left_label=f"Camera {primary_index} (Thật)",
+        right_label=f"Camera {secondary_index} (Thật)",
+    )
+    fake_pair = analyze_dual_camera_pair(
+        left_real,
+        right_fake,
+        cfg,
+        cancel,
+        left_label=f"Camera {primary_index} (Thật)",
+        right_label=f"Camera {secondary_index} (Deepfake)",
+    )
+
+    real_plate = render_multicam_verification_plate(
+        left_real,
+        right_real,
+        real_pair,
+        title=f"Đa Camera THẬT — dev {primary_index} vs dev {secondary_index}",
+    )
+    fake_plate = render_multicam_verification_plate(
+        left_real,
+        right_fake,
+        fake_pair,
+        title=f"Đa Camera GIẢ MẠO — dev {primary_index} (Thật) vs dev {secondary_index} (Swap)",
+    )
+    _save_png(real_plate, out / "multicam_real_plate.png")
+    _save_png(fake_plate, out / "multicam_fake_plate.png")
+
+    def _serialize(res: dict[str, Any]) -> dict[str, Any]:
+        out_d = dict(res)
+        out_d["verdict"] = (
+            res["verdict"].value
+            if hasattr(res["verdict"], "value")
+            else str(res["verdict"])
+        )
+        return out_d
+
+    payload = {
+        "kind": "cross_camera_deepfake_control",
+        "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "tool_version": __version__,
+        "primary_index": int(primary_index),
+        "secondary_index": int(secondary_index),
+        "real_pair": _serialize(real_pair),
+        "fake_pair": _serialize(fake_pair),
+        "plates": ["multicam_real_plate.png", "multicam_fake_plate.png"],
+        "disclaimer": CAMERA_CONTROL_DISCLAIMER,
+    }
+    (out / "cross_camera_control.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=1),
+        encoding="utf-8",
+    )
+    _p(1.0, "done")
+    return payload

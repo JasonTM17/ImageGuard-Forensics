@@ -22,13 +22,22 @@ from imageguard.core.models import AlgorithmResult
 
 # Aux signals: khám phá, theo contract không bao giờ trả SUSPICIOUS.
 AUX_METHODS = {
-    MethodName.ELA, MethodName.EXIF_AUDIT, MethodName.NOISE_INCONSISTENCY,
-    MethodName.NOISE_LOCAL, MethodName.FREQUENCY_ANALYSIS, MethodName.SPLICING_CUES,
-    MethodName.DEEPFAKE_CUES, MethodName.AIGEN_CUES,
+    MethodName.ELA,
+    MethodName.EXIF_AUDIT,
+    MethodName.NOISE_INCONSISTENCY,
+    MethodName.NOISE_LOCAL,
+    MethodName.FREQUENCY_ANALYSIS,
+    MethodName.SPLICING_CUES,
+    MethodName.DEEPFAKE_CUES,
+    MethodName.AIGEN_CUES,
 }
 
 DEEPFAKE_METHODS = {
-    MethodName.DEEPFAKE_CUES, MethodName.DEEPFAKE_ML, MethodName.DEEPFAKE_SCREEN_COC,
+    MethodName.DEEPFAKE_CUES,
+    MethodName.DEEPFAKE_ML,
+    MethodName.DEEPFAKE_SCREEN_COC,
+    MethodName.DEEPFAKE_PHYSICS,
+    MethodName.DEEPFAKE_MULTICAM,
     MethodName.DEEPFAKE_ENSEMBLE,
 }
 
@@ -40,7 +49,8 @@ def deepfake_screening_detail(results: list[AlgorithmResult]) -> str:
         return "chưa phân tích."
 
     scored = [
-        r for r in screening
+        r
+        for r in screening
         if r.score is not None
         and r.verdict not in {Verdict.ERROR, Verdict.NOT_APPLICABLE}
         and not r.evidence.get("cue_unavailable")
@@ -57,15 +67,22 @@ def deepfake_screening_detail(results: list[AlgorithmResult]) -> str:
             len(scored) < len(screening)
             or any(not member.get("available") for _, member in enabled_members)
             or any(
-                r.evidence.get("members_available", 0) < r.evidence.get("min_members", 0)
+                r.evidence.get("members_available", 0)
+                < r.evidence.get("min_members", 0)
                 for r in ensembles
             )
         ):
             return "có kết quả một phần; xem từng phương pháp."
-        ml_methods = {MethodName.DEEPFAKE_ML, MethodName.DEEPFAKE_SCREEN_COC}
+        ml_methods = {
+            MethodName.DEEPFAKE_ML,
+            MethodName.DEEPFAKE_SCREEN_COC,
+            MethodName.DEEPFAKE_PHYSICS,
+            MethodName.DEEPFAKE_MULTICAM,
+        }
         ml_members = {"deepfake_ml", "deepfake_screen"}
         if not any(r.method in ml_methods for r in scored) and not any(
-            name in ml_members and member.get("available") for name, member in enabled_members
+            name in ml_members and member.get("available")
+            for name, member in enabled_members
         ):
             return "chỉ có dấu hiệu khám phá vùng mặt."
         return "đã sàng lọc vùng mặt."
@@ -84,7 +101,8 @@ def deepfake_screening_detail(results: list[AlgorithmResult]) -> str:
         or r.evidence.get("unavailable_reason") == "cancelled"
         for r in screening
     ) or any(
-        member.get("reason") == "cancelled" or member.get("unavailable_reason") == "cancelled"
+        member.get("reason") == "cancelled"
+        or member.get("unavailable_reason") == "cancelled"
         for _, member in enabled_members
     ):
         return "đã hủy trước khi có kết quả sàng lọc."
@@ -116,8 +134,9 @@ def combine(
         else:
             usable.append(r)
 
-    suspicious = [r.method.value for r in usable
-                  if r.verdict == Verdict.SUSPICIOUS_INDICATION]
+    suspicious = [
+        r.method.value for r in usable if r.verdict == Verdict.SUSPICIOUS_INDICATION
+    ]
     if suspicious:
         signals.extend(suspicious)
         return Verdict.SUSPICIOUS_INDICATION, signals, warnings
@@ -127,10 +146,13 @@ def combine(
 
     # Rule 5: INCONCLUSIVE — đếm aux corroboration (≥2 aux cùng lên tiếng
     # thì reviewer nên xem, dù verdict không đổi).
-    aux_hit = [r.method.value for r in usable
-               if r.method in AUX_METHODS
-               and r.verdict == Verdict.INCONCLUSIVE
-               and not r.evidence.get("cue_unavailable")]
+    aux_hit = [
+        r.method.value
+        for r in usable
+        if r.method in AUX_METHODS
+        and r.verdict == Verdict.INCONCLUSIVE
+        and not r.evidence.get("cue_unavailable")
+    ]
     if len(aux_hit) >= 2:
         signals.append("aux_corroboration: " + ", ".join(aux_hit))
     if not usable:

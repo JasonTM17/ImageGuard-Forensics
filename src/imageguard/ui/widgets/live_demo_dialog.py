@@ -70,6 +70,7 @@ from imageguard.ui.widgets.camera_utils import (
 from imageguard.ui.widgets.image_canvas import ndarray_to_qpixmap
 
 _DEMO_COMPARE_METHODS = [
+    "deepfake_physics",
     "deepfake",
     "deepfake_ml",
     "deepfake_screen",
@@ -77,6 +78,7 @@ _DEMO_COMPARE_METHODS = [
 ]
 _DEMO_SCREEN_METHODS = [
     "freq",
+    "deepfake_physics",
     "deepfake",
     "deepfake_ml",
     "deepfake_screen",
@@ -85,6 +87,7 @@ _DEMO_SCREEN_METHODS = [
 _DEMO_COPYMOVE_METHODS = ["keypoint", "block", "ela"]
 
 _METHOD_SHORT = (
+    ("deepfake_physics", "Physics CFA/SRM & FFT"),
     ("deepfake_cues", "DeepfakeCues (6 trụ cột)"),
     ("deepfake_ml", "GenConViT-ED (ML)"),
     ("deepfake_screen_coc", "CoC Xception (Màn hình)"),
@@ -97,6 +100,7 @@ _COPYMOVE_SHORT = (
 )
 _SCREEN_SHORT = (
     ("deepfake_screen_coc", "CoC Xception (Màn hình)"),
+    ("deepfake_physics", "Physics CFA/SRM & FFT"),
     ("deepfake_ml", "GenConViT-ED (ML)"),
     ("frequency_analysis", "Phân tích 2D FFT"),
     ("deepfake_cues", "DeepfakeCues (6 trụ cột)"),
@@ -112,7 +116,11 @@ class _StudioSignals(QObject):
 class _StudioWorker(QRunnable):
     """Chạy tác vụ camera/Face-Swap/phân tích trên nền để không đơ giao diện."""
 
-    def __init__(self, op: str, task: Callable[[Callable[[int, str], None], threading.Event], object]) -> None:
+    def __init__(
+        self,
+        op: str,
+        task: Callable[[Callable[[int, str], None], threading.Event], object],
+    ) -> None:
         super().__init__()
         self._op = op
         self._task = task
@@ -142,13 +150,17 @@ def _fmt_score(res: AlgorithmResult | None) -> str:
     if res is None:
         return "—"
     if res.score is None:
-        return f"null ({strings.VERDICT_LABEL.get(res.verdict.value, res.verdict.value)})"
+        return (
+            f"null ({strings.VERDICT_LABEL.get(res.verdict.value, res.verdict.value)})"
+        )
     return f"{res.score:.4f}".replace(".", ",")
 
 
 def _score_lines(report: ForensicReport, mode: str = "faceswap") -> list[str]:
     by_m = _method_map(report)
-    vtxt = strings.VERDICT_LABEL.get(report.overall_verdict.value, report.overall_verdict.value)
+    vtxt = strings.VERDICT_LABEL.get(
+        report.overall_verdict.value, report.overall_verdict.value
+    )
     lines = [f"Tổng thể: {vtxt}"]
     items = (
         _COPYMOVE_SHORT
@@ -160,12 +172,20 @@ def _score_lines(report: ForensicReport, mode: str = "faceswap") -> list[str]:
     return lines
 
 
-def _extract_primary_mask(report: ForensicReport, mode: str = "faceswap") -> np.ndarray | None:
+def _extract_primary_mask(
+    report: ForensicReport, mode: str = "faceswap"
+) -> np.ndarray | None:
     by_m = _method_map(report)
     keys = (
         ("copy_move_keypoint", "copy_move_block", "ela")
         if mode == "copymove"
-        else ("deepfake_ensemble", "deepfake_screen_coc", "deepfake_ml", "deepfake_cues")
+        else (
+            "deepfake_physics",
+            "deepfake_ensemble",
+            "deepfake_screen_coc",
+            "deepfake_ml",
+            "deepfake_cues",
+        )
     )
     for key in keys:
         res = by_m.get(key)
@@ -188,7 +208,9 @@ class LiveDemoStudioDialog(QDialog):
         super().__init__(parent)
         self._svc = analysis_service
         self._demo_svc = AnalysisService(cfg=analysis_service.cfg)
-        self._out_dir = Path(out_dir) if out_dir is not None else data_root() / "demo_samples"
+        self._out_dir = (
+            Path(out_dir) if out_dir is not None else data_root() / "demo_samples"
+        )
         self._capture_fn = capture_fn
         self._worker: _StudioWorker | None = None
         self._closed = False
@@ -203,6 +225,14 @@ class LiveDemoStudioDialog(QDialog):
         self._live_face: tuple[tuple[int, int, int, int], np.ndarray] | None = None
         self._last_raw_frame: np.ndarray | None = None
         self._donor_cache: dict[tuple[str, int], PreparedSourceFace] = {}
+        self._neural_swapper: Any = None
+        self._neural_donor_cache: dict[tuple[str, int], dict[str, Any]] = {}
+        self._live_neural_lock = threading.Lock()
+        self._live_neural_busy = False
+        self._live_neural_result: np.ndarray | None = None
+        self._live_neural_prev_pts: np.ndarray | None = None
+        self._live_euro_filter: Any = None
+        self._live_neural_error = ""
 
         self._compare_result: dict[str, Any] | None = None
         self._compare_mode: str = "faceswap"
@@ -224,7 +254,9 @@ class LiveDemoStudioDialog(QDialog):
 
         disclaimer_box = QFrame()
         disclaimer_box.setFrameShape(QFrame.Shape.StyledPanel)
-        disclaimer_box.setStyleSheet("background:#eff6ff; color:#1e3a8a; border:1px solid #bfdbfe;")
+        disclaimer_box.setStyleSheet(
+            "background:#eff6ff; color:#1e3a8a; border:1px solid #bfdbfe;"
+        )
         dl = QVBoxLayout(disclaimer_box)
         dl.setContentsMargins(10, 6, 10, 6)
         lbl_disc = QLabel(strings.LIVE_DEMO_DISCLAIMER)
@@ -286,7 +318,9 @@ class LiveDemoStudioDialog(QDialog):
 
         left = QWidget()
         ll = QVBoxLayout(left)
-        self.lbl_live = QLabel("Nhấn 'Bật Camera trực tiếp' hoặc 'Chụp & Đối chứng Khép kín'")
+        self.lbl_live = QLabel(
+            "Nhấn 'Bật Camera trực tiếp' hoặc 'Chụp & Đối chứng Khép kín'"
+        )
         self.lbl_live.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_live.setMinimumSize(480, 360)
         self.lbl_live.setStyleSheet(
@@ -333,7 +367,9 @@ class LiveDemoStudioDialog(QDialog):
         self.btn_screen_recap.clicked.connect(lambda: self.run_screen_recapture_check())
         self.btn_live_copymove = QPushButton(strings.LIVE_DEMO_COPYMOVE_BTN)
         self.btn_live_copymove.setToolTip("Phím tắt: F7")
-        self.btn_live_copymove.clicked.connect(lambda: self.run_live_copymove_comparison())
+        self.btn_live_copymove.clicked.connect(
+            lambda: self.run_live_copymove_comparison()
+        )
         extra_demo_row.addWidget(self.btn_screen_recap, 1)
         extra_demo_row.addWidget(self.btn_live_copymove, 1)
         rl.addLayout(extra_demo_row)
@@ -355,11 +391,17 @@ class LiveDemoStudioDialog(QDialog):
         burst_row.addWidget(self.spin_burst_frames)
         burst_row.addWidget(QLabel("Engine:"))
         self.cmb_burst_engine = QComboBox()
-        self.cmb_burst_engine.addItem("Poisson (classical)", "poisson")
-        self.cmb_burst_engine.addItem("Neural inswapper (AI)", "neural")
+        self.cmb_burst_engine.addItem("Neural AI (HyperSwap Full-Face)", "neural")
+        self.cmb_burst_engine.addItem("Classical (Laplacian)", "poisson")
+        from imageguard.evaluation.neural_swap import neural_swap_error
+
+        if neural_swap_error() is None:
+            self.cmb_burst_engine.setCurrentIndex(0)
+        else:
+            self.cmb_burst_engine.setCurrentIndex(1)
         self.cmb_burst_engine.setToolTip(
-            "Neural cần scripts/download_neural_swap.py (inswapper_128 + arcface); "
-            "mặt gắn phủ trọn khuôn mặt và tự nhiên hơn Poisson."
+            "Dùng cho Live Viewfinder, F5 Face-Swap và F9 Burst. Neural AI phủ trọn "
+            "khuôn mặt (giữ kính/tóc bằng BiSeNet + XSeg); cần scripts/download_neural_swap.py."
         )
         burst_row.addWidget(self.cmb_burst_engine)
         rl.addLayout(burst_row)
@@ -394,7 +436,9 @@ class LiveDemoStudioDialog(QDialog):
         cards_row.addWidget(self.card_fake, 1)
         rl.addLayout(cards_row, 1)
 
-        self.chk_show_mask = QCheckBox("Hiện lớp phủ đỏ định vị vùng mặt nghi vấn trên ảnh ghép")
+        self.chk_show_mask = QCheckBox(
+            "Hiện lớp phủ đỏ định vị vùng mặt nghi vấn trên ảnh ghép"
+        )
         self.chk_show_mask.setChecked(True)
         self.chk_show_mask.toggled.connect(self._refresh_compare_views)
         rl.addWidget(self.chk_show_mask)
@@ -445,15 +489,27 @@ class LiveDemoStudioDialog(QDialog):
     def _init_shortcuts(self) -> None:
         self._sc_compare = QShortcut(QKeySequence("F5"), self)
         self._sc_compare.activated.connect(
-            lambda: self.run_closed_loop_comparison() if self.btn_compare.isEnabled() else None
+            lambda: (
+                self.run_closed_loop_comparison()
+                if self.btn_compare.isEnabled()
+                else None
+            )
         )
         self._sc_screen = QShortcut(QKeySequence("F6"), self)
         self._sc_screen.activated.connect(
-            lambda: self.run_screen_recapture_check() if self.btn_screen_recap.isEnabled() else None
+            lambda: (
+                self.run_screen_recapture_check()
+                if self.btn_screen_recap.isEnabled()
+                else None
+            )
         )
         self._sc_copymove = QShortcut(QKeySequence("F7"), self)
         self._sc_copymove.activated.connect(
-            lambda: self.run_live_copymove_comparison() if self.btn_live_copymove.isEnabled() else None
+            lambda: (
+                self.run_live_copymove_comparison()
+                if self.btn_live_copymove.isEnabled()
+                else None
+            )
         )
         self._sc_live = QShortcut(QKeySequence("F8"), self)
         self._sc_live.activated.connect(
@@ -461,15 +517,21 @@ class LiveDemoStudioDialog(QDialog):
         )
         self._sc_burst = QShortcut(QKeySequence("F9"), self)
         self._sc_burst.activated.connect(
-            lambda: self.run_burst_multi_camera_control()
-            if self.btn_burst_control.isEnabled()
-            else None
+            lambda: (
+                self.run_burst_multi_camera_control()
+                if self.btn_burst_control.isEnabled()
+                else None
+            )
         )
 
-    def _make_compare_card(self, title: str) -> tuple[QFrame, QLabel, QLabel, QLabel, QLabel]:
+    def _make_compare_card(
+        self, title: str
+    ) -> tuple[QFrame, QLabel, QLabel, QLabel, QLabel]:
         frame = QFrame()
         frame.setFrameShape(QFrame.Shape.StyledPanel)
-        frame.setStyleSheet("QFrame { background:#ffffff; border:1px solid #d1d5db; border-radius:4px; }")
+        frame.setStyleSheet(
+            "QFrame { background:#ffffff; border:1px solid #d1d5db; border-radius:4px; }"
+        )
         lay = QVBoxLayout(frame)
         lay.setContentsMargins(8, 8, 8, 8)
         head = QLabel(f"<b>{title}</b>")
@@ -479,7 +541,9 @@ class LiveDemoStudioDialog(QDialog):
         thumb = QLabel("Chưa có ảnh")
         thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         thumb.setMinimumSize(210, 160)
-        thumb.setStyleSheet("background:#f8fafc; color:#64748b; border:1px solid #e2e8f0;")
+        thumb.setStyleSheet(
+            "background:#f8fafc; color:#64748b; border:1px solid #e2e8f0;"
+        )
         lay.addWidget(thumb)
 
         verdict = QLabel("—")
@@ -540,6 +604,33 @@ class LiveDemoStudioDialog(QDialog):
         self._donor_cache[key] = prep
         return prep
 
+    def _selected_engine(self) -> str:
+        val = str(self.cmb_burst_engine.currentData() or "poisson")
+        if val == "neural":
+            from imageguard.evaluation.neural_swap import neural_swap_error
+
+            if neural_swap_error() is None:
+                return "neural"
+        return "poisson"
+
+    def _get_neural_swapper_and_source(
+        self, source_path: Path
+    ) -> tuple[Any, dict[str, Any]]:
+        from imageguard.evaluation.neural_swap import NeuralFaceSwapper
+
+        if self._neural_swapper is None:
+            self._neural_swapper = NeuralFaceSwapper()
+        key = (str(source_path.resolve()), int(source_path.stat().st_mtime_ns))
+        prepared = self._neural_donor_cache.get(key)
+        if prepared is None:
+            raw = np.fromfile(str(source_path), dtype=np.uint8)
+            bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise ValueError("Không giải mã được tệp ảnh mặt nguồn.")
+            prepared = self._neural_swapper.prepare_source(bgr)
+            self._neural_donor_cache[key] = prepared
+        return self._neural_swapper, prepared
+
     # --- Live Viewfinder ---
     def _toggle_live(self) -> None:
         if self._live_timer.isActive():
@@ -575,8 +666,52 @@ class LiveDemoStudioDialog(QDialog):
                 logging.getLogger(__name__).debug("live_cap release ignored: %s", exc)
             self._live_cap = None
         self._live_face = None
+        with self._live_neural_lock:
+            self._live_neural_result = None
+            self._live_neural_prev_pts = None
+            self._live_euro_filter = None
+            self._live_neural_error = ""
         if hasattr(self, "btn_live"):
             self.btn_live.setText(strings.LIVE_DEMO_START)
+
+    def _schedule_live_neural_swap(
+        self, frame_bgr: np.ndarray, source_path: Path
+    ) -> None:
+        from imageguard.evaluation.neural_swap import OneEuroLandmarkFilter
+
+        with self._live_neural_lock:
+            if self._live_neural_busy:
+                return
+            self._live_neural_busy = True
+            if self._live_euro_filter is None:
+                self._live_euro_filter = OneEuroLandmarkFilter(fps=12.0)
+            euro = self._live_euro_filter
+
+        snap = frame_bgr.copy()
+
+        def _run() -> None:
+            err_msg = ""
+            swapped_out: np.ndarray | None = None
+            new_pts: np.ndarray | None = None
+            try:
+                if self._closed:
+                    return
+                swapper, prepared = self._get_neural_swapper_and_source(source_path)
+                swapped_out, meta = swapper.swap(snap, prepared, landmark_filter=euro)
+                if meta.get("landmarks"):
+                    new_pts = np.asarray(meta["landmarks"], dtype=np.float32)
+            except Exception as exc:  # noqa: BLE001 - không làm đơ luồng live
+                err_msg = str(exc)
+            finally:
+                with self._live_neural_lock:
+                    if not self._closed and self._live_timer.isActive():
+                        if swapped_out is not None:
+                            self._live_neural_result = swapped_out
+                            self._live_neural_prev_pts = new_pts
+                        self._live_neural_error = err_msg
+                    self._live_neural_busy = False
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _on_live_tick(self) -> None:
         cap = self._live_cap
@@ -584,7 +719,12 @@ class LiveDemoStudioDialog(QDialog):
             self.stop_live_preview()
             return
         ok, frame = cap.read()
-        if not ok or frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+        if (
+            not ok
+            or frame is None
+            or not isinstance(frame, np.ndarray)
+            or frame.size == 0
+        ):
             return
         self._last_raw_frame = frame.copy()
         self._live_tick_count += 1
@@ -594,20 +734,38 @@ class LiveDemoStudioDialog(QDialog):
         self._live_last_ts = now
         if dt > 0:
             inst = 1.0 / dt
-            self._live_fps = inst if self._live_fps <= 0 else 0.75 * self._live_fps + 0.25 * inst
+            self._live_fps = (
+                inst if self._live_fps <= 0 else 0.75 * self._live_fps + 0.25 * inst
+            )
 
         self._swap_error_msg = ""
         display_bgr = frame
         if self.chk_live_swap.isChecked():
-            try:
-                prep = self._get_prepared_donor()
-                if prep is not None:
-                    mode, smooth = self.cmb_blend.currentData()
-                    display_bgr, _ = synthesize_face_swap_prepared(
-                        frame, prep, blend_mode=mode, smooth_skin=smooth, detect_max_side=640
-                    )
-            except ValueError as exc:
-                self._swap_error_msg = str(exc)
+            donor_str = self.cmb_donor.currentData()
+            if (
+                self._selected_engine() == "neural"
+                and isinstance(donor_str, str)
+                and Path(donor_str).is_file()
+            ):
+                self._schedule_live_neural_swap(frame, Path(donor_str))
+                with self._live_neural_lock:
+                    if self._live_neural_result is not None:
+                        display_bgr = self._live_neural_result
+                    self._swap_error_msg = self._live_neural_error
+            else:
+                try:
+                    prep = self._get_prepared_donor()
+                    if prep is not None:
+                        mode, smooth = self.cmb_blend.currentData()
+                        display_bgr, _ = synthesize_face_swap_prepared(
+                            frame,
+                            prep,
+                            blend_mode=mode,
+                            smooth_skin=smooth,
+                            detect_max_side=640,
+                        )
+                except ValueError as exc:
+                    self._swap_error_msg = str(exc)
 
         if self.chk_hud.isChecked() and self._live_tick_count % 3 == 1:
             try:
@@ -670,9 +828,15 @@ class LiveDemoStudioDialog(QDialog):
             self.btn_save_plate.setEnabled(False)
         else:
             has_comp = self._compare_result is not None
-            self.btn_open_orig.setEnabled(has_comp or self._dual_result_path is not None)
-            self.btn_open_fake.setEnabled(has_comp and self._compare_mode in ("faceswap", "copymove"))
-            self.btn_save_plate.setEnabled(has_comp and self._compare_mode in ("faceswap", "copymove"))
+            self.btn_open_orig.setEnabled(
+                has_comp or self._dual_result_path is not None
+            )
+            self.btn_open_fake.setEnabled(
+                has_comp and self._compare_mode in ("faceswap", "copymove")
+            )
+            self.btn_save_plate.setEnabled(
+                has_comp and self._compare_mode in ("faceswap", "copymove")
+            )
 
     def _show_error(self, msg: str) -> None:
         self.lbl_err.setText(redact_paths_in_message(msg))
@@ -721,7 +885,9 @@ class LiveDemoStudioDialog(QDialog):
     def refresh_cameras(self) -> None:
         self.stop_live_preview()
         self.lbl_telemetry.setText("Đang dò các cổng camera (index 0..3)…")
-        self._start_worker("probe", lambda _p, _c: probe_camera_details(max_index=4, warmup_frames=4))
+        self._start_worker(
+            "probe", lambda _p, _c: probe_camera_details(max_index=4, warmup_frames=4)
+        )
 
     def run_burst_multi_camera_control(self) -> None:
         """Burst N khung trên MỌI camera đang mở: gắn Deepfake từng khung rồi dò lại."""
@@ -749,8 +915,9 @@ class LiveDemoStudioDialog(QDialog):
         source_bgr = prepared.bgr
         source_label = prepared.label or "donor"
 
-        def _task(emit_prog: Callable[[int, str], None],
-                  cancel_ev: threading.Event) -> dict[str, Any]:
+        def _task(
+            emit_prog: Callable[[int, str], None], cancel_ev: threading.Event
+        ) -> dict[str, Any]:
             from imageguard.evaluation.camera_deepfake_demo import (
                 run_multi_camera_deepfake_control,
             )
@@ -766,13 +933,23 @@ class LiveDemoStudioDialog(QDialog):
                 ),
             )
             return run_multi_camera_deepfake_control(
-                devices, source_bgr, data_root() / "camera_demo",
-                frame_count=frame_count, frame_interval_s=0.5,
-                warmup_frames=3, methods=["deepfake", "deepfake_ml", "deepfake_screen"],
+                devices,
+                source_bgr,
+                data_root() / "camera_demo",
+                frame_count=frame_count,
+                frame_interval_s=0.5,
+                warmup_frames=3,
+                methods=[
+                    "deepfake_physics",
+                    "deepfake",
+                    "deepfake_ml",
+                    "deepfake_screen",
+                ],
                 engine=engine,
                 source_face_label=source_label,
                 progress_cb=lambda frac, stage: (
-                    None if cancel_ev.is_set()
+                    None
+                    if cancel_ev.is_set()
                     else emit_prog(max(5, int(frac * 99)), stage)
                 ),
                 cancel=cancel_ev,
@@ -789,17 +966,26 @@ class LiveDemoStudioDialog(QDialog):
             return
         source_path = Path(donor_str)
         blend_mode, smooth_skin = self.cmb_blend.currentData()
+        engine = self._selected_engine()
         cam_idx = self._current_camera_index()
 
         # Lấy frame hiện tại nếu camera đang mở, rồi nhả camera trước khi chạy ONNX.
-        seed_frame = frame_bgr.copy() if frame_bgr is not None else (
-            self._last_raw_frame.copy() if self._live_timer.isActive() and self._last_raw_frame is not None else None
+        seed_frame = (
+            frame_bgr.copy()
+            if frame_bgr is not None
+            else (
+                self._last_raw_frame.copy()
+                if self._live_timer.isActive() and self._last_raw_frame is not None
+                else None
+            )
         )
         self.stop_live_preview()
         self.progress.setValue(5)
         self.lbl_compare_status.setText("Đang chuẩn bị đối chứng khép kín…")
 
-        def _task(emit_prog: Callable[[int, str], None], cancel_ev: threading.Event) -> dict[str, Any]:
+        def _task(
+            emit_prog: Callable[[int, str], None], cancel_ev: threading.Event
+        ) -> dict[str, Any]:
             emit_prog(15, "Bước 1/4 — Thu khung hình gốc từ Camera…")
             if seed_frame is not None:
                 orig_bgr = seed_frame
@@ -816,35 +1002,65 @@ class LiveDemoStudioDialog(QDialog):
             orig_path.write_bytes(enc.tobytes())
             self._track_temp_path(orig_path)
 
-            emit_prog(35, "Bước 2/4 — Tổng hợp gắn khuôn mặt Deepfake (Face-Swap)…")
-            fake_path, meta = synthesize_face_swap_file(
-                orig_path,
-                source_path,
-                self._out_dir,
-                blend_mode=blend_mode,
-                smooth_skin=smooth_skin,
-            )
-            self._track_temp_path(fake_path)
-            fake_raw = np.fromfile(str(fake_path), dtype=np.uint8)
-            fake_bgr = cv2.imdecode(fake_raw, cv2.IMREAD_COLOR)
-            if fake_bgr is None:
-                raise RuntimeError("Không đọc lại được ảnh Face-Swap vừa tạo.")
+            if engine == "neural":
+                from imageguard.evaluation.neural_swap import gfpgan_available
+
+                emit_prog(
+                    35,
+                    "Bước 2/4 — Tổng hợp gắn khuôn mặt Deepfake Neural 512px (Full-Face)…",
+                )
+                swapper, prepared = self._get_neural_swapper_and_source(source_path)
+                fake_bgr, meta = swapper.swap(
+                    orig_bgr, prepared, enhance=gfpgan_available()
+                )
+                ok_f, enc_f = cv2.imencode(".png", fake_bgr)
+                if not ok_f:
+                    raise RuntimeError("Không mã hóa được ảnh Face-Swap Neural PNG.")
+                fake_path = self._out_dir / f"demo_faceswap_{secrets.token_hex(4)}.png"
+                fake_path.write_bytes(enc_f.tobytes())
+                self._track_temp_path(fake_path)
+            else:
+                emit_prog(35, "Bước 2/4 — Tổng hợp gắn khuôn mặt Deepfake (Face-Swap)…")
+                fake_path, meta = synthesize_face_swap_file(
+                    orig_path,
+                    source_path,
+                    self._out_dir,
+                    blend_mode=blend_mode,
+                    smooth_skin=smooth_skin,
+                )
+                self._track_temp_path(fake_path)
+                fake_raw = np.fromfile(str(fake_path), dtype=np.uint8)
+                fake_bgr = cv2.imdecode(fake_raw, cv2.IMREAD_COLOR)
+                if fake_bgr is None:
+                    raise RuntimeError("Không đọc lại được ảnh Face-Swap vừa tạo.")
 
             emit_prog(55, "Bước 3/4 — Kiểm chứng 4 bộ dò Deepfake trên ảnh gốc…")
             orig_report = self._demo_svc.analyze(
-                AnalysisRequest(path=orig_path, methods=list(_DEMO_COMPARE_METHODS), cancel=cancel_ev)
+                AnalysisRequest(
+                    path=orig_path,
+                    methods=list(_DEMO_COMPARE_METHODS),
+                    cancel=cancel_ev,
+                )
             )
             if isinstance(orig_report, ErrorResult):
                 raise RuntimeError(f"{orig_report.code.value}: {orig_report.message}")  # noqa: TRY004
 
-            emit_prog(80, "Bước 4/4 — Kiểm chứng 4 bộ dò Deepfake trên ảnh sau gắn mặt…")
+            emit_prog(
+                80, "Bước 4/4 — Kiểm chứng 4 bộ dò Deepfake trên ảnh sau gắn mặt…"
+            )
             fake_report = self._demo_svc.analyze(
-                AnalysisRequest(path=fake_path, methods=list(_DEMO_COMPARE_METHODS), cancel=cancel_ev)
+                AnalysisRequest(
+                    path=fake_path,
+                    methods=list(_DEMO_COMPARE_METHODS),
+                    cancel=cancel_ev,
+                )
             )
             if isinstance(fake_report, ErrorResult):
                 raise RuntimeError(f"{fake_report.code.value}: {fake_report.message}")  # noqa: TRY004
 
-            emit_prog(100, "Hoàn tất đối chứng khép kín giữa ảnh gốc và ảnh gắn Deepfake.")
+            emit_prog(
+                100, "Hoàn tất đối chứng khép kín giữa ảnh gốc và ảnh gắn Deepfake."
+            )
             return {
                 "orig_path": orig_path,
                 "orig_bgr": orig_bgr,
@@ -865,21 +1081,55 @@ class LiveDemoStudioDialog(QDialog):
         if usb_idx == 0:
             usb_idx = 1
         self.progress.setValue(10)
-        self.lbl_compare_status.setText(f"Đang chụp tuần tự 2 camera (Webcam 0 + Camera {usb_idx})…")
+        self.lbl_compare_status.setText(
+            f"Đang chụp đồng bộ 2 camera (Webcam 0 + Camera {usb_idx})…"
+        )
 
-        def _task(emit_prog: Callable[[int, str], None], _c: threading.Event) -> dict[str, Any]:
-            emit_prog(40, f"Đang thu khung hình Webcam 0 và Camera {usb_idx}…")
+        def _task(
+            emit_prog: Callable[[int, str], None], cancel_ev: threading.Event
+        ) -> dict[str, Any]:
+            from imageguard.forensics.ml.multi_camera_forensics import (
+                analyze_dual_camera_pair,
+            )
+
+            emit_prog(35, f"Đang thu khung hình đồng bộ Webcam 0 và Camera {usb_idx}…")
             dual_path = capture_dual_device_frames(0, usb_idx, out_dir=self._out_dir)
             self._track_temp_path(dual_path)
             raw = dual_path.read_bytes()
             bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
             if bgr is None:
                 raise RuntimeError("Không giải mã được ảnh Dual-Camera.")
+            split_x = bgr.shape[1] // 2
             with Image.open(BytesIO(raw)) as im:
-                _layout, split_x = _capture_layout(im.info, im.size, im.getexif().get(274, 1))
+                _layout, parsed_split = _capture_layout(
+                    im.info, im.size, im.getexif().get(274, 1)
+                )
+                if isinstance(parsed_split, int) and 0 < parsed_split < bgr.shape[1]:
+                    split_x = parsed_split
             diag = analyze_camera_frame_ipkit(bgr, is_dual=True, split_x=split_x)
-            emit_prog(100, "Đã chụp xong ảnh đối chứng 2 Camera.")
-            return {"path": dual_path, "bgr": bgr, "diag": diag}
+            emit_prog(
+                70,
+                "Đang đối chiếu danh tính chéo ArcFace & Physics CFA/SRM giữa 2 cảm biến…",
+            )
+            left_bgr = bgr[:, :split_x]
+            right_bgr = bgr[:, split_x:]
+            multicam = analyze_dual_camera_pair(
+                left_bgr,
+                right_bgr,
+                self._demo_svc.cfg,
+                cancel_ev,
+                left_label="Camera 0",
+                right_label=f"Camera {usb_idx}",
+            )
+            emit_prog(100, "Đã chụp & đối chiếu xong 2 Camera.")
+            return {
+                "path": dual_path,
+                "bgr": bgr,
+                "left_bgr": left_bgr,
+                "right_bgr": right_bgr,
+                "diag": diag,
+                "multicam": multicam,
+            }
 
         self._start_worker("dual", _task)
 
@@ -899,9 +1149,13 @@ class LiveDemoStudioDialog(QDialog):
         )
         self.stop_live_preview()
         self.progress.setValue(10)
-        self.lbl_compare_status.setText("Đang chụp qua Camera USB để kiểm chứng quay lại màn hình…")
+        self.lbl_compare_status.setText(
+            "Đang chụp qua Camera USB để kiểm chứng quay lại màn hình…"
+        )
 
-        def _task(emit_prog: Callable[[int, str], None], cancel_ev: threading.Event) -> dict[str, Any]:
+        def _task(
+            emit_prog: Callable[[int, str], None], cancel_ev: threading.Event
+        ) -> dict[str, Any]:
             emit_prog(25, "Bước 1/2 — Thu khung hình từ Camera USB…")
             if seed_frame is not None:
                 orig_bgr = seed_frame
@@ -920,12 +1174,19 @@ class LiveDemoStudioDialog(QDialog):
 
             emit_prog(60, "Bước 2/2 — Phân tích CoC Xception, 2D FFT & 6 trụ cột…")
             rep = self._demo_svc.analyze(
-                AnalysisRequest(path=cap_path, methods=list(_DEMO_SCREEN_METHODS), cancel=cancel_ev)
+                AnalysisRequest(
+                    path=cap_path, methods=list(_DEMO_SCREEN_METHODS), cancel=cancel_ev
+                )
             )
             if isinstance(rep, ErrorResult):
                 raise RuntimeError(f"{rep.code.value}: {rep.message}")  # noqa: TRY004
             emit_prog(100, "Hoàn tất kiểm chứng quay lại màn hình qua Camera USB.")
-            return {"mode": "screen", "orig_path": cap_path, "orig_bgr": orig_bgr, "report": rep}
+            return {
+                "mode": "screen",
+                "orig_path": cap_path,
+                "orig_bgr": orig_bgr,
+                "report": rep,
+            }
 
         self._start_worker("screen", _task)
 
@@ -947,7 +1208,9 @@ class LiveDemoStudioDialog(QDialog):
         self.progress.setValue(5)
         self.lbl_compare_status.setText("Đang chuẩn bị đối chứng Copy-Move trực tiếp…")
 
-        def _task(emit_prog: Callable[[int, str], None], cancel_ev: threading.Event) -> dict[str, Any]:
+        def _task(
+            emit_prog: Callable[[int, str], None], cancel_ev: threading.Event
+        ) -> dict[str, Any]:
             emit_prog(15, "Bước 1/4 — Thu khung hình gốc từ Camera…")
             if seed_frame is not None:
                 orig_bgr = seed_frame
@@ -972,16 +1235,29 @@ class LiveDemoStudioDialog(QDialog):
             if fake_bgr is None:
                 raise RuntimeError("Không đọc lại được ảnh Copy-Move vừa tạo.")
 
-            emit_prog(55, "Bước 3/4 — Chạy SIFT Keypoint / Block-DCT / ELA trên ảnh gốc…")
+            emit_prog(
+                55, "Bước 3/4 — Chạy SIFT Keypoint / Block-DCT / ELA trên ảnh gốc…"
+            )
             orig_report = self._demo_svc.analyze(
-                AnalysisRequest(path=orig_path, methods=list(_DEMO_COPYMOVE_METHODS), cancel=cancel_ev)
+                AnalysisRequest(
+                    path=orig_path,
+                    methods=list(_DEMO_COPYMOVE_METHODS),
+                    cancel=cancel_ev,
+                )
             )
             if isinstance(orig_report, ErrorResult):
                 raise RuntimeError(f"{orig_report.code.value}: {orig_report.message}")  # noqa: TRY004
 
-            emit_prog(80, "Bước 4/4 — Chạy SIFT Keypoint / Block-DCT / ELA trên ảnh Copy-Move…")
+            emit_prog(
+                80,
+                "Bước 4/4 — Chạy SIFT Keypoint / Block-DCT / ELA trên ảnh Copy-Move…",
+            )
             fake_report = self._demo_svc.analyze(
-                AnalysisRequest(path=fake_path, methods=list(_DEMO_COPYMOVE_METHODS), cancel=cancel_ev)
+                AnalysisRequest(
+                    path=fake_path,
+                    methods=list(_DEMO_COPYMOVE_METHODS),
+                    cancel=cancel_ev,
+                )
             )
             if isinstance(fake_report, ErrorResult):
                 raise RuntimeError(f"{fake_report.code.value}: {fake_report.message}")  # noqa: TRY004
@@ -1044,9 +1320,72 @@ class LiveDemoStudioDialog(QDialog):
             self._set_pixmap_fit(self.lbl_live, value["bgr"], 500, 375)
             self.lbl_telemetry.setText(str(value["diag"]))
             self.lbl_warning.hide()
+            mc = value.get("multicam")
+            if isinstance(mc, dict):
+                cos_val = mc.get("cos_id")
+                cos_txt = "—" if cos_val is None else f"{cos_val:.3f}".replace(".", ",")
+                verdict_obj = mc.get("verdict")
+                v_val = (
+                    verdict_obj.value
+                    if hasattr(verdict_obj, "value")
+                    else str(verdict_obj)
+                )
+                v_txt = strings.VERDICT_LABEL.get(v_val, v_val)
+                left_i, right_i = mc["left"], mc["right"]
+                self.lbl_orig_head.setText(f"<b>{left_i['label']}</b>")
+                self.lbl_fake_head.setText(f"<b>{right_i['label']}</b>")
+                if "left_bgr" in value:
+                    self._set_pixmap_fit(
+                        self.lbl_orig_thumb, value["left_bgr"], 300, 225
+                    )
+                if "right_bgr" in value:
+                    self._set_pixmap_fit(
+                        self.lbl_fake_thumb, value["right_bgr"], 300, 225
+                    )
+                self.lbl_orig_verdict.setText(
+                    strings.VERDICT_LABEL.get(
+                        left_i["physics_verdict"], left_i["physics_verdict"]
+                    )
+                )
+                self.lbl_fake_verdict.setText(
+                    strings.VERDICT_LABEL.get(
+                        right_i["physics_verdict"], right_i["physics_verdict"]
+                    )
+                )
+                lp = (
+                    "—"
+                    if left_i["physics_score"] is None
+                    else f"{left_i['physics_score']:.3f}".replace(".", ",")
+                )
+                lm = (
+                    "—"
+                    if left_i["ml_score"] is None
+                    else f"{left_i['ml_score']:.3f}".replace(".", ",")
+                )
+                rp = (
+                    "—"
+                    if right_i["physics_score"] is None
+                    else f"{right_i['physics_score']:.3f}".replace(".", ",")
+                )
+                rm = (
+                    "—"
+                    if right_i["ml_score"] is None
+                    else f"{right_i['ml_score']:.3f}".replace(".", ",")
+                )
+                self.lbl_orig_scores.setText(
+                    f"Physics CFA/SRM: {lp}<br>GenConViT ML: {lm}"
+                )
+                self.lbl_fake_scores.setText(
+                    f"Physics CFA/SRM: {rp}<br>GenConViT ML: {rm}"
+                )
+                self.lbl_delta.setText(
+                    f"<b>Đối chiếu Đa Camera:</b> {v_txt} · ArcFace Cosine = <b>{cos_txt}</b> · "
+                    f"Nghi vấn cảm biến: <b>{mc.get('suspect_camera', 'none')}</b>"
+                )
+                self.lbl_delta.show()
             self.lbl_compare_status.setText(
                 f"Đã chụp ảnh Dual-Camera ({self._dual_result_path.name}). "
-                "Có thể mở vào Phân tích (cô lập 2 cảm biến) hoặc Hiệu chuẩn Camera."
+                "Đã chấm đối chiếu ArcFace + CFA/SRM 2 cảm biến; có thể mở vào Phân tích."
             )
             self.btn_open_orig.setText("Mở ảnh Dual-Camera vào Phân tích")
             self.btn_open_enhance.setVisible(True)
@@ -1063,28 +1402,38 @@ class LiveDemoStudioDialog(QDialog):
             def _pct(leg: dict) -> str:
                 return f"{100 * leg['suspicious_ratio']:.1f}%".replace(".", ",")
 
-            legs_text.append(strings.LIVE_DEMO_BURST_LEG_FMT.format(
-                idx=dev["device_index"],
-                a=clean["suspicious_frames"], na=clean["frames"], pa=_pct(clean),
-                b=fake["suspicious_frames"], nb=fake["frames"], pb=_pct(fake),
-            ))
+            legs_text.append(
+                strings.LIVE_DEMO_BURST_LEG_FMT.format(
+                    idx=dev["device_index"],
+                    a=clean["suspicious_frames"],
+                    na=clean["frames"],
+                    pa=_pct(clean),
+                    b=fake["suspicious_frames"],
+                    nb=fake["frames"],
+                    pb=_pct(fake),
+                )
+            )
         for fail in combined.get("failures", []):
             legs_text.append(f"dev {fail['device_index']}: lỗi — {fail['message']}")
         evidence = data_root() / "camera_demo"
         n_total = len(combined.get("devices", [])) + len(combined.get("failures", []))
         self.lbl_delta.setText(
             strings.LIVE_DEMO_BURST_DONE_FMT.format(
-                ok=len(combined.get("devices", [])), n=n_total,
+                ok=len(combined.get("devices", [])),
+                n=n_total,
                 evidence=str(evidence),
             )
-            + "<br>" + strings.LIVE_DEMO_BURST_STATUS_FMT.format(
+            + "<br>"
+            + strings.LIVE_DEMO_BURST_STATUS_FMT.format(
                 legs=" · ".join(legs_text),
             )
         )
         self.lbl_delta.show()
-        self.lbl_compare_status.setText(strings.LIVE_DEMO_BURST_STATUS_FMT.format(
-            legs=" · ".join(legs_text),
-        ))
+        self.lbl_compare_status.setText(
+            strings.LIVE_DEMO_BURST_STATUS_FMT.format(
+                legs=" · ".join(legs_text),
+            )
+        )
 
         # Cards: khung gốc/ghép đầu tiên của camera đầu thành công.
         devices = combined.get("devices", [])
@@ -1092,7 +1441,9 @@ class LiveDemoStudioDialog(QDialog):
             dev_dir = evidence / f"dev{devices[0]['device_index']}"
             orig_png = dev_dir / "camera_orig_f00.png"
             fake_png = dev_dir / "camera_deepfake_f00.png"
-            self.lbl_orig_head.setText(f"1. Khung gốc — dev {devices[0]['device_index']}")
+            self.lbl_orig_head.setText(
+                f"1. Khung gốc — dev {devices[0]['device_index']}"
+            )
             self.lbl_fake_head.setText("2. Khung sau gắn Deepfake (burst)")
             if orig_png.is_file() and fake_png.is_file():
                 raw_o = np.fromfile(str(orig_png), dtype=np.uint8)
@@ -1112,10 +1463,12 @@ class LiveDemoStudioDialog(QDialog):
                 ml_clean = clean["mean_scores"].get("deepfake_ml")
                 ml_fake = fake["mean_scores"].get("deepfake_ml")
                 self.lbl_orig_scores.setText(
-                    "GenConViT TB: " + ("—" if ml_clean is None else f"{ml_clean:.3f}".replace(".", ","))
+                    "GenConViT TB: "
+                    + ("—" if ml_clean is None else f"{ml_clean:.3f}".replace(".", ","))
                 )
                 self.lbl_fake_scores.setText(
-                    "GenConViT TB: " + ("—" if ml_fake is None else f"{ml_fake:.3f}".replace(".", ","))
+                    "GenConViT TB: "
+                    + ("—" if ml_fake is None else f"{ml_fake:.3f}".replace(".", ","))
                 )
         if not devices:
             self._show_error(
@@ -1136,7 +1489,9 @@ class LiveDemoStudioDialog(QDialog):
             active_indices.append(info.index)
             label = format_camera_label(info.index, names)
             if info.has_signal:
-                item_txt = f"{label} ({info.width}×{info.height}, Luma {info.mean_luma:.0f})"
+                item_txt = (
+                    f"{label} ({info.width}×{info.height}, Luma {info.mean_luma:.0f})"
+                )
             else:
                 item_txt = f"{label} (Chưa có tín hiệu sáng)"
             self.cmb_camera.addItem(item_txt, info.index)
@@ -1151,7 +1506,8 @@ class LiveDemoStudioDialog(QDialog):
                 self.cmb_camera.setCurrentIndex(0)
         self.cmb_camera.blockSignals(False)
         self.lbl_telemetry.setText(
-            "Thiết bị phát hiện: " + (" | ".join(summary_parts) if summary_parts else "Không tìm thấy camera.")
+            "Thiết bị phát hiện: "
+            + (" | ".join(summary_parts) if summary_parts else "Không tìm thấy camera.")
         )
 
     def _refresh_compare_views(self) -> None:
@@ -1163,14 +1519,20 @@ class LiveDemoStudioDialog(QDialog):
             orig_bgr: np.ndarray = comp["orig_bgr"]
             rep: ForensicReport = comp["report"]
             self.lbl_orig_head.setText("<b>1. Ảnh chụp qua Camera USB</b>")
-            self.lbl_fake_head.setText("<b>2. Phân tích Quay màn hình (CoC &amp; FFT)</b>")
+            self.lbl_fake_head.setText(
+                "<b>2. Phân tích Quay màn hình (CoC &amp; FFT)</b>"
+            )
             self._set_pixmap_fit(self.lbl_orig_thumb, orig_bgr, 240, 170)
 
             right_vis = orig_bgr
             by_m = _method_map(rep)
             mask = _extract_primary_mask(rep, mode="faceswap")
             freq_res = by_m.get("frequency_analysis")
-            if self.chk_show_mask.isChecked() and mask is not None and mask.shape[:2] == orig_bgr.shape[:2]:
+            if (
+                self.chk_show_mask.isChecked()
+                and mask is not None
+                and mask.shape[:2] == orig_bgr.shape[:2]
+            ):
                 right_vis = overlay_mask(orig_bgr, mask, color=(0, 0, 255), alpha=0.40)
             elif freq_res is not None and freq_res.heatmap is not None:
                 hm = render_heatmap(freq_res.heatmap)
@@ -1213,14 +1575,22 @@ class LiveDemoStudioDialog(QDialog):
         self._set_pixmap_fit(self.lbl_orig_thumb, orig_bgr, 240, 170)
         mask = _extract_primary_mask(fake_report, mode=mode)
         shown_fake = fake_bgr
-        kp_res = _method_map(fake_report).get("copy_move_keypoint") if mode == "copymove" else None
+        kp_res = (
+            _method_map(fake_report).get("copy_move_keypoint")
+            if mode == "copymove"
+            else None
+        )
         if (
             self.chk_show_mask.isChecked()
             and kp_res is not None
             and kp_res.evidence.get("pairs_image") is not None
         ):
             shown_fake = kp_res.evidence["pairs_image"]
-        elif self.chk_show_mask.isChecked() and mask is not None and mask.shape[:2] == fake_bgr.shape[:2]:
+        elif (
+            self.chk_show_mask.isChecked()
+            and mask is not None
+            and mask.shape[:2] == fake_bgr.shape[:2]
+        ):
             try:
                 shown_fake = overlay_mask(fake_bgr, mask, color=(0, 0, 255), alpha=0.40)
             except ValueError:
@@ -1241,8 +1611,12 @@ class LiveDemoStudioDialog(QDialog):
             lines = _score_lines(rep, mode=mode)[1:]
             s_lbl.setText("\n".join(lines))
 
-        v0 = strings.VERDICT_LABEL.get(orig_report.overall_verdict.value, orig_report.overall_verdict.value)
-        v1 = strings.VERDICT_LABEL.get(fake_report.overall_verdict.value, fake_report.overall_verdict.value)
+        v0 = strings.VERDICT_LABEL.get(
+            orig_report.overall_verdict.value, orig_report.overall_verdict.value
+        )
+        v1 = strings.VERDICT_LABEL.get(
+            fake_report.overall_verdict.value, fake_report.overall_verdict.value
+        )
         if mode == "copymove":
             kp0 = _fmt_score(_method_map(orig_report).get("copy_move_keypoint"))
             kp1 = _fmt_score(_method_map(fake_report).get("copy_move_keypoint"))
@@ -1273,7 +1647,9 @@ class LiveDemoStudioDialog(QDialog):
             )
             self.lbl_delta.show()
 
-    def _set_pixmap_fit(self, label: QLabel, bgr: np.ndarray, max_w: int, max_h: int) -> None:
+    def _set_pixmap_fit(
+        self, label: QLabel, bgr: np.ndarray, max_w: int, max_h: int
+    ) -> None:
         pix = ndarray_to_qpixmap(bgr)
         if pix.isNull():
             return
@@ -1302,7 +1678,11 @@ class LiveDemoStudioDialog(QDialog):
             return
         mode = self._compare_mode
         fake_report: ForensicReport = comp["fake_report"]
-        mask = _extract_primary_mask(fake_report, mode=mode) if self.chk_show_mask.isChecked() else None
+        mask = (
+            _extract_primary_mask(fake_report, mode=mode)
+            if self.chk_show_mask.isChecked()
+            else None
+        )
         title = (
             "ImageGuard Forensics — Đối chứng Khép kín (Ảnh gốc vs Copy-Move Camera)"
             if mode == "copymove"
@@ -1323,9 +1703,13 @@ class LiveDemoStudioDialog(QDialog):
         try:
             Path(save_path).write_bytes(buf.tobytes())
         except OSError as exc:
-            self._show_error(f"Không lưu được ảnh ghép đối chứng: {sanitize_exception_text(exc)}")
+            self._show_error(
+                f"Không lưu được ảnh ghép đối chứng: {sanitize_exception_text(exc)}"
+            )
             return
-        self.lbl_compare_status.setText(f"Đã lưu ảnh ghép đối chứng: {Path(save_path).name}")
+        self.lbl_compare_status.setText(
+            f"Đã lưu ảnh ghép đối chứng: {Path(save_path).name}"
+        )
 
     def _accept_orig(self) -> None:
         if self._dual_result_path is not None:

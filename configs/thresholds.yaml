@@ -131,3 +131,28 @@ video_scan:
   # dùng trong detect_exposure_warning của camera; 0 = tắt lọc.
   min_sharpness: { value: 35.0, unit: laplacian-var, source: "default — đồng bộ ngưỡng mờ camera (detect_exposure_warning); chưa hiệu chuẩn trên video có nhãn", range: [0.0, 2000.0] }
   sharpness_retries: { value: 4, unit: frames, source: "default — số khung đọc thêm để né khung mờ", range: [0, 12] }
+
+deepfake_physics:
+  fake_thresh: { value: 0.60, source: "calibrated:native-cfa-srm-20261202 — 0% FPR trên burst/video camera thật, 100% TPR trên HyperSwap/GFPGAN/InSwapper lossless", range: [0.3, 1.0] }
+  real_thresh: { value: 0.25, source: "calibrated:native-cfa-srm-20261202 — ngưỡng dưới vùng xám trên pixel gốc chưa warp", range: [0.0, 0.5] }
+  cfa_gap_low: { value: 0.125, source: "calibrated:flat-edge-cfa-20261202 — real edge-suppressed max 0.119, neural swap min 0.171", range: [0.01, 0.5] }
+  cfa_gap_high: { value: 0.25, source: "calibrated:flat-edge-cfa-20261202 — bão hòa điểm Bayer CFA KV SRM gap", range: [0.05, 0.8] }
+  cd_ratio_low: { value: 1.68, source: "calibrated:flat-edge-cd-20261202 — real edge-suppressed max 1.687, neural swap up to 2.172", range: [1.0, 3.0] }
+  cd_ratio_high: { value: 2.05, source: "calibrated:flat-edge-cd-20261202 — bão hòa tỷ lệ Color-Difference (R-G,B-G) SRM", range: [1.2, 5.0] }
+  fft_delta_low: { value: 0.65, source: "calibrated:native-cfa-srm-20261202 — Durall CVPR 2020 radial 2D-FFT log-power slope delta", range: [0.1, 3.0] }
+  fft_delta_high: { value: 1.65, source: "calibrated:native-cfa-srm-20261202 — bão hòa lệch dốc phổ FFT hướng tâm", range: [0.5, 5.0] }
+  grid_gap_low: { value: 0.22, source: "calibrated:chroma-lattice-20261202 — real webcam/mp4 max 0.119, neural+GFPGAN min 0.658", range: [0.05, 0.8] }
+  grid_gap_high: { value: 0.58, source: "calibrated:chroma-lattice-20261202 — bão hòa lệch lưới sắc độ (Bianchi & Piva IEEE TIFS 2012)", range: [0.2, 1.0] }
+  bag_gap_low: { value: 0.085, source: "calibrated:mjpg-bag8-20261202 — 8x8 DCT Block-Artifact Grid gap: real <= 0.074, swap >= 0.099", range: [0.02, 0.5] }
+  bag_gap_high: { value: 0.18, source: "calibrated:mjpg-bag8-20261202 — bão hòa đứt gãy lưới khối 8x8 MJPG/JPEG", range: [0.05, 0.8] }
+  xray_gap_low: { value: 0.090, source: "calibrated:facexray-seam-20261202 — Face X-ray 15px BiSeNet border CFA jump: real <= 0.078, swap up to 0.286", range: [0.02, 0.5] }
+  xray_gap_high: { value: 0.22, source: "calibrated:facexray-seam-20261202 — bão hòa bước nhảy CFA qua ranh giới giải phẫu", range: [0.05, 0.8] }
+  chroma_420_ratio_thresh: { value: 0.55, source: "calibrated:mp4v-vs-mjpg-20261202 — true 4:2:0 / mp4v <= 0.45, webcam MJPG FFV1 >= 0.67", range: [0.3, 0.95] }
+  detect_max_side: { value: 1280, unit: px, source: "default — cap cạnh YuNet detection; đo CFA/SRM trên pixel gốc chưa warp" }
+  max_faces: { value: 4, unit: faces, source: "default — số khuôn mặt tối đa phân tích", range: [1, 16] }
+
+deepfake_multicam:
+  identity_mismatch_thresh: { value: 0.30, source: "calibrated:dual-cam-arcface-20261202 — real dev0-vs-dev1 min 0.594 (TB 0.677), 1-camera swapped max 0.134", range: [0.1, 0.6] }
+  identity_match_thresh: { value: 0.45, source: "calibrated:dual-cam-arcface-20261202 — ngưỡng xác nhận đồng nhất danh tính giữa 2 cảm biến", range: [0.25, 0.8] }
+  ear_diff_thresh: { value: 0.16, source: "default — chênh Eye Aspect Ratio giữa 2 camera đồng bộ (68 điểm 2DFAN-4)", range: [0.05, 0.5] }
+  mar_diff_thresh: { value: 0.22, source: "default — chênh Mouth Aspect Ratio giữa 2 camera đồng bộ (68 điểm 2DFAN-4)", range: [0.05, 0.6] }

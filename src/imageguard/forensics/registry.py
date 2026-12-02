@@ -21,6 +21,8 @@ METHOD_SPECS = {
     "deepfake": "imageguard.forensics.auxiliary.deepfake_cues:DeepfakeCues",
     "deepfake_ml": "imageguard.forensics.ml.deepfake_genconvit:DeepfakeGenConViT",
     "deepfake_screen": "imageguard.forensics.ml.deepfake_screen_coc:DeepfakeScreenCoC",
+    "deepfake_physics": "imageguard.forensics.ml.deepfake_physics:DeepfakePhysics",
+    "deepfake_multicam": "imageguard.forensics.ml.multi_camera_forensics:DeepfakeMultiCam",
     "deepfake_ensemble": "imageguard.forensics.ml.deepfake_ensemble:DeepfakeEnsemble",
     "aigen_cues": "imageguard.forensics.auxiliary.aigen_cues:AigenCues",
 }

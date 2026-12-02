@@ -61,14 +61,24 @@ Hai nhánh sàng lọc mới (2026-12-02):
   `python scripts\demo_camera_deepfake.py --probe` dò thiết bị + chẩn đoán
   quang học; `--camera 0 1` chạy vòng đối chứng độc lập trên nhiều camera
   (webcam + camera USB ngoài), mỗi camera một evidence subdir, camera lỗi
-  không huỷ camera còn lại. **Hai engine gắn mặt**: Poisson classical hoặc
-  **NEURAL inswapper_128 + ArcFace** (`--neural`, tải một lần bằng
-  `scripts/download_neural_swap.py`, phủ trọn khuôn mặt, CPU ~1,2s/khung;
-  licence nghiên cứu phi thương mại) — chọn được ảnh mặt nguồn bằng
-  `--source-face` hoặc combo "Khuôn mặt nguồn → Chọn tệp…" trong GUI.
-  Thực đo webcam: khung gốc **0/12 nghi vấn** (GenConViT 0,093) vs deepfake
-  neural **12/12 nghi vấn (GenConViT 1,000)** — model bắt được cả bản gắn
-  mặt AI tự nhiên.
+  không huỷ camera còn lại. **Hai engine gắn mặt**: Classical Laplacian
+  (fallback) hoặc **NEURAL Full-Face HyperSwap-256 + ArcFace + BiSeNet/XSeg +
+  Laplacian Pyramid** (`--engine neural`, tải một lần bằng
+  `scripts/download_neural_swap.py`; CPU ~1,2–1,7 s/khung; licence nghiên cứu
+  phi thương mại) — chọn được ảnh mặt nguồn bằng `--source-face` hoặc combo
+  "Khuôn mặt nguồn → Chọn tệp…" trong GUI. Đo trên webcam thật: `cos_src`
+  0,656 / `cos_tgt` 0,116, landmark drift 6,2 px, SSIM khung 0,982; ảnh gốc
+  0/6 nghi vấn so với deepfake 6/6. **Lỗi "chỉ phủ nửa mặt" của engine
+  classical đã được sửa** bằng mask source-space + khớp tông da median; fallback
+  vẫn có thể lộ gọng kính nên dùng neural cho demo — chi tiết:
+  [`docs/deepfake-facefit-validation-2026-12-02.md`](docs/deepfake-facefit-validation-2026-12-02.md).
+- **Hai lane chuyên sâu mới (02/12/2026)** — `deepfake_physics` (Bayer CFA
+  KV SRM gap, color-difference SRM, 2D-FFT slope, chroma-lattice, tự nhận
+  4:2:0) và `deepfake_multicam` (đối chiếu 2 cảm biến, ArcFace cross-camera
+  cosine, 68-point EAR/MAR/yaw). Trên mẫu thử cục bộ: ảnh camera thật
+  `no_indication` (0 % FPR), ảnh HyperSwap/GFPGAN `suspicious`; hai camera
+  thật cùng người `cos_id` 0,632–0,677, một camera bị gắn mặt còn 0,125.
+  Đây là đối chứng trên mẫu nhỏ, không thay thế benchmark.
 - **Quay video trực tiếp từ camera rồi gắn Deepfake & quét lại** — đúng
   kịch bản "vừa quay vừa gắn deepfake rồi cho model phân tích video":
   `python scripts\demo_camera_video_deepfake.py --camera 0 1 --record-seconds 6`
@@ -195,6 +205,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/evaluation-methodology.md`](docs/evaluation-methodology.md) | Metric R1–R5, runner |
 | [`docs/deepfake-evaluation.md`](docs/deepfake-evaluation.md) | Manifest, huấn luyện DIP, grouped CV, test, coverage và chống rò rỉ dữ liệu |
 | [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md) | Quét Deepfake từng khung trên video: CLI/GUI, contract JSON, luật verdict |
+| [`docs/deepfake-facefit-validation-2026-12-02.md`](docs/deepfake-facefit-validation-2026-12-02.md) | Đối chứng ca trực 2026-12-02: đo face-fit (cos/drift/SSIM), vật lý detector trên swap neural, camera sống dev0/dev1 |
 | [`docs/experiments.md`](docs/experiments.md) | Ghi chép thử nghiệm |
 | [`docs/failure-cases.md`](docs/failure-cases.md) | Mẫu lỗi đã quan sát |
 | [`docs/limitations.md`](docs/limitations.md) | Giới hạn đã biết, không thêm số mới |
@@ -207,7 +218,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/keypoint-calibration-study.md`](docs/keypoint-calibration-study.md) | Nghiên cứu offline false-cue keypoint (không đổi ngưỡng shipped) |
 | [`docs/reading-list.md`](docs/reading-list.md) | Tài liệu tham khảo |
 | [`docs/course-coverage.md`](docs/course-coverage.md) | Bản đồ đối chiếu thuật toán → mã nguồn, kiểm thử |
-| [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx) | Báo cáo cuối kỳ hoàn chỉnh (33 trang, hệ Tiếng Việt HCMUTE) |
+| [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx) | Báo cáo cuối kỳ hoàn chỉnh (35 trang, hệ Tiếng Việt HCMUTE) |
 | [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.pdf`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.pdf) | Bản PDF xuất đồng bộ từ file Word báo cáo cuối kỳ |
 | [`docs/report/Slide_Bao_cao_ImageGuard_Forensics.pptx`](docs/report/Slide_Bao_cao_ImageGuard_Forensics.pptx) | Bộ slide thuyết trình bảo vệ đồ án |
 | [`docs/report/Kich_ban_Demo_5_phut_ImageGuard.md`](docs/report/Kich_ban_Demo_5_phut_ImageGuard.md) | Kịch bản trình diễn trực tiếp 5 phút (Camera USB & Deepfake) |

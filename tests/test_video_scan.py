@@ -26,8 +26,14 @@ from imageguard.forensics.video.scan import _frame_indices
 pytestmark = pytest.mark.filterwarnings("ignore:.*:DeprecationWarning")
 
 
-def _make_video(path: Path, frames: int = 12, w: int = 320, h: int = 240,
-                fps: float = 12.0, with_face: bool = True) -> Path:
+def _make_video(
+    path: Path,
+    frames: int = 12,
+    w: int = 320,
+    h: int = 240,
+    fps: float = 12.0,
+    with_face: bool = True,
+) -> Path:
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
     if not writer.isOpened():
         pytest.skip("codec mp4v không khả dụng trên build OpenCV này")
@@ -70,8 +76,9 @@ def test_frame_indices_math() -> None:
     assert _frame_indices(0, 8) == []
 
 
-def test_scan_returns_report_structure(scanner: VideoDeepfakeScanner,
-                                       face_video: Path) -> None:
+def test_scan_returns_report_structure(
+    scanner: VideoDeepfakeScanner, face_video: Path
+) -> None:
     result = scanner.scan(face_video, methods=["deepfake"], max_frames=6)
     assert not isinstance(result, ErrorResult)
     assert 1 <= result.sampled_frames <= 6
@@ -79,7 +86,9 @@ def test_scan_returns_report_structure(scanner: VideoDeepfakeScanner,
     assert result.fps == pytest.approx(12.0)
     assert result.duration_s == pytest.approx(1.0, rel=0.05)
     assert result.overall_screening in {
-        Verdict.NO_INDICATION, Verdict.INCONCLUSIVE, Verdict.SUSPICIOUS_INDICATION,
+        Verdict.NO_INDICATION,
+        Verdict.INCONCLUSIVE,
+        Verdict.SUSPICIOUS_INDICATION,
         Verdict.NOT_APPLICABLE,
     }
     for fr in result.frame_results:
@@ -98,8 +107,9 @@ def test_scan_returns_report_structure(scanner: VideoDeepfakeScanner,
         assert stamps == sorted(stamps)
 
 
-def test_scan_to_dict_serializable(scanner: VideoDeepfakeScanner,
-                                   face_video: Path) -> None:
+def test_scan_to_dict_serializable(
+    scanner: VideoDeepfakeScanner, face_video: Path
+) -> None:
     result = scanner.scan(face_video, methods=["deepfake"], max_frames=4)
     assert not isinstance(result, ErrorResult)
     payload = video_scan_report_to_dict(result)
@@ -113,23 +123,26 @@ def test_scan_to_dict_serializable(scanner: VideoDeepfakeScanner,
     assert "disclaimer" in reloaded
 
 
-def test_scan_all_frames_when_max_exceeds_total(scanner: VideoDeepfakeScanner,
-                                                face_video: Path) -> None:
+def test_scan_all_frames_when_max_exceeds_total(
+    scanner: VideoDeepfakeScanner, face_video: Path
+) -> None:
     result = scanner.scan(face_video, methods=["deepfake"], max_frames=100)
     assert not isinstance(result, ErrorResult)
     assert result.sampled_frames == 12
     assert [fr.frame_index for fr in result.frame_results] == list(range(12))
 
 
-def test_scan_missing_file_is_path_invalid(scanner: VideoDeepfakeScanner,
-                                            tmp_path: Path) -> None:
+def test_scan_missing_file_is_path_invalid(
+    scanner: VideoDeepfakeScanner, tmp_path: Path
+) -> None:
     result = scanner.scan(tmp_path / "nope.mp4", methods=["deepfake"])
     assert isinstance(result, ErrorResult)
     assert result.code.value == "PATH_INVALID"
 
 
-def test_scan_rejects_unknown_and_duplicate_methods(scanner: VideoDeepfakeScanner,
-                                                    face_video: Path) -> None:
+def test_scan_rejects_unknown_and_duplicate_methods(
+    scanner: VideoDeepfakeScanner, face_video: Path
+) -> None:
     unknown = scanner.scan(face_video, methods=["deepfake", "khong_co_method"])
     assert isinstance(unknown, ErrorResult)
     assert unknown.code.value == "UNSUPPORTED_FORMAT"
@@ -143,8 +156,9 @@ def test_scan_rejects_unknown_and_duplicate_methods(scanner: VideoDeepfakeScanne
     assert empty.code.value == "UNSUPPORTED_FORMAT"
 
 
-def test_scan_corrupt_file_is_decode_failed(scanner: VideoDeepfakeScanner,
-                                            tmp_path: Path) -> None:
+def test_scan_corrupt_file_is_decode_failed(
+    scanner: VideoDeepfakeScanner, tmp_path: Path
+) -> None:
     bogus = tmp_path / "fake.mp4"
     bogus.write_bytes(b"not-a-video-at-all" * 64)
     result = scanner.scan(bogus, methods=["deepfake"])
@@ -152,23 +166,26 @@ def test_scan_corrupt_file_is_decode_failed(scanner: VideoDeepfakeScanner,
     assert result.code.value == "DECODE_FAILED"
 
 
-def test_scan_cancel_returns_partial_report(scanner: VideoDeepfakeScanner,
-                                            face_video: Path) -> None:
+def test_scan_cancel_returns_partial_report(
+    scanner: VideoDeepfakeScanner, face_video: Path
+) -> None:
     cancel = threading.Event()
     cancel.set()  # huỷ ngay trước khung đầu
-    result = scanner.scan(face_video, methods=["deepfake"], max_frames=4,
-                          cancel=cancel)
+    result = scanner.scan(face_video, methods=["deepfake"], max_frames=4, cancel=cancel)
     assert not isinstance(result, ErrorResult)
     assert result.cancelled is True
     assert result.sampled_frames == 0
     assert result.overall_screening is Verdict.INCONCLUSIVE
 
 
-def test_scan_frame_cb_receives_every_frame(scanner: VideoDeepfakeScanner,
-                                            face_video: Path) -> None:
+def test_scan_frame_cb_receives_every_frame(
+    scanner: VideoDeepfakeScanner, face_video: Path
+) -> None:
     seen: list[tuple[int, np.ndarray]] = []
     result = scanner.scan(
-        face_video, methods=["deepfake"], max_frames=5,
+        face_video,
+        methods=["deepfake"],
+        max_frames=5,
         frame_cb=lambda fr, bgr: seen.append((fr.frame_index, bgr)),
     )
     assert not isinstance(result, ErrorResult)
@@ -177,8 +194,9 @@ def test_scan_frame_cb_receives_every_frame(scanner: VideoDeepfakeScanner,
         assert isinstance(bgr, np.ndarray) and bgr.size > 0
 
 
-def test_scan_no_face_video_not_applicable_or_notes(scanner: VideoDeepfakeScanner,
-                                                    tmp_path: Path) -> None:
+def test_scan_no_face_video_not_applicable_or_notes(
+    scanner: VideoDeepfakeScanner, tmp_path: Path
+) -> None:
     plain = _make_video(tmp_path / "plain.mp4", frames=6, with_face=False)
     result = scanner.scan(plain, methods=["deepfake"], max_frames=6)
     assert not isinstance(result, ErrorResult)
@@ -189,8 +207,9 @@ def test_scan_no_face_video_not_applicable_or_notes(scanner: VideoDeepfakeScanne
         assert result.overall_screening is Verdict.INCONCLUSIVE
 
 
-def test_per_method_summary_shape(scanner: VideoDeepfakeScanner,
-                                  face_video: Path) -> None:
+def test_per_method_summary_shape(
+    scanner: VideoDeepfakeScanner, face_video: Path
+) -> None:
     result = scanner.scan(face_video, methods=["deepfake"], max_frames=4)
     assert not isinstance(result, ErrorResult)
     summary = result.per_method_summary()
@@ -199,6 +218,275 @@ def test_per_method_summary_shape(scanner: VideoDeepfakeScanner,
     assert entry["n"] == result.sampled_frames
     assert entry["scored"] <= entry["n"]
     assert set(entry) >= {
-        "n", "scored", "max_score", "mean_score",
-        "suspicious_frames", "inconclusive_frames", "errors",
+        "n",
+        "scored",
+        "max_score",
+        "mean_score",
+        "suspicious_frames",
+        "inconclusive_frames",
+        "errors",
     }
+
+
+def test_sharpness_retry_never_consumes_planned_frame(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Regression: retry khung mờ không được consume mất khung kế hoạch.
+
+    Trước bản sửa, mỗi lần retry đọc thêm 4 khung làm con trỏ vượt qua target
+    kế tiếp: video 12 khung / 6 mốc chỉ trả 3 khung và ``frame_index`` không
+    còn khớp pixel (timestamp sai). Test ép mọi khung "mờ" để retry luôn bật,
+    rồi đối chiếu sha256 với khung decode đúng index.
+    """
+    import hashlib
+
+    import imageguard.forensics.video.scan as scanmod
+    from imageguard.core.config import clone_with_overrides
+
+    video = tmp_path / "retry.mp4"
+    total = 12
+    writer = cv2.VideoWriter(
+        str(video), cv2.VideoWriter_fourcc(*"mp4v"), 12.0, (160, 120)
+    )
+    if not writer.isOpened():
+        pytest.skip("codec mp4v không khả dụng trên build OpenCV này")
+    for i in range(total):
+        frame = np.full((120, 160, 3), 60, np.uint8)
+        frame[..., 0] = 20 + i * 10
+        writer.write(frame)
+    writer.release()
+
+    # Khung chẵn dưới ngưỡng (mờ), khung lẻ trên ngưỡng (nét) — best candidate
+    # được chọn là khung kế tiếp, nên frame_index phải là index THẬT.
+    monkeypatch.setattr(scanmod, "_frame_sharpness", lambda bgr: float(bgr[0, 0, 0]))
+    cfg = clone_with_overrides(
+        load_thresholds(),
+        {
+            "video_scan": {"min_sharpness": 50.0, "sharpness_retries": 4},
+        },
+    )
+    result = VideoDeepfakeScanner(cfg).scan(video, methods=["deepfake"], max_frames=6)
+    assert not isinstance(result, ErrorResult)
+    assert result.sampled_frames == 6
+    indices = [fr.frame_index for fr in result.frame_results]
+    assert indices == sorted(set(indices))
+    assert all(0 <= idx < total for idx in indices)
+    assert indices != [0, 2, 4, 7, 9, 11]  # phải chọn khung nét kế tiếp
+
+    cap = cv2.VideoCapture(str(video))
+    decoded = []
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        decoded.append(frame)
+    cap.release()
+    assert len(decoded) == total
+    for fr in result.frame_results:
+        digest = hashlib.sha256(
+            np.ascontiguousarray(decoded[fr.frame_index])
+        ).hexdigest()
+        assert fr.frame_sha256 == digest, (
+            f"khung {fr.frame_index} không khớp pixel đã decode"
+        )
+        assert fr.timestamp_s == pytest.approx(fr.frame_index / 12.0, abs=1e-3)
+
+
+def test_suspicious_frame_verdict_not_overwritten_by_later_inconclusive(
+    monkeypatch: pytest.MonkeyPatch,
+    face_video: Path,
+) -> None:
+    """Regression: method sau trả INCONCLUSIVE không được hạ SUSPICIOUS trước đó."""
+    import imageguard.forensics.video.scan as scanmod
+    from imageguard.core.enums import MethodName
+    from imageguard.core.models import AlgorithmResult
+
+    class _FakeSus:
+        def analyze(self, _doc, _cfg, _cancel=None):
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_ML,
+                verdict=Verdict.SUSPICIOUS_INDICATION,
+                score=0.95,
+                score_definition="fake-sus",
+            )
+
+    class _FakeInc:
+        def analyze(self, _doc, _cfg, _cancel=None):
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_SCREEN_COC,
+                verdict=Verdict.INCONCLUSIVE,
+                score=0.50,
+                score_definition="fake-inc",
+            )
+
+    monkeypatch.setattr(scanmod, "_spec_availability", lambda _s: (True, "ok"))
+    monkeypatch.setattr(
+        scanmod,
+        "load_method",
+        lambda spec: _FakeSus() if spec == "deepfake_ml" else _FakeInc(),
+    )
+    result = VideoDeepfakeScanner(load_thresholds()).scan(
+        face_video,
+        methods=["deepfake_ml", "deepfake_screen"],
+        max_frames=3,
+    )
+    assert not isinstance(result, ErrorResult)
+    assert result.overall_screening is Verdict.SUSPICIOUS_INDICATION
+    assert all(
+        fr.verdict is Verdict.SUSPICIOUS_INDICATION for fr in result.frame_results
+    )
+
+
+@pytest.mark.parametrize(
+    ("phys_verdict", "expected_overall"),
+    [
+        (Verdict.NO_INDICATION, Verdict.INCONCLUSIVE),
+        (Verdict.SUSPICIOUS_INDICATION, Verdict.SUSPICIOUS_INDICATION),
+        (Verdict.NOT_APPLICABLE, Verdict.SUSPICIOUS_INDICATION),
+    ],
+)
+def test_physics_corroboration_gate_on_classifier_alerts(
+    monkeypatch: pytest.MonkeyPatch,
+    face_video: Path,
+    phys_verdict: Verdict,
+    expected_overall: Verdict,
+) -> None:
+    """Classifier SUSPICIOUS đơn lẻ bị hạ INCONCLUSIVE nếu deepfake_physics không xác nhận."""
+    import imageguard.forensics.video.scan as scanmod
+    from imageguard.core.enums import MethodName
+    from imageguard.core.models import AlgorithmResult
+
+    class _FakeMlSus:
+        def analyze(self, _doc, _cfg, _cancel=None):
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_ML,
+                verdict=Verdict.SUSPICIOUS_INDICATION,
+                score=0.88,
+                score_definition="fake-ml-sus",
+            )
+
+    class _FakePhys:
+        def analyze(self, _doc, _cfg, _cancel=None):
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_PHYSICS,
+                verdict=phys_verdict,
+                score=None
+                if phys_verdict is Verdict.NOT_APPLICABLE
+                else (0.82 if phys_verdict is Verdict.SUSPICIOUS_INDICATION else 0.14),
+                score_definition="fake-phys",
+            )
+
+    monkeypatch.setattr(scanmod, "_spec_availability", lambda _s: (True, "ok"))
+    monkeypatch.setattr(
+        scanmod,
+        "load_method",
+        lambda spec: _FakePhys() if spec == "deepfake_physics" else _FakeMlSus(),
+    )
+    result = VideoDeepfakeScanner(load_thresholds()).scan(
+        face_video,
+        methods=["deepfake_physics", "deepfake_ml"],
+        max_frames=3,
+    )
+    assert not isinstance(result, ErrorResult)
+    assert result.overall_screening is expected_overall
+    assert all(fr.verdict is expected_overall for fr in result.frame_results)
+    if phys_verdict is Verdict.NO_INDICATION:
+        assert any(
+            "ngoài phân phối" in w for fr in result.frame_results for w in fr.warnings
+        )
+        assert any("deepfake_physics" in lim for lim in result.limitations)
+
+
+def test_intact_sensor_clears_ood_ml_gray_zone_and_service_demotes(
+    monkeypatch: pytest.MonkeyPatch,
+    face_video: Path,
+    tmp_path: Path,
+) -> None:
+    """sensor_intact=True phủ quyết nhiễu OOD của deepfake_ml (<0.90), 4:2:0 giữ INCONCLUSIVE."""
+    import imageguard.forensics.video.scan as scanmod
+    import imageguard.services.analysis_service as svcmod
+    from imageguard.core.enums import MethodName
+    from imageguard.core.models import AlgorithmResult
+    from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
+
+    class _FakeMlGray:
+        def analyze(self, _doc, _cfg, _cancel=None):
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_ML,
+                verdict=Verdict.INCONCLUSIVE,
+                score=0.58,
+                score_definition="fake-ml-gray",
+            )
+
+    class _FakePhysIntact:
+        def __init__(self, intact: bool) -> None:
+            self._intact = intact
+
+        def analyze(self, _doc, _cfg, _cancel=None):
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_PHYSICS,
+                verdict=Verdict.NO_INDICATION,
+                score=0.02,
+                score_definition="fake-phys-intact",
+                evidence={
+                    "sensor_intact": self._intact,
+                    "chroma_420_detected": not self._intact,
+                },
+            )
+
+    monkeypatch.setattr(scanmod, "_spec_availability", lambda _s: (True, "ok"))
+    monkeypatch.setattr(
+        scanmod,
+        "load_method",
+        lambda spec: _FakePhysIntact(True) if spec == "deepfake_physics" else _FakeMlGray(),
+    )
+    cleared = VideoDeepfakeScanner(load_thresholds()).scan(
+        face_video,
+        methods=["deepfake_physics", "deepfake_ml"],
+        max_frames=3,
+    )
+    assert not isinstance(cleared, ErrorResult)
+    assert cleared.overall_screening is Verdict.NO_INDICATION
+    assert "temporal" in video_scan_report_to_dict(cleared)
+
+    monkeypatch.setattr(
+        scanmod,
+        "load_method",
+        lambda spec: _FakePhysIntact(False) if spec == "deepfake_physics" else _FakeMlGray(),
+    )
+    kept_inc = VideoDeepfakeScanner(load_thresholds()).scan(
+        face_video,
+        methods=["deepfake_physics", "deepfake_ml"],
+        max_frames=3,
+    )
+    assert not isinstance(kept_inc, ErrorResult)
+    assert kept_inc.overall_screening is Verdict.INCONCLUSIVE
+
+    class _FakeMlSus82:
+        def analyze(self, _doc, _cfg, _cancel=None):
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_ML,
+                verdict=Verdict.SUSPICIOUS_INDICATION,
+                score=0.82,
+                score_definition="fake-ml-ood",
+            )
+
+    img_p = tmp_path / "single.png"
+    cv2.imwrite(str(img_p), np.zeros((64, 64, 3), dtype=np.uint8))
+    monkeypatch.setattr(
+        svcmod,
+        "load_method",
+        lambda spec: _FakePhysIntact(True) if spec == "deepfake_physics" else _FakeMlSus82(),
+    )
+    rep = AnalysisService().analyze(
+        AnalysisRequest(
+            img_p,
+            methods=["deepfake_physics", "deepfake_ml"],
+            include_exif=False,
+        )
+    )
+    assert rep.overall_verdict is Verdict.INCONCLUSIVE
+    ml_res = next(r for r in rep.methods if r.method is MethodName.DEEPFAKE_ML)
+    assert ml_res.verdict is Verdict.INCONCLUSIVE
+    assert ml_res.evidence.get("corroboration_demoted") is True

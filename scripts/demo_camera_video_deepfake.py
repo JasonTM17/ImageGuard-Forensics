@@ -72,34 +72,89 @@ def main() -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--camera", type=int, nargs="+", default=[0],
-                    help="device index các camera cần quay (mặc định 0)")
-    ap.add_argument("--record-seconds", type=float, default=6.0,
-                    help="độ dài mỗi đoạn quay (mặc định 6 giây)")
-    ap.add_argument("--fps", type=float, default=15.0,
-                    help="fps ghi video (mặc định 15)")
-    ap.add_argument("--max-frames", type=int, default=12,
-                    help="số khung lấy mẫu khi quét (mặc định 12)")
-    ap.add_argument("--source-face", type=Path, default=None,
-                    help="ảnh mặt nguồn (mặc định: CoC case-03)")
-    ap.add_argument("--out", type=Path, default=None,
-                    help="thư mục evidence (mặc định: data/camera_demo)")
-    ap.add_argument("--methods", default="deepfake,deepfake_ml,deepfake_screen",
-                    help="bộ dò khi quét video")
-    ap.add_argument("--realism", action="store_true",
-                    help="chế độ khó: gắn mặt có khôi phục vi kết cấu + khớp "
-                         "hạt nhiễu cảm biến (khó phát hiện hơn)")
-    ap.add_argument("--neural", action="store_true",
-                    help="dùng engine neural inswapper_128+arcface (mặt gắn tự "
-                         "nhiên phủ trọn khuôn mặt; cần scripts/download_neural_swap.py)")
-    ap.add_argument("--boost", type=int, default=2, choices=(1, 2, 4),
-                    help="pixel-boost neural (2 = 256px mặc định cân bằng; 4 = 512px "
-                         "chất lượng cao nhất, chậm ~16x; 1 = 128px nhanh)")
-    ap.add_argument("--enhance", action="store_true",
-                    help="GFPGAN 1.4 phục hồi chi tiết da/kính từng khung đã swap")
-    ap.add_argument("--self-face", action="store_true",
-                    help="dùng chính khung đầu của clip làm mặt nguồn (self-swap: "
-                         "cùng danh tính + cùng ánh sáng — kịch bản khó nhất)")
+    ap.add_argument(
+        "--camera",
+        type=int,
+        nargs="+",
+        default=[0],
+        help="device index các camera cần quay (mặc định 0)",
+    )
+    ap.add_argument(
+        "--record-seconds",
+        type=float,
+        default=6.0,
+        help="độ dài mỗi đoạn quay (mặc định 6 giây)",
+    )
+    ap.add_argument(
+        "--fps", type=float, default=15.0, help="fps ghi video (mặc định 15)"
+    )
+    ap.add_argument(
+        "--max-frames",
+        type=int,
+        default=12,
+        help="số khung lấy mẫu khi quét (mặc định 12)",
+    )
+    ap.add_argument(
+        "--source-face",
+        type=Path,
+        default=None,
+        help="ảnh mặt nguồn (mặc định: CoC case-03)",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="thư mục evidence (mặc định: data/camera_demo)",
+    )
+    ap.add_argument(
+        "--methods",
+        default="deepfake_physics,deepfake,deepfake_ml,deepfake_screen",
+        help="bộ dò khi quét video (mặc định gồm deepfake_physics CFA/SRM/FFT)",
+    )
+    ap.add_argument(
+        "--realism",
+        action="store_true",
+        help="chế độ khó: gắn mặt có khôi phục vi kết cấu + khớp "
+        "hạt nhiễu cảm biến (khó phát hiện hơn)",
+    )
+    ap.add_argument(
+        "--neural",
+        action="store_true",
+        help="ép dùng engine neural (tương thích ngược cho --engine neural)",
+    )
+    ap.add_argument(
+        "--engine",
+        choices=("auto", "neural", "poisson"),
+        default="auto",
+        help="engine ghép mặt (mặc định auto: ưu tiên neural full-face nếu đã tải model)",
+    )
+    ap.add_argument(
+        "--boost",
+        type=int,
+        default=2,
+        choices=(1, 2, 4),
+        help="pixel-boost neural (2 = 256px mặc định cân bằng; 4 = 512px "
+        "chất lượng cao nhất, chậm ~16x; 1 = 128px nhanh)",
+    )
+    ap.add_argument(
+        "--enhance",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="GFPGAN 1.4 phục hồi 512px (mặc định tự bật nếu có model)",
+    )
+    ap.add_argument(
+        "--lossless",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="quay & xuất video FFV1 (.mkv) không nén mất mát để bảo toàn CFA/độ nét "
+        "(dùng --no-lossless để xuất .mp4)",
+    )
+    ap.add_argument(
+        "--self-face",
+        action="store_true",
+        help="dùng chính khung đầu của clip làm mặt nguồn (self-swap: "
+        "cùng danh tính + cùng ánh sáng — kịch bản khó nhất)",
+    )
     args = ap.parse_args()
 
     yunet_err = yunet_integrity_error()
@@ -113,58 +168,94 @@ def main() -> int:
         print("Chưa có ảnh mặt nguồn — dùng --source-face <ảnh chân dung>")
         return 2
 
+    from imageguard.evaluation.neural_swap import gfpgan_available, neural_swap_error
     from imageguard.evaluation.video_deepfake_demo import (
         run_video_deepfake_control,
     )
     from imageguard.ingest.camera import record_device_video
 
+    engine = (
+        "neural"
+        if args.neural
+        else (
+            ("neural" if neural_swap_error() is None else "poisson")
+            if args.engine == "auto"
+            else args.engine
+        )
+    )
+    enhance_flag = gfpgan_available() if args.enhance is None else bool(args.enhance)
+    lossless_flag = bool(args.lossless)
     out_root = args.out or (data_root() / "camera_demo")
     out_root.mkdir(parents=True, exist_ok=True)
     source_bgr = _load_face(source_path)
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
     indices = sorted({int(i) for i in args.camera})
 
-    print(f"Camera     : device {indices} · quay {args.record_seconds}s @ {args.fps}fps")
-    print(f"Mặt nguồn : {source_path.name}"
-          + (" → SELF-FACE (khung đầu mỗi clip)" if args.self_face else ""))
-    print(f"Chế độ     : {'KHÓ (realism)' if args.realism else 'chuẩn'}"
-          + (" · engine NEURAL (inswapper_128)" if args.neural else " · engine Poisson"))
+    print(
+        f"Camera     : device {indices} · quay {args.record_seconds}s @ {args.fps}fps"
+        + (" · LOSSLESS FFV1" if lossless_flag else " · MP4")
+    )
+    print(
+        f"Mặt nguồn : {source_path.name}"
+        + (" → SELF-FACE (khung đầu mỗi clip)" if args.self_face else "")
+    )
+    print(
+        f"Chế độ     : {'KHÓ (realism)' if args.realism else 'chuẩn'}"
+        + (
+            " · engine NEURAL (full-face)"
+            if engine == "neural"
+            else " · engine Poisson"
+        )
+        + (" + GFPGAN 512px" if enhance_flag else "")
+    )
     print(f"Evidence   : {out_root}")
     print()
 
     results: list[dict] = []
     for idx in indices:
         print(f"=== Camera {idx} ===")
-        clip = out_root / f"dev{idx}_recorded.mp4"
+        clip = out_root / f"dev{idx}_recorded{'.mkv' if lossless_flag else '.mp4'}"
         try:
-            print(f"  [1/3] Quay {args.record_seconds}s → {clip.name} "
-                  "(ngồi thẳng trước camera)…")
-            record_device_video(
-                idx, clip, duration_s=args.record_seconds, fps=args.fps,
+            print(
+                f"  [1/3] Quay {args.record_seconds}s → {clip.name} "
+                "(ngồi thẳng trước camera)…"
+            )
+            clip = record_device_video(
+                idx,
+                clip,
+                duration_s=args.record_seconds,
+                fps=args.fps,
+                lossless=lossless_flag,
             )
         except (RuntimeError, ValueError, TypeError) as exc:
             print(f"  LỖI quay: {exc}")
-            results.append({"device_index": idx, "status": "record_error",
-                            "message": str(exc)})
+            results.append(
+                {"device_index": idx, "status": "record_error", "message": str(exc)}
+            )
             continue
         try:
             face_source = _first_face_frame(clip) if args.self_face else source_bgr
-            print("  [2/3] Quét bản gốc + tổng hợp gắn Deepfake từng khung "
-                  "+ quét lại bản deepfake…")
+            print(
+                "  [2/3] Quét bản gốc + tổng hợp gắn Deepfake từng khung "
+                "+ quét lại bản deepfake…"
+            )
             payload = run_video_deepfake_control(
-                clip, out_root / f"dev{idx}_video",
+                clip,
+                out_root / f"dev{idx}_video",
                 source_bgr=face_source,
                 methods=methods,
                 max_frames=args.max_frames,
                 enhance_realism=args.realism,
-                engine="neural" if args.neural else "poisson",
+                engine=engine,
                 boost=args.boost,
-                enhance=args.enhance,
+                enhance=enhance_flag,
+                lossless=lossless_flag,
             )
         except ValueError as exc:
             print(f"  LỖI đối chứng: {exc}")
-            results.append({"device_index": idx, "status": "control_error",
-                            "message": str(exc)})
+            results.append(
+                {"device_index": idx, "status": "control_error", "message": str(exc)}
+            )
             continue
         clean, fake = payload["legs"]
         ml_clean = clean["mean_scores"].get("deepfake_ml")
@@ -175,29 +266,33 @@ def main() -> int:
 
         pct_c = f"{100 * clean['suspicious_ratio']:.1f}%".replace(".", ",")
         pct_f = f"{100 * fake['suspicious_ratio']:.1f}%".replace(".", ",")
-        print(f"  [3/3] KẾT QUẢ: gốc {clean['overall']} "
-              f"({clean['suspicious_frames']}/{clean['sampled_frames']} = {pct_c}) · "
-              f"deepfake {fake['overall']} "
-              f"({fake['suspicious_frames']}/{fake['sampled_frames']} = {pct_f})")
+        print(
+            f"  [3/3] KẾT QUẢ: gốc {clean['overall']} "
+            f"({clean['suspicious_frames']}/{clean['sampled_frames']} = {pct_c}) · "
+            f"deepfake {fake['overall']} "
+            f"({fake['suspicious_frames']}/{fake['sampled_frames']} = {pct_f})"
+        )
         print(f"        GenConViT TB: gốc {_fmt(ml_clean)} → deepfake {_fmt(ml_fake)}")
-        results.append({
-            "device_index": idx,
-            "status": "ok",
-            "clip": clip.name,
-            "evidence_dir": f"dev{idx}_video",
-            "clean": {
-                "overall": clean["overall"],
-                "suspicious_frames": clean["suspicious_frames"],
-                "sampled_frames": clean["sampled_frames"],
-                "mean_scores": clean["mean_scores"],
-            },
-            "deepfake": {
-                "overall": fake["overall"],
-                "suspicious_frames": fake["suspicious_frames"],
-                "sampled_frames": fake["sampled_frames"],
-                "mean_scores": fake["mean_scores"],
-            },
-        })
+        results.append(
+            {
+                "device_index": idx,
+                "status": "ok",
+                "clip": clip.name,
+                "evidence_dir": f"dev{idx}_video",
+                "clean": {
+                    "overall": clean["overall"],
+                    "suspicious_frames": clean["suspicious_frames"],
+                    "sampled_frames": clean["sampled_frames"],
+                    "mean_scores": clean["mean_scores"],
+                },
+                "deepfake": {
+                    "overall": fake["overall"],
+                    "suspicious_frames": fake["suspicious_frames"],
+                    "sampled_frames": fake["sampled_frames"],
+                    "mean_scores": fake["mean_scores"],
+                },
+            }
+        )
         print()
 
     ok = [r for r in results if r["status"] == "ok"]
@@ -213,7 +308,8 @@ def main() -> int:
     }
     summary_path = out_root / "camera_video_control.json"
     summary_path.write_text(
-        json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8",
+        json.dumps(summary, ensure_ascii=False, indent=1),
+        encoding="utf-8",
     )
     print("== TỔNG HỢP ==")
     for r in results:
@@ -221,12 +317,17 @@ def main() -> int:
             print(f"  dev {r['device_index']}: LỖI — {r['message']}")
             continue
         c, f = r["clean"], r["deepfake"]
-        print(f"  dev {r['device_index']}: gốc {c['suspicious_frames']}/"
-              f"{c['sampled_frames']} → deepfake {f['suspicious_frames']}/"
-              f"{f['sampled_frames']} khung nghi vấn")
+        print(
+            f"  dev {r['device_index']}: gốc {c['suspicious_frames']}/"
+            f"{c['sampled_frames']} → deepfake {f['suspicious_frames']}/"
+            f"{f['sampled_frames']} khung nghi vấn"
+        )
     print(f"  Evidence: {summary_path}")
-    print(f"  Video gốc: {out_root}\\dev<idx>_recorded.mp4 · "
-          "Video gắn deepfake: dev<idx>_video\\<tên>_deepfake.mp4")
+    ext = ".mkv" if lossless_flag else ".mp4"
+    print(
+        f"  Video gốc: {out_root}\\dev<idx>_recorded{ext} · "
+        f"Video gắn deepfake: dev<idx>_video\\<tên>_deepfake{ext}"
+    )
     return 0 if ok else 1
 
 

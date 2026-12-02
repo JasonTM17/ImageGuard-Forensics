@@ -14,10 +14,12 @@ Mô-đun Qt-free giúp lấy trực tiếp frame cảm biến:
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import sys
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
@@ -42,17 +44,36 @@ def _validate_non_negative_int(value: int, name: str, minimum: int = 0) -> int:
     return value
 
 
-def _open_capture(device_index: int):
+def _configure_hd_capture(cap: object, width: int = 1280, height: int = 720) -> None:
+    """Thử yêu cầu MJPG + HD (1280×720) để tránh vỡ pixel; an toàn với mock."""
+    set_prop = getattr(cap, "set", None)
+    if not callable(set_prop):
+        return
+    try:
+        mjpg = cv2.VideoWriter_fourcc(*"MJPG")
+        set_prop(cv2.CAP_PROP_FOURCC, mjpg)
+        set_prop(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+        set_prop(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+    except Exception:
+        logging.getLogger(__name__).debug("cấu hình HD capture bỏ qua", exc_info=True)
+
+
+def _open_capture(device_index: int, *, hd: bool = True):
     """Mở VideoCapture; ưu tiên CAP_DSHOW trên Windows và fallback mượt cho mock/OS khác."""
     if sys.platform == "win32" and hasattr(cv2, "CAP_DSHOW"):
         try:
             cap = cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
             if cap.isOpened():
+                if hd:
+                    _configure_hd_capture(cap)
                 return cap
             cap.release()
         except TypeError:
             pass
-    return cv2.VideoCapture(device_index)
+    cap = cv2.VideoCapture(device_index)
+    if hd and getattr(cap, "isOpened", lambda: False)():
+        _configure_hd_capture(cap)
+    return cap
 
 
 def _is_valid_bgr_frame(candidate: object) -> bool:
@@ -115,7 +136,9 @@ def _read_spaced_frame_burst_from_device(
     idx = _validate_non_negative_int(device_index, "device_index", minimum=0)
     warmup = _validate_non_negative_int(warmup_frames, "warmup_frames", minimum=1)
     count = _validate_non_negative_int(frame_count, "frame_count", minimum=1)
-    if isinstance(frame_interval_s, bool) or not isinstance(frame_interval_s, (int, float)):
+    if isinstance(frame_interval_s, bool) or not isinstance(
+        frame_interval_s, (int, float)
+    ):
         raise TypeError("frame_interval_s must be a number")
     interval = float(frame_interval_s)
     if not 0.0 < interval <= 5.0:
@@ -181,13 +204,19 @@ def _save_lossless_png(
         # Explicit, dimension-bound layout survives renames and reopening. This
         # records how the app assembled the image, not proof of sensor identity.
         info = PngImagePlugin.PngInfo()
-        info.add_text(CAPTURE_LAYOUT_KEY, json.dumps({
-            "version": 1,
-            "layout": capture_layout,
-            "split_x": capture_split_x,
-            "width": int(frame.shape[1]),
-            "height": int(frame.shape[0]),
-        }, separators=(",", ":")))
+        info.add_text(
+            CAPTURE_LAYOUT_KEY,
+            json.dumps(
+                {
+                    "version": 1,
+                    "layout": capture_layout,
+                    "split_x": capture_split_x,
+                    "width": int(frame.shape[1]),
+                    "height": int(frame.shape[0]),
+                },
+                separators=(",", ":"),
+            ),
+        )
         buf = BytesIO()
         with Image.open(BytesIO(raw)) as image:
             image.save(buf, format="PNG", pnginfo=info)
@@ -219,15 +248,25 @@ def capture_dual_device_frames(
     *,
     warmup_frames: int = 3,
 ) -> Path:
-    """Chụp song song 2 camera (Webcam nội bộ + Camera ngoài) và ghép cạnh nhau thành PNG."""
+    """Chụp đồng bộ 2 camera (2 luồng song song, fallback tuần tự nếu bus USB bận) và ghép cạnh nhau."""
     idx_a = _validate_non_negative_int(primary_index, "primary_index", minimum=0)
     idx_b = _validate_non_negative_int(secondary_index, "secondary_index", minimum=0)
     if idx_a == idx_b:
         raise ValueError("primary_index và secondary_index phải khác nhau.")
 
     target_dir = Path(out_dir) if out_dir is not None else data_root() / "captures"
-    frame_a = _read_frame_from_device(idx_a, warmup_frames)
-    frame_b = _read_frame_from_device(idx_b, warmup_frames)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_a = pool.submit(_read_frame_from_device, idx_a, warmup_frames)
+            fut_b = pool.submit(_read_frame_from_device, idx_b, warmup_frames)
+            frame_a = fut_a.result()
+            frame_b = fut_b.result()
+    except Exception:
+        logging.getLogger(__name__).debug(
+            "dual capture song song thất bại, thử tuần tự", exc_info=True
+        )
+        frame_a = _read_frame_from_device(idx_a, warmup_frames)
+        frame_b = _read_frame_from_device(idx_b, warmup_frames)
     if frame_b.shape[0] != frame_a.shape[0]:
         target_h = frame_a.shape[0]
         target_w = max(1, round(frame_b.shape[1] * target_h / max(1, frame_b.shape[0])))
@@ -303,6 +342,47 @@ def probe_camera_indices(max_index: int = 3) -> list[int]:
     return available
 
 
+def _open_forensic_video_writer(
+    out_path: Path,
+    fps: float,
+    size: tuple[int, int],
+    *,
+    lossless: bool = False,
+) -> tuple[cv2.VideoWriter, str, Path]:
+    """Mở VideoWriter; ưu tiên FFV1 lossless nếu ``lossless=True``, fallback MJPG/mp4v."""
+    suffix = out_path.suffix.lower()
+    use_lossless = lossless or suffix in {".mkv", ".avi"}
+    candidates = (
+        [
+            ("FFV1", out_path),
+            ("MJPG", out_path.with_suffix(".avi")),
+            ("mp4v", out_path.with_suffix(".mp4")),
+        ]
+        if use_lossless
+        else [("mp4v", out_path)]
+    )
+    for fourcc_tag, cand_path in candidates:
+        writer = cv2.VideoWriter(
+            str(cand_path),
+            cv2.VideoWriter_fourcc(*fourcc_tag),
+            fps,
+            size,
+        )
+        if writer.isOpened():
+            if fourcc_tag in {"MJPG", "mp4v"} and hasattr(
+                cv2, "VIDEOWRITER_PROP_QUALITY"
+            ):
+                try:
+                    writer.set(cv2.VIDEOWRITER_PROP_QUALITY, 95)
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "videowriter quality hint bỏ qua", exc_info=True
+                    )
+            return writer, fourcc_tag, cand_path
+        writer.release()
+    raise RuntimeError("không mở được codec video (FFV1/MJPG/mp4v) để ghi.")
+
+
 def record_device_video(
     device_index: int = 0,
     out_path: Path | None = None,
@@ -311,8 +391,9 @@ def record_device_video(
     fps: float = 15.0,
     warmup_frames: int = 3,
     max_side: int = 1280,
+    lossless: bool = False,
 ) -> Path:
-    """Quay một đoạn video ngắn từ webcam/camera USB (MP4 mp4v, Qt-free).
+    """Quay một đoạn video ngắn từ webcam/camera USB (hỗ trợ lossless FFV1 .mkv hoặc .mp4).
 
     Đọc khung theo đồng hồ thực (``time.monotonic``) trong ``duration_s``
     giây, ghi ``fps`` khung/giây; trả đường dẫn file. Dùng cho demo "quay
@@ -375,18 +456,23 @@ def record_device_video(
             target_dir = data_root() / "captures"
             target_dir.mkdir(parents=True, exist_ok=True)
             utc_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-            out_path = target_dir / f"camera_dev{idx}_clip_{utc_stamp}.mp4"
+            ext = ".mkv" if lossless else ".mp4"
+            out_path = target_dir / f"camera_dev{idx}_clip_{utc_stamp}{ext}"
         else:
             out_path = Path(out_path)
+            if lossless and out_path.suffix.lower() not in {".mkv", ".avi"}:
+                out_path = out_path.with_suffix(".mkv")
             out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        writer = cv2.VideoWriter(
-            str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), rate, (w, h),
+        writer, _codec, out_path = _open_forensic_video_writer(
+            out_path,
+            rate,
+            (w, h),
+            lossless=lossless,
         )
-        if not writer.isOpened():
-            raise RuntimeError("codec mp4v không khả dụng để ghi video camera.")
 
         written = 0
+        supplied = 0
         try:
             frame = first
             started = time.monotonic()
@@ -404,20 +490,25 @@ def record_device_video(
                 ok, candidate = cap.read()
                 if not ok or not _is_valid_bgr_frame(candidate):
                     continue
+                supplied += 1
                 frame = candidate
+            elapsed = max(1e-3, time.monotonic() - started)
         finally:
             writer.release()
-        # Kỳ vọng tối thiểu: ≥50% số khung lý thuyết (duration×fps), sàn 2 khung.
-        expected = max(2, int(duration * rate * 0.5))
+        # Kỳ vọng tối thiểu theo TỐC ĐỘ THIẾT BỊ THỰC SỰ cấp khung, không theo
+        # fps danh nghĩa: webcam 720p thiếu sáng / USB bus bận chỉ trả ~3–5 fps
+        # (đo thực 2026-12-02), trong khi cap.read() chặn nên `written` bám theo
+        # tốc độ cung cấp — sàn 50% tính trên min(rate, supplied/elapsed).
+        supplied_fps = supplied / max(elapsed, 1e-3)
+        expected = max(2, int(min(rate, max(supplied_fps, 1.0)) * duration * 0.5))
         if written < expected:
             raise RuntimeError(
-                f"Video quá ngắn ({written}/{expected} khung tối thiểu) — "
-                "kiểm tra camera rồi quay lại."
+                f"Video quá ngắn ({written}/{expected} khung tối thiểu, "
+                f"thiết bị cấp ~{supplied_fps:.1f} fps) — kiểm tra camera rồi quay lại."
             )
         return out_path
     finally:
         cap.release()
-
 
 
 @dataclass(frozen=True)
@@ -483,7 +574,11 @@ def probe_camera_details(
                 ok, cand = cap.read()
                 if ok and _is_valid_bgr_frame(cand):
                     frame = cand
-            if frame is not None and int(frame.max()) <= 8 and float(frame.mean()) < 2.0:
+            if (
+                frame is not None
+                and int(frame.max()) <= 8
+                and float(frame.mean()) < 2.0
+            ):
                 for _ in range(6):
                     ok, cand = cap.read()
                     if not ok or not _is_valid_bgr_frame(cand):

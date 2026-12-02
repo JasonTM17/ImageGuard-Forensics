@@ -74,6 +74,38 @@ def _match_lab_color(
     return cv2.cvtColor(w_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
+def _match_skin_tone(
+    warped_bgr: np.ndarray,
+    target_bgr: np.ndarray,
+    mask_u8: np.ndarray,
+) -> np.ndarray:
+    """Khớp tông da bằng MEDIAN trên pixel da — bền vững với kính/tóc/nền.
+
+    ``_match_lab_color`` dùng mean/std trên toàn mask; khi mask chứa gọng kính
+    đen, tóc và cổ áo, mean L bị kéo xuống ~40 đơn vị và mặt donor bị tối/ghost.
+    Hàm này chỉ lấy trung vị trên vùng da sáng (Y > 100 + ngưỡng YCrCb) và dịch
+    đều 3 kênh Lab; nếu không đủ pixel da thì fallback mask đầy đủ. Không co
+    giãn phương sai để giữ tương phản/chi tiết tự nhiên của donor.
+    """
+    t_lab = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    w_lab = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    region = mask_u8 > 0
+    ycc = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2YCrCb)
+    cr, cb = ycc[:, :, 1], ycc[:, :, 2]
+    gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY)
+    skin = (cr >= 126) & (cr <= 185) & (cb >= 72) & (cb <= 135) & (gray > 100)
+    skin_region = region & skin
+    if skin_region.sum() >= max(64, 0.20 * region.sum()):
+        region = skin_region
+    out = w_lab.copy()
+    for ch in range(3):
+        t_med = float(np.median(t_lab[:, :, ch][region]))
+        w_med = float(np.median(w_lab[:, :, ch][region]))
+        shift = float(np.clip(t_med - w_med, -45.0, 45.0))
+        out[:, :, ch] = w_lab[:, :, ch] + shift
+    return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
 def laplacian_pyramid_blend(
     target_bgr: np.ndarray,
     warped_bgr: np.ndarray,
@@ -97,20 +129,38 @@ def laplacian_pyramid_blend(
     min_dim = 1 << levels
     if rh < min_dim or rw < min_dim:
         a = np.clip(alpha_1ch, 0.0, 1.0)[:, :, None]
-        blended = target_bgr.astype(np.float32) * (1.0 - a) + warped_bgr.astype(np.float32) * a
+        blended = (
+            target_bgr.astype(np.float32) * (1.0 - a)
+            + warped_bgr.astype(np.float32) * a
+        )
         return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
 
     ph = (min_dim - rh % min_dim) % min_dim
     pw = (min_dim - rw % min_dim) % min_dim
     t_roi = cv2.copyMakeBorder(
-        target_bgr[y0:y1, x0:x1].astype(np.float32), 0, ph, 0, pw, cv2.BORDER_REFLECT_101,
+        target_bgr[y0:y1, x0:x1].astype(np.float32),
+        0,
+        ph,
+        0,
+        pw,
+        cv2.BORDER_REFLECT_101,
     )
     s_roi = cv2.copyMakeBorder(
-        warped_bgr[y0:y1, x0:x1].astype(np.float32), 0, ph, 0, pw, cv2.BORDER_REFLECT_101,
+        warped_bgr[y0:y1, x0:x1].astype(np.float32),
+        0,
+        ph,
+        0,
+        pw,
+        cv2.BORDER_REFLECT_101,
     )
     a_roi = cv2.copyMakeBorder(
         np.clip(alpha_1ch[y0:y1, x0:x1], 0.0, 1.0).astype(np.float32),
-        0, ph, 0, pw, cv2.BORDER_CONSTANT, value=0.0,
+        0,
+        ph,
+        0,
+        pw,
+        cv2.BORDER_CONSTANT,
+        value=0.0,
     )
 
     gp_a = [a_roi[:, :, None]]
@@ -157,9 +207,13 @@ def prepare_source_face(
         raise ValueError(f"Mô hình YuNet chưa sẵn sàng ({yunet_err}).")
     if source_bgr.ndim != 3 or source_bgr.shape[2] != 3:
         raise ValueError("Ảnh mặt nguồn không đúng định dạng BGR 3 kênh.")
-    det_source = detect_primary_face_details(source_bgr, detect_max_side=detect_max_side)
+    det_source = detect_primary_face_details(
+        source_bgr, detect_max_side=detect_max_side
+    )
     if det_source is None:
-        raise ValueError("Không phát hiện được khuôn mặt đủ điều kiện trên ảnh mặt nguồn.")
+        raise ValueError(
+            "Không phát hiện được khuôn mặt đủ điều kiện trên ảnh mặt nguồn."
+        )
     source_bbox, _, src_pts = det_source
     return PreparedSourceFace(
         bgr=np.ascontiguousarray(source_bgr),
@@ -200,7 +254,9 @@ def synthesize_face_swap_prepared(
     if h < 32 or w < 32:
         raise ValueError("Ảnh đích quá nhỏ để ghép khuôn mặt.")
 
-    det_target = detect_primary_face_details(target_bgr, detect_max_side=detect_max_side)
+    det_target = detect_primary_face_details(
+        target_bgr, detect_max_side=detect_max_side
+    )
     if det_target is None:
         raise ValueError("Không phát hiện được khuôn mặt đủ điều kiện trên ảnh đích.")
     target_bbox, _, dst_pts = det_target
@@ -257,7 +313,9 @@ def synthesize_face_swap_prepared(
     mouth_mid = 0.5 * (dst_f[3] + dst_f[4])
     eye_dist = float(np.linalg.norm(dst_f[1] - dst_f[0]))
     face_h = float(np.linalg.norm(mouth_mid - eye_mid))
-    angle_deg = float(np.degrees(np.arctan2(dst_f[1, 1] - dst_f[0, 1], dst_f[1, 0] - dst_f[0, 0])))
+    angle_deg = float(
+        np.degrees(np.arctan2(dst_f[1, 1] - dst_f[0, 1], dst_f[1, 0] - dst_f[0, 0]))
+    )
     center_pt = eye_mid + 0.48 * (mouth_mid - eye_mid)
     cx = max(0, min(w - 1, round(float(center_pt[0]))))
     cy = max(0, min(h - 1, round(float(center_pt[1]))))
@@ -290,7 +348,7 @@ def synthesize_face_swap_prepared(
     if ys.size == 0 or xs.size == 0:
         raise ValueError("Vùng mặt nạ ghép nằm ngoài biên ảnh đích.")
 
-    warped_matched = _match_lab_color(warped, target_bgr, mask)
+    warped_matched = _match_skin_tone(warped, target_bgr, mask)
     if smooth_skin:
         warped_matched = cv2.bilateralFilter(
             warped_matched, d=9, sigmaColor=55, sigmaSpace=55
@@ -299,26 +357,40 @@ def synthesize_face_swap_prepared(
         # 1) Khôi phục vi kết cấu: warp + scale làm da phẳng; unsharp nhẹ
         #    trả lại chi tiết lỗ chân lông/nếp gấp thay vì mảng láng giả.
         warped_matched = cv2.addWeighted(
-            warped_matched, 1.35,
-            cv2.GaussianBlur(warped_matched, (0, 0), 1.1), -0.35, 0,
+            warped_matched,
+            1.35,
+            cv2.GaussianBlur(warped_matched, (0, 0), 1.1),
+            -0.35,
+            0,
         )
         # 2) Khớp hạt nhiễu cảm biến: đo σ residual trong vùng mặt đích rồi
         #    cộng noise cùng cỡ vào bản warp (seed theo nội dung khung → tái
         #    lập được, vẫn khác nhau giữa các khung).
         tgt_gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY)
-        resid = tgt_gray.astype(np.float32) - cv2.medianBlur(tgt_gray, 5).astype(np.float32)
+        resid = tgt_gray.astype(np.float32) - cv2.medianBlur(tgt_gray, 5).astype(
+            np.float32
+        )
         region = mask > 0
         sigma = float(resid[region].std()) if np.any(region) else 0.0
         sigma = min(max(sigma, 0.0), 6.0)
         if sigma > 0.0:
             seed = int.from_bytes(
-                hashlib.sha256(np.ascontiguousarray(target_bgr)).digest()[:4], "big",
+                hashlib.sha256(np.ascontiguousarray(target_bgr)).digest()[:4],
+                "big",
             )
-            noise = np.random.default_rng(seed).normal(
-                0.0, sigma * 0.7, warped_matched.shape,
-            ).astype(np.float32)
+            noise = (
+                np.random.default_rng(seed)
+                .normal(
+                    0.0,
+                    sigma * 0.7,
+                    warped_matched.shape,
+                )
+                .astype(np.float32)
+            )
             warped_matched = np.clip(
-                warped_matched.astype(np.float32) + noise, 0, 255,
+                warped_matched.astype(np.float32) + noise,
+                0,
+                255,
             ).astype(np.uint8)
 
     if blend_mode == "poisson":
@@ -394,7 +466,9 @@ def synthesize_face_swap_file(
     return out_path, meta
 
 
-def default_demo_face_paths(base_dir: Path | None = None) -> tuple[Path | None, Path | None]:
+def default_demo_face_paths(
+    base_dir: Path | None = None,
+) -> tuple[Path | None, Path | None]:
     """Tìm nhanh ảnh Webcam mặc định và ảnh khuôn mặt nguồn có sẵn trên máy."""
     roots: list[Path] = []
     if base_dir is not None:
@@ -410,9 +484,13 @@ def default_demo_face_paths(base_dir: Path | None = None) -> tuple[Path | None, 
             if captures:
                 target_path = captures[-1]
         if source_path is None:
-            cand = root / "deepfake-coc-pilot" / "case-03.png"
-            if cand.is_file():
-                source_path = cand
+            # Ưu tiên donor frontal (case-04) — donor 3/4 như case-03 làm mask
+            # không phủ hết má bên kia khi ghép lên mặt chính diện.
+            for name in ("case-04.png", "case-03.png"):
+                cand = root / "deepfake-coc-pilot" / name
+                if cand.is_file():
+                    source_path = cand
+                    break
     return target_path, source_path
 
 
@@ -440,6 +518,10 @@ def list_demo_source_faces(base_dir: Path | None = None) -> list[tuple[str, Path
         items.append((label, cand))
 
     for root in roots:
+        _add(
+            "CoC Deepfake mẫu frontal (case-04)",
+            root / "deepfake-coc-pilot" / "case-04.png",
+        )
         _add("CoC Deepfake mẫu (case-03)", root / "deepfake-coc-pilot" / "case-03.png")
         for p in sorted((root / "deepfake_real_samples").glob("*")):
             if p.suffix.lower() in {".png", ".jpg", ".jpeg"}:
@@ -450,7 +532,10 @@ def list_demo_source_faces(base_dir: Path | None = None) -> list[tuple[str, Path
                 _add(f"FaceForensics++ ({p.stem})", p)
             for p in sorted(ff_dir.glob("**/0048_fake.*")):
                 _add(f"FaceForensics++ ({p.stem})", p)
-        _add("CoC Ảnh thật đối chứng (case-01)", root / "deepfake-coc-pilot" / "case-01.png")
+        _add(
+            "CoC Ảnh thật đối chứng (case-01)",
+            root / "deepfake-coc-pilot" / "case-01.png",
+        )
         pilot_dir = root / "deepfake-coc-pilot"
         if pilot_dir.is_dir():
             for p in sorted(pilot_dir.glob("*")):
@@ -459,7 +544,9 @@ def list_demo_source_faces(base_dir: Path | None = None) -> list[tuple[str, Path
     return items
 
 
-def _load_plate_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+def _load_plate_font(
+    size: int, *, bold: bool = False
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
         ["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf"]
         if bold
@@ -504,30 +591,49 @@ def render_before_after_comparison_plate(
     font_body = _load_plate_font(15, bold=False)
 
     draw.text((pad, 16), title, fill=(17, 24, 39), font=font_title)
-    draw.line([(pad, header_h - 8), (canvas_w - pad, header_h - 8)], fill=(209, 213, 219), width=2)
+    draw.line(
+        [(pad, header_h - 8), (canvas_w - pad, header_h - 8)],
+        fill=(209, 213, 219),
+        width=2,
+    )
 
     right_bgr = swapped_bgr
     if swapped_mask is not None and swapped_mask.shape[:2] == swapped_bgr.shape[:2]:
         try:
-            right_bgr = overlay_mask(swapped_bgr, swapped_mask, color=(0, 0, 255), alpha=0.38)
+            right_bgr = overlay_mask(
+                swapped_bgr, swapped_mask, color=(0, 0, 255), alpha=0.38
+            )
         except ValueError:
             right_bgr = swapped_bgr
 
     for idx, (bgr, x0, subtitle, lines) in enumerate(
         [
             (orig_bgr, pad, "1. Ảnh gốc từ Camera", orig_lines),
-            (right_bgr, pad * 2 + panel_w, "2. Ảnh sau gắn Deepfake (Face-Swap)", swapped_lines),
+            (
+                right_bgr,
+                pad * 2 + panel_w,
+                "2. Ảnh sau gắn Deepfake (Face-Swap)",
+                swapped_lines,
+            ),
         ]
     ):
         ih, iw = bgr.shape[:2]
         scale = min(panel_w / max(iw, 1), panel_h / max(ih, 1))
         nw, nh = max(1, round(iw * scale)), max(1, round(ih * scale))
-        resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+        resized = cv2.resize(
+            bgr,
+            (nw, nh),
+            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC,
+        )
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb)
 
         box_y0 = header_h
-        draw.rectangle([x0 - 1, box_y0 - 1, x0 + panel_w + 1, box_y0 + panel_h + 1], outline=(209, 213, 219), fill=(249, 250, 251))
+        draw.rectangle(
+            [x0 - 1, box_y0 - 1, x0 + panel_w + 1, box_y0 + panel_h + 1],
+            outline=(209, 213, 219),
+            fill=(249, 250, 251),
+        )
         ox = x0 + (panel_w - nw) // 2
         oy = box_y0 + (panel_h - nh) // 2
         canvas.paste(pil_img, (ox, oy))
@@ -536,7 +642,9 @@ def render_before_after_comparison_plate(
         sub_color = (22, 101, 52) if idx == 0 else (185, 28, 28)
         draw.text((x0, ty), subtitle, fill=sub_color, font=font_sub)
         for li, line in enumerate(lines):
-            draw.text((x0, ty + 28 + li * 26), str(line), fill=(31, 41, 55), font=font_body)
+            draw.text(
+                (x0, ty + 28 + li * 26), str(line), fill=(31, 41, 55), font=font_body
+            )
 
     out_rgb = np.asarray(canvas, dtype=np.uint8)
     return cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR)

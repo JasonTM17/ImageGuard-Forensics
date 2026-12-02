@@ -55,6 +55,8 @@ def test_method_enum_mapping_is_complete() -> None:
         ("deepfake", "deepfake_cues"),
         ("deepfake_ml", "deepfake_ml"),
         ("deepfake_screen", "deepfake_screen_coc"),
+        ("deepfake_physics", "deepfake_physics"),
+        ("deepfake_multicam", "deepfake_multicam"),
         ("deepfake_ensemble", "deepfake_ensemble"),
         ("aigen_cues", "aigen_cues"),
     ):
@@ -71,15 +73,20 @@ def test_camera_control_full_run_offline(tmp_path: Path, monkeypatch) -> None:
         return list(frames), [0.0] * len(frames)
 
     monkeypatch.setattr(
-        camera_mod, "_read_spaced_frame_burst_from_device", _fake_burst,
+        camera_mod,
+        "_read_spaced_frame_burst_from_device",
+        _fake_burst,
     )
     from imageguard.evaluation.camera_deepfake_demo import (
         run_camera_deepfake_control,
     )
 
     payload = run_camera_deepfake_control(
-        0, source_bgr, tmp_path / "ev",
-        frame_count=len(frames), frame_interval_s=0.5,
+        0,
+        source_bgr,
+        tmp_path / "ev",
+        frame_count=len(frames),
+        frame_interval_s=0.5,
         methods=["deepfake", "deepfake_ml"],
     )
     assert payload["kind"] == "camera_deepfake_control"
@@ -90,10 +97,7 @@ def test_camera_control_full_run_offline(tmp_path: Path, monkeypatch) -> None:
     assert "disclaimer" in payload
 
     # bộ dò phải phản ứng với kịch bản gắn mặt: điểm fake > điểm gốc
-    assert (
-        fake["mean_scores"]["deepfake_ml"]
-        > clean["mean_scores"]["deepfake_ml"]
-    )
+    assert fake["mean_scores"]["deepfake_ml"] > clean["mean_scores"]["deepfake_ml"]
 
     # evidence pack đầy đủ
     ev = tmp_path / "ev"
@@ -108,7 +112,8 @@ def test_camera_control_full_run_offline(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_camera_control_camera_failure_is_value_error(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     if yunet_integrity_error() is not None:
         pytest.skip("Thiếu mô hình YuNet ONNX")
@@ -117,7 +122,9 @@ def test_camera_control_camera_failure_is_value_error(
         raise RuntimeError("camera bị chiếm dụng")
 
     monkeypatch.setattr(
-        camera_mod, "_read_spaced_frame_burst_from_device", _boom,
+        camera_mod,
+        "_read_spaced_frame_burst_from_device",
+        _boom,
     )
     from imageguard.evaluation.camera_deepfake_demo import (
         run_camera_deepfake_control,
@@ -126,7 +133,11 @@ def test_camera_control_camera_failure_is_value_error(
     blank = np.zeros((64, 64, 3), np.uint8)
     with pytest.raises(ValueError, match="camera 0 không chụp được"):
         run_camera_deepfake_control(
-            0, blank, tmp_path, frame_count=2, frame_interval_s=0.5,
+            0,
+            blank,
+            tmp_path,
+            frame_count=2,
+            frame_interval_s=0.5,
             methods=["deepfake"],
         )
 
@@ -139,7 +150,9 @@ def test_camera_control_validates_arguments(tmp_path: Path, monkeypatch) -> None
         raise AssertionError("burst reader phải không bị gọi khi validate fail")
 
     monkeypatch.setattr(
-        camera_mod, "_read_spaced_frame_burst_from_device", _no_call,
+        camera_mod,
+        "_read_spaced_frame_burst_from_device",
+        _no_call,
     )
     from imageguard.evaluation.camera_deepfake_demo import (
         run_camera_deepfake_control,
@@ -148,11 +161,19 @@ def test_camera_control_validates_arguments(tmp_path: Path, monkeypatch) -> None
     blank = np.zeros((64, 64, 3), np.uint8)
     with pytest.raises(ValueError, match="frame_count"):
         run_camera_deepfake_control(
-            0, blank, tmp_path, frame_count=0, methods=["deepfake"],
+            0,
+            blank,
+            tmp_path,
+            frame_count=0,
+            methods=["deepfake"],
         )
     with pytest.raises(ValueError, match="frame_interval_s"):
         run_camera_deepfake_control(
-            0, blank, tmp_path, frame_count=2, frame_interval_s=0.0,
+            0,
+            blank,
+            tmp_path,
+            frame_count=2,
+            frame_interval_s=0.0,
             methods=["deepfake"],
         )
 
@@ -170,7 +191,8 @@ def test_scan_frame_outcomes_no_face_returns_valid_verdicts() -> None:
 
 
 def test_multi_camera_control_runs_each_device_offline(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Đa camera: mỗi device một vòng đối chứng, evidence subdir riêng."""
     frames, source_bgr = _need_assets()
@@ -181,15 +203,20 @@ def test_multi_camera_control_runs_each_device_offline(
         return list(frames), [0.0] * len(frames)
 
     monkeypatch.setattr(
-        camera_mod, "_read_spaced_frame_burst_from_device", _fake_burst,
+        camera_mod,
+        "_read_spaced_frame_burst_from_device",
+        _fake_burst,
     )
     from imageguard.evaluation.camera_deepfake_demo import (
         run_multi_camera_deepfake_control,
     )
 
     combined = run_multi_camera_deepfake_control(
-        [0, 1], source_bgr, tmp_path / "multi",
-        frame_count=len(frames), frame_interval_s=0.5,
+        [0, 1],
+        source_bgr,
+        tmp_path / "multi",
+        frame_count=len(frames),
+        frame_interval_s=0.5,
         methods=["deepfake", "deepfake_ml"],
         source_face_label="case-03.png",
     )
@@ -210,7 +237,8 @@ def test_multi_camera_control_runs_each_device_offline(
 
 
 def test_multi_camera_one_failure_does_not_stop_others(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Camera USB bận: ghi failures, camera 0 vẫn chạy trọn vòng."""
     frames, source_bgr = _need_assets()
@@ -221,15 +249,20 @@ def test_multi_camera_one_failure_does_not_stop_others(
         return list(frames), [0.0] * len(frames)
 
     monkeypatch.setattr(
-        camera_mod, "_read_spaced_frame_burst_from_device", _fake_burst,
+        camera_mod,
+        "_read_spaced_frame_burst_from_device",
+        _fake_burst,
     )
     from imageguard.evaluation.camera_deepfake_demo import (
         run_multi_camera_deepfake_control,
     )
 
     combined = run_multi_camera_deepfake_control(
-        [0, 1], source_bgr, tmp_path / "multi",
-        frame_count=2, frame_interval_s=0.5,
+        [0, 1],
+        source_bgr,
+        tmp_path / "multi",
+        frame_count=2,
+        frame_interval_s=0.5,
         methods=["deepfake"],
     )
     assert [d["device_index"] for d in combined["devices"]] == [0]

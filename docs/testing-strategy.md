@@ -1,5 +1,10 @@
 # Testing Strategy
 
+## Trạng thái mới nhất (2026-12-03)
+
+- Toàn bộ suite: **2.382 passed, 9 skipped** (Qt offscreen, Windows), `ruff check src tests scripts` **0 lỗi**. Số liệu lịch sử/độ phủ bên dưới giữ nguyên làm mốc so sánh; lượt này chưa đo lại coverage.
+- Bổ sung regression: `test_video_scan.py::test_sharpness_retry_never_consumes_planned_frame`, `test_face_swap_demo.py::test_classical_mask_never_pastes_source_background`, `test_neural_swap.py::test_neural_swap_identity_and_pose_transfer`, `test_deepfake_physics.py`, `test_multi_camera_forensics.py`.
+
 ## Kim tự tháp
 
 - **Unit** (đa số): models/limits/config, metrics R1–R5, matching stages,

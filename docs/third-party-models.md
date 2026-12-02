@@ -118,3 +118,17 @@ thấy lớn nhất cho classifier. Báo cáo không bao phủ các mặt còn l
 | Kích thước | 208 044 816 bytes (~198,4 MB) |
 | SHA-256 | `1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6` |
 | Vai trò | Chỉ dùng sinh ảnh xóa/vá tổng hợp (`evaluation/modelforge.py`), không tham gia kết luận forensics; xem `docs/modelforge.md` |
+
+## 6. Bộ mô hình Neural Face-Swap, Khôi phục 512px & Phân đoạn Ngữ nghĩa (`scripts/download_neural_swap.py`)
+
+Tải bằng `.\.venv\Scripts\python.exe scripts\download_neural_swap.py` (tất cả đều kiểm tra kích thước & SHA-256 trước khi nạp):
+
+| Mô hình | File | Kích thước | SHA-256 (16 hex đầu) | Vai trò |
+| --- | --- | --- | --- | --- |
+| HyperSwap 1A 256 | `models/hyperswap_1a_256.onnx` | 402 742 682 B | `c0e98a8a03a238f4` | Bộ sinh hoán đổi mặt 256px (hỗ trợ strided `boost=2` → 512px) |
+| InSwapper 128 | `models/inswapper_128.onnx` | 554 253 681 B | `e4a3f08c753cb72d` | Generator fallback 128px (hỗ trợ strided `boost=2/4`) |
+| ArcFace w600k_r50 | `models/w600k_r50.onnx` | 174 383 860 B | `4c06341c33c2ca1f` | Embedding danh tính 512-D cho cả hoán đổi mặt và `deepfake_multicam` |
+| GFPGAN 1.4 | `models/gfpgan_1.4.onnx` | 340 299 087 B | `accc4757b26bdb89` | Khôi phục độ nét 512px (hòa trộn 4 tầng Laplacian trên mask BiSeNet+XSeg) |
+| BiSeNet ResNet-34 | `models/bisenet_resnet_34.onnx` | 93 632 546 B | `4a0b8c958a3c9389` | Phân đoạn 19 lớp khuôn mặt (tạo mặt nạ ghép + dẫn hướng `deepfake_physics`) |
+| XSeg-1 | `models/xseg_1.onnx` | 70 324 286 B | `c4d1498b8a03b5fe` | Tách vật che khuất (gọng kính, tóc mái, tay) khỏi vùng ghép |
+| 2DFAN-4 | `models/2dfan4.onnx` | 97 904 803 B | `678c6fa539d52335` | Tinh chỉnh 68 mốc mặt (hàm/mắt/môi/lông mày) + đo EAR/MAR đa camera |

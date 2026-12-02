@@ -1,0 +1,120 @@
+"""Tests cho DeepfakePhysics (``deepfake_physics``) — Native-Grid CFA/SRM & FFT."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from imageguard.core.config import load_thresholds
+from imageguard.core.enums import MethodName, Verdict
+from imageguard.core.models import ImageDocument
+from imageguard.evaluation.face_swap_demo import default_demo_face_paths
+from imageguard.evaluation.neural_swap import (
+    NeuralFaceSwapper,
+    gfpgan_available,
+    neural_swap_error,
+)
+from imageguard.forensics.ml.deepfake_physics import DeepfakePhysics, detect_chroma_420
+from imageguard.forensics.ml.face_detect import yunet_integrity_error
+from imageguard.forensics.registry import load_method
+
+
+def _doc(
+    bgr: np.ndarray, *, layout: str = "single", split_x: int | None = None
+) -> ImageDocument:
+    h, w = bgr.shape[:2]
+    return ImageDocument(
+        array=bgr,
+        width=w,
+        height=h,
+        channels=3 if bgr.ndim == 3 else 1,
+        image_format="png",
+        sha256="a" * 64,
+        file_bytes=int(bgr.nbytes),
+        file_name="probe.png",
+        exif={},
+        capture_layout=layout,
+        capture_split_x=split_x,
+    )
+
+
+def test_registry_and_contract_guards() -> None:
+    cfg = load_thresholds()
+    m = load_method("deepfake_physics")
+    assert isinstance(m, DeepfakePhysics)
+
+    blank = np.full((128, 128, 3), 120, dtype=np.uint8)
+    dual_res = m.analyze(_doc(blank, layout="dual_side_by_side", split_x=64), cfg)
+    assert dual_res.method is MethodName.DEEPFAKE_PHYSICS
+    assert dual_res.verdict is Verdict.NOT_APPLICABLE
+    assert dual_res.evidence["unavailable_reason"] == "unsupported_capture_layout"
+
+    gray = np.full((128, 128), 120, dtype=np.uint8)
+    gray_res = m.analyze(_doc(gray), cfg)
+    assert gray_res.verdict is Verdict.NOT_APPLICABLE
+    assert gray_res.evidence["unavailable_reason"] == "grayscale_unsupported"
+
+
+def test_detect_chroma_420_distinguishes_subsampled_chroma() -> None:
+    rng = np.random.default_rng(7)
+    clean = rng.integers(30, 220, size=(128, 128, 3), dtype=np.uint8)
+    is_420_clean, ratio_clean = detect_chroma_420(clean)
+    assert not is_420_clean
+    assert ratio_clean > 0.85
+
+    # Simulate exact 4:2:0 2x2 chroma replication in YCrCb space
+    ycc = cv2.cvtColor(clean, cv2.COLOR_BGR2YCrCb)
+    for ch in (1, 2):
+        sub = cv2.resize(ycc[:, :, ch], (64, 64), interpolation=cv2.INTER_AREA)
+        ycc[:, :, ch] = cv2.resize(sub, (128, 128), interpolation=cv2.INTER_NEAREST)
+    sub_bgr = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
+    is_420_sub, ratio_sub = detect_chroma_420(sub_bgr)
+    assert is_420_sub
+    assert ratio_sub < 0.72
+
+
+def test_real_captures_vs_neural_swap_separation() -> None:
+    if yunet_integrity_error() is not None or neural_swap_error() is not None:
+        pytest.skip("Thiếu YuNet hoặc neural swap ONNX")
+    captures = sorted(Path("data/captures").glob("camera_burst_dev0_f0*.png"))
+    _target, donor_path = default_demo_face_paths(Path("data"))
+    if len(captures) < 3 or donor_path is None:
+        pytest.skip("Thiếu ảnh mẫu camera_burst hoặc mặt nguồn")
+
+    cfg = load_thresholds()
+    detector = DeepfakePhysics()
+    swapper = NeuralFaceSwapper()
+    donor = cv2.imread(str(donor_path))
+    assert donor is not None
+    src = swapper.prepare_source(donor)
+
+    has_gfp = gfpgan_available()
+    for p in captures[:3]:
+        real_img = cv2.imread(str(p))
+        assert real_img is not None
+        r_real = detector.analyze(_doc(real_img), cfg)
+        assert r_real.verdict is Verdict.NO_INDICATION
+        assert r_real.score is not None and r_real.score <= 0.25
+
+        fake_img, _meta = swapper.swap(real_img, src, enhance=False)
+        r_fake = detector.analyze(_doc(fake_img), cfg)
+        assert r_fake.verdict is Verdict.SUSPICIOUS_INDICATION
+        assert r_fake.score is not None and r_fake.score >= 0.60
+        assert r_fake.mask is not None and np.any(r_fake.mask > 0)
+        assert r_fake.heatmap is not None and r_fake.heatmap.shape == fake_img.shape[:2]
+        assert r_fake.heatmap.dtype == np.float32
+        assert 0.0 <= float(r_fake.heatmap.min()) and float(r_fake.heatmap.max()) <= 1.0
+        assert "bag8_gap" in r_fake.evidence and "xray_seam_gap" in r_fake.evidence
+        assert {"s_cfa", "s_cd", "s_fft", "s_grid", "s_bag", "s_xray"} <= set(
+            r_fake.evidence["components"]
+        )
+
+        if has_gfp:
+            fake_gfp, _meta2 = swapper.swap(real_img, src, enhance=True)
+            r_gfp = detector.analyze(_doc(fake_gfp), cfg)
+            assert r_gfp.verdict is Verdict.SUSPICIOUS_INDICATION
+            assert r_gfp.score is not None and r_gfp.score >= 0.60
+            assert r_gfp.heatmap is not None and r_gfp.heatmap.shape == fake_gfp.shape[:2]

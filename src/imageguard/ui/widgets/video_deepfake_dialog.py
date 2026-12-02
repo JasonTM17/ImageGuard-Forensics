@@ -50,6 +50,7 @@ from imageguard.ui.error_redaction import sanitize_exception_text
 from imageguard.ui.widgets.image_canvas import ndarray_to_qpixmap
 
 _VIDEO_METHOD_KEYS: tuple[tuple[str, str], ...] = (
+    ("deepfake_physics", strings.METHOD_LABEL["deepfake_physics"]),
     ("deepfake", strings.METHOD_LABEL["deepfake"]),
     ("deepfake_ml", strings.METHOD_LABEL["deepfake_ml"]),
     ("deepfake_screen", strings.METHOD_LABEL["deepfake_screen_coc"]),
@@ -89,8 +90,14 @@ class _ControlSignals(QObject):
 class _ControlWorker(QRunnable):
     """Chạy đối chứng khép kín (gốc vs ghép mặt) trên nền — chỉ emit signal."""
 
-    def __init__(self, video: Path, out_dir: Path, source_bgr: np.ndarray,
-                 methods: list[str], max_frames: int) -> None:
+    def __init__(
+        self,
+        video: Path,
+        out_dir: Path,
+        source_bgr: np.ndarray,
+        methods: list[str],
+        max_frames: int,
+    ) -> None:
         super().__init__()
         self._video = video
         self._out_dir = out_dir
@@ -104,19 +111,31 @@ class _ControlWorker(QRunnable):
         self.cancelled.set()
 
     def run(self) -> None:
+        from imageguard.evaluation.neural_swap import (
+            gfpgan_available,
+            neural_swap_error,
+        )
         from imageguard.evaluation.video_deepfake_demo import (
             run_video_deepfake_control,
         )
 
+        engine = "neural" if neural_swap_error() is None else "poisson"
+        enhance_flag = engine == "neural" and gfpgan_available()
         try:
             payload = run_video_deepfake_control(
-                self._video, self._out_dir,
+                self._video,
+                self._out_dir,
                 source_bgr=self._source,
                 methods=self._methods,
                 max_frames=self._max_frames,
+                engine=engine,
+                boost=2,
+                enhance=enhance_flag,
+                lossless=(engine == "neural"),
                 cancel=self.cancelled,
                 progress_cb=lambda frac, stage: (
-                    None if self.cancelled.is_set()
+                    None
+                    if self.cancelled.is_set()
                     else self.signals.progress.emit(frac, stage)
                 ),
             )
@@ -130,8 +149,13 @@ class _ControlWorker(QRunnable):
 class _VideoScanWorker(QRunnable):
     """Chạy scanner trên nền — không chạm QWidget, chỉ emit signal."""
 
-    def __init__(self, scanner: VideoDeepfakeScanner, path: Path,
-                 methods: list[str], max_frames: int) -> None:
+    def __init__(
+        self,
+        scanner: VideoDeepfakeScanner,
+        path: Path,
+        methods: list[str],
+        max_frames: int,
+    ) -> None:
         super().__init__()
         self._scanner = scanner
         self._path = path
@@ -150,12 +174,14 @@ class _VideoScanWorker(QRunnable):
                 methods=self._methods,
                 max_frames=self._max_frames,
                 progress_cb=lambda frac, stage: (
-                    None if self.cancelled.is_set()
+                    None
+                    if self.cancelled.is_set()
                     else self.signals.progress.emit(frac, stage)
                 ),
                 cancel=self.cancelled,
                 frame_cb=lambda fr, bgr: (
-                    None if self.cancelled.is_set()
+                    None
+                    if self.cancelled.is_set()
                     else self.signals.frame_done.emit(fr, bgr)
                 ),
             )
@@ -283,14 +309,16 @@ class VideoDeepfakeDialog(QDialog):
 
         # --- Bảng khung + cảnh báo ---
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels([
-            strings.VIDEO_COL_FRAME,
-            strings.VIDEO_COL_TIME,
-            strings.VIDEO_COL_FACES,
-            strings.VIDEO_COL_VERDICT,
-            strings.VIDEO_COL_SCORES,
-            strings.VIDEO_COL_WARNING,
-        ])
+        self.table.setHorizontalHeaderLabels(
+            [
+                strings.VIDEO_COL_FRAME,
+                strings.VIDEO_COL_TIME,
+                strings.VIDEO_COL_FACES,
+                strings.VIDEO_COL_VERDICT,
+                strings.VIDEO_COL_SCORES,
+                strings.VIDEO_COL_WARNING,
+            ]
+        )
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         root.addWidget(self.table, 2)
 
@@ -299,7 +327,9 @@ class VideoDeepfakeDialog(QDialog):
     def _pick_video(self) -> None:
         start = str(Path.home() / "Videos") if (Path.home() / "Videos").is_dir() else ""
         path, _sel = QFileDialog.getOpenFileNames(
-            self, strings.VIDEO_BTN_OPEN, start,
+            self,
+            strings.VIDEO_BTN_OPEN,
+            start,
             "Video (*.mp4 *.avi *.mkv *.mov *.webm *.wmv *.mjpg);;Tất cả file (*.*)",
         )
         if not path:
@@ -312,7 +342,8 @@ class VideoDeepfakeDialog(QDialog):
 
     def _selected_methods(self) -> list[str]:
         return [
-            spec for spec, chk in self._method_checks.items()
+            spec
+            for spec, chk in self._method_checks.items()
             if chk.isChecked() and chk.isEnabled()
         ]
 
@@ -338,7 +369,10 @@ class VideoDeepfakeDialog(QDialog):
             chk.setEnabled(False)
         self.spin_frames.setEnabled(False)
         self._worker = _VideoScanWorker(
-            self._scanner, path, methods, int(self.spin_frames.value()),
+            self._scanner,
+            path,
+            methods,
+            int(self.spin_frames.value()),
         )
         self._worker.signals.progress.connect(self._on_progress)
         self._worker.signals.frame_done.connect(self._on_frame_done)
@@ -375,7 +409,9 @@ class VideoDeepfakeDialog(QDialog):
 
     def _pick_control_face(self) -> np.ndarray | None:
         path, _sel = QFileDialog.getOpenFileName(
-            self, strings.VIDEO_CONTROL_PICK_FACE, "",
+            self,
+            strings.VIDEO_CONTROL_PICK_FACE,
+            "",
             "Ảnh (*.png *.jpg *.jpeg *.webp);;Tất cả file (*.*)",
         )
         if not path:
@@ -399,7 +435,9 @@ class VideoDeepfakeDialog(QDialog):
         from imageguard.core.paths import data_root
 
         self._control_worker = _ControlWorker(
-            video, data_root() / "video_demo", source,
+            video,
+            data_root() / "video_demo",
+            source,
             self._selected_methods() or ["deepfake"],
             int(self.spin_frames.value()),
         )
@@ -423,17 +461,24 @@ class VideoDeepfakeDialog(QDialog):
         def _pct(leg: dict) -> str:
             return f"{100 * leg['suspicious_ratio']:.1f}%".replace(".", ",")
 
-        self.lbl_summary.setText(strings.VIDEO_CONTROL_DONE_FMT.format(
-            a=clean["suspicious_frames"], na=clean["sampled_frames"],
-            pa=_pct(clean),
-            b=fake["suspicious_frames"], nb=fake["sampled_frames"],
-            pb=_pct(fake),
-        ))
+        self.lbl_summary.setText(
+            strings.VIDEO_CONTROL_DONE_FMT.format(
+                a=clean["suspicious_frames"],
+                na=clean["sampled_frames"],
+                pa=_pct(clean),
+                b=fake["suspicious_frames"],
+                nb=fake["sampled_frames"],
+                pb=_pct(fake),
+            )
+        )
         self.lbl_summary.setStyleSheet("font-weight: 600;")
         files = payload["evidence_files"]
-        self.lbl_status.setText(strings.VIDEO_CONTROL_EVIDENCE_FMT.format(
-            md=files["markdown"], plate=files["plate"] or "—",
-        ))
+        self.lbl_status.setText(
+            strings.VIDEO_CONTROL_EVIDENCE_FMT.format(
+                md=files["markdown"],
+                plate=files["plate"] or "—",
+            )
+        )
         # bảng hiển thị 2 chân đối chứng
         self.table.setRowCount(0)
         for leg in legs:
@@ -441,14 +486,16 @@ class VideoDeepfakeDialog(QDialog):
             self.table.insertRow(row)
             self.table.setItem(row, 0, QTableWidgetItem(leg["video_name"]))
             self.table.setItem(
-                row, 1,
+                row,
+                1,
                 QTableWidgetItem(f"{leg['suspicious_frames']}/{leg['sampled_frames']}"),
             )
             self.table.setItem(row, 2, QTableWidgetItem("—"))
             self.table.setItem(row, 3, QTableWidgetItem(leg["overall"]))
             score_txt = " · ".join(
                 f"{spec}={score:.2f}".replace(".", ",")
-                for spec, score in leg["mean_scores"].items() if score is not None
+                for spec, score in leg["mean_scores"].items()
+                if score is not None
             )
             self.table.setItem(row, 4, QTableWidgetItem(score_txt))
             warn_ts = ", ".join(
@@ -486,16 +533,21 @@ class VideoDeepfakeDialog(QDialog):
         self.table.setItem(row, 3, item(verdict_txt, verdict_color))
         score_parts = [
             f"{o.spec}={o.score:.2f}".replace(".", ",")
-            for o in fr.outcomes if o.score is not None
+            for o in fr.outcomes
+            if o.score is not None
         ]
         self.table.setItem(row, 4, item(" · ".join(score_parts)))
         warn_txt = "; ".join(fr.warnings) if fr.warnings else "—"
         self.table.setItem(
-            row, 5, item(warn_txt, verdict_color if fr.warnings else None),
+            row,
+            5,
+            item(warn_txt, verdict_color if fr.warnings else None),
         )
 
         overlay = _draw_frame_overlay(
-            bgr, fr.face_boxes, fr.verdict is Verdict.SUSPICIOUS_INDICATION,
+            bgr,
+            fr.face_boxes,
+            fr.verdict is Verdict.SUSPICIOUS_INDICATION,
         )
         pm = ndarray_to_qpixmap(overlay)
         if pm.width() > _PREVIEW_MAX_W:
@@ -506,9 +558,7 @@ class VideoDeepfakeDialog(QDialog):
     def _on_finished(self, result) -> None:
         self._reset_controls()
         if isinstance(result, ErrorResult):
-            self.lbl_status.setText(
-                f"{result.code.value}: {result.message}"
-            )
+            self.lbl_status.setText(f"{result.code.value}: {result.message}")
             return
         self._report = result
         self.btn_export.setEnabled(True)
@@ -519,7 +569,10 @@ class VideoDeepfakeDialog(QDialog):
         verdict_txt = strings.VERDICT_LABEL.get(verdict_key, verdict_key)
         self.lbl_summary.setText(
             strings.VIDEO_SUMMARY_FMT.format(
-                susp=susp, n=n, pct=pct, verdict=verdict_txt,
+                susp=susp,
+                n=n,
+                pct=pct,
+                verdict=verdict_txt,
             )
         )
         color = strings.VERDICT_COLOR.get(verdict_key)
@@ -561,11 +614,15 @@ class VideoDeepfakeDialog(QDialog):
             return
         default = f"{self._report.video_name}.deepfake_scan.json"
         path, _sel = QFileDialog.getSaveFileName(
-            self, strings.VIDEO_EXPORT_JSON, default, "JSON (*.json)",
+            self,
+            strings.VIDEO_EXPORT_JSON,
+            default,
+            "JSON (*.json)",
         )
         if not path:
             return
         payload = video_scan_report_to_dict(self._report)
         Path(path).write_text(
-            json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8",
+            json.dumps(payload, ensure_ascii=False, indent=1),
+            encoding="utf-8",
         )

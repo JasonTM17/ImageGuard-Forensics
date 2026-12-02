@@ -12,6 +12,8 @@ _LOCKED_SPECS = [
     "deepfake",
     "deepfake_ensemble",
     "deepfake_ml",
+    "deepfake_multicam",
+    "deepfake_physics",
     "deepfake_screen",
     "ela",
     "freq",

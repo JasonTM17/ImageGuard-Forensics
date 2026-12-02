@@ -80,14 +80,18 @@ class _PersistRecoveryError(Exception):
         self.failed_stages = tuple(failed_stages)
         super().__init__(
             f"cleanup persist không hoàn tất — report {report_id} cần "
-            f"recovery thủ công (stages lỗi: {', '.join(failed_stages)})")
+            f"recovery thủ công (stages lỗi: {', '.join(failed_stages)})"
+        )
 
 
 class AnalysisService:
-    def __init__(self, cfg: ThresholdSet | None = None,
-                 images: ImageRepository | None = None,
-                 analyses: AnalysisRepository | None = None,
-                 store: ArtifactStore | None = None) -> None:
+    def __init__(
+        self,
+        cfg: ThresholdSet | None = None,
+        images: ImageRepository | None = None,
+        analyses: AnalysisRepository | None = None,
+        store: ArtifactStore | None = None,
+    ) -> None:
         self.cfg = cfg or load_thresholds()
         self.images = images
         self.analyses = analyses
@@ -99,7 +103,10 @@ class AnalysisService:
         doc = safe_open(req.path, self.cfg)
         if isinstance(doc, ErrorResult):
             return doc
-        if req.expected_image_sha256 is not None and doc.sha256 != req.expected_image_sha256:
+        if (
+            req.expected_image_sha256 is not None
+            and doc.sha256 != req.expected_image_sha256
+        ):
             return ErrorResult(
                 ErrorCode.FILE_UNREADABLE,
                 "Image contents changed before analysis",
@@ -111,7 +118,10 @@ class AnalysisService:
         member_cache: dict[str, AlgorithmResult] = {}
 
         def _enrich_cues(res: AlgorithmResult) -> AlgorithmResult:
-            if res.method is MethodName.DEEPFAKE_CUES and res.verdict is not Verdict.ERROR:
+            if (
+                res.method is MethodName.DEEPFAKE_CUES
+                and res.verdict is not Verdict.ERROR
+            ):
                 if req.reference_path is not None:
                     res = _with_reference_cue(res, doc, req.reference_path, self.cfg)
                 manifest = req.path.with_name(f"{req.path.stem}.burst.json")
@@ -143,9 +153,16 @@ class AnalysisService:
             ck = _member_cache_key(spec)
             if ck is not None and ck in member_cache:
                 previous = member_cache[ck]
-                results.append(replace(previous, duration_ms=0, evidence={
-                    **previous.evidence, "reused_inference": True,
-                }))
+                results.append(
+                    replace(
+                        previous,
+                        duration_ms=0,
+                        evidence={
+                            **previous.evidence,
+                            "reused_inference": True,
+                        },
+                    )
+                )
                 continue
             try:
                 if spec == "deepfake_ensemble":
@@ -154,16 +171,26 @@ class AnalysisService:
                     )
 
                 method = load_method(spec)
-                if spec in {"deepfake", "deepfake_cues", "deepfake_ensemble"} and req.deepfake_model_path is not None:
+                if (
+                    spec in {"deepfake", "deepfake_cues", "deepfake_ensemble"}
+                    and req.deepfake_model_path is not None
+                ):
                     from imageguard.forensics.auxiliary.deepfake_model import (
                         config_digest,
                         load_model,
                     )
 
-                    model = load_model(req.deepfake_model_path,
-                                       expected_config_sha256=config_digest(self.cfg.raw))
-                    if req.deepfake_model_sha256 is not None and model["model_sha256"] != req.deepfake_model_sha256:
-                        raise ValueError("deepfake model changed since selection; select it again")
+                    model = load_model(
+                        req.deepfake_model_path,
+                        expected_config_sha256=config_digest(self.cfg.raw),
+                    )
+                    if (
+                        req.deepfake_model_sha256 is not None
+                        and model["model_sha256"] != req.deepfake_model_sha256
+                    ):
+                        raise ValueError(
+                            "deepfake model changed since selection; select it again"
+                        )
                     if spec == "deepfake_ensemble":
                         method = DeepfakeEnsemble(model)
                     else:
@@ -173,7 +200,9 @@ class AnalysisService:
 
                         method = LearnedDeepfakeCues(model)
                 if spec == "deepfake_ensemble" and isinstance(method, DeepfakeEnsemble):
-                    r = method.analyze(replace(doc), self.cfg, req.cancel, run_member=run_member)
+                    r = method.analyze(
+                        replace(doc), self.cfg, req.cancel, run_member=run_member
+                    )
                 else:
                     r = run_member(spec, method)
             except Exception as e:  # noqa: BLE001 - method isolation: method crash/cancel không được huỷ pipeline
@@ -182,11 +211,55 @@ class AnalysisService:
         if req.include_exif:
             results.append(audit_exif(doc, self.cfg))
 
+        # Hậu kiểm GenConViT-ED (< 0.90) trên ảnh đơn bằng deepfake_physics nếu cùng chạy.
+        phys_r = next(
+            (r for r in results if r.method is MethodName.DEEPFAKE_PHYSICS), None
+        )
+        other_conclusive_susp = any(
+            r.method
+            in {
+                MethodName.DEEPFAKE_SCREEN_COC,
+                MethodName.DEEPFAKE_ENSEMBLE,
+                MethodName.DEEPFAKE_MULTICAM,
+                MethodName.COPY_MOVE_KEYPOINT,
+                MethodName.COPY_MOVE_BLOCK,
+            }
+            and r.verdict is Verdict.SUSPICIOUS_INDICATION
+            for r in results
+        )
+        if (
+            phys_r is not None
+            and phys_r.verdict in {Verdict.NO_INDICATION, Verdict.INCONCLUSIVE}
+            and not other_conclusive_susp
+        ):
+            updated: list[AlgorithmResult] = []
+            for r in results:
+                if (
+                    r.method is MethodName.DEEPFAKE_ML
+                    and r.verdict is Verdict.SUSPICIOUS_INDICATION
+                    and (r.score is None or float(r.score) < 0.90)
+                ):
+                    r = replace(
+                        r,
+                        verdict=Verdict.INCONCLUSIVE,
+                        evidence={**r.evidence, "corroboration_demoted": True},
+                        limitations=[
+                            (
+                                "cảnh báo đơn lẻ của GenConViT-ED (< 0,90) chưa được deepfake_physics "
+                                "xác nhận — hạ xuống inconclusive để giảm báo nhầm ngoài phân phối"
+                            ),
+                            *r.limitations,
+                        ],
+                    )
+                updated.append(r)
+            results = updated
+
         _progress(req.progress_cb, 0.85, "fusion")
         overall, signals, warnings = combine(results)
         wall_ms = int((time.perf_counter() - t0) * 1000)
-        report = _build_report(report_id, doc, results, overall, signals,
-                               warnings, self.cfg, wall_ms)
+        report = _build_report(
+            report_id, doc, results, overall, signals, warnings, self.cfg, wall_ms
+        )
 
         _progress(req.progress_cb, 0.9, "persist")
         if self.images is not None and self.analyses is not None:
@@ -197,57 +270,63 @@ class AnalysisService:
                 # stage + loại exception — không đường dẫn, không raw message.
                 report.limitations.append(
                     "lưu lịch sử/artifact thất bại — kết quả phân tích vẫn "
-                    f"hợp lệ ({type(e).__name__}: {e})")
+                    f"hợp lệ ({type(e).__name__}: {e})"
+                )
             except Exception as e:  # noqa: BLE001 - ranh giới persistence: lỗi DB/artifact không được huỷ kết quả phân tích
                 # Exception generic có thể chứa đường dẫn tuyệt đối/host path
                 # trong str() — chỉ giữ tên loại, đúng floor không lộ host path.
                 report.limitations.append(
                     "lưu lịch sử/artifact thất bại — kết quả phân tích vẫn "
-                    f"hợp lệ ({type(e).__name__})")
+                    f"hợp lệ ({type(e).__name__})"
+                )
 
         _progress(req.progress_cb, 1.0, "done")
         return report
 
-    def _persist(self, report: ForensicReport, doc: ImageDocument,
-                 results: list[AlgorithmResult], wall_ms: int) -> None:
+    def _persist(
+        self,
+        report: ForensicReport,
+        doc: ImageDocument,
+        results: list[AlgorithmResult],
+        wall_ms: int,
+    ) -> None:
         rid = report.report_id
         self._claim_report_id(rid)
         try:
             asset = self.images.get_or_create(
-                doc.sha256, doc.file_name, doc.width, doc.height,
-                doc.image_format)
+                doc.sha256, doc.file_name, doc.width, doc.height, doc.image_format
+            )
             rd = _report_dict(report)
             # duration wall-clock (toàn pipeline) — không phải tổng method duration.
-            self.analyses.save_report(rid, asset.id, rd,
-                                      self.cfg.snapshot_hash(), wall_ms)
+            self.analyses.save_report(
+                rid, asset.id, rd, self.cfg.snapshot_hash(), wall_ms
+            )
             for r in results:
                 if r.mask is not None:
-                    rel = self.store.put_image(rid,
-                                               f"{r.method.value}_mask.png",
-                                               r.mask)
-                    self.analyses.add_artifact(rid, "mask",
-                                               r.method.value, rel)
+                    rel = self.store.put_image(
+                        rid, f"{r.method.value}_mask.png", r.mask
+                    )
+                    self.analyses.add_artifact(rid, "mask", r.method.value, rel)
                 if r.heatmap is not None:
                     clean_hm = np.nan_to_num(
                         np.asarray(r.heatmap, dtype=np.float32),
-                        nan=0.0, posinf=1.0, neginf=0.0,
+                        nan=0.0,
+                        posinf=1.0,
+                        neginf=0.0,
                     )
                     hm = (np.clip(clean_hm, 0.0, 1.0) * 255).astype(np.uint8)
-                    rel = self.store.put_image(rid,
-                                               f"{r.method.value}_heat.png",
-                                               hm)
-                    self.analyses.add_artifact(rid, "heatmap",
-                                               r.method.value, rel)
+                    rel = self.store.put_image(rid, f"{r.method.value}_heat.png", hm)
+                    self.analyses.add_artifact(rid, "heatmap", r.method.value, rel)
                 if r.evidence.get("pairs_image") is not None:
-                    rel = self.store.put_image(rid,
-                                               f"{r.method.value}_pairs.png",
-                                               r.evidence["pairs_image"])
-                    self.analyses.add_artifact(rid, "pairs",
-                                               r.method.value, rel)
+                    rel = self.store.put_image(
+                        rid, f"{r.method.value}_pairs.png", r.evidence["pairs_image"]
+                    )
+                    self.analyses.add_artifact(rid, "pairs", r.method.value, rel)
             rel = self.store.put_bytes(
-                rid, "report.json",
-                json.dumps(rd, ensure_ascii=False, default=str,
-                           indent=1).encode())
+                rid,
+                "report.json",
+                json.dumps(rd, ensure_ascii=False, default=str, indent=1).encode(),
+            )
             self.analyses.add_artifact(rid, "report", "", rel)
         except Exception as exc:  # noqa: BLE001 - compensation boundary: mọi persist fail thường đều phải dọn custody dở dang
             self._compensate_owned(rid, exc)
@@ -299,7 +378,8 @@ def _with_reference_cue(
     except Exception as exc:  # noqa: BLE001 - reference chỉ là cue phụ: lỗi không được huỷ kết quả gốc
         result.limitations.append(
             "bỏ qua so sánh ảnh tham chiếu phiên — không mở/dùng được "
-            f"({type(exc).__name__})")
+            f"({type(exc).__name__})"
+        )
         return result
 
 
@@ -320,8 +400,7 @@ def _with_temporal_cue(
         return cued
     except Exception as exc:  # noqa: BLE001 - burst là cue phụ, không hủy kết quả gốc
         result.limitations.append(
-            "bỏ qua so sánh các khung burst — không đọc được "
-            f"({type(exc).__name__})"
+            f"bỏ qua so sánh các khung burst — không đọc được ({type(exc).__name__})"
         )
         return result
 
@@ -333,8 +412,12 @@ def _progress(cb: ProgressCB, frac: float, stage: str) -> None:
 
 def _env() -> dict[str, str]:
     import numpy
-    return {"python": platform.python_version(), "opencv": cv2.__version__,
-            "numpy": numpy.__version__}
+
+    return {
+        "python": platform.python_version(),
+        "opencv": cv2.__version__,
+        "numpy": numpy.__version__,
+    }
 
 
 # Registry spec → MethodName (registry dùng alias ngắn, MethodName dùng value đầy đủ).
@@ -351,6 +434,8 @@ _SPEC_TO_METHOD: dict[str, MethodName] = {
     "deepfake": MethodName.DEEPFAKE_CUES,
     "deepfake_ml": MethodName.DEEPFAKE_ML,
     "deepfake_screen": MethodName.DEEPFAKE_SCREEN_COC,
+    "deepfake_physics": MethodName.DEEPFAKE_PHYSICS,
+    "deepfake_multicam": MethodName.DEEPFAKE_MULTICAM,
     "deepfake_ensemble": MethodName.DEEPFAKE_ENSEMBLE,
     "exif": MethodName.EXIF_AUDIT,
 }
@@ -366,32 +451,48 @@ def _try_method_value(spec: str) -> MethodName:
 def _error_result(spec: str, e: Exception) -> AlgorithmResult:
     return AlgorithmResult(
         method=_SPEC_TO_METHOD.get(spec, _try_method_value(spec)),
-        verdict=Verdict.ERROR, evidence={"spec": spec, "error": redact_paths_in_message(str(e))},
-        limitations=["method crashed — xem evidence.error"])
+        verdict=Verdict.ERROR,
+        evidence={"spec": spec, "error": redact_paths_in_message(str(e))},
+        limitations=["method crashed — xem evidence.error"],
+    )
 
 
 def _cancelled_result(spec: str) -> AlgorithmResult:
     return AlgorithmResult(
         method=_SPEC_TO_METHOD.get(spec, _try_method_value(spec)),
-        verdict=Verdict.ERROR, evidence={"spec": spec, "error": "cancelled"},
-        limitations=["analysis bị huỷ trước khi method chạy"])
+        verdict=Verdict.ERROR,
+        evidence={"spec": spec, "error": "cancelled"},
+        limitations=["analysis bị huỷ trước khi method chạy"],
+    )
 
 
-def _build_report(rid: str, doc: ImageDocument,
-                  results: list[AlgorithmResult], overall: Verdict,
-                  signals: list[str], warnings: list[str],
-                  cfg: ThresholdSet, dur_ms: int) -> ForensicReport:
-    limitations = list(dict.fromkeys(
-        lim for r in results for lim in r.limitations))
+def _build_report(
+    rid: str,
+    doc: ImageDocument,
+    results: list[AlgorithmResult],
+    overall: Verdict,
+    signals: list[str],
+    warnings: list[str],
+    cfg: ThresholdSet,
+    dur_ms: int,
+) -> ForensicReport:
+    limitations = list(dict.fromkeys(lim for r in results for lim in r.limitations))
     limitations.extend(warnings)
     limitations.append(f"Phân tích vùng mặt: {deepfake_screening_detail(results)}")
     return ForensicReport(
-        report_id=rid, image_sha256=doc.sha256, image_name=doc.file_name,
-        image_width=doc.width, image_height=doc.height,
+        report_id=rid,
+        image_sha256=doc.sha256,
+        image_name=doc.file_name,
+        image_width=doc.width,
+        image_height=doc.height,
         created_at=datetime.now(UTC).isoformat(),
-        tool_version=__version__, env=_env(),
-        thresholds_hash=cfg.snapshot_hash(), methods=results,
-        overall_verdict=overall, limitations=limitations)
+        tool_version=__version__,
+        env=_env(),
+        thresholds_hash=cfg.snapshot_hash(),
+        methods=results,
+        overall_verdict=overall,
+        limitations=limitations,
+    )
 
 
 def report_dur_ms(report: ForensicReport) -> int:
@@ -403,20 +504,31 @@ def report_to_dict(report: ForensicReport) -> dict:
         "report_id": report.report_id,
         "image_sha256": report.image_sha256,
         "image_name": report.image_name,
-        "image_width": report.image_width, "image_height": report.image_height,
-        "created_at": report.created_at, "tool_version": report.tool_version,
-        "env": report.env, "thresholds_hash": report.thresholds_hash,
+        "image_width": report.image_width,
+        "image_height": report.image_height,
+        "created_at": report.created_at,
+        "tool_version": report.tool_version,
+        "env": report.env,
+        "thresholds_hash": report.thresholds_hash,
         "overall_verdict": report.overall_verdict.value,
-        "limitations": report.limitations, "disclaimer": report.disclaimer,
-        "methods": [{
-            "method": m.method.value, "verdict": m.verdict.value,
-            "score": m.score, "score_definition": m.score_definition,
-            "evidence": {k: v for k, v in m.evidence.items()
-                         if not isinstance(v, np.ndarray)},
-            "limitations": m.limitations,
-            "params_hash": m.params_hash, "duration_ms": m.duration_ms,
-            "has_mask": m.mask is not None,
-        } for m in report.methods],
+        "limitations": report.limitations,
+        "disclaimer": report.disclaimer,
+        "methods": [
+            {
+                "method": m.method.value,
+                "verdict": m.verdict.value,
+                "score": m.score,
+                "score_definition": m.score_definition,
+                "evidence": {
+                    k: v for k, v in m.evidence.items() if not isinstance(v, np.ndarray)
+                },
+                "limitations": m.limitations,
+                "params_hash": m.params_hash,
+                "duration_ms": m.duration_ms,
+                "has_mask": m.mask is not None,
+            }
+            for m in report.methods
+        ],
     }
 
 

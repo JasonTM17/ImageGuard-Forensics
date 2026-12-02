@@ -89,11 +89,17 @@ def test_enhance_realism_changes_pixels_and_records_flag() -> None:
     prepared = prepare_source_face(source_bgr, label="realism-test")
 
     base, meta_base = synthesize_face_swap_prepared(
-        target_bgr, prepared, blend_mode="poisson", smooth_skin=True,
+        target_bgr,
+        prepared,
+        blend_mode="poisson",
+        smooth_skin=True,
         enhance_realism=False,
     )
     hard, meta_hard = synthesize_face_swap_prepared(
-        target_bgr, prepared, blend_mode="poisson", smooth_skin=True,
+        target_bgr,
+        prepared,
+        blend_mode="poisson",
+        smooth_skin=True,
         enhance_realism=True,
     )
     assert hard.shape == target_bgr.shape and hard.dtype == np.uint8
@@ -102,7 +108,10 @@ def test_enhance_realism_changes_pixels_and_records_flag() -> None:
     assert not np.array_equal(base, hard)
     # tái lập được: cùng input + cùng seed nội dung → cùng output
     again, _ = synthesize_face_swap_prepared(
-        target_bgr, prepared, blend_mode="poisson", smooth_skin=True,
+        target_bgr,
+        prepared,
+        blend_mode="poisson",
+        smooth_skin=True,
         enhance_realism=True,
     )
     assert np.array_equal(hard, again)
@@ -117,7 +126,9 @@ def test_first_face_frame_extracts_from_clip(tmp_path: Path) -> None:
     assert img is not None
     clip = tmp_path / "clip.mp4"
     writer = cv2.VideoWriter(
-        str(clip), cv2.VideoWriter_fourcc(*"mp4v"), 8.0,
+        str(clip),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        8.0,
         (img.shape[1], img.shape[0]),
     )
     if not writer.isOpened():
@@ -127,7 +138,8 @@ def test_first_face_frame_extracts_from_clip(tmp_path: Path) -> None:
     writer.release()
 
     spec = importlib.util.spec_from_file_location(
-        "demo_cam_video", "scripts/demo_camera_video_deepfake.py",
+        "demo_cam_video",
+        "scripts/demo_camera_video_deepfake.py",
     )
     module = importlib.util.module_from_spec(spec)
     import sys
@@ -136,3 +148,76 @@ def test_first_face_frame_extracts_from_clip(tmp_path: Path) -> None:
     spec.loader.exec_module(module)
     frame = module._first_face_frame(clip)
     assert frame is not None and frame.ndim == 3 and frame.shape[2] == 3
+
+
+def test_classical_mask_never_pastes_source_background(monkeypatch) -> None:
+    """Regression: mask không được lấy background ảnh nguồn ngoài vùng mặt.
+
+    Lỗi cũ dựng ellipse trong KHÔNG GIAN ĐÍCH nên phần ellipse nằm ngoài mặt
+    nguồn sau warp bị Poisson/Laplacian kéo background nguồn vào (dải dọc
+    tối). Test thuần hình học, không cần YuNet/ONNX: ảnh nguồn có nền magenta
+    rực, nếu mask đúng thì output không thể chứa pixel magenta.
+    """
+    import imageguard.evaluation.face_swap_demo as fsd
+    from imageguard.evaluation.face_swap_demo import PreparedSourceFace
+
+    source = np.full((256, 256, 3), (255, 0, 255), dtype=np.uint8)  # BGR magenta
+    cv2.ellipse(source, (128, 140), (58, 86), 0, 0, 360, (130, 150, 180), -1)
+    source_bbox = (64, 48, 128, 160)
+    src_pts = np.array(
+        [
+            [96, 96],
+            [160, 96],
+            [128, 128],
+            [104, 160],
+            [152, 160],
+        ],
+        np.float32,
+    )
+
+    target = np.full((480, 640, 3), 90, dtype=np.uint8)
+    cv2.ellipse(target, (320, 250), (120, 155), 0, 0, 360, (150, 165, 185), -1)
+    target_bbox = (200, 100, 240, 300)
+    dst_pts = np.array(
+        [
+            [260, 200],
+            [380, 200],
+            [320, 250],
+            [280, 300],
+            [360, 300],
+        ],
+        np.float32,
+    )
+
+    monkeypatch.setattr(fsd, "yunet_integrity_error", lambda: None)
+
+    def _fake_detect(img, detect_max_side=1280):
+        if img.shape[0] == source.shape[0] and img.shape[1] == source.shape[1]:
+            return source_bbox, 0.99, src_pts
+        return target_bbox, 0.99, dst_pts
+
+    monkeypatch.setattr(fsd, "detect_primary_face_details", _fake_detect)
+    prepared = PreparedSourceFace(
+        bgr=source,
+        bbox=source_bbox,
+        landmarks=src_pts,
+        label="synthetic",
+    )
+    swapped, meta = fsd.synthesize_face_swap_prepared(
+        target,
+        prepared,
+        blend_mode="feather",
+    )
+    assert swapped.shape == target.shape and swapped.dtype == np.uint8
+    assert meta["mask_area_frac"] > 0.0
+    # Nền magenta chỉ tồn tại ngoài source bbox; mask đúng không được dán nó.
+    magenta = (swapped[..., 2] > 200) & (swapped[..., 1] < 60) & (swapped[..., 0] > 200)
+    assert int(magenta.sum()) == 0
+    # Ngoài vùng mặt đích + lề, khung hình phải giữ nguyên.
+    outside = np.ones(target.shape[:2], dtype=bool)
+    x, y, w, h = target_bbox
+    outside[max(0, y - 40) : y + h + 40, max(0, x - 40) : x + w + 40] = False
+    assert (
+        float(np.abs(swapped[outside].astype(int) - target[outside].astype(int)).mean())
+        < 1.0
+    )

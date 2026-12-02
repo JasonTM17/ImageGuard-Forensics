@@ -18,6 +18,7 @@ can thiệp logic suy luận (cùng triết lý ``face_swap_demo`` / ``synthforg
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -74,6 +75,54 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _open_video_writer(
+    video_out: Path,
+    fps: float,
+    size: tuple[int, int],
+    *,
+    lossless: bool = False,
+) -> tuple[cv2.VideoWriter, str, Path]:
+    """Mở VideoWriter; ưu tiên FFV1 lossless nếu ``lossless=True`` hoặc đuôi .mkv."""
+    use_lossless = lossless or video_out.suffix.lower() in {".mkv", ".avi"}
+    candidates = (
+        [
+            (
+                "FFV1",
+                video_out
+                if video_out.suffix.lower() in {".mkv", ".avi"}
+                else video_out.with_suffix(".mkv"),
+            ),
+            ("MJPG", video_out.with_suffix(".avi")),
+            ("mp4v", video_out.with_suffix(".mp4")),
+        ]
+        if use_lossless
+        else [("mp4v", video_out)]
+    )
+    for fourcc_tag, cand_path in candidates:
+        cand_path.parent.mkdir(parents=True, exist_ok=True)
+        writer = cv2.VideoWriter(
+            str(cand_path),
+            cv2.VideoWriter_fourcc(*fourcc_tag),
+            fps,
+            size,
+        )
+        if writer.isOpened():
+            if fourcc_tag in {"MJPG", "mp4v"} and hasattr(
+                cv2, "VIDEOWRITER_PROP_QUALITY"
+            ):
+                try:
+                    writer.set(cv2.VIDEOWRITER_PROP_QUALITY, 95)
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "videowriter quality hint bỏ qua", exc_info=True
+                    )
+            return writer, fourcc_tag, cand_path
+        writer.release()
+    raise ValueError(
+        "không mở được codec video (FFV1/MJPG/mp4v) để ghi video deepfake."
+    )
+
+
 def synthesize_face_swap_video(
     video_in: str | Path,
     video_out: str | Path,
@@ -86,18 +135,15 @@ def synthesize_face_swap_video(
     engine: str = "poisson",
     boost: int = 1,
     enhance: bool = False,
+    lossless: bool = False,
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Ghép mặt nguồn vào MỌI khung có mặt của video; không mặt → giữ nguyên.
 
-    ``boost`` = pixel-boost inswapper (2 = 256px, 4 tile; chậm hơn nhưng nét
-    hơn). ``enhance`` = GFPGAN 1.4 trên từng khung đã swap (nếu đã tải model).
-
-
-    Trả dict thống kê: ``frames_total``, ``frames_with_face``,
-    ``frames_swapped``, ``fps``, ``width``, ``height`` và cặp khung đại diện
-    ``sample_orig``/``sample_swapped`` (khung swap đầu tiên) để dựng plate.
+    ``boost`` = pixel-boost neural (2 = nét gấp 2, 4 = tối đa). ``enhance`` = GFPGAN 1.4
+    512px trên từng khung đã swap (nếu đã tải model). ``lossless=True`` ghi FFV1 (.mkv)
+    không nén mất mát để bảo toàn chi tiết pixel và tín hiệu CFA/SRM.
     """
     err = yunet_integrity_error()
     if err is not None:
@@ -106,8 +152,12 @@ def synthesize_face_swap_video(
         raise ValueError(f"engine không hỗ trợ: {engine!r} (poisson|neural)")
     neural_swapper = None
     neural_source = None
+    euro_filter = None
     if engine == "neural":
-        from imageguard.evaluation.neural_swap import NeuralFaceSwapper
+        from imageguard.evaluation.neural_swap import (
+            NeuralFaceSwapper,
+            OneEuroLandmarkFilter,
+        )
 
         neural_swapper = NeuralFaceSwapper()
         neural_source = neural_swapper.prepare_source(source_bgr)
@@ -125,18 +175,25 @@ def synthesize_face_swap_video(
         cap.release()
         raise ValueError("Không đọc được kích thước khung video.")
 
-    writer = cv2.VideoWriter(
-        str(video_out), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height),
-    )
-    if not writer.isOpened():
+    if neural_swapper is not None:
+        euro_filter = OneEuroLandmarkFilter(fps=fps)
+
+    out_req = Path(video_out)
+    try:
+        writer, codec_used, actual_out = _open_video_writer(
+            out_req,
+            fps,
+            (width, height),
+            lossless=lossless,
+        )
+    except ValueError:
         cap.release()
-        raise ValueError("codec mp4v không khả dụng để ghi video deepfake.")
+        raise
 
     total = with_face = swapped_count = 0
     sample_orig = sample_swapped = None
     cancelled_flag = False
     total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    prev_pts: np.ndarray | None = None
     try:
         while True:
             if cancel is not None and cancel.is_set():
@@ -149,15 +206,18 @@ def synthesize_face_swap_video(
             try:
                 if neural_swapper is not None:
                     out_frame, _meta = neural_swapper.swap(
-                        frame, neural_source,
-                        boost=boost, prev_landmarks=prev_pts, enhance=enhance,
+                        frame,
+                        neural_source,
+                        boost=boost,
+                        landmark_filter=euro_filter,
+                        enhance=enhance,
                     )
-                    if _meta.get("landmarks"):
-                        prev_pts = np.asarray(_meta["landmarks"], dtype=np.float32)
                 else:
                     out_frame, _meta = synthesize_face_swap_prepared(
-                        frame, prepared,
-                        blend_mode=blend_mode, smooth_skin=smooth_skin,
+                        frame,
+                        prepared,
+                        blend_mode=blend_mode,
+                        smooth_skin=smooth_skin,
                         detect_max_side=detect_max_side,
                         enhance_realism=enhance_realism,
                     )
@@ -184,6 +244,8 @@ def synthesize_face_swap_video(
         "fps": fps,
         "width": width,
         "height": height,
+        "codec": codec_used,
+        "video_out": str(actual_out),
         "sample_orig": sample_orig,
         "sample_swapped": sample_swapped,
         "cancelled": cancelled_flag,
@@ -201,14 +263,14 @@ def _leg_from_scan(label: str, video_path: Path, scan: VideoScanReport) -> Contr
         suspicious_frames=len(scan.suspicious_frame_indices),
         suspicious_ratio=(
             len(scan.suspicious_frame_indices) / scan.sampled_frames
-            if scan.sampled_frames else 0.0
+            if scan.sampled_frames
+            else 0.0
         ),
-        mean_scores={
-            spec: per_method[spec]["mean_score"] for spec in scan.methods
-        },
+        mean_scores={spec: per_method[spec]["mean_score"] for spec in scan.methods},
         max_scores={spec: per_method[spec]["max_score"] for spec in scan.methods},
         warning_timestamps=[
-            fr.timestamp_s for fr in scan.frame_results
+            fr.timestamp_s
+            for fr in scan.frame_results
             if fr.verdict.value == "suspicious_indication"
         ],
         scan=scan,
@@ -244,12 +306,22 @@ def _markdown_report(
     lines.append("")
     lines.append(f"- Thời điểm: {payload['created_at']}")
     lines.append(f"- Công cụ: ImageGuard Forensics v{__version__}")
-    lines.append(f"- Video đầu vào: `{payload['video_name']}` ({payload['video_bytes']} bytes)")
+    lines.append(
+        f"- Video đầu vào: `{payload['video_name']}` ({payload['video_bytes']} bytes)"
+    )
+    if payload.get("engine") == "neural":
+        boost_n = payload.get("boost", 1)
+        gfp_state = "on" if payload.get("enhance") else "off"
+        swap_desc = f"neural HyperSwap/InSwapper, boost={boost_n}, GFPGAN={gfp_state}"
+    else:
+        swap_desc = f"{payload['blend_mode']}, smooth={payload['smooth_skin']}"
     lines.append(
         f"- Ghép mặt: {synth['frames_swapped']}/{synth['frames_total']} khung có mặt "
-        f"đã swap ({payload['blend_mode']}, smooth={payload['smooth_skin']})"
+        f"đã swap ({swap_desc})"
     )
-    lines.append(f"- Bộ dò: {', '.join(payload['methods'])} · {payload['max_frames']} khung lấy mẫu")
+    lines.append(
+        f"- Bộ dò: {', '.join(payload['methods'])} · {payload['max_frames']} khung lấy mẫu"
+    )
     lines.append("")
     lines.append("## Kết quả hai chân")
     lines.append("")
@@ -265,15 +337,23 @@ def _markdown_report(
     lines.append("## Điểm trung bình / cao nhất theo bộ dò")
     lines.append("")
     spec_list = payload["methods"]
-    lines.append("| Bộ dò | " + " | ".join(f"TB {l.label}" for l in legs) + " | " + " | ".join(f"Max {l.label}" for l in legs) + " |")
+    lines.append(
+        "| Bộ dò | "
+        + " | ".join(f"TB {l.label}" for l in legs)
+        + " | "
+        + " | ".join(f"Max {l.label}" for l in legs)
+        + " |"
+    )
     lines.append("| --- " * (1 + 2 * len(legs)) + "|")
     for spec in spec_list:
-        tb = [ _fmt_score(leg.mean_scores.get(spec)) for leg in legs ]
-        mx = [ _fmt_score(leg.max_scores.get(spec)) for leg in legs ]
+        tb = [_fmt_score(leg.mean_scores.get(spec)) for leg in legs]
+        mx = [_fmt_score(leg.max_scores.get(spec)) for leg in legs]
         lines.append(f"| {spec} | " + " | ".join(tb + mx) + " |")
     lines.append("")
     if legs and legs[-1].warning_timestamps:
-        ts = ", ".join(f"{t:.1f}s".replace(".", ",") for t in legs[-1].warning_timestamps[:12])
+        ts = ", ".join(
+            f"{t:.1f}s".replace(".", ",") for t in legs[-1].warning_timestamps[:12]
+        )
         lines.append(f"- Mốc cảnh báo chân deepfake: {ts}")
         lines.append("")
     lines.append("## Giới hạn (không overclaim)")
@@ -283,10 +363,16 @@ def _markdown_report(
         "- Điểm từng method là heuristic chưa hiệu chuẩn; lấy mẫu chia đều, "
         "không quét toàn bộ khung."
     )
-    lines.append(
-        "- Ghép mặt Poisson trong máy là kịch bản deepfake đơn giản; deepfake "
-        "hiện đại (diffusion) có thể cho tín hiệu khác."
-    )
+    if payload.get("engine") == "neural":
+        lines.append(
+            "- Ghép mặt neural (HyperSwap 256 + GFPGAN) là kịch bản hiện đại tự tạo; "
+            "kết quả không thay cho đánh giá dataset độc lập."
+        )
+    else:
+        lines.append(
+            "- Ghép mặt Poisson trong máy là kịch bản deepfake đơn giản; deepfake "
+            "hiện đại (diffusion) có thể cho tín hiệu khác."
+        )
     lines.append("")
     return "\n".join(lines)
 
@@ -305,6 +391,7 @@ def run_video_deepfake_control(
     engine: str = "poisson",
     boost: int = 1,
     enhance: bool = False,
+    lossless: bool = False,
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -324,7 +411,12 @@ def run_video_deepfake_control(
     out.mkdir(parents=True, exist_ok=True)
     cfg = cfg or load_thresholds()
     scanner = VideoDeepfakeScanner(cfg)
-    methods = methods or ["deepfake", "deepfake_ml", "deepfake_screen"]
+    methods = methods or [
+        "deepfake_physics",
+        "deepfake",
+        "deepfake_ml",
+        "deepfake_screen",
+    ]
 
     def _p(frac: float, stage: str) -> None:
         if progress_cb is not None:
@@ -332,7 +424,9 @@ def run_video_deepfake_control(
 
     # --- chân 1: quét bản gốc ---
     _p(0.02, "quét video gốc")
-    clean_scan = scanner.scan(video, methods=methods, max_frames=max_frames, cancel=cancel)
+    clean_scan = scanner.scan(
+        video, methods=methods, max_frames=max_frames, cancel=cancel
+    )
     if isinstance(clean_scan, ErrorResult):
         # union-result handling (scan trả ErrorResult | Report), không phải
         # type-check tham số — ValueError đúng ngữ nghĩa lỗi runtime có mã.
@@ -342,16 +436,24 @@ def run_video_deepfake_control(
     clean_leg = _leg_from_scan("goc", video, clean_scan)
 
     # --- tổng hợp bản deepfake ---
-    fake_path = out / f"{video.stem}_deepfake.mp4"
+    fake_ext = ".mkv" if lossless else ".mp4"
+    fake_path = out / f"{video.stem}_deepfake{fake_ext}"
     _p(0.35, "tổng hợp ghép mặt từng khung")
     synth = synthesize_face_swap_video(
-        video, fake_path, source_bgr,
-        blend_mode=blend_mode, smooth_skin=smooth_skin,
+        video,
+        fake_path,
+        source_bgr,
+        blend_mode=blend_mode,
+        smooth_skin=smooth_skin,
         enhance_realism=enhance_realism,
-        engine=engine, boost=boost, enhance=enhance,
+        engine=engine,
+        boost=boost,
+        enhance=enhance,
+        lossless=lossless,
         progress_cb=lambda f, s: _p(0.35 + 0.3 * f, s),
         cancel=cancel,
     )
+    fake_path = Path(synth.get("video_out", fake_path))
     if synth["frames_swapped"] == 0:
         raise ValueError(
             "Không khung nào có mặt để ghép — chọn video có khuôn mặt rõ ràng."
@@ -359,7 +461,9 @@ def run_video_deepfake_control(
 
     # --- chân 2: quét bản deepfake ---
     _p(0.7, "quét video deepfake")
-    fake_scan = scanner.scan(fake_path, methods=methods, max_frames=max_frames, cancel=cancel)
+    fake_scan = scanner.scan(
+        fake_path, methods=methods, max_frames=max_frames, cancel=cancel
+    )
     if isinstance(fake_scan, ErrorResult):
         # union-result handling, xem chú thích ở chân gốc phía trên.
         raise ValueError(  # noqa: TRY004
@@ -382,6 +486,7 @@ def run_video_deepfake_control(
         "engine": engine,
         "boost": boost,
         "enhance": enhance,
+        "lossless": lossless,
         "synth": {
             "frames_total": synth["frames_total"],
             "frames_with_face": synth["frames_with_face"],
@@ -396,7 +501,8 @@ def run_video_deepfake_control(
     # --- evidence pack: JSON + Markdown + plate ---
     json_path = out / f"{video.stem}_control.json"
     json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8",
+        json.dumps(payload, ensure_ascii=False, indent=1),
+        encoding="utf-8",
     )
     md_path = out / f"{video.stem}_control.md"
     md_path.write_text(_markdown_report(legs, synth, payload), encoding="utf-8")
@@ -411,12 +517,18 @@ def run_video_deepfake_control(
             f"Verdict: {fake_leg.overall}",
             f"Khung nghi vấn: {fake_leg.suspicious_frames}/{fake_leg.sampled_frames}",
         ]
-        for spec in (clean_scan.methods or [])[:2]:
-            orig_lines.append(f"{spec} TB: {_fmt_score(clean_leg.mean_scores.get(spec))}")
-            fake_lines.append(f"{spec} TB: {_fmt_score(fake_leg.mean_scores.get(spec))}")
+        for spec in (clean_scan.methods or [])[:4]:
+            orig_lines.append(
+                f"{spec} TB: {_fmt_score(clean_leg.mean_scores.get(spec))}"
+            )
+            fake_lines.append(
+                f"{spec} TB: {_fmt_score(fake_leg.mean_scores.get(spec))}"
+            )
         plate = render_before_after_comparison_plate(
-            synth["sample_orig"], synth["sample_swapped"],
-            orig_lines, fake_lines,
+            synth["sample_orig"],
+            synth["sample_swapped"],
+            orig_lines,
+            fake_lines,
             title="ImageGuard — Đối chứng Video: bản gốc vs gắn mặt Deepfake",
         )
         plate_path = out / f"{video.stem}_control_plate.png"
@@ -432,7 +544,8 @@ def run_video_deepfake_control(
         "fake_video": str(fake_path.name),
     }
     json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8",
+        json.dumps(payload, ensure_ascii=False, indent=1),
+        encoding="utf-8",
     )
     _p(1.0, "done")
     return payload

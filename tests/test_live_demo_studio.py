@@ -96,7 +96,9 @@ def test_probe_camera_details_sequential(monkeypatch) -> None:
 def test_draw_live_hud_and_label_formatting() -> None:
     frame = np.full((240, 320, 3), 90, dtype=np.uint8)
     orig = frame.copy()
-    lms = np.array([[100, 100], [160, 100], [130, 130], [110, 160], [150, 160]], dtype=np.float32)
+    lms = np.array(
+        [[100, 100], [160, 100], [130, 130], [110, 160], [150, 160]], dtype=np.float32
+    )
     hud = draw_live_hud(
         frame,
         face_bbox=(80, 70, 100, 120),
@@ -143,7 +145,9 @@ def test_list_demo_source_faces_and_prepared_swap() -> None:
     tgt = cv2.imread(str(t_path))
     src = cv2.imread(str(s_path))
     prep = prepare_source_face(src, label="CoC case-03")
-    out, meta = synthesize_face_swap_prepared(tgt, prep, blend_mode="poisson", smooth_skin=True)
+    out, meta = synthesize_face_swap_prepared(
+        tgt, prep, blend_mode="poisson", smooth_skin=True
+    )
     assert out.shape == tgt.shape
     assert meta["mask_area_frac"] > 0.01
 
@@ -173,19 +177,35 @@ def test_live_demo_burst_render_two_devices(qtbot, services) -> None:
             {
                 "device_index": 0,
                 "legs": [
-                    {"suspicious_frames": 0, "frames": 5, "suspicious_ratio": 0.0,
-                     "mean_scores": {"deepfake_ml": 0.09}},
-                    {"suspicious_frames": 5, "frames": 5, "suspicious_ratio": 1.0,
-                     "mean_scores": {"deepfake_ml": 1.0}},
+                    {
+                        "suspicious_frames": 0,
+                        "frames": 5,
+                        "suspicious_ratio": 0.0,
+                        "mean_scores": {"deepfake_ml": 0.09},
+                    },
+                    {
+                        "suspicious_frames": 5,
+                        "frames": 5,
+                        "suspicious_ratio": 1.0,
+                        "mean_scores": {"deepfake_ml": 1.0},
+                    },
                 ],
             },
             {
                 "device_index": 1,
                 "legs": [
-                    {"suspicious_frames": 1, "frames": 5, "suspicious_ratio": 0.2,
-                     "mean_scores": {"deepfake_ml": 0.2}},
-                    {"suspicious_frames": 4, "frames": 5, "suspicious_ratio": 0.8,
-                     "mean_scores": {"deepfake_ml": 0.9}},
+                    {
+                        "suspicious_frames": 1,
+                        "frames": 5,
+                        "suspicious_ratio": 0.2,
+                        "mean_scores": {"deepfake_ml": 0.2},
+                    },
+                    {
+                        "suspicious_frames": 4,
+                        "frames": 5,
+                        "suspicious_ratio": 0.8,
+                        "mean_scores": {"deepfake_ml": 0.9},
+                    },
                 ],
             },
         ],
@@ -198,15 +218,19 @@ def test_live_demo_burst_render_two_devices(qtbot, services) -> None:
     assert dlg.lbl_delta.isVisibleTo(dlg)
 
     # nhánh thất bại toàn bộ: chỉ failures, không devices — vẫn không crash
-    dlg._render_burst_control({
-        "devices": [],
-        "failures": [{"device_index": 0, "message": "camera bị chiếm dụng"}],
-    })
+    dlg._render_burst_control(
+        {
+            "devices": [],
+            "failures": [{"device_index": 0, "message": "camera bị chiếm dụng"}],
+        }
+    )
     assert "camera bị chiếm dụng" in dlg.lbl_compare_status.text()
     dlg.close()
 
 
-def test_camera_dialog_live_preview_lifecycle(qtbot, tmp_path: Path, monkeypatch) -> None:
+def test_camera_dialog_live_preview_lifecycle(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
     rng = np.random.default_rng(99)
     frame = rng.integers(60, 180, (240, 320, 3), dtype=np.uint8)
 
@@ -236,7 +260,9 @@ def test_camera_dialog_live_preview_lifecycle(qtbot, tmp_path: Path, monkeypatch
     dlg.start_live_preview()
     assert dlg._live_timer.isActive()
     dlg._on_live_tick()
-    assert dlg.lbl_preview.pixmap() is not None and not dlg.lbl_preview.pixmap().isNull()
+    assert (
+        dlg.lbl_preview.pixmap() is not None and not dlg.lbl_preview.pixmap().isNull()
+    )
     assert "FPS" in dlg.lbl_probe_info.text()
 
     dlg.rad_usb.setChecked(True)
@@ -244,7 +270,9 @@ def test_camera_dialog_live_preview_lifecycle(qtbot, tmp_path: Path, monkeypatch
     assert cap_holder and cap_holder[0].released
 
 
-def test_live_demo_studio_closed_loop_compare_and_plate(qtbot, services, tmp_path: Path) -> None:
+def test_live_demo_studio_closed_loop_compare_and_plate(
+    qtbot, services, tmp_path: Path
+) -> None:
     if yunet_integrity_error() is not None:
         pytest.skip("YuNet model not installed")
     target_path = Path("data/captures/camera_dev0_20261124T133733Z_bd08a084.png")
@@ -260,9 +288,15 @@ def test_live_demo_studio_closed_loop_compare_and_plate(qtbot, services, tmp_pat
     idx_donor = dlg.cmb_donor.findData(str(donor_path))
     if idx_donor >= 0:
         dlg.cmb_donor.setCurrentIndex(idx_donor)
+    # Chế độ Classical để kiểm chứng bộ dò phát hiện bất thường trên kịch bản ghép mặt.
+    idx_classical = dlg.cmb_burst_engine.findData("poisson")
+    if idx_classical >= 0:
+        dlg.cmb_burst_engine.setCurrentIndex(idx_classical)
 
     dlg.run_closed_loop_comparison(frame_bgr=tgt_bgr)
-    qtbot.waitUntil(lambda: dlg._worker is None and dlg._compare_result is not None, timeout=60_000)
+    qtbot.waitUntil(
+        lambda: dlg._worker is None and dlg._compare_result is not None, timeout=60_000
+    )
 
     comp = dlg._compare_result
     assert comp is not None
@@ -283,7 +317,46 @@ def test_live_demo_studio_closed_loop_compare_and_plate(qtbot, services, tmp_pat
     assert "deepfake_ensemble" in dlg.recommended_methods
 
 
-def test_synthesize_live_copymove_and_service_detection(services, tmp_path: Path) -> None:
+def test_live_demo_studio_closed_loop_neural_full_face(
+    qtbot, services, tmp_path: Path
+) -> None:
+    from imageguard.evaluation.neural_swap import neural_swap_error
+
+    if yunet_integrity_error() is not None or neural_swap_error() is not None:
+        pytest.skip("Neural swap models not installed")
+    target_path = Path("data/captures/camera_dev0_20261124T133733Z_bd08a084.png")
+    donor_path = Path("data/deepfake-coc-pilot/case-03.png")
+    if not target_path.is_file() or not donor_path.is_file():
+        pytest.skip("Bundled camera/donor portraits unavailable")
+
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+
+    idx_neural = dlg.cmb_burst_engine.findData("neural")
+    assert idx_neural >= 0
+    dlg.cmb_burst_engine.setCurrentIndex(idx_neural)
+    idx_donor = dlg.cmb_donor.findData(str(donor_path))
+    if idx_donor >= 0:
+        dlg.cmb_donor.setCurrentIndex(idx_donor)
+
+    tgt_bgr = cv2.imread(str(target_path))
+    dlg.run_closed_loop_comparison(frame_bgr=tgt_bgr)
+    qtbot.waitUntil(
+        lambda: dlg._worker is None and dlg._compare_result is not None, timeout=60_000
+    )
+
+    comp = dlg._compare_result
+    assert comp is not None
+    assert Path(comp["fake_path"]).is_file()
+    meta = comp["swap_meta"]
+    assert meta["engine"].startswith(("hyperswap", "inswapper"))
+    assert meta["mask_area_frac"] > 0.03
+
+
+def test_synthesize_live_copymove_and_service_detection(
+    services, tmp_path: Path
+) -> None:
     rng = np.random.default_rng(123)
     bgr = rng.integers(35, 220, (256, 320, 3), dtype=np.uint8)
     forged, mask, meta = synthesize_live_copymove(bgr)
@@ -300,7 +373,10 @@ def test_synthesize_live_copymove_and_service_detection(services, tmp_path: Path
     analysis, _ = services
     rep = analysis.analyze(AnalysisRequest(path=out_p, methods=["keypoint", "block"]))
     by_m = {m.method.value: m for m in rep.methods}
-    assert by_m["copy_move_keypoint"].verdict.value in {"suspicious_indication", "inconclusive"}
+    assert by_m["copy_move_keypoint"].verdict.value in {
+        "suspicious_indication",
+        "inconclusive",
+    }
     assert (by_m["copy_move_keypoint"].score or 0.0) > 0.0
 
 
@@ -310,7 +386,9 @@ def test_sample_dialog_option6_live_copymove(qtbot, tmp_path: Path) -> None:
     target_p = tmp_path / "usb_capture.png"
     cv2.imwrite(str(target_p), img)
 
-    dlg = SampleGeneratorDialog(out_dir=tmp_path / "demos", current_target_path=target_p)
+    dlg = SampleGeneratorDialog(
+        out_dir=tmp_path / "demos", current_target_path=target_p
+    )
     qtbot.addWidget(dlg)
     dlg.show()
     dlg.rad_live_copymove.setChecked(True)
@@ -322,7 +400,9 @@ def test_sample_dialog_option6_live_copymove(qtbot, tmp_path: Path) -> None:
     assert {"keypoint", "block", "ela"} <= set(dlg.recommended_methods)
 
 
-def test_live_demo_studio_copymove_and_screen_recapture(qtbot, services, tmp_path: Path) -> None:
+def test_live_demo_studio_copymove_and_screen_recapture(
+    qtbot, services, tmp_path: Path
+) -> None:
     rng = np.random.default_rng(77)
     tex_bgr = rng.integers(40, 220, (256, 320, 3), dtype=np.uint8)
     analysis, _ = services
@@ -331,12 +411,26 @@ def test_live_demo_studio_copymove_and_screen_recapture(qtbot, services, tmp_pat
     qtbot.addWidget(dlg)
 
     dlg.run_live_copymove_comparison(frame_bgr=tex_bgr)
-    qtbot.waitUntil(lambda: dlg._worker is None and dlg._compare_mode == "copymove" and dlg._compare_result is not None, timeout=60_000)
+    qtbot.waitUntil(
+        lambda: (
+            dlg._worker is None
+            and dlg._compare_mode == "copymove"
+            and dlg._compare_result is not None
+        ),
+        timeout=60_000,
+    )
     assert dlg.btn_open_fake.isEnabled()
     assert "Copy-Move" in dlg.lbl_delta.text()
 
     dlg.run_screen_recapture_check(frame_bgr=tex_bgr)
-    qtbot.waitUntil(lambda: dlg._worker is None and dlg._compare_mode == "screen" and dlg._compare_result is not None, timeout=60_000)
+    qtbot.waitUntil(
+        lambda: (
+            dlg._worker is None
+            and dlg._compare_mode == "screen"
+            and dlg._compare_result is not None
+        ),
+        timeout=60_000,
+    )
     assert dlg.btn_open_orig.isEnabled()
     assert not dlg.btn_open_fake.isEnabled()
     assert "Quay màn hình USB" in dlg.lbl_delta.text()

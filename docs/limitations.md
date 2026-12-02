@@ -158,3 +158,20 @@ chấm ONNX. Giới hạn:
 Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest HTTP — [`docs/security-error-handling.md`](security-error-handling.md), [`docs/ingest.md`](ingest.md). DNS rebinding vẫn là rủi ro còn lại khi dùng HTTP snapshot.
 
 `scripts/validate_camera_burst.py` cung cấp positive control bằng các file frozen identical để kiểm tra logic end-to-end; đây vẫn không thay thế cohort replay thật qua màn hình/thiết bị phát lại.
+
+## Face-Swap demo (2026-12-02)
+
+- Engine neural full-face (`hyperswap_1a_256` + ArcFace + BiSeNet/XSeg +
+  Laplacian Pyramid) là **công cụ tạo kịch bản kiểm chứng**, không phải bộ
+  phát hiện; `cos_src`/SSIM đo trên cặp ảnh tự tạo, không phải benchmark
+  danh tính hay chất lượng deepfake ngoài đời.
+- Engine classical (fallback) sau sửa không còn dán background nguồn, nhưng
+  mask hình học không phủ hết temple/gọng kính nếu donor khác pose; dùng
+  neural cho demo có kính. Mask neural có thể giữ gọng kính/tóc của đích —
+  đây là chủ ý (occlusion), không phải lỗi.
+- BiSeNet/XSeg/GFPGAN/HyperSwap có điều khoản nghiên cứu phi thương mại;
+  thiếu model thì pipeline tự hạ về fallback, không được coi là đã đo chất
+  lượng neural.
+- `deepfake_physics` đo trên pixel gốc; video/ảnh qua nén 4:2:0 mạnh bị hạ
+  trần verdict (guard chủ động abstain), nên `NO_INDICATION` trên clip nén
+  không chứng minh nội dung sạch.

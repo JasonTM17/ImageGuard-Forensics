@@ -126,19 +126,27 @@ def test_analyze_presets_and_send_to_enhance(qtbot, services, valid_png: Path) -
     a.btn_preset_camera.click()
     assert set(a._methods()) == {
         "keypoint", "block", "ela", "noise_local", "freq", "splicing",
-        "deepfake", "deepfake_ml", "deepfake_screen", "deepfake_ensemble",
-        "aigen_cues",
+        "deepfake", "deepfake_physics", "deepfake_ml", "deepfake_screen",
+        "deepfake_multicam", "deepfake_ensemble", "aigen_cues",
     }
     a._set_running(True)
     assert not a.chk_dfml.isEnabled()
     assert not a.chk_dfscreen.isEnabled()
     assert not a.chk_dfens.isEnabled()
     assert not a.chk_aigen.isEnabled()
+    if hasattr(a, "chk_dfphys"):
+        assert not a.chk_dfphys.isEnabled()
+    if hasattr(a, "chk_dfmc"):
+        assert not a.chk_dfmc.isEnabled()
     a._set_running(False)
     assert a.chk_dfml.isEnabled()
     assert a.chk_dfscreen.isEnabled()
     assert a.chk_dfens.isEnabled()
     assert a.chk_aigen.isEnabled()
+    if hasattr(a, "chk_dfphys"):
+        assert a.chk_dfphys.isEnabled()
+    if hasattr(a, "chk_dfmc"):
+        assert a.chk_dfmc.isEnabled()
 
     a.btn_preset_default.click()
     assert set(a._methods()) == {"keypoint", "block", "ela"}

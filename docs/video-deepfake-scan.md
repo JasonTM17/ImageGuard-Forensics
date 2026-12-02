@@ -57,14 +57,17 @@ số khung đã quét.
 
 Verdict tổng theo luật thận trọng:
 
-1. ≥1 khung có method **kết luận được** (deepfake_ml / deepfake_screen /
-   deepfake_ensemble) trả SUSPICIOUS → `suspicious_indication`.
+1. ≥1 khung có method **kết luận được** (`deepfake_physics` / `deepfake_ml` /
+   `deepfake_screen` / `deepfake_ensemble`) trả SUSPICIOUS → `suspicious_indication`.
 2. Không khung nào có mặt và mọi method trả NOT_APPLICABLE → `not_applicable`.
 3. Có khung INCONCLUSIVE / lỗi / huỷ sớm → `inconclusive`.
 4. Còn lại → `no_indication`.
 
 Method heuristic `deepfake` (cues) theo contract AUX **không bao giờ** tự đẩy
-SUSPICIOUS — nó chỉ góp chỉ số điểm trên từng khung.
+SUSPICIOUS — nó chỉ góp chỉ số điểm trên từng khung. Với demo quay video kiểm
+chứng (`scripts/demo_camera_video_deepfake.py`), mặc định sử dụng codec
+lossless **FFV1 (`.mkv`)** + GFPGAN 512px (dùng `--no-lossless` nếu cần `.mp4`)
+để bảo toàn độ nét từng pixel và dấu vết CFA/Chroma-Lattice cho `deepfake_physics`.
 
 ## Đánh giá trên video deepfake THẬT (SDFVD, có nhãn)
 
@@ -117,43 +120,50 @@ video real/fake đã biết nhãn, rồi xuất JSON để scanner dùng:
 - Output: `AUC`, `threshold`, `TPR/FPR/J`, `recommended_overrides` (kẹp trong
   range khai báo của `thresholds.yaml`; **bỏ qua detector có AUC < 0,6** —
   ngưỡng Youden trên detector không phân biệt được hai lớp chỉ là nhiễu).
-- Kết quả đo trên bộ 12 video hiện có: GenConViT **AUC 0,8151** với J tối đa
-  tại ngưỡng 0,3466 (TPR 64,3% / FPR 8,6%); CoC AUC 0,7292 nhưng ngưỡng tối
-  ưu ~0,0003 (không phân biệt trên video camera thường) → rule AUC/ngưỡng vô
-  nghĩa sẽ bỏ CoC khỏi override.
-- **Tác động thực đo trên clip tự quay** (ngưỡng gốc 0,7 → calibration 0,3466):
-  clip deepfake USB **9/12 → 11/12 khung nghi vấn (+2)**, clip gốc cùng máy
-  **0/12 → 0/12 false suspicious** (verdict chuyển `no_indication` →
-  `inconclusive`, thận trọng hơn — không khẳng định sạch).
+- Kết quả đo trên bộ 12 video sau khi nâng cấp clip tự quay sang **Neural
+  Full-Face (`hyperswap_1a_256` + BiSeNet + XSeg + Laplacian Pyramid)**
+  (`data/video_demo/video_calibration.json`): GenConViT **AUC 0,6688** (144
+  khung) với J tối đa tại ngưỡng **0,4512** (TPR 40,28% / FPR 8,33%); CoC
+  AUC 0,6063 nhưng ngưỡng tối ưu 0,0001 (FPR 58,33%) → bị bỏ khỏi override.
+  *(So sánh: khi ghép bằng Poisson cổ điển ở vòng cũ, GenConViT đạt AUC
+  0,8151 do biên ghép lộ; khi chuyển sang neural full-face, GenConViT giảm
+  mạnh trên camera USB nét vì drift domain — minh chứng thực nghiệm cho
+  kết luận của Shiohara & Yamasaki CVPR 2022 và Park & Owens CVPR 2025.)*
 - Giới hạn ghi trong file: frame cùng video tương quan → AUC cấp khung lạc
   quan; cỡ mẫu nhỏ — minh hoạ quy trình, không phải benchmark.
 
-## Hai engine gắn mặt: Poisson classical và NEURAL inswapper (AI)
+## Hai engine gắn mặt: Classical Laplacian và NEURAL Full-Face (AI)
 
-- **Poisson classical** (mặc định, không cần model): YuNet + CIELab + Poisson
-  hòa trộn trên ellipse phủ má/cằm/trán (bán trục 0.50W×0.60H).
-- **NEURAL** (`--neural` / combo "Engine: Neural" trong GUI F9): ONNX offline
+- **Classical (`--engine poisson`)** (fallback khi thiếu model ONNX): YuNet
+  5 mốc → ước lượng affine similarity → oval giải phẫu xoay theo góc nghiêng
+  hai mắt, giới hạn trong vùng mặt hợp lệ của `source_bbox` (chống vệt cắt
+  cạnh) + lọc cổ áo không phải da ở cằm bằng YCrCb + khớp màu CIELab + hòa
+  trộn đa băng tần **Laplacian Pyramid** 4 tầng (Burt & Adelson, 1983).
+- **NEURAL (`--engine auto/neural`, mặc định khi đã tải model)**: ONNX offline
   (tải một lần bằng `scripts/download_neural_swap.py`, pin SHA-256):
-  **inswapper_128** (bản facefusion 555 MB, nhúng **emap 512×512** trong
-  initializer cuối — chuỗi chuẩn `latent = embedding @ emap / ||embedding||`,
-  thiếu emap output rác/tái tạo mặt đích, xem ảnh đối chứng), **ArcFace w600k**
-  (174 MB) và tùy chọn **GFPGAN 1.4** (340 MB). Đã verify bằng self-swap:
-  PSNR 25,8→**29,2 dB / SSIM 0,9873** với pixel-boost 4 (512px, chia 16 tile
-  128 đúng thuật toán facefusion), cos identity nguồn **0,83**.
-  `--boost 1/2/4` = 128/256/512px; mask feather rộng, color-match Lab +
-  histogram matching từng kênh, detail-transfer 0,25 giữ gọng kính, landmark
-  EMA + jump-guard chống rung. **Đạt pixel-fit**: engine auto = **hyperswap
-  256** (đúng chuẩn: embedding L2 + BGR thuần + composite mask output thứ 2;
-  grid 16 tổ hợp self-SSIM 0,9997 trong crop) + **edge-aware compositing**
-  (Sobel target p95, alpha = mask×(1−edge)^0,75, giữ cạnh gọng kính gốc) →
-  self-swap qua pipeline **SSIM 0,9992 / PSNR 41,5 dB** (vượt mục tiêu
-  ≥0,995); inswapper fallback 0,9957/34,5; 2 nguồn ảnh camera thật
-  0,9987/44 dB. GFPGAN làm giảm pixel-fit nên chỉ dùng tùy chọn thẩm mỹ.
+  - **HyperSwap 256 (`hyperswap_1a_256.onnx`, ưu tiên)** hoặc **InSwapper 128
+    (`inswapper_128_fusion.onnx`, fallback)** + **ArcFace `w600k_r50.onnx`**
+    + tùy chọn **GFPGAN 1.4**: chuẩn hóa RGB đúng spec model, bỏ Sobel edge
+    attenuation (gây rò mặt đích) và bỏ double-masking ở HyperSwap; sửa
+    pixel-boost `inswapper` thành **strided sub-pixel tiling**
+    (`aligned[ty::boost, tx::boost]`, nâng cosine danh tính nguồn trên `dev1`
+    từ `-0,092` lên `+0,655`–`+0,875`).
+  - **Phân đoạn ngữ nghĩa & tách vật che (`bisenet_resnet_34.onnx` +
+    `xseg_1.onnx`)**: BiSeNet 19 lớp (Yu et al., ECCV 2018) giữ trọn vùng
+    trán/má/cằm/hàm và loại tóc/tai/cổ/áo/nền; XSeg (FaceShifter HEAR-Net
+    principle, Li et al., CVPR 2020) giữ nguyên gọng kính, tóc mái và tay/điện
+    thoại che trước mặt.
+  - **Hòa trộn Laplacian Pyramid 4 tầng** (Burt & Adelson, ACM TOG 1983): chuyển
+    sáng/màu mượt không để lộ viền ghép.
 - **Chọn ảnh mặt nguồn**: `--source-face <ảnh>` (CLI) hoặc combo "Khuôn mặt
-  nguồn" + **Chọn tệp…** trong Phòng trình diễn (GUI, áp dụng cho F5 và F9).
-- Kết quả neural thực đo (5s webcam, 12 khung mẫu): gốc 0/12 (GenConViT TB
-  0,093) vs **deepfake neural 12/12 (TB 1,000)** — model vẫn bắt được bản
-  gắn mặt AI dù tự nhiên hơn.
+  nguồn" + **Chọn tệp…** trong Phòng trình diễn (GUI, áp dụng cho Live
+  Viewfinder, F5 và F9).
+- Thực đo `hyperswap_1a_256` + BiSeNet + XSeg + Laplacian trên 2 camera:
+  `dev0` (webcam) `cos_src = +0,643` (`cos_tgt = +0,112`, ~1,7s/khung),
+  GenConViT phát hiện **2/6 khung** (TB 0,195 → **0,530**); `dev1` (USB 720p)
+  `cos_src = +0,614` (`cos_tgt = +0,151`, ~1,3s/khung), GenConViT chỉ tăng
+  `0,128 → 0,211` (0/6 khung vượt 0,7 — minh hoạ trực tiếp giới hạn cross-generator
+  của classifier thế hệ 2023–2024).
 
 ## Sharpness-aware sampling (lọc khung mờ)
 

@@ -171,22 +171,29 @@ class AnalyzeScreen(QWidget):
         self.chk_spl = QCheckBox(strings.METHOD_LABEL["splicing_cues"])
         self.chk_df = QCheckBox(strings.METHOD_LABEL["deepfake_cues"])
         self.chk_df.setChecked(False)
+        self.chk_dfphys = QCheckBox(strings.METHOD_LABEL["deepfake_physics"])
+        self.chk_dfphys.setChecked(False)
         self.chk_dfml = QCheckBox(strings.METHOD_LABEL["deepfake_ml"])
         self.chk_dfml.setChecked(False)
         self.chk_dfscreen = QCheckBox(strings.METHOD_LABEL["deepfake_screen_coc"])
         self.chk_dfscreen.setChecked(False)
+        self.chk_dfmc = QCheckBox(strings.METHOD_LABEL["deepfake_multicam"])
+        self.chk_dfmc.setChecked(False)
         self.chk_dfens = QCheckBox(strings.METHOD_LABEL["deepfake_ensemble"])
         self.chk_dfens.setChecked(False)
         self.chk_aigen = QCheckBox(strings.METHOD_LABEL["aigen_cues"])
         self.chk_aigen.setChecked(False)
         self._deepfake_screening_checks = {
+            "deepfake_physics": self.chk_dfphys,
             "deepfake_ml": self.chk_dfml,
             "deepfake_screen": self.chk_dfscreen,
             "deepfake_ensemble": self.chk_dfens,
         }
-        for check in self._deepfake_screening_checks.values():
+        for check in (*self._deepfake_screening_checks.values(), self.chk_dfmc):
             check.toggled.connect(
-                lambda _checked, check=check: self._automatic_deepfake_checks.discard(check)
+                lambda _checked, check=check: self._automatic_deepfake_checks.discard(
+                    check
+                )
             )
         method_checks = (
             ("copy_move_keypoint", self.chk_kp),
@@ -197,8 +204,10 @@ class AnalyzeScreen(QWidget):
             ("frequency_analysis", self.chk_freq),
             ("splicing_cues", self.chk_spl),
             ("deepfake_cues", self.chk_df),
+            ("deepfake_physics", self.chk_dfphys),
             ("deepfake_ml", self.chk_dfml),
             ("deepfake_screen_coc", self.chk_dfscreen),
+            ("deepfake_multicam", self.chk_dfmc),
             ("deepfake_ensemble", self.chk_dfens),
             ("aigen_cues", self.chk_aigen),
         )
@@ -296,7 +305,9 @@ class AnalyzeScreen(QWidget):
 
     def _init_shortcuts(self) -> None:
         self._sc_run = QShortcut(QKeySequence("F5"), self)
-        self._sc_run.activated.connect(lambda: self._run() if self.btn_run.isEnabled() else None)
+        self._sc_run.activated.connect(
+            lambda: self._run() if self.btn_run.isEnabled() else None
+        )
         self._sc_live_demo = QShortcut(QKeySequence("Ctrl+Shift+D"), self)
         self._sc_live_demo.activated.connect(
             lambda: self._open_live_demo() if self.btn_live_demo.isEnabled() else None
@@ -313,7 +324,11 @@ class AnalyzeScreen(QWidget):
         self.lbl_ref.setText(
             strings.ANALYZE_REFERENCE_DUAL_UNSUPPORTED
             if not single_layout
-            else (strings.ANALYZE_REFERENCE_READY if has_ref else strings.ANALYZE_REFERENCE_MISSING)
+            else (
+                strings.ANALYZE_REFERENCE_READY
+                if has_ref
+                else strings.ANALYZE_REFERENCE_MISSING
+            )
         )
         idle = self._worker is None
         self.btn_set_ref.setEnabled(idle and self._path is not None and single_layout)
@@ -362,14 +377,21 @@ class AnalyzeScreen(QWidget):
 
         path = Path(selected)
         try:
-            model = load_model(path, expected_config_sha256=config_digest(self._svc.cfg.raw))
+            model = load_model(
+                path, expected_config_sha256=config_digest(self._svc.cfg.raw)
+            )
         except (OSError, ValueError) as error:
-            self.lbl_err.setText(strings.DEEPFAKE_MODEL_LOAD_ERROR.format(
-                reason=redact_paths_in_message(str(error))))
+            self.lbl_err.setText(
+                strings.DEEPFAKE_MODEL_LOAD_ERROR.format(
+                    reason=redact_paths_in_message(str(error))
+                )
+            )
             return
         self._deepfake_model_path = path
         self._deepfake_model_sha256 = model["model_sha256"]
-        self.lbl_deepfake_model.setText(strings.DEEPFAKE_MODEL_SELECTED.format(name=path.name))
+        self.lbl_deepfake_model.setText(
+            strings.DEEPFAKE_MODEL_SELECTED.format(name=path.name)
+        )
         self.btn_deepfake_model_clear.setEnabled(True)
         self.chk_df.setChecked(True)
         self.lbl_err.setText("")
@@ -390,8 +412,11 @@ class AnalyzeScreen(QWidget):
             self._show_busy_open()
             return  # không mở file mới khi analysis đang chạy
         f, _ = QFileDialog.getOpenFileName(
-            self, strings.BTN_OPEN, "",
-            "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)")
+            self,
+            strings.BTN_OPEN,
+            "",
+            "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)",
+        )
         if f:
             self.load_path(Path(f))
 
@@ -457,6 +482,7 @@ class AnalyzeScreen(QWidget):
             "freq": self.chk_freq,
             "splicing": self.chk_spl,
             "deepfake": self.chk_df,
+            "deepfake_multicam": self.chk_dfmc,
             "aigen_cues": self.chk_aigen,
             **self._deepfake_screening_checks,
         }
@@ -473,6 +499,9 @@ class AnalyzeScreen(QWidget):
         while self._automatic_deepfake_checks:
             self._automatic_deepfake_checks.pop().setChecked(False)
         if doc.capture_layout != "single":
+            if not self.chk_dfmc.isChecked():
+                self.chk_dfmc.setChecked(True)
+                self._automatic_deepfake_checks.add(self.chk_dfmc)
             self.lbl_status.setText(strings.DEEPFAKE_AUTO_DUAL)
             return
         try:
@@ -541,7 +570,9 @@ class AnalyzeScreen(QWidget):
         self.btn_preset_camera.setEnabled(not running)
         self.btn_preset_all.setEnabled(not running)
         self.btn_deepfake_model.setEnabled(not running)
-        self.btn_deepfake_model_clear.setEnabled(not running and self._deepfake_model_path is not None)
+        self.btn_deepfake_model_clear.setEnabled(
+            not running and self._deepfake_model_path is not None
+        )
         self.btn_run.setEnabled(not running and self._path is not None)
         self.btn_send_enhance.setEnabled(not running and self._path is not None)
         self.btn_cancel.setEnabled(running)
@@ -557,8 +588,10 @@ class AnalyzeScreen(QWidget):
             self.chk_freq,
             self.chk_spl,
             self.chk_df,
+            self.chk_dfphys,
             self.chk_dfml,
             self.chk_dfscreen,
+            self.chk_dfmc,
             self.chk_dfens,
             self.chk_aigen,
         ):
@@ -581,7 +614,9 @@ class AnalyzeScreen(QWidget):
             self._path = None
             self._doc = None
             self.canvas.clear_image()
-            self.lbl_err.setText(f"{out.code.value}: {redact_paths_in_message(out.message)}")
+            self.lbl_err.setText(
+                f"{out.code.value}: {redact_paths_in_message(out.message)}"
+            )
             self.btn_run.setEnabled(False)
             self.btn_send_enhance.setEnabled(False)
             self._refresh_ref_status()
@@ -593,7 +628,8 @@ class AnalyzeScreen(QWidget):
         ex_txt = ", ".join(f"{k}={v}" for k, v in list(ex.items())[:3]) or "—"
         self.lbl_meta.setText(
             f"{out.width}×{out.height} · {out.image_format} · "
-            f"{out.file_bytes // 1024} KB · EXIF: {ex_txt}")
+            f"{out.file_bytes // 1024} KB · EXIF: {ex_txt}"
+        )
         self._enable_screening_if_face(out)
         self.btn_run.setEnabled(True)
         self.btn_send_enhance.setEnabled(True)
@@ -618,10 +654,14 @@ class AnalyzeScreen(QWidget):
             m.append("splicing")
         if self.chk_df.isChecked():
             m.append("deepfake")
+        if self.chk_dfphys.isChecked():
+            m.append("deepfake_physics")
         if self.chk_dfml.isChecked():
             m.append("deepfake_ml")
         if self.chk_dfscreen.isChecked():
             m.append("deepfake_screen")
+        if self.chk_dfmc.isChecked():
+            m.append("deepfake_multicam")
         if self.chk_dfens.isChecked():
             m.append("deepfake_ensemble")
         if self.chk_aigen.isChecked():
@@ -641,11 +681,14 @@ class AnalyzeScreen(QWidget):
         self.progress.setValue(0)
         self._cancel_event = threading.Event()
         req = AnalysisRequest(
-            path=self._path, methods=methods, cancel=self._cancel_event,
+            path=self._path,
+            methods=methods,
+            cancel=self._cancel_event,
             reference_path=self._ref_store.get_reference(),
             deepfake_model_path=self._deepfake_model_path,
             deepfake_model_sha256=self._deepfake_model_sha256,
-            expected_image_sha256=self._doc.sha256)
+            expected_image_sha256=self._doc.sha256,
+        )
         self._worker = AnalysisWorker(self._svc, req)
         self._worker.signals.progress.connect(self._on_progress)
         self._worker.signals.result.connect(self._on_result)
@@ -680,7 +723,9 @@ class AnalyzeScreen(QWidget):
                 self._reject_changed_source()
                 return
             self._clear_results()
-            self.lbl_err.setText(f"{out.code.value}: {redact_paths_in_message(out.message)}")
+            self.lbl_err.setText(
+                f"{out.code.value}: {redact_paths_in_message(out.message)}"
+            )
             return
         doc = self._doc
         if doc is None or getattr(out, "image_sha256", None) != doc.sha256:
@@ -691,10 +736,13 @@ class AnalyzeScreen(QWidget):
         self._report = out
         friendly_signals = [
             strings.METHOD_LABEL.get(m.method.value, m.method.value)
-            for m in out.methods if m.verdict.value == "suspicious_indication"
+            for m in out.methods
+            if m.verdict.value == "suspicious_indication"
         ]
         self.banner.set_verdict(
-            out.overall_verdict, friendly_signals, detail=f"Deepfake: {deepfake_screening_detail(out.methods)}"
+            out.overall_verdict,
+            friendly_signals,
+            detail=f"Deepfake: {deepfake_screening_detail(out.methods)}",
         )
         self.banner.show()
         self.overlay_box.blockSignals(True)
@@ -709,14 +757,12 @@ class AnalyzeScreen(QWidget):
         best_mask_rank = 99
         for m in out.methods:
             self.cards_layout.addWidget(MethodCard(m))
-            method_label = strings.METHOD_LABEL.get(
-                m.method.value, m.method.value
-            )
+            method_label = strings.METHOD_LABEL.get(m.method.value, m.method.value)
             if m.mask is not None:
                 idx = self.overlay_box.count()
                 self.overlay_box.addItem(
-                    strings.OVERLAY_MASK_FMT.format(label=method_label),
-                    ("mask", m))
+                    strings.OVERLAY_MASK_FMT.format(label=method_label), ("mask", m)
+                )
                 if m.verdict.value == "suspicious_indication" and bool(m.mask.any()):
                     rank = mask_priority.get(m.method.value, 3)
                     if rank < best_mask_rank:
@@ -724,12 +770,12 @@ class AnalyzeScreen(QWidget):
                         best_mask_idx = idx
             if m.heatmap is not None:
                 self.overlay_box.addItem(
-                    strings.OVERLAY_HEATMAP_FMT.format(label=method_label),
-                    ("heat", m))
+                    strings.OVERLAY_HEATMAP_FMT.format(label=method_label), ("heat", m)
+                )
             if m.evidence.get("pairs_image") is not None:
                 self.overlay_box.addItem(
-                    strings.OVERLAY_PAIRS_FMT.format(label=method_label),
-                    ("pairs", m))
+                    strings.OVERLAY_PAIRS_FMT.format(label=method_label), ("pairs", m)
+                )
         self.cards_layout.addStretch(1)
         if best_mask_idx is not None:
             self.overlay_box.setCurrentIndex(best_mask_idx)
@@ -774,9 +820,12 @@ class AnalyzeScreen(QWidget):
             )
             return
         if not res:
-            QMessageBox.warning(self, "Xuất thất bại",
-                                "Không đọc được report.json hoặc không ghi được file đích. "
-                                "Xem logs/artifacts của phiên phân tích.")
+            QMessageBox.warning(
+                self,
+                "Xuất thất bại",
+                "Không đọc được report.json hoặc không ghi được file đích. "
+                "Xem logs/artifacts của phiên phân tích.",
+            )
             return
         QMessageBox.information(
             self, "Thành công", f"Đã xuất báo cáo phân tích thành công:\n{save_path}"
@@ -797,8 +846,11 @@ class AnalyzeScreen(QWidget):
                 or (m.mask.ndim == 3 and m.mask.shape[2] != 1)
             ):
                 self.canvas.set_overlay(None)
-                self.lbl_err.setText(strings.FMT_OVERLAY_SKIP_DIMS.format(
-                    kind="mask", dims=m.mask.shape, shape=shape))
+                self.lbl_err.setText(
+                    strings.FMT_OVERLAY_SKIP_DIMS.format(
+                        kind="mask", dims=m.mask.shape, shape=shape
+                    )
+                )
                 return
             try:
                 blend = overlay_mask(
@@ -807,8 +859,11 @@ class AnalyzeScreen(QWidget):
                 pix = ndarray_to_qpixmap(blend)
             except ValueError:
                 self.canvas.set_overlay(None)
-                self.lbl_err.setText(strings.FMT_OVERLAY_SKIP_DIMS.format(
-                    kind="mask", dims=m.mask.shape, shape=shape))
+                self.lbl_err.setText(
+                    strings.FMT_OVERLAY_SKIP_DIMS.format(
+                        kind="mask", dims=m.mask.shape, shape=shape
+                    )
+                )
                 return
             self.lbl_err.setText("")
             self.canvas.set_overlay(pix, alpha=1.0)
@@ -819,15 +874,21 @@ class AnalyzeScreen(QWidget):
                 or (m.heatmap.ndim == 3 and m.heatmap.shape[2] <= 0)
             ):
                 self.canvas.set_overlay(None)
-                self.lbl_err.setText(strings.FMT_OVERLAY_SKIP_DIMS.format(
-                    kind="heatmap", dims=m.heatmap.shape, shape=shape))
+                self.lbl_err.setText(
+                    strings.FMT_OVERLAY_SKIP_DIMS.format(
+                        kind="heatmap", dims=m.heatmap.shape, shape=shape
+                    )
+                )
                 return
             try:
                 pix = heat_to_qpixmap(m.heatmap, shape)
             except ValueError:
                 self.canvas.set_overlay(None)
-                self.lbl_err.setText(strings.FMT_OVERLAY_SKIP_DIMS.format(
-                    kind="heatmap", dims=m.heatmap.shape, shape=shape))
+                self.lbl_err.setText(
+                    strings.FMT_OVERLAY_SKIP_DIMS.format(
+                        kind="heatmap", dims=m.heatmap.shape, shape=shape
+                    )
+                )
                 return
             self.lbl_err.setText("")
             self.canvas.set_overlay(pix, alpha=0.55)
@@ -839,15 +900,21 @@ class AnalyzeScreen(QWidget):
                 or (pi.ndim == 3 and pi.shape[2] not in (1, 3, 4))
             ):
                 self.canvas.set_overlay(None)
-                self.lbl_err.setText(strings.FMT_OVERLAY_SKIP_DIMS.format(
-                    kind="pairs", dims=pi.shape, shape=shape))
+                self.lbl_err.setText(
+                    strings.FMT_OVERLAY_SKIP_DIMS.format(
+                        kind="pairs", dims=pi.shape, shape=shape
+                    )
+                )
                 return
             try:
                 pix = ndarray_to_qpixmap(pi)
             except ValueError:
                 self.canvas.set_overlay(None)
-                self.lbl_err.setText(strings.FMT_OVERLAY_SKIP_DIMS.format(
-                    kind="pairs", dims=pi.shape, shape=shape))
+                self.lbl_err.setText(
+                    strings.FMT_OVERLAY_SKIP_DIMS.format(
+                        kind="pairs", dims=pi.shape, shape=shape
+                    )
+                )
                 return
             self.lbl_err.setText("")
             self.canvas.set_overlay(pix, alpha=1.0)

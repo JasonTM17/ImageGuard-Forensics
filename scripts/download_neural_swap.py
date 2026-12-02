@@ -98,6 +98,39 @@ NEURAL_SPECS: tuple[HfSpec, ...] = (
         ),
         "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx",
     ),
+    HfSpec(
+        ModelSpec(
+            key="bisenet",
+            filename="bisenet_resnet_34.onnx",
+            size=93_632_546,
+            sha256="4a0b8c958a3c938913bd06a8365dbb3c8761afba6ecbf0d14b3b1f77eb230c96",
+            license_note="BiSeNet ResNet-34 (FaceFusion) — MIT",
+            role="Semantic face parser 19 lớp (tách da/kính/tóc/cổ)",
+        ),
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/bisenet_resnet_34.onnx",
+    ),
+    HfSpec(
+        ModelSpec(
+            key="xseg",
+            filename="xseg_1.onnx",
+            size=70_324_286,
+            sha256="c4d1498b8a03b5fe2a3a5d2ef2a0402ab03bd51edaf5b2d8d5fb764702a97dd3",
+            license_note="XSeg-1 (DeepFaceLab / FaceFusion) — GPL-3.0 / nghiên cứu",
+            role="Occlusion-aware face mask (giữ kính, tay, tóc che mặt)",
+        ),
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.1.0/xseg_1.onnx",
+    ),
+    HfSpec(
+        ModelSpec(
+            key="fan68",
+            filename="2dfan4.onnx",
+            size=97_904_803,
+            sha256="678c6fa539d52335a31c980feefdf4a6e02d781d83dce00af8a894f114557285",
+            license_note="2DFAN-4 (Bulat & Tzimiropoulos ICCV 2017 / FaceFusion) — BSD-3-Clause",
+            role="68-point facial landmark refinement & jawline contour",
+        ),
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/2dfan4.onnx",
+    ),
 )
 
 
@@ -121,10 +154,12 @@ def fetch(spec: HfSpec, models_dir: Path, force: bool = False) -> str:
         return "verified_existing"
     ctx = ssl.create_default_context()
     opener = urllib.request.build_opener(
-        _HttpsOnlyRedirectHandler(), urllib.request.HTTPSHandler(context=ctx),
+        _HttpsOnlyRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ctx),
     )
     req = urllib.request.Request(
-        spec.url, headers={"User-Agent": "ImageGuard-NeuralFetcher/1.0"},
+        spec.url,
+        headers={"User-Agent": "ImageGuard-NeuralFetcher/1.0"},
     )
     digest = hashlib.sha256()
     written = 0
@@ -135,7 +170,9 @@ def fetch(spec: HfSpec, models_dir: Path, force: bool = False) -> str:
             if urllib.parse.urlsplit(final).scheme.lower() != "https":
                 raise ValueError(f"URL phản hồi không HTTPS: {final!r}")
             with tempfile.NamedTemporaryFile(
-                dir=dest.parent, prefix=f".{spec.spec.key}-", suffix=".tmp",
+                dir=dest.parent,
+                prefix=f".{spec.spec.key}-",
+                suffix=".tmp",
                 delete=False,
             ) as tmp_fh:
                 tmp_path = Path(tmp_fh.name)
@@ -188,7 +225,9 @@ def main() -> int:
         print(f"{failures} mục thất bại", file=sys.stderr)
         return 1
     if not args.check:
-        print(f"xong — model tại {dest_dir}; dùng scripts/demo_camera_video_deepfake.py --neural")
+        print(
+            f"xong — model tại {dest_dir}; dùng scripts/demo_camera_video_deepfake.py --neural"
+        )
     return 0
 
 
