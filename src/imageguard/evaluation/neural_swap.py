@@ -31,6 +31,7 @@ import cv2
 import numpy as np
 
 from imageguard.core.paths import model_root
+from imageguard.evaluation.face_swap_demo import _match_lab_color
 from imageguard.forensics.ml.face_detect import (
     detect_primary_face_details,
     sha256_file,
@@ -49,12 +50,37 @@ ARC_DST = np.array([
     [41.5493, 92.3655],
     [70.7299, 92.2041],
 ], dtype=np.float32)
-SWAP_SCALE = 128.0 / 112.0
-SWAP_DST = ARC_DST * SWAP_SCALE
+# Template 'arcface_128' chuẩn facefusion cho inswapper (normalized ×128) —
+# KHÁC template 112 scale: mắt cao hơn, miệng thấp hơn trong khung 128.
+# Dùng template đúng thì mặt swap khớp pose/khung của mặt đích (đo landmark
+# drift 3,4 px so với 3,8 px khi scale template 112 — probe 2026-12-02).
+ARC128_DST = np.array([
+    [0.36167656, 0.40387734],
+    [0.63696719, 0.40235469],
+    [0.50019687, 0.56044219],
+    [0.38710391, 0.72160547],
+    [0.61507734, 0.73734470],
+], dtype=np.float32) * 128.0
+# Template 'ffhq_512' chuẩn facefusion cho GFPGAN face enhancer.
+FFHQ_DST = np.array([
+    [0.37691676, 0.46864664],
+    [0.62285697, 0.46912813],
+    [0.50123859, 0.61331904],
+    [0.39308822, 0.72541100],
+    [0.61150205, 0.72490465],
+], dtype=np.float32) * 512.0
+
+GFPGAN_PATH = model_root() / "models" / "gfpgan_1.4.onnx"
+GFPGAN_MIN_BYTES = 100 * 1024 * 1024  # file thật ~340MB
 
 _session_lock = threading.Lock()
 _swap_session: Any = None
 _arc_session: Any = None
+_gfp_session: Any = None
+
+
+def gfpgan_available() -> bool:
+    return GFPGAN_PATH.is_file() and GFPGAN_PATH.stat().st_size >= GFPGAN_MIN_BYTES
 
 
 def neural_swap_error() -> str | None:
@@ -90,11 +116,99 @@ def _sessions() -> tuple[Any, Any]:
     return _swap_session, _arc_session
 
 
+def _gfpgan_session() -> Any:
+    global _gfp_session
+    import onnxruntime as ort
+
+    with _session_lock:
+        if _gfp_session is None:
+            options = ort.SessionOptions()
+            options.log_severity_level = 3
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            _gfp_session = ort.InferenceSession(
+                str(GFPGAN_PATH), sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+    return _gfp_session
+
+
+def enhance_face(frame_bgr: np.ndarray, pts: np.ndarray,
+                 blend: float = 0.6) -> tuple[np.ndarray, bool]:
+    """GFPGAN 1.4 trên vùng mặt 512 (ffhq template) — phục hồi chi tiết da/kính.
+
+    Chống "nát" trên camera tối/mờ (đo thực tế webcam 640×480 thiếu sáng):
+    - **Quality gate**: khung mặt có luma < 45 hoặc Laplacian < 25 thì BỎ QUA
+      (GFPGAN trên ảnh tối sinh artifact/hallucination).
+    - **CLAHE tiền xử lý** kênh sáng Lab trước khi đưa vào model (ổn định cấu
+      trúc), rồi khớp màu Lab về tông gốc để không bị "bệt sáng".
+    - Blend mặc định 0.6 (không thay 100% da) — tránh hiệu ứng nhựa.
+
+    Trả ``(frame, enhanced)``; thiếu model → trả nguyên khung, enhanced=False.
+    """
+    if not gfpgan_available():
+        return frame_bgr, False
+    try:
+        session = _gfpgan_session()
+        aligned, mat = _align_face(frame_bgr, pts, FFHQ_DST, 512)
+
+        gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+        luma = float(gray.mean())
+        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        if luma < 45.0 or sharpness < 25.0:
+            return frame_bgr, False  # camera tối/mờ: bỏ qua enhancer
+
+        lab = cv2.cvtColor(aligned, cv2.COLOR_BGR2LAB)
+        lab[..., 0] = cv2.createCLAHE(
+            clipLimit=2.0, tileGridSize=(8, 8),
+        ).apply(lab[..., 0])
+        proc = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+        inp = ((proc.astype(np.float32) / 255.0) - 0.5) / 0.5
+        chw = np.ascontiguousarray(inp.transpose(2, 0, 1)[None])
+        input_name = session.get_inputs()[0].name
+        pred = np.asarray(session.run(None, {input_name: chw})[0])
+        if pred.ndim == 4:
+            pred = pred[0]
+        if pred.shape[0] == 3:
+            pred = pred.transpose(1, 2, 0)
+        face = np.clip(pred * 0.5 + 0.5, 0.0, 1.0) * 255.0
+        face_bgr = face.astype(np.uint8)
+
+        # Mask 512 ellipse + feather rộng giống chuẩn paste-back facefusion.
+        mask = np.zeros((512, 512), np.uint8)
+        cv2.ellipse(mask, (256, 256), (232, 288), 0, 0, 360, 255, -1)
+        mask[0, :] = 0
+        mask[-1, :] = 0
+        mask[:, 0] = 0
+        mask[:, -1] = 0
+        # Khớp tông màu về ảnh gốc (CLAHE chỉ để model "nhìn rõ", không đổi màu da).
+        face_bgr = _match_lab_color(face_bgr, aligned, mask)
+
+        inv = cv2.invertAffineTransform(mat)
+        h, w = frame_bgr.shape[:2]
+        warped = cv2.warpAffine(
+            face_bgr, inv, (w, h), flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        maskf = cv2.warpAffine(
+            mask.astype(np.float32) / 255.0, inv, (w, h),
+            flags=cv2.INTER_LINEAR,
+        )
+        maskf = cv2.GaussianBlur(maskf, (0, 0), 12.0)[:, :, None] * float(blend)
+        out = (
+            frame_bgr.astype(np.float32) * (1.0 - maskf)
+            + warped.astype(np.float32) * maskf
+        )
+        return np.clip(np.rint(out), 0, 255).astype(np.uint8), True
+    except Exception:  # noqa: BLE001 - enhancer là tùy chọn, không được phá swap
+        return frame_bgr, False
+
+
 def _align_face(bgr: np.ndarray, pts: np.ndarray, dst: np.ndarray,
                 size: int) -> tuple[np.ndarray, np.ndarray]:
     """Affine 5 điểm mốc → ảnh mặt căn chỉnh ``size×size`` + ma trận biến đổi."""
     src = np.asarray(pts, dtype=np.float32)
-    mat, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.LMEDS)
+    mat, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC)
     if mat is None:
         raise ValueError("Không ước lượng được affine 5 điểm mốc.")
     aligned = cv2.warpAffine(
@@ -102,6 +216,22 @@ def _align_face(bgr: np.ndarray, pts: np.ndarray, dst: np.ndarray,
         borderMode=cv2.BORDER_REFLECT_101,
     )
     return aligned, mat
+
+
+def _run_inswapper(swap_session: Any, embedding: np.ndarray,
+                   tile_bgr: np.ndarray) -> np.ndarray:
+    """Chạy inswapper trên MỘT tile 128×128 → BGR uint8."""
+    chw = (tile_bgr.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+    input_names = {i.name for i in swap_session.get_inputs()}
+    feed = {"target": np.ascontiguousarray(chw)}
+    if "source" in input_names:
+        feed["source"] = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
+    face = np.asarray(swap_session.run(None, feed)[0])
+    if face.ndim == 4:
+        face = face[0]
+    if face.shape[0] == 3:
+        face = face.transpose(1, 2, 0)
+    return (np.clip(face, 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
 def _embedding_from_aligned(aligned_112: np.ndarray) -> np.ndarray:
@@ -113,10 +243,10 @@ def _embedding_from_aligned(aligned_112: np.ndarray) -> np.ndarray:
     input_name = arc.get_inputs()[0].name
     emb = arc.run(None, {input_name: blob})[0]
     emb = np.asarray(emb, dtype=np.float32).reshape(1, -1)
-    # inswapper được train với embedding ĐÃ L2-normalize (self-swap PSNR
-    # 24,7 dB vs 12 dB khi dùng raw — đo trên case-03): thiếu bước này output
-    # loang màu như ảnh hỏng.
-    emb = emb / (np.linalg.norm(emb) + 1e-9)
+    # GIỮ RAW embedding (norm ~23). Đối chứng cross-swap thật: raw cho
+    # diff_vs_target 37-41 (đổi đúng identity nguồn), L2-normalize chỉ 12,6
+    # (bám mặt đích — "gắn như không gắn"). Self-swap từng đánh lừa vì nó
+    # tái tạo chính input; cross-swap mới là phép thử identity.
     return emb
 
 
@@ -142,50 +272,100 @@ class NeuralFaceSwapper:
         return {"embedding": embedding}
 
     def swap(self, target_bgr: np.ndarray,
-             source: dict[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
+             source: dict[str, Any],
+             *,
+             boost: int = 1,
+             prev_landmarks: np.ndarray | None = None,
+             detail_transfer: float = 0.5,
+             enhance: bool = False) -> tuple[np.ndarray, dict[str, Any]]:
+        """Swap mặt vào khung; boost≥2 = pixel-boost (chia tile 128 như facefusion).
+
+        ``prev_landmarks`` bật làm mượt mốc theo thời gian (EMA + jump-guard)
+        để mặt không rung khi người di chuyển. ``detail_transfer`` giữ cạnh
+        chi tiết (gọng kính, viền mắt) từ khung gốc đắp lên mặt swap.
+        """
         det = detect_primary_face_details(target_bgr)
         if det is None:
             raise ValueError("Không phát hiện được mặt trên ảnh đích.")
         bbox, _conf, pts = det
-        aligned, mat = _align_face(target_bgr, pts, SWAP_DST, 128)
+        pts_arr = np.asarray(pts, dtype=np.float32)
+        held = False
+        if prev_landmarks is not None:
+            prev = np.asarray(prev_landmarks, dtype=np.float32)
+            if prev.shape == pts_arr.shape:
+                jump = float(np.mean(np.linalg.norm(pts_arr - prev, axis=1)))
+                if jump > 0.30 * max(bbox[2], bbox[3]):
+                    pts_arr = prev  # detection nhảy bất thường → giữ mốc cũ
+                    held = True
+                else:
+                    pts_arr = 0.65 * pts_arr + 0.35 * prev  # EMA chống rung
 
+        boost = max(1, min(int(boost), 4))
+        size = 128 * boost
+        aligned, mat = _align_face(target_bgr, pts_arr, ARC128_DST * boost, size)
         swap_session, _arc = _sessions()
-        # Chuỗi chuẩn (đo self-swap): input BGR /255, output BGR trực tiếp.
-        target_chw = (aligned.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
-        input_names = {i.name for i in swap_session.get_inputs()}
-        outputs = swap_session.run(None, {
-            "source": np.asarray(source["embedding"], dtype=np.float32).reshape(1, -1),
-            "target": np.ascontiguousarray(target_chw),
-        } if "source" in input_names else {"target": np.ascontiguousarray(target_chw)})
-        face = np.asarray(outputs[0])
-        if face.ndim == 4:
-            face = face[0]
-        # Output chuẩn inswapper: CHW float [0,1] (self-swap hist 0,95).
-        if face.shape[0] == 3:
-            face = face.transpose(1, 2, 0)
-        face = np.clip(face, 0.0, 1.0) * 255.0
-        face_bgr = face.astype(np.uint8)
+        embedding = source["embedding"]
+        if boost == 1:
+            face_bgr = _run_inswapper(swap_session, embedding, aligned)
+        else:
+            face_bgr = np.zeros((size, size, 3), np.uint8)
+            for ty in range(boost):
+                for tx in range(boost):
+                    y0, x0 = ty * 128, tx * 128
+                    tile = aligned[y0:y0 + 128, x0:x0 + 128]
+                    face_bgr[y0:y0 + 128, x0:x0 + 128] = _run_inswapper(
+                        swap_session, embedding, tile,
+                    )
 
-        # Dán ngược bằng nghịch đảo affine + mask ellipse mềm trong hệ 128.
+        mask = np.zeros((size, size), np.uint8)
+        cv2.ellipse(mask, (size // 2, size // 2),
+                    (60 * boost, 74 * boost), 0, 0, 360, 255, -1)
+        mask[0, :] = 0
+        mask[-1, :] = 0
+        mask[:, 0] = 0
+        mask[:, -1] = 0
+
+        # Khớp màu Lab theo mặt đích (chống lệch tông da).
+        face_bgr = _match_lab_color(face_bgr, aligned, mask)
+
+        # Detail transfer: giữ cạnh gọng kính/lông mày/viền mắt khung gốc.
+        if detail_transfer > 0.0:
+            blur = cv2.GaussianBlur(aligned, (0, 0), 2.0 * boost)
+            detail = aligned.astype(np.float32) - blur.astype(np.float32)
+            face_bgr = np.clip(
+                face_bgr.astype(np.float32) + detail * detail_transfer, 0, 255,
+            ).astype(np.uint8)
+
+        # Dán ngược bằng nghịch đảo affine; warp CUBIC giữ chi tiết.
         inv = cv2.invertAffineTransform(mat)
         h, w = target_bgr.shape[:2]
         warped = cv2.warpAffine(
-            face_bgr, inv, (w, h), flags=cv2.INTER_LINEAR,
+            face_bgr, inv, (w, h), flags=cv2.INTER_CUBIC,
             borderMode=cv2.BORDER_REFLECT_101,
         )
-        mask128 = np.zeros((128, 128), np.float32)
-        cv2.ellipse(mask128, (64, 64), (58, 72), 0, 0, 360, 1.0, -1)
-        mask = cv2.warpAffine(mask128, inv, (w, h), flags=cv2.INTER_LINEAR)
-        mask = cv2.GaussianBlur(mask, (0, 0), 3.0)[:, :, None]
+        maskf = cv2.warpAffine(
+            mask.astype(np.float32) / 255.0, inv, (w, h),
+            flags=cv2.INTER_LINEAR,
+        )
+        maskf = cv2.GaussianBlur(maskf, (0, 0), 8.0)[:, :, None]
         out = (
-            target_bgr.astype(np.float32) * (1.0 - mask)
-            + warped.astype(np.float32) * mask
+            target_bgr.astype(np.float32) * (1.0 - maskf)
+            + warped.astype(np.float32) * maskf
         )
         swapped = np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+        enhanced = False
+        if enhance:
+            swapped, enhanced = enhance_face(swapped, pts_arr)
+
         meta = {
             "engine": "inswapper_128+arcface_w600k",
+            "boost": boost,
             "target_bbox": [int(v) for v in bbox],
-            "mask_area_frac": round(float(np.mean(mask > 0.02)), 6),
+            "mask_area_frac": round(float(np.mean(maskf > 0.02)), 6),
+            "landmarks": pts_arr.tolist(),
+            "landmark_held": held,
+            "enhanced": enhanced,
         }
         return swapped, meta
 

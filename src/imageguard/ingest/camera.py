@@ -343,6 +343,20 @@ def record_device_video(
             raise RuntimeError(
                 f"Không mở được thiết bị camera (index={idx}) để quay video."
             )
+        # Chọn độ phân giải CAO NHẤT khả dụng (đo thực: webcam 0 hỗ trợ
+        # 1280×720, camera USB 1 hỗ trợ 1920×1080) — mặt to hơn ⇒ swap nét
+        # hơn rất nhiều so với 640×480 mặc định (mặt ~150px bị vỡ).
+        for want_w, want_h in ((1920, 1080), (1280, 720)):
+            try:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, want_w)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, want_h)
+            except cv2.error:
+                break
+            for _ in range(warmup):
+                cap.read()
+            probe_ok, probe = cap.read()
+            if probe_ok and probe is not None and probe.shape[1] >= want_w * 0.9:
+                break  # camera thực sự trả độ phân giải này
         for _ in range(warmup):
             cap.read()
         ok, first = cap.read()

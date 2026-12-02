@@ -21,6 +21,12 @@ class _FakeCapture:
     def isOpened(self) -> bool:
         return self._opened
 
+    def set(self, *_args) -> bool:  # recorder probe resolution — no-op cho fake
+        return True
+
+    def get(self, *_args) -> float:
+        return 0.0
+
     def read(self):
         self.reads += 1
         return True, self._frame.copy()

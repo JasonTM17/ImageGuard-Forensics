@@ -65,6 +65,17 @@ NEURAL_SPECS: tuple[HfSpec, ...] = (
         ),
         "https://huggingface.co/richarrrddd/w600k_r50_v1/resolve/main/w600k_r50.onnx",
     ),
+    HfSpec(
+        ModelSpec(
+            key="gfpgan",
+            filename="gfpgan_1.4.onnx",
+            size=340_299_087,
+            sha256="accc4757b26bdb89b32b4d3500d4f79c9dff97c1dd7c7104bf9dcb95e3311385",
+            license_note="GFPGAN 1.4 (Tencent ARC) — Apache-2.0",
+            role="Face enhancer phục hồi chi tiết sau swap",
+        ),
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx",
+    ),
 )
 
 

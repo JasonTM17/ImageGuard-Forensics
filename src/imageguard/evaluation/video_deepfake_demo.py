@@ -84,10 +84,16 @@ def synthesize_face_swap_video(
     detect_max_side: int = 640,
     enhance_realism: bool = False,
     engine: str = "poisson",
+    boost: int = 1,
+    enhance: bool = False,
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Ghép mặt nguồn vào MỌI khung có mặt của video; không mặt → giữ nguyên.
+
+    ``boost`` = pixel-boost inswapper (2 = 256px, 4 tile; chậm hơn nhưng nét
+    hơn). ``enhance`` = GFPGAN 1.4 trên từng khung đã swap (nếu đã tải model).
+
 
     Trả dict thống kê: ``frames_total``, ``frames_with_face``,
     ``frames_swapped``, ``fps``, ``width``, ``height`` và cặp khung đại diện
@@ -130,6 +136,7 @@ def synthesize_face_swap_video(
     sample_orig = sample_swapped = None
     cancelled_flag = False
     total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    prev_pts: np.ndarray | None = None
     try:
         while True:
             if cancel is not None and cancel.is_set():
@@ -141,7 +148,12 @@ def synthesize_face_swap_video(
             total += 1
             try:
                 if neural_swapper is not None:
-                    out_frame, _meta = neural_swapper.swap(frame, neural_source)
+                    out_frame, _meta = neural_swapper.swap(
+                        frame, neural_source,
+                        boost=boost, prev_landmarks=prev_pts, enhance=enhance,
+                    )
+                    if _meta.get("landmarks"):
+                        prev_pts = np.asarray(_meta["landmarks"], dtype=np.float32)
                 else:
                     out_frame, _meta = synthesize_face_swap_prepared(
                         frame, prepared,
@@ -291,6 +303,8 @@ def run_video_deepfake_control(
     smooth_skin: bool = True,
     enhance_realism: bool = False,
     engine: str = "poisson",
+    boost: int = 1,
+    enhance: bool = False,
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -334,7 +348,7 @@ def run_video_deepfake_control(
         video, fake_path, source_bgr,
         blend_mode=blend_mode, smooth_skin=smooth_skin,
         enhance_realism=enhance_realism,
-        engine=engine,
+        engine=engine, boost=boost, enhance=enhance,
         progress_cb=lambda f, s: _p(0.35 + 0.3 * f, s),
         cancel=cancel,
     )
@@ -366,6 +380,8 @@ def run_video_deepfake_control(
         "smooth_skin": smooth_skin,
         "enhance_realism": enhance_realism,
         "engine": engine,
+        "boost": boost,
+        "enhance": enhance,
         "synth": {
             "frames_total": synth["frames_total"],
             "frames_with_face": synth["frames_with_face"],
