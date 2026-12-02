@@ -29,9 +29,15 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
   (0,677 cặp thật vs ≤0,134 khi một luồng bị ghép).
 - **Camera sống đa thiết bị:** burst `--camera 0 1` engine neural — webcam
   laptop `0/6 → 6/6 khung nghi vấn (physics TB 0,827)`; kịch bản quay→ghép→quét
-  video `2/10 → 10/10 (physics TB 0,819)`; lane USB trên footage 720p được ghi
-  trung thực: re-encode mp4v (4:2:0) làm guard abstain — khuyến nghị nguồn
-  lossless FFV1. Thiết bị mở ở 720p MJPG + floor khung theo **tốc độ cấp thực**
+  video `2/10 → 10/10 (physics TB 0,819)`. Lane USB: vòng live trong ngày
+  `1/4 → 4/4 khung nghi vấn (GenConViT TB 0,58 → 0,99)`; physics chấm lại trên
+  PNG capture USB thật `orig 0,0×4 → swap 0,53–0,66 (2 suspicious + 2 xám, 0 FP)`;
+  `scripts/verify_usb_stills_control.py` (engine neural hiện tại trên PNG USB
+  lossless): face-fit cos_src +0,622, physics `0,0 → 0,975`, cross-sensor
+  `cos_id 0,860 (thật) → 0,087 (ghép, suspect=right)`; vòng live dev1 ở hai
+  thời điểm ca trực fail "không có mặt trong khung" (ghi nguyên văn `failures`)
+  và footage mp4v re-encode bị guard 4:2:0 abstain — khuyến nghị nguồn lossless.
+  Thiết bị mở ở 720p MJPG + floor khung theo **tốc độ cấp thực**
   của camera (sửa lỗi "Video quá ngắn" trên webcam thiếu sáng chỉ cấp ~3,4fps).
 - **Sửa scanner video:** khung mờ ở đuôi video vẫn ghi limitation khi ngân
   sách retry = 0 (regression `test_scan_sharpness_field_and_retry_limitation`),

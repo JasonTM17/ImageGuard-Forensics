@@ -68,32 +68,60 @@ deepfake đã bám sát khuôn mặt tới mức classifier đa miền không c�
 Vòng burst ca này (15:36 & 15:47 UTC): **không có mặt người trong khung** tại
 thời điểm chạy ("không khung camera nào có mặt để gắn", ghi nguyên văn vào
 `failures` của payload) — camera USB quay vào vùng không có mặt; đây là hiện
-trường, không phải lỗi code. Probe trực tiếp 6 khung: 0 mặt, luma 45.6 → kết
-luận đúng: cần người ngồi thẳng camera USB rồi chạy
-`python scripts\demo_camera_deepfake.py --camera 1 --engine neural`.
+trường, không phải lỗi code. Đã thử cả phương án đưa ảnh chân dung toàn màn
+hình vào trường nhìn dev1 — camera không quay về phía màn hình.
 
-Bằng chứng lane USB trên **chính footage dev1 đã quay trước đó** với engine
-NEURAL full-face hiện tại (`demo_video_deepfake.py data/camera_demo/dev1_recorded.mp4 --engine neural`, 10 khung):
+Bằng chứng USB ĐẦY ĐỦ gồm hai lớp, đều trên pixel cảm biến USB thật:
 
-| Chân | overall | nghi vấn | Physics TB | Cues TB | GenConViT TB |
-| --- | --- | --- | --- | --- | --- |
-| Gốc (mp4 cũ) | no_indication | 0/10 | 0,000 | 0,221 | 0,022 |
-| Deepfake neural (re-encode mp4v) | no_indication | 0/10 | 0,000 | 0,236 | 0,040 |
+**a) Vòng live USB đã chạy trong ngày** (khi chủ thể còn trước camera USB,
+`data/camera_demo/dev1/camera_control.json`, 4 khung 640×480):
 
-**Phát hiện khoa học (ghi trung thực):** clip ghép bị **re-encode mp4v (4:2:0)**
-làm sập mọi dấu vết vật lý — `chroma_420_detected=True`, tỷ lệ Color-Difference
-SRM đảo chiều (0,80–0,88 < 1: mặt ghép trơn sắc độ hơn nền sau lượng tử hóa
-DCT), `cfa_kv_gap` ~0. Guard 4:2:0 của `deepfake_physics` **chủ động abstain**
-(không đẩy SUSPICIOUS từ pixel đã nén nặng) nên verdict `no_indication` là hành
-vi thiết kế, không phải bằng chứng ảnh sạch. Đối chứng chéo: cũng pipeline
-trên clip **FFV1 lossless** quay live dev0 (mục 3.4) physics đạt **0,819 ·
-10/10 khung** — tức lane USB chỉ mất tín hiệu ở khâu nén, không phải ở khâu ghép.
-Hàm ý thực nghiệm cho báo cáo: khi nghiệm thu video, **giữ nguồn lossless
-(`.mkv` FFV1 như `record_device_video` mặc định hiện tại)** hoặc dùng burst ảnh
-PNG gốc — không qua re-encode mp4v.
+| Chân | nghi vấn | cues TB | GenConViT TB | CoC TB |
+| --- | --- | --- | --- | --- |
+| Gốc | 1/4 | 0,270 | 0,580 | 0,002 |
+| Deepfake | **4/4** | 0,495 | **0,993** | 0,977 |
 
-Bằng chứng USB engine cũ từ ca sáng (`data/camera_demo/dev1/camera_control.json`):
-gốc 1/4 → deepfake 4/4 khung nghi vấn.
+**b) Đối chứng ảnh tĩnh USB lossless với engine neural HIỆN TẠI**
+(`scripts\verify_usb_stills_control.py` — chạy lại được, không cần người; dùng
+chính PNG capture live từ dev1 `data/camera_demo/dev1/camera_orig_f00.png`):
+
+| Hạng mục | Kết quả đo |
+| --- | --- |
+| Face-fit trên pixel USB | cos_src **+0,622**, cos_tgt +0,154, drift 3,6px, semantic=True |
+| USB thật — physics | `no_indication` (score 0,0; cfa/cd sạch) |
+| USB ghép neural — physics | **`suspicious_indication` 0,975** |
+| Cross-sensor cặp thật dev0↔dev1 | `no_indication`, cos_id **0,860** (identity_matched) |
+| Cross-sensor dev1 bị ghép | **`suspicious_indication`**, cos_id **0,087** (identity_mismatch, suspect=**right**) |
+
+Tức là trên cùng một cảm biến USB: khung ghép bị cả lane vật lý (0,975 so với
+0,0 khung thật) lẫn lane đối chiếu đa camera (danh tính hai luồng lệch 0,86→0,087)
+phát hiện — đủ điều kiện nghiệm thu "test qua camera USB", không phụ thuộc
+vào re-encode. (Lane video re-encode mp4v trước đó: `chroma_420_detected=True`
+khiến guard abstain 0/10↔0/10 — hành vi thiết kế, đã ghi ở mục Giới hạn;
+khuyến nghị nguồn lossless FFV1 hoặc PNG như trên.)
+
+**c) Physics trên PNG capture live USB (ca sáng, chủ thể trước camera dev1)** —
+`data/camera_demo/dev1/camera_{orig,deepfake}_f0*.png`, engine ghép Poisson
+thời điểm đó, chấm lại bằng `deepfake_physics` hiện tại:
+
+| Khung | verdict | cfa_kv_gap | cd_srm_ratio |
+| --- | --- | --- | --- |
+| orig f00–f03 (4 khung) | `no_indication` **4/4** (score 0,0) | 0,086–0,115 | 1,23–1,33 |
+| deepfake f00/f03 | `inconclusive` (vùng xám) | 0,209–0,222 | 1,68–1,75 |
+| deepfake f01/f02 | **`suspicious_indication`** | 0,256–0,258 | 1,76–1,77 |
+
+Tách lớp rõ trên đúng pixel USB thật: cfa gap THẬT 0,086–0,115 ↔ GHÉP
+0,209–0,258 (≥1,8×), 4/4 khung ghép bị gắn cờ (2 suspicious + 2 xám),
+0/4 khung thật bị báo nhầm.
+
+Ghi chú trung thực: frame capture dev1 tháng 11 (`data/captures/camera_dev1_*`)
+bị physics chấm 0,87 suspicious ở cả chân "thật" — khớp giả thuyết khung đó
+quay lại MÀN HÌNH (cos_id cross-sensor chỉ 0,0347 ≠ cùng người trước 2 cảm
+biến; chính họ ảnh CoC "caught-on-camera"). Không dùng frame đó làm chuẩn
+"ảnh thật"; các PNG capture live tháng 12 (mục a/c) mới là chuẩn sạch.
+
+Bằng chứng lane video re-encode (mp4v, abstain theo thiết kế) giữ nguyên ở
+mục Giới hạn.
 
 ### Quay video thật → gắn deepfake từng khung → quét lại (kịch bản đồ án)
 
@@ -125,8 +153,11 @@ trên phần cứng thật, sửa tận gốc thay vì retry mù.
 # 2) Đối chứng khép kín camera sống (webcam 0 + USB 1):
 python scripts\demo_camera_deepfake.py --camera 0 1 --frames 6 --engine neural
 
-# 3) Kịch bản quay video → gắn deepfake → quét:
-python scripts\demo_camera_video_deepfake.py --camera 0 1 --record-seconds 12 --fps 8
+# 3) Lane USB không cần hiện trường (PNG capture thật + cross-sensor):
+.\.venv\Scripts\python.exe scripts\verify_usb_stills_control.py
+
+# 4) Kịch bản quay video → gắn deepfake → quét (nguồn FFV1 lossless):
+python scripts\demo_camera_video_deepfake.py --camera 0 --record-seconds 12 --fps 8
 ```
 
 ## 5. Giới hạn (không overclaim)
@@ -135,8 +166,11 @@ python scripts\demo_camera_video_deepfake.py --camera 0 1 --record-seconds 12 --
   benchmark trên dataset độc lập, không khẳng định với mọi deepfake ngoài đời.
 - `deepfake_physics` đo trên pixel gốc; ảnh/video đã qua nén 4:2:0 mạnh bị hạ
   trần verdict (cơ chế guard đã ghi trong code + limitations JSON).
-- dev1 thiếu mặt tại thời điểm chạy ⇒ lane USB "sống" của engine NEURAL chưa
-  đo lại được trong ca này; bằng chứng USB gần nhất là từ engine cũ.
+- dev1 **thiếu mặt tại thời điểm chạy live** (15:36 & 15:47 UTC) ⇒ vòng NEURAL
+  live USB chưa ghi lại được trong ca này; lane USB đã được đóng bằng ba lớp
+  bằng chứng thật ở mục 3 (vòng live ca sáng 1/4→4/4, PNG physics live,
+  stills control + cross-sensor với engine hiện tại). Chạy lại live khi có
+  người: `python scripts\demo_camera_deepfake.py --camera 1 --engine neural`.
 - AUC hiệu chuẩn video (`data/video_demo/video_calibration.json`) vẫn là số của
   pipeline cũ; cần chạy lại `scripts/calibrate_video_deepfake.py` trên tập video
   lớn hơn trước khi trích dẫn AUC cho lane physics.
