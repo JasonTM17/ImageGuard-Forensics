@@ -28,6 +28,7 @@ CAMERA_AI_METHODS: tuple[str, ...] = (
     "deepfake_ml",
     "deepfake_screen",
     "deepfake_ensemble",
+    "aigen_cues",
 )
 
 DEEPFAKE_SCREENING_METHODS: tuple[str, ...] = (
@@ -73,4 +74,5 @@ ALL_ANALYZE_METHODS: tuple[str, ...] = (
     "deepfake_ml",
     "deepfake_screen",
     "deepfake_ensemble",
+    "aigen_cues",
 )

@@ -96,8 +96,12 @@ class AnalyzeScreen(QWidget):
         self.btn_camera.setToolTip("Phím tắt: Ctrl+Shift+C")
         apply_a11y(self.btn_camera, strings.A11Y_CAMERA_OPEN)
         self.btn_camera.clicked.connect(self._capture_camera)
+        self.btn_video = QPushButton(strings.BTN_VIDEO_SCAN)
+        apply_a11y(self.btn_video, strings.A11Y_VIDEO_SCAN)
+        self.btn_video.clicked.connect(self._open_video_scan)
         file_row.addWidget(self.btn_open, 1)
         file_row.addWidget(self.btn_camera, 1)
+        file_row.addWidget(self.btn_video, 1)
         rl.addLayout(file_row)
 
         demo_row = QHBoxLayout()
@@ -173,6 +177,8 @@ class AnalyzeScreen(QWidget):
         self.chk_dfscreen.setChecked(False)
         self.chk_dfens = QCheckBox(strings.METHOD_LABEL["deepfake_ensemble"])
         self.chk_dfens.setChecked(False)
+        self.chk_aigen = QCheckBox(strings.METHOD_LABEL["aigen_cues"])
+        self.chk_aigen.setChecked(False)
         self._deepfake_screening_checks = {
             "deepfake_ml": self.chk_dfml,
             "deepfake_screen": self.chk_dfscreen,
@@ -194,6 +200,7 @@ class AnalyzeScreen(QWidget):
             ("deepfake_ml", self.chk_dfml),
             ("deepfake_screen_coc", self.chk_dfscreen),
             ("deepfake_ensemble", self.chk_dfens),
+            ("aigen_cues", self.chk_aigen),
         )
         for i, (method_key, c) in enumerate(method_checks):
             label = strings.METHOD_LABEL[method_key]
@@ -429,6 +436,15 @@ class AnalyzeScreen(QWidget):
             if dlg.recommended_methods:
                 self._apply_method_preset(dlg.recommended_methods)
 
+    def _open_video_scan(self) -> None:
+        if self._worker is not None:
+            self._show_busy_open()
+            return
+        from imageguard.ui.widgets.video_deepfake_dialog import VideoDeepfakeDialog
+
+        dlg = VideoDeepfakeDialog(self._svc.cfg, self)
+        dlg.exec()
+
     def _apply_method_preset(self, method_specs: list[str]) -> None:
         selected = set(method_specs)
         self._automatic_deepfake_checks.clear()
@@ -441,6 +457,7 @@ class AnalyzeScreen(QWidget):
             "freq": self.chk_freq,
             "splicing": self.chk_spl,
             "deepfake": self.chk_df,
+            "aigen_cues": self.chk_aigen,
             **self._deepfake_screening_checks,
         }
         for spec, chk in mapping.items():
@@ -543,6 +560,7 @@ class AnalyzeScreen(QWidget):
             self.chk_dfml,
             self.chk_dfscreen,
             self.chk_dfens,
+            self.chk_aigen,
         ):
             c.setEnabled(not running)
 
@@ -606,6 +624,8 @@ class AnalyzeScreen(QWidget):
             m.append("deepfake_screen")
         if self.chk_dfens.isChecked():
             m.append("deepfake_ensemble")
+        if self.chk_aigen.isChecked():
+            m.append("aigen_cues")
         return m
 
     def _run(self) -> None:

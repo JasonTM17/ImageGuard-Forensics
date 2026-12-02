@@ -12,8 +12,9 @@ from imageguard.forensics.registry import METHOD_SPECS
 from imageguard.forensics.registry import load_method as _load_method
 from imageguard.services.analysis_service import DEFAULT_METHODS
 
-_DIRECT_CMDS = {"eval", "gui", "analyze", "ingest"}
+_DIRECT_CMDS = {"eval", "gui", "analyze", "ingest", "video"}
 _METHODS_DEFAULT_STR = ",".join(DEFAULT_METHODS)
+_VIDEO_METHODS_DEFAULT_STR = "deepfake,deepfake_ml,deepfake_screen"
 
 
 def main() -> None:
@@ -62,6 +63,30 @@ def main() -> None:
         "--no-persist",
         action="store_true",
         help="không ghi cơ sở dữ liệu hay artifacts",
+    )
+    video_p = sub.add_parser(
+        "video",
+        help=("quét deepfake từng khung trên file video, in báo cáo JSON "
+              "ra stdout (không lưu DB)"),
+        parents=[_ver],
+    )
+    video_p.add_argument("file", type=Path, help="file video cần quét (mp4/avi/mkv…)")
+    video_p.add_argument(
+        "--methods",
+        default=_VIDEO_METHODS_DEFAULT_STR,
+        metavar="LIST",
+        help=(
+            "danh sách method dò deepfake, phân cách bằng dấu phẩy "
+            f"(mặc định: {_VIDEO_METHODS_DEFAULT_STR}; "
+            f"hợp lệ: {', '.join(sorted(METHOD_SPECS))})"
+        ),
+    )
+    video_p.add_argument(
+        "--max-frames",
+        type=int,
+        default=48,
+        metavar="N",
+        help="số khung tối đa lấy mẫu chia đều (mặc định 48, trần 600)",
     )
     ingest_p = sub.add_parser("ingest", help="theo dõi thư mục ảnh tĩnh", parents=[_ver])
     ingest_sub = ingest_p.add_subparsers(dest="ingest_mode", required=True)
@@ -133,6 +158,10 @@ def main() -> None:
 
     if args.cmd == "analyze":
         _run_analyze_command(args)
+        return
+
+    if args.cmd == "video":
+        _run_video_command(args)
         return
 
     if args.cmd == "ingest":
@@ -246,6 +275,58 @@ def _run_analyze_command(args: argparse.Namespace) -> None:
         ensure_ascii=False, default=str, indent=1,
     ))
     sys.exit(1)
+
+
+def _run_video_command(args: argparse.Namespace) -> None:
+    """Quét deepfake từng khung trên video — JSON ra stdout, không persist."""
+    from yaml import YAMLError
+
+    from imageguard.core.config import load_thresholds
+    from imageguard.core.errors import ErrorResult
+    from imageguard.forensics.video import (
+        VideoDeepfakeScanner,
+        video_scan_report_to_dict,
+    )
+
+    try:
+        cfg = load_thresholds(getattr(args, "config", None))
+    except (OSError, ValueError, YAMLError) as error:
+        print(f"error: cannot load configuration: {error}", file=sys.stderr)
+        raise SystemExit(2) from error
+
+    methods = [m.strip() for m in args.methods.split(",") if m.strip()]
+    max_frames = int(args.max_frames)
+    if max_frames < 1:
+        print("error: --max-frames must be >= 1", file=sys.stderr)
+        raise SystemExit(2)
+
+    scanner = VideoDeepfakeScanner(cfg)
+    try:
+        result = scanner.scan(args.file, methods=methods, max_frames=max_frames)
+    except Exception as exc:  # noqa: BLE001 - ranh giới CLI: mọi lỗi engine phải ra JSON, không traceback
+        print(json.dumps(
+            {
+                "code": "INTERNAL",
+                "message": "video scan lỗi không phân loại được",
+                "detail": {"type": type(exc).__name__},
+            },
+            ensure_ascii=False, default=str, indent=1,
+        ))
+        sys.exit(1)
+
+    if isinstance(result, ErrorResult):
+        err_payload = {
+            "code": result.code.value,
+            "message": result.message,
+            "detail": result.detail,
+        }
+        print(json.dumps(err_payload, ensure_ascii=False, default=str, indent=1))
+        sys.exit(1)
+
+    print(json.dumps(
+        video_scan_report_to_dict(result), ensure_ascii=False, default=str, indent=1,
+    ))
+    sys.exit(0)
 
 
 if __name__ == "__main__":

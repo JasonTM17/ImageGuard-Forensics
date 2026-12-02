@@ -127,15 +127,18 @@ def test_analyze_presets_and_send_to_enhance(qtbot, services, valid_png: Path) -
     assert set(a._methods()) == {
         "keypoint", "block", "ela", "noise_local", "freq", "splicing",
         "deepfake", "deepfake_ml", "deepfake_screen", "deepfake_ensemble",
+        "aigen_cues",
     }
     a._set_running(True)
     assert not a.chk_dfml.isEnabled()
     assert not a.chk_dfscreen.isEnabled()
     assert not a.chk_dfens.isEnabled()
+    assert not a.chk_aigen.isEnabled()
     a._set_running(False)
     assert a.chk_dfml.isEnabled()
     assert a.chk_dfscreen.isEnabled()
     assert a.chk_dfens.isEnabled()
+    assert a.chk_aigen.isEnabled()
 
     a.btn_preset_default.click()
     assert set(a._methods()) == {"keypoint", "block", "ela"}

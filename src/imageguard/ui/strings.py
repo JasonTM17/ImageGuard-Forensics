@@ -46,6 +46,7 @@ METHOD_LABEL = {
     "deepfake_ml": "Deepfake ML — GenConViT (model học sâu)",
     "deepfake_screen_coc": "Deepfake qua màn hình — CoC Xception",
     "deepfake_ensemble": "Nhận diện Deepfake tổng hợp (ensemble nhiều mô hình)",
+    "aigen_cues": "Dấu hiệu ảnh sinh bởi AI (phổ & nhiễu)",
     "deepfake": "Dấu hiệu Deepfake / AI",
 }
 
@@ -333,3 +334,34 @@ DEMO_LIVE_COPYMOVE_DESC = (
 )
 LIVE_DEMO_SCREEN_BTN = "Kiểm chứng Quay màn hình qua USB (CoC + FFT)"
 LIVE_DEMO_COPYMOVE_BTN = "Chụp && Tạo Copy-Move trên ảnh thật"
+
+# --- Quét Deepfake trên file Video (bắt từng khung + cảnh báo dấu hiệu) ---
+BTN_VIDEO_SCAN = "Quét video Deepfake…"
+A11Y_VIDEO_SCAN = "Mở hộp thoại quét deepfake từng khung trên file video"
+VIDEO_DIALOG_TITLE = "Quét Deepfake trên Video — từng khung"
+VIDEO_BTN_OPEN = "Chọn video…"
+VIDEO_BTN_RUN = "Quét video"
+VIDEO_LBL_MAX_FRAMES = "Số khung lấy mẫu"
+VIDEO_LBL_METHODS = "Bộ dò"
+VIDEO_COL_FRAME = "Khung"
+VIDEO_COL_TIME = "Thời điểm (s)"
+VIDEO_COL_FACES = "Mặt"
+VIDEO_COL_VERDICT = "Kết luận khung"
+VIDEO_COL_SCORES = "Điểm theo bộ dò"
+VIDEO_COL_WARNING = "Cảnh báo dấu hiệu"
+VIDEO_EXPORT_JSON = "Xuất báo cáo (JSON)"
+VIDEO_SUMMARY_FMT = "{susp}/{n} khung có dấu hiệu ({pct}) — {verdict}"
+VIDEO_STATUS_FMT = "Khung {i}/{n} ({t}s)"
+VIDEO_STATUS_DONE = "Quét xong {n} khung trong {ms}s"
+VIDEO_SELECT_FILE_FIRST = "Chưa chọn file video."
+VIDEO_MODEL_MISSING = "Chưa cài model ({spec}) — cài theo docs/third-party-models.md để bật lại."
+VIDEO_BTN_CONTROL = "Đối chứng khép kín (gốc vs Deepfake)…"
+A11Y_VIDEO_CONTROL = "Chạy đối chứng khép kín trên video: quét bản gốc, gắn mặt deepfake, quét lại"
+VIDEO_CONTROL_PICK_FACE = "Chọn ảnh chân dung làm mặt nguồn gắn Deepfake…"
+VIDEO_CONTROL_FACE_MISSING = (
+    "Chưa tìm thấy ảnh mặt nguồn mặc định — chọn ảnh chân dung qua {btn}."
+)
+VIDEO_CONTROL_DONE_FMT = (
+    "Đối chứng: gốc {a}/{na} ({pa}) vs deepfake {b}/{nb} ({pb}) khung nghi vấn."
+)
+VIDEO_CONTROL_EVIDENCE_FMT = "Bằng chứng: {md} · {plate}"
