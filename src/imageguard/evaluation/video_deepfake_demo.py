@@ -82,6 +82,7 @@ def synthesize_face_swap_video(
     blend_mode: str = "poisson",
     smooth_skin: bool = True,
     detect_max_side: int = 640,
+    enhance_realism: bool = False,
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -131,6 +132,7 @@ def synthesize_face_swap_video(
                     frame, prepared,
                     blend_mode=blend_mode, smooth_skin=smooth_skin,
                     detect_max_side=detect_max_side,
+                    enhance_realism=enhance_realism,
                 )
             except ValueError:
                 # khung không có mặt (hoặc affine hỏng) → giữ nguyên khung
@@ -272,6 +274,7 @@ def run_video_deepfake_control(
     cfg: ThresholdSet | None = None,
     blend_mode: str = "poisson",
     smooth_skin: bool = True,
+    enhance_realism: bool = False,
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -279,7 +282,8 @@ def run_video_deepfake_control(
 
     Trả payload tổng hợp (cùng cấu trúc file JSON). Raise ``ValueError``
     cho lỗi hạ tầng (YuNet/codec/video hỏng) — caller (CLI/GUI) quyết định
-    cách hiển thị.
+    cách hiển thị. ``enhance_realism=True`` bật chế độ khó: gắn mặt có
+    khôi phục vi kết cấu + khớp hạt nhiễu (xem face_swap_demo).
     """
     video = Path(video_path)
     if not video.is_file():
@@ -311,6 +315,7 @@ def run_video_deepfake_control(
     synth = synthesize_face_swap_video(
         video, fake_path, source_bgr,
         blend_mode=blend_mode, smooth_skin=smooth_skin,
+        enhance_realism=enhance_realism,
         progress_cb=lambda f, s: _p(0.35 + 0.3 * f, s),
         cancel=cancel,
     )
@@ -340,6 +345,7 @@ def run_video_deepfake_control(
         "max_frames": max_frames,
         "blend_mode": blend_mode,
         "smooth_skin": smooth_skin,
+        "enhance_realism": enhance_realism,
         "synth": {
             "frames_total": synth["frames_total"],
             "frames_with_face": synth["frames_with_face"],

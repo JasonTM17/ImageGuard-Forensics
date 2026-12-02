@@ -44,6 +44,29 @@ def _load_face(path: Path) -> np.ndarray:
     return bgr
 
 
+def _first_face_frame(clip: Path, max_probe: int = 10) -> np.ndarray:
+    """Khung đầu tiên (trong tối đa ``max_probe``) có mặt dùng được làm nguồn."""
+    from imageguard.evaluation.face_swap_demo import prepare_source_face
+
+    cap = cv2.VideoCapture(str(clip))
+    try:
+        for _ in range(max_probe):
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            try:
+                prepare_source_face(frame, label="self-face")
+            except ValueError:
+                continue
+            return frame
+    finally:
+        cap.release()
+    raise SystemExit(
+        "Clip không có khung nào bám được mặt để làm self-face — "
+        "quay lại gần camera hơn hoặc bỏ --self-face."
+    )
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -63,6 +86,12 @@ def main() -> int:
                     help="thư mục evidence (mặc định: data/camera_demo)")
     ap.add_argument("--methods", default="deepfake,deepfake_ml,deepfake_screen",
                     help="bộ dò khi quét video")
+    ap.add_argument("--realism", action="store_true",
+                    help="chế độ khó: gắn mặt có khôi phục vi kết cấu + khớp "
+                         "hạt nhiễu cảm biến (khó phát hiện hơn)")
+    ap.add_argument("--self-face", action="store_true",
+                    help="dùng chính khung đầu của clip làm mặt nguồn (self-swap: "
+                         "cùng danh tính + cùng ánh sáng — kịch bản khó nhất)")
     args = ap.parse_args()
 
     yunet_err = yunet_integrity_error()
@@ -88,7 +117,9 @@ def main() -> int:
     indices = sorted({int(i) for i in args.camera})
 
     print(f"Camera     : device {indices} · quay {args.record_seconds}s @ {args.fps}fps")
-    print(f"Mặt nguồn : {source_path.name}")
+    print(f"Mặt nguồn : {source_path.name}"
+          + (" → SELF-FACE (khung đầu mỗi clip)" if args.self_face else ""))
+    print(f"Chế độ     : {'KHÓ (realism)' if args.realism else 'chuẩn'}")
     print(f"Evidence   : {out_root}")
     print()
 
@@ -108,13 +139,15 @@ def main() -> int:
                             "message": str(exc)})
             continue
         try:
+            face_source = _first_face_frame(clip) if args.self_face else source_bgr
             print("  [2/3] Quét bản gốc + tổng hợp gắn Deepfake từng khung "
                   "+ quét lại bản deepfake…")
             payload = run_video_deepfake_control(
                 clip, out_root / f"dev{idx}_video",
-                source_bgr=source_bgr,
+                source_bgr=face_source,
                 methods=methods,
                 max_frames=args.max_frames,
+                enhance_realism=args.realism,
             )
         except ValueError as exc:
             print(f"  LỖI đối chứng: {exc}")

@@ -10,6 +10,7 @@ bản đầu vào cho bộ dò kiểm chứng — hoàn toàn không can thiệp
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
@@ -102,8 +103,16 @@ def synthesize_face_swap_prepared(
     blend_mode: BlendMode = "poisson",
     smooth_skin: bool = False,
     detect_max_side: int = 640,
+    enhance_realism: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Ghép khuôn mặt từ ``prepared`` vào ``target_bgr`` mà không phải dò lại ảnh nguồn."""
+    """Ghép khuôn mặt từ ``prepared`` vào ``target_bgr`` mà không phải dò lại ảnh nguồn.
+
+    ``enhance_realism=True``: chế độ "khó" cho kiểm chứng — khôi phục vi kết
+    cấu sau warp (unsharp nhẹ, chống mảng da mờ) và cộng hạt nhiễu khớp σ
+    nhiễu cảm biến vùng mặt đích (chống "da láng" bất thường). Mục đích là
+    làm deepfake trông tự nhiên hơn để kiểm tra bộ dò có bắt được tín hiệu
+    tinh vi hơn hay không — không thay đổi logic suy luận.
+    """
     if blend_mode not in ("poisson", "feather"):
         raise ValueError(f"Chế độ hòa trộn không hợp lệ: {blend_mode!r}")
 
@@ -165,6 +174,31 @@ def synthesize_face_swap_prepared(
         warped_matched = cv2.bilateralFilter(
             warped_matched, d=9, sigmaColor=55, sigmaSpace=55
         )
+    if enhance_realism:
+        # 1) Khôi phục vi kết cấu: warp + scale làm da phẳng; unsharp nhẹ
+        #    trả lại chi tiết lỗ chân lông/nếp gấp thay vì mảng láng giả.
+        warped_matched = cv2.addWeighted(
+            warped_matched, 1.35,
+            cv2.GaussianBlur(warped_matched, (0, 0), 1.1), -0.35, 0,
+        )
+        # 2) Khớp hạt nhiễu cảm biến: đo σ residual trong vùng mặt đích rồi
+        #    cộng noise cùng cỡ vào bản warp (seed theo nội dung khung → tái
+        #    lập được, vẫn khác nhau giữa các khung).
+        tgt_gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY)
+        resid = tgt_gray.astype(np.float32) - cv2.medianBlur(tgt_gray, 5).astype(np.float32)
+        region = mask > 0
+        sigma = float(resid[region].std()) if np.any(region) else 0.0
+        sigma = min(max(sigma, 0.0), 6.0)
+        if sigma > 0.0:
+            seed = int.from_bytes(
+                hashlib.sha256(np.ascontiguousarray(target_bgr)).digest()[:4], "big",
+            )
+            noise = np.random.default_rng(seed).normal(
+                0.0, sigma * 0.7, warped_matched.shape,
+            ).astype(np.float32)
+            warped_matched = np.clip(
+                warped_matched.astype(np.float32) + noise, 0, 255,
+            ).astype(np.uint8)
 
     if blend_mode == "poisson":
         center_x = max(1, min(w - 2, int((xs.min() + xs.max()) // 2)))
@@ -185,6 +219,7 @@ def synthesize_face_swap_prepared(
         "source_bbox": [int(v) for v in source_bbox],
         "blend_mode": blend_mode,
         "smooth_skin": bool(smooth_skin),
+        "enhance_realism": bool(enhance_realism),
         "mask_area_frac": round(float(ys.size) / float(h * w), 6),
     }
     return swapped, metadata

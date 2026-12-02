@@ -10,8 +10,10 @@ import pytest
 
 from imageguard.evaluation.face_swap_demo import (
     default_demo_face_paths,
+    prepare_source_face,
     synthesize_face_swap,
     synthesize_face_swap_file,
+    synthesize_face_swap_prepared,
 )
 from imageguard.forensics.ml.face_detect import yunet_integrity_error
 from imageguard.ui.method_presets import DEMO_DEEPFAKE_METHODS
@@ -76,3 +78,61 @@ def test_sample_dialog_faceswap_option(qtbot, tmp_path: Path) -> None:
 
     assert dlg.generated_path is not None and dlg.generated_path.is_file()
     assert dlg.recommended_methods == list(DEMO_DEEPFAKE_METHODS)
+
+
+def test_enhance_realism_changes_pixels_and_records_flag() -> None:
+    """Chế độ khó: unsharp + grain phải đổi pixel nhưng giữ shape/dtype."""
+    target, source = _sample_faces()
+    target_bgr = cv2.imread(str(target))
+    source_bgr = cv2.imread(str(source))
+    assert target_bgr is not None and source_bgr is not None
+    prepared = prepare_source_face(source_bgr, label="realism-test")
+
+    base, meta_base = synthesize_face_swap_prepared(
+        target_bgr, prepared, blend_mode="poisson", smooth_skin=True,
+        enhance_realism=False,
+    )
+    hard, meta_hard = synthesize_face_swap_prepared(
+        target_bgr, prepared, blend_mode="poisson", smooth_skin=True,
+        enhance_realism=True,
+    )
+    assert hard.shape == target_bgr.shape and hard.dtype == np.uint8
+    assert meta_hard["enhance_realism"] is True
+    assert meta_base["enhance_realism"] is False
+    assert not np.array_equal(base, hard)
+    # tái lập được: cùng input + cùng seed nội dung → cùng output
+    again, _ = synthesize_face_swap_prepared(
+        target_bgr, prepared, blend_mode="poisson", smooth_skin=True,
+        enhance_realism=True,
+    )
+    assert np.array_equal(hard, again)
+
+
+def test_first_face_frame_extracts_from_clip(tmp_path: Path) -> None:
+    """--self-face: lấy khung có mặt từ clip làm mặt nguồn."""
+    import importlib.util
+
+    target, _source = _sample_faces()
+    img = cv2.imread(str(target))
+    assert img is not None
+    clip = tmp_path / "clip.mp4"
+    writer = cv2.VideoWriter(
+        str(clip), cv2.VideoWriter_fourcc(*"mp4v"), 8.0,
+        (img.shape[1], img.shape[0]),
+    )
+    if not writer.isOpened():
+        pytest.skip("codec mp4v không khả dụng")
+    for _ in range(4):
+        writer.write(img)
+    writer.release()
+
+    spec = importlib.util.spec_from_file_location(
+        "demo_cam_video", "scripts/demo_camera_video_deepfake.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules["demo_cam_video"] = module
+    spec.loader.exec_module(module)
+    frame = module._first_face_frame(clip)
+    assert frame is not None and frame.ndim == 3 and frame.shape[2] == 3
