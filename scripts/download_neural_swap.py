@@ -67,6 +67,17 @@ NEURAL_SPECS: tuple[HfSpec, ...] = (
     ),
     HfSpec(
         ModelSpec(
+            key="inswapper_fusion",
+            filename="inswapper_128_fusion.onnx",
+            size=555_303_150,
+            sha256="a290273ed497312095dac48cdef20feec9d5208298223dd01288ab202b54bea7",
+            license_note="InsightFace inswapper — nghiên cứu phi thương mại",
+            role="Neural face-swap 128px kèm emap (initializer cuối)",
+        ),
+        "https://huggingface.co/facefusion/models-3.0.0/resolve/main/inswapper_128.onnx",
+    ),
+    HfSpec(
+        ModelSpec(
             key="hyperswap",
             filename="hyperswap_1a_256.onnx",
             size=402_742_682,

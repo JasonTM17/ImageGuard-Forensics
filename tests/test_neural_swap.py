@@ -47,6 +47,7 @@ def test_neural_swap_covers_face_and_changes_pixels() -> None:
 def test_neural_swap_requires_models(monkeypatch, tmp_path: Path) -> None:
     missing = tmp_path / "missing.onnx"
     monkeypatch.setattr(neural_swap, "INSWAPPER_PATH", missing)
+    monkeypatch.setattr(neural_swap, "INSWAPPER_FUSION_PATH", missing)
     issue = neural_swap_error("inswapper")
     assert issue is not None and "inswapper" in issue
     with pytest.raises(ValueError, match="download_neural_swap"):

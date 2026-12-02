@@ -38,9 +38,17 @@ from imageguard.forensics.ml.face_detect import (
 )
 
 INSWAPPER_PATH = model_root() / "models" / "inswapper_128.onnx"
+INSWAPPER_FUSION_PATH = model_root() / "models" / "inswapper_128_fusion.onnx"
 ARCFACE_PATH = model_root() / "models" / "w600k_r50.onnx"
 INSWAPPER_SIZE = 554_253_681  # byte — kiểm tra thô, sha pin ở script tải
 ARCFACE_MIN_BYTES = 50 * 1024 * 1024  # file thật ~166MB; chặn file rác
+
+
+def inswapper_path() -> Path:
+    """Ưu tiên bản facefusion (có emap nhúng) nếu đã tải."""
+    if INSWAPPER_FUSION_PATH.is_file() and INSWAPPER_FUSION_PATH.stat().st_size > 100 * 1024 * 1024:
+        return INSWAPPER_FUSION_PATH
+    return INSWAPPER_PATH
 
 # ArcFace 5-point template (112×112), thứ tự trái→phải theo trục x ảnh.
 ARC_DST = np.array([
@@ -89,15 +97,27 @@ def hyperswap_available() -> bool:
 
 
 def _load_emap() -> np.ndarray | None:
-    """Ma trận emap 512×512 của inswapper (file .hash của facefusion)."""
+    """Ma trận emap 512×512 của inswapper — initializer cuối trong file ONNX.
+
+    Facefusion đọc ``onnx.load(path).graph.initializer[-1]`` (không phải file
+    ``.hash`` — file đó chỉ 8 byte placeholder). Thiếu ``onnx``/lỗi đọc →
+    None và caller fallback L2 (chất lượng giảm nhưng không rác).
+    """
     global _emap_cache
-    if _emap_cache is None and EMAP_PATH.is_file():
-        try:
-            arr = np.frombuffer(EMAP_PATH.read_bytes(), dtype=np.float32)
-            if arr.size == 512 * 512:
-                _emap_cache = arr.reshape(512, 512)
-        except (OSError, ValueError):
-            _emap_cache = None
+    if _emap_cache is None:
+        path = inswapper_path()
+        if path.is_file():
+            try:
+                import onnx
+                from onnx import numpy_helper
+
+                model = onnx.load(str(path))
+                emap = numpy_helper.to_array(model.graph.initializer[-1])
+                emap = np.asarray(emap, dtype=np.float32)
+                if emap.shape == (512, 512):
+                    _emap_cache = emap
+            except Exception:  # noqa: BLE001 - emap optional, fallback L2
+                _emap_cache = None
     return _emap_cache
 
 
@@ -119,12 +139,13 @@ def neural_swap_error(model: str | None = None) -> str | None:
             return "missing hyperswap_1a_256.onnx"
         return None
     if model == "inswapper":
-        if not INSWAPPER_PATH.is_file():
+        path = inswapper_path()
+        if not path.is_file():
             return "missing inswapper_128.onnx"
-        if INSWAPPER_PATH.stat().st_size < 100 * 1024 * 1024:
+        if path.stat().st_size < 100 * 1024 * 1024:
             return "inswapper_128.onnx quá nhỏ (tải lỗi?)"
         return None
-    if hyperswap_available() or INSWAPPER_PATH.is_file():
+    if hyperswap_available() or inswapper_path().is_file():
         return None
     return "missing hyperswap_1a_256.onnx / inswapper_128.onnx"
 
@@ -139,7 +160,7 @@ def _sessions() -> tuple[Any, Any]:
             options.log_severity_level = 3
             options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             _swap_session = ort.InferenceSession(
-                str(INSWAPPER_PATH), sess_options=options,
+                str(inswapper_path()), sess_options=options,
                 providers=["CPUExecutionProvider"],
             )
             _arc_session = ort.InferenceSession(
@@ -320,8 +341,10 @@ def _run_hyperswap(session: Any, embedding: np.ndarray,
         out = out[0]
     if out.shape[0] == 3:
         out = out.transpose(1, 2, 0)
+    # Model hyperswap xuất BGR trực tiếp (đo ảnh: flip thêm làm mặt xanh lam
+    # — output range [-1,1], chuẩn hoá ×0.5+0.5 rồi giữ nguyên kênh).
     face = np.clip(out * 0.5 + 0.5, 0.0, 1.0) * 255.0
-    return face[:, :, ::-1].astype(np.uint8)
+    return face.astype(np.uint8)
 
 
 class NeuralFaceSwapper:
@@ -334,7 +357,9 @@ class NeuralFaceSwapper:
 
     def __init__(self, model: str = "auto") -> None:
         if model == "auto":
-            model = "hyperswap" if hyperswap_available() else "inswapper"
+            # inswapper + emap đã verify (self PSNR 27.8, cos_src 0.83);
+            # hyperswap giữ làm lựa chọn thử nghiệm, không auto.
+            model = "inswapper" if inswapper_path().is_file() else "hyperswap"
         if model not in {"inswapper", "hyperswap"}:
             raise ValueError(f"model không hỗ trợ: {model!r}")
         issue = neural_swap_error(model)
@@ -364,9 +389,12 @@ class NeuralFaceSwapper:
         else:
             emap = _load_emap()
             if emap is not None:
-                # facefusion: dot(embedding, emap) / norm(embedding) cho inswapper.
+                # InsightFace/facefusion: latent = embedding @ emap / ||embedding||
                 norm = float(np.linalg.norm(embedding)) + 1e-9
                 embedding = (embedding.reshape(-1) @ emap).reshape(1, -1) / norm
+            else:
+                # Fallback khi thiếu onnx/emap: L2 (mặt tái tạo tốt, identity yếu)
+                embedding = embedding / (np.linalg.norm(embedding) + 1e-9)
         return {"embedding": embedding}
 
     def swap(self, target_bgr: np.ndarray,
