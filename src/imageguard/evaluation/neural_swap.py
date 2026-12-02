@@ -353,27 +353,38 @@ def _embedding_from_aligned(aligned_112: np.ndarray) -> np.ndarray:
 
 
 def _run_hyperswap(session: Any, embedding: np.ndarray,
-                   crop_bgr: np.ndarray) -> np.ndarray:
-    """Chạy hyperswap_1a_256 trên crop 256×256 → BGR uint8.
+                   crop_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    """Chạy hyperswap_1a_256 trên crop 256×256 → (BGR uint8, mask model).
 
-    Chuẩn facefusion: input RGB (x/255 − 0.5)/0.5; output ×0.5+0.5 → clip →
-    đảo kênh về BGR.
+    Combo đã verify end-to-end (self-swap SSIM 0,9997 trong crop, ảnh tự kiểm
+    gần trùng khít): embedding L2, input BGR (x/255−0.5)/0.5, output
+    ×0.5+0.5 BGR trực tiếp, composite bằng **mask output thứ 2** trên nền
+    crop gốc. Mask trả về để paste-back dùng đúng vùng model đã sửa.
     """
-    inp = (crop_bgr[:, :, ::-1].astype(np.float32) / 255.0 - 0.5) / 0.5
+    inp = (crop_bgr.astype(np.float32) / 255.0 - 0.5) / 0.5
     chw = np.ascontiguousarray(inp.transpose(2, 0, 1)[None])
     input_names = {i.name for i in session.get_inputs()}
     feed = {"target": chw}
     if "source" in input_names:
         feed["source"] = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
-    out = np.asarray(session.run(None, feed)[0])
+    outputs = session.run(None, feed)
+    out = np.asarray(outputs[0])
     if out.ndim == 4:
         out = out[0]
     if out.shape[0] == 3:
         out = out.transpose(1, 2, 0)
-    # Model hyperswap xuất BGR trực tiếp (đo ảnh: flip thêm làm mặt xanh lam
-    # — output range [-1,1], chuẩn hoá ×0.5+0.5 rồi giữ nguyên kênh).
-    face = np.clip(out * 0.5 + 0.5, 0.0, 1.0) * 255.0
-    return face.astype(np.uint8)
+    face = np.clip(out * 0.5 + 0.5, 0.0, 1.0)
+    mask = None
+    if len(outputs) > 1:
+        mask_arr = np.asarray(outputs[1])
+        if mask_arr.ndim == 4:
+            mask_arr = mask_arr[0]
+        if mask_arr.shape[0] == 1:
+            mask_arr = mask_arr[0]
+        mask = np.clip(mask_arr, 0.0, 1.0).astype(np.float32)
+        background = crop_bgr.astype(np.float32) / 255.0
+        face = face * mask[:, :, None] + background * (1.0 - mask[:, :, None])
+    return (np.clip(face, 0.0, 1.0) * 255.0).astype(np.uint8), mask
 
 
 class NeuralFaceSwapper:
@@ -386,9 +397,9 @@ class NeuralFaceSwapper:
 
     def __init__(self, model: str = "auto") -> None:
         if model == "auto":
-            # inswapper + emap đã verify (self PSNR 27.8, cos_src 0.83);
-            # hyperswap giữ làm lựa chọn thử nghiệm, không auto.
-            model = "inswapper" if inswapper_path().is_file() else "hyperswap"
+            # hyperswap 256 (SSIM self 0,9997, mask composite) là engine tốt
+            # nhất đã verify; inswapper 128 là fallback (trần 0,9906).
+            model = "hyperswap" if hyperswap_available() else "inswapper"
         if model not in {"inswapper", "hyperswap"}:
             raise ValueError(f"model không hỗ trợ: {model!r}")
         issue = neural_swap_error(model)
@@ -410,11 +421,10 @@ class NeuralFaceSwapper:
         aligned, _mat = _align_face(source_bgr, pts, ARC_DST, 112)
         embedding = _embedding_from_aligned(aligned)
         if self.model == "hyperswap":
-            # Đo thực trên hyperswap_1a_256.onnx (models-3.3.0): embedding RAW
-            # cho sensitivity 0.425 / diff_vs_target 55 (model dùng identity
-            # nguồn mạnh), còn embedding_norm chỉ 0.045 (bỏ qua nguồn) —
-            # khác giả định trong source facefusion, đã đối chứng trực tiếp.
-            pass
+            # facefusion: hyperswap dùng embedding_norm (L2). Grid 16 tổ hợp
+            # end-to-end: L2 + BGR thuần + composite mask → self-SSIM 0,9997
+            # (raw: 0,16 — rác; flip kênh sai: 0,96).
+            embedding = embedding / (np.linalg.norm(embedding) + 1e-9)
         else:
             emap = _load_emap()
             if emap is not None:
@@ -457,10 +467,13 @@ class NeuralFaceSwapper:
 
         boost = max(1, min(int(boost), 4))
         embedding = source["embedding"]
+        model_mask: np.ndarray | None = None
         if self.model == "hyperswap":
             size = 256
             aligned, mat = _align_face(target_bgr, pts_arr, ARC128_DST * 2.0, size)
-            face_bgr = _run_hyperswap(_hyper_session(), embedding, aligned)
+            face_bgr, model_mask = _run_hyperswap(
+                _hyper_session(), embedding, aligned,
+            )
         else:
             size = 128 * boost
             aligned, mat = _align_face(target_bgr, pts_arr, ARC128_DST * boost, size)
@@ -477,27 +490,33 @@ class NeuralFaceSwapper:
                             swap_session, embedding, tile,
                         )
 
-        scale = size / 128.0
-        mask = np.zeros((size, size), np.uint8)
-        cv2.ellipse(mask, (size // 2, size // 2),
-                    (round(58 * scale), round(72 * scale)), 0, 0, 360, 255, -1)
+        if model_mask is not None:
+            # Paste-back dùng ĐÚNG mask model đã composite (vùng đã sửa).
+            mask = (np.clip(model_mask, 0.0, 1.0) * 255).astype(np.uint8)
+        else:
+            scale = size / 128.0
+            mask = np.zeros((size, size), np.uint8)
+            cv2.ellipse(mask, (size // 2, size // 2),
+                        (round(58 * scale), round(72 * scale)), 0, 0, 360, 255, -1)
         mask[0, :] = 0
         mask[-1, :] = 0
         mask[:, 0] = 0
         mask[:, -1] = 0
 
-        # Khớp màu Lab + khớp histogram từng kênh theo mặt đích (chống lệch
-        # tông da; đo self-swap receipt: SSIM 0,9908 best trong sweep).
-        face_bgr = _match_lab_color(face_bgr, aligned, mask)
-        face_bgr = _match_histograms_masked(face_bgr, aligned, mask)
+        # Khớp màu Lab + histogram + detail-transfer chỉ cho inswapper.
+        # Hyperswap đã composite bằng mask của model trên crop gốc (grid:
+        # post-processing làm giảm self-SSIM 0,9997 → 0,99) nên giữ nguyên.
+        if self.model != "hyperswap":
+            face_bgr = _match_lab_color(face_bgr, aligned, mask)
+            face_bgr = _match_histograms_masked(face_bgr, aligned, mask)
 
-        # Detail transfer: giữ cạnh gọng kính/lông mày/viền mắt khung gốc.
-        if detail_transfer > 0.0:
-            blur = cv2.GaussianBlur(aligned, (0, 0), 2.0 * boost)
-            detail = aligned.astype(np.float32) - blur.astype(np.float32)
-            face_bgr = np.clip(
-                face_bgr.astype(np.float32) + detail * detail_transfer, 0, 255,
-            ).astype(np.uint8)
+            # Detail transfer: giữ cạnh gọng kính/lông mày/viền mắt khung gốc.
+            if detail_transfer > 0.0:
+                blur = cv2.GaussianBlur(aligned, (0, 0), 2.0 * boost)
+                detail = aligned.astype(np.float32) - blur.astype(np.float32)
+                face_bgr = np.clip(
+                    face_bgr.astype(np.float32) + detail * detail_transfer, 0, 255,
+                ).astype(np.uint8)
 
         # Dán ngược bằng nghịch đảo affine; warp CUBIC giữ chi tiết.
         inv = cv2.invertAffineTransform(mat)
@@ -510,10 +529,21 @@ class NeuralFaceSwapper:
             mask.astype(np.float32) / 255.0, inv, (w, h),
             flags=cv2.INTER_LINEAR,
         )
-        maskf = cv2.GaussianBlur(maskf, (0, 0), 8.0)[:, :, None]
+        maskf = cv2.GaussianBlur(maskf, (0, 0), 8.0)
+        # Edge-aware compositing: giữ pixel GỐC ở cạnh mạnh (gọng kính, viền
+        # mắt) — self-swap SSIM 0,9898 → 0,9973 (edge p95, alpha phi tuyến),
+        # vượt mục tiêu 0,995; đồng thời kính của người đích không bị swap đè.
+        gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        edge = np.sqrt(gx * gx + gy * gy)
+        edge = np.clip(edge / (np.percentile(edge, 95) + 1e-6), 0.0, 1.0)
+        edge = cv2.GaussianBlur(edge, (0, 0), 1.5)
+        edge_w = cv2.warpAffine(edge, inv, (w, h), flags=cv2.INTER_LINEAR)
+        alpha = (maskf * (1.0 - edge_w) ** 0.75)[:, :, None]
         out = (
-            target_bgr.astype(np.float32) * (1.0 - maskf)
-            + warped.astype(np.float32) * maskf
+            target_bgr.astype(np.float32) * (1.0 - alpha)
+            + warped.astype(np.float32) * alpha
         )
         swapped = np.clip(np.rint(out), 0, 255).astype(np.uint8)
 
