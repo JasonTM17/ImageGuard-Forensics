@@ -12,8 +12,8 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
   đoạn ngữ nghĩa BiSeNet 19 lớp + occlusion XSeg**, hòa trộn kim tự tháp
   Laplacian 4 tầng, khớp shading CIELab cục bộ, lọc mốc One-Euro chống rung
   video; sửa thứ tự kênh RGB theo spec model và bỏ lỗi bình phương mask khi
-  composite. Đo cross-swap trên ảnh camera thật: `cos_src=+0,656`,
-  landmark drift `6,2px (2,1%)`, SSIM khung `0,982`, mask phủ trọn mặt —
+  composite. Đo cross-swap trên ảnh camera thật: `cos_src=+0,573`,
+  landmark drift `6,2px (2,1%)`, SSIM khung `0,970`, mask phủ trọn mặt —
   regression `tests/test_neural_swap.py::test_neural_swap_identity_and_pose_transfer`.
 - **`deepfake_physics` (method mới, SUSPICIOUS-capable):** Bayer CFA KV-SRM
   gap + Color-Difference SRM ratio trên **pixel gốc chưa warp**, dốc phổ

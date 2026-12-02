@@ -66,8 +66,9 @@ Hai nhánh sàng lọc mới (2026-12-02):
   Laplacian Pyramid** (`--engine neural`, tải một lần bằng
   `scripts/download_neural_swap.py`; CPU ~1,2–1,7 s/khung; licence nghiên cứu
   phi thương mại) — chọn được ảnh mặt nguồn bằng `--source-face` hoặc combo
-  "Khuôn mặt nguồn → Chọn tệp…" trong GUI. Đo trên webcam thật: `cos_src`
-  0,656 / `cos_tgt` 0,116, landmark drift 6,2 px, SSIM khung 0,982; ảnh gốc
+  "Khuôn mặt nguồn → Chọn tệp…" trong GUI. Đo trên webcam thật (script
+  `verify_facefit_physics.py`, 03/12): `cos_src` 0,573 / `cos_tgt` 0,144,
+  landmark drift 6,2 px, SSIM khung 0,970; ảnh gốc
   0/6 nghi vấn so với deepfake 6/6. **Lỗi "chỉ phủ nửa mặt" của engine
   classical đã được sửa** bằng mask source-space + khớp tông da median; fallback
   vẫn có thể lộ gọng kính nên dùng neural cho demo — chi tiết:

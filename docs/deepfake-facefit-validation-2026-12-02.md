@@ -5,6 +5,13 @@ môi trường thật: hai camera cục bộ (webcam laptop `dev0`, camera USB `
 bộ model ONNX đã pin SHA-256, và đúng pipeline shipped (không script ngoại lệ).
 Mọi số là **thực đo**, không phải giá trị tham chiếu từ tài liệu cũ.
 
+> **Chạy lại 2026-12-03 (sau tinh chỉnh 68-point/semantic):**
+> `scripts\verify_facefit_physics.py` cho boost=1: `cos_src = +0,573`,
+> `cos_tgt = +0,144`, drift `6,2 px (2,1 %)`, SSIM khung `0,970`,
+> mask `13,1 %`; boost=2: `0,570 / 0,155 / 6,2 px / 0,971 / 13,2 %`.
+> Bảng face-fit bên dưới là lần đo 02/12 trước tinh chỉnh cuối; các bảng
+> physics/camera giữ nguyên làm nhật ký ca trực, số hiện tại lấy từ script.
+
 ## 1. Engine gắn mặt — "sát khuôn mặt" đến đâu?
 
 Pipeline neural full-face (HyperSwap-256 + ArcFace w600k + 2DFAN-4 refine 68
