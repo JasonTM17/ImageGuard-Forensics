@@ -66,6 +66,9 @@ def main() -> int:
                     help="thư mục evidence (mặc định: data/camera_demo)")
     ap.add_argument("--methods", default="deepfake,deepfake_ml,deepfake_screen",
                     help="bộ dò quét từng khung (mặc định cues + GenConViT + CoC)")
+    ap.add_argument("--neural", action="store_true",
+                    help="engine neural inswapper_128 (mặt gắn phủ trọn khuôn mặt; "
+                         "cần scripts/download_neural_swap.py)")
     args = ap.parse_args()
 
     if args.probe:
@@ -113,6 +116,7 @@ def main() -> int:
             indices, _load_face(source_path), out_dir,
             frame_count=args.frames, frame_interval_s=args.interval,
             methods=methods, source_face_label=source_path.name,
+            engine="neural" if args.neural else "poisson",
             progress_cb=_progress,
         )
     except ValueError as exc:

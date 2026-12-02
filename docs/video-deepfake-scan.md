@@ -128,6 +128,23 @@ video real/fake đã biết nhãn, rồi xuất JSON để scanner dùng:
 - Giới hạn ghi trong file: frame cùng video tương quan → AUC cấp khung lạc
   quan; cỡ mẫu nhỏ — minh hoạ quy trình, không phải benchmark.
 
+## Hai engine gắn mặt: Poisson classical và NEURAL inswapper (AI)
+
+- **Poisson classical** (mặc định, không cần model): YuNet + CIELab + Poisson
+  hòa trộn trên ellipse phủ má/cằm/trán (bán trục 0.50W×0.60H).
+- **NEURAL inswapper** (`--neural` / combo "Engine: Neural" trong GUI F9):
+  tải 2 model ONNX một lần bằng `scripts/download_neural_swap.py` (pin
+  SHA-256): `inswapper_128.onnx` (554 MB, sinh mặt 128×128) +
+  `w600k_r50.onnx` (174 MB, ArcFace embedding mặt nguồn). Mặt gắn **phủ trọn
+  khuôn mặt**, tự nhiên hơn hẳn Poisson — chạy CPU ~1,2 s/khung. Licence
+  InsightFace: nghiên cứu phi thương mại (dùng trên người đồng ý cho kịch
+  bản kiểm chứng).
+- **Chọn ảnh mặt nguồn**: `--source-face <ảnh>` (CLI) hoặc combo "Khuôn mặt
+  nguồn" + **Chọn tệp…** trong Phòng trình diễn (GUI, áp dụng cho F5 và F9).
+- Kết quả neural thực đo (5s webcam, 12 khung mẫu): gốc 0/12 (GenConViT TB
+  0,093) vs **deepfake neural 12/12 (TB 1,000)** — model vẫn bắt được bản
+  gắn mặt AI dù tự nhiên hơn.
+
 ## Sharpness-aware sampling (lọc khung mờ)
 
 Scanner đọc thêm tối đa `video_scan.sharpness_retries` khung kế khi khung

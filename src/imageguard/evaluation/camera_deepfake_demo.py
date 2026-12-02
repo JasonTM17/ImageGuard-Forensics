@@ -244,6 +244,7 @@ def run_camera_deepfake_control(
     cfg: ThresholdSet | None = None,
     blend_mode: str = "poisson",
     smooth_skin: bool = True,
+    engine: str = "poisson",
     source_face_label: str = "",
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
@@ -252,7 +253,8 @@ def run_camera_deepfake_control(
 
     Raise ``ValueError`` cho lỗi hạ tầng (YuNet/mặt nguồn/camera) —
     caller (CLI/GUI) quyết định cách hiển thị. Chạy được với webcam nội bộ
-    (index 0) lẫn camera USB ngoài (index ≥ 1).
+    (index 0) lẫn camera USB ngoài (index ≥ 1). ``engine="neural"`` dùng
+    inswapper_128+arcface (phủ trọn khuôn mặt) thay Poisson classical.
     """
     yunet_err = yunet_integrity_error()
     if yunet_err is not None:
@@ -261,6 +263,8 @@ def run_camera_deepfake_control(
         raise ValueError("frame_count phải >= 1")
     if not 0.0 < frame_interval_s <= 5.0:
         raise ValueError("frame_interval_s phải trong (0, 5]")
+    if engine not in {"poisson", "neural"}:
+        raise ValueError(f"engine không hỗ trợ: {engine!r} (poisson|neural)")
 
     cfg = cfg or load_thresholds()
     out = Path(out_dir)
@@ -299,18 +303,30 @@ def run_camera_deepfake_control(
         raise ValueError("camera không trả về khung nào")
 
     # --- 2. gắn mặt deepfake từng khung ---
-    _p(0.35, "gắn mặt Deepfake (YuNet + CIELab + Poisson) từng khung")
-    prepared = prepare_source_face(source_bgr, label="camera-demo-source")
+    if engine == "neural":
+        _p(0.35, "gắn mặt Deepfake NEURAL (inswapper_128 + arcface) từng khung")
+        from imageguard.evaluation.neural_swap import NeuralFaceSwapper
+
+        swapper = NeuralFaceSwapper()
+        neural_prepared = swapper.prepare_source(source_bgr)
+        prepared = None
+    else:
+        _p(0.35, "gắn mặt Deepfake (YuNet + CIELab + Poisson) từng khung")
+        prepared = prepare_source_face(source_bgr, label="camera-demo-source")
+        swapper = None
     swapped: list[np.ndarray] = []
     sample_orig = sample_fake = None
     for i, frame in enumerate(frames):
         if cancel is not None and cancel.is_set():
             raise ValueError("đã huỷ giữa lúc gắn mặt")
         try:
-            fake_frame, _meta = synthesize_face_swap_prepared(
-                frame, prepared,
-                blend_mode=blend_mode, smooth_skin=smooth_skin,
-            )
+            if swapper is not None:
+                fake_frame, _meta = swapper.swap(frame, neural_prepared)
+            else:
+                fake_frame, _meta = synthesize_face_swap_prepared(
+                    frame, prepared,
+                    blend_mode=blend_mode, smooth_skin=smooth_skin,
+                )
         except ValueError:
             continue  # khung không có mặt — loại khỏi chân deepfake
         swapped.append(fake_frame)
@@ -343,6 +359,7 @@ def run_camera_deepfake_control(
         "source_face": source_face_label or prepared.label or "source",
         "blend_mode": blend_mode,
         "smooth_skin": smooth_skin,
+        "engine": engine,
         "methods": specs,
         "legs": legs,
         "disclaimer": CAMERA_CONTROL_DISCLAIMER,
@@ -447,6 +464,7 @@ def run_multi_camera_deepfake_control(
     cfg: ThresholdSet | None = None,
     blend_mode: str = "poisson",
     smooth_skin: bool = True,
+    engine: str = "poisson",
     source_face_label: str = "",
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
@@ -489,6 +507,7 @@ def run_multi_camera_deepfake_control(
                 frame_count=frame_count, frame_interval_s=frame_interval_s,
                 warmup_frames=warmup_frames, methods=methods, cfg=cfg,
                 blend_mode=blend_mode, smooth_skin=smooth_skin,
+                engine=engine,
                 source_face_label=source_face_label,
                 progress_cb=_cb, cancel=cancel,
             )

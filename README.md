@@ -61,13 +61,14 @@ Hai nhánh sàng lọc mới (2026-12-02):
   `python scripts\demo_camera_deepfake.py --probe` dò thiết bị + chẩn đoán
   quang học; `--camera 0 1` chạy vòng đối chứng độc lập trên nhiều camera
   (webcam + camera USB ngoài), mỗi camera một evidence subdir, camera lỗi
-  không huỷ camera còn lại. **GUI:** trong Phòng trình diễn trực tiếp
-  (Ctrl+Shift+D), nút **Đối chứng Burst đa Camera (F9)** chạy cùng luồng
-  này ngay trên app. Thực đo trên webcam máy: khung gốc **0/5 nghi vấn**
-  (GenConViT TB 0,092) vs khung gắn deepfake **5/5 nghi vấn (GenConViT TB
-  1,000, CoC 0,950)** — bằng chứng demo trực quan nhất; kịch bản bảo vệ
-  5 phút có sẵn bước F9 trong
-  [`docs/report/Kich_ban_Demo_5_phut_ImageGuard.md`](docs/report/Kich_ban_Demo_5_phut_ImageGuard.md).
+  không huỷ camera còn lại. **Hai engine gắn mặt**: Poisson classical hoặc
+  **NEURAL inswapper_128 + ArcFace** (`--neural`, tải một lần bằng
+  `scripts/download_neural_swap.py`, phủ trọn khuôn mặt, CPU ~1,2s/khung;
+  licence nghiên cứu phi thương mại) — chọn được ảnh mặt nguồn bằng
+  `--source-face` hoặc combo "Khuôn mặt nguồn → Chọn tệp…" trong GUI.
+  Thực đo webcam: khung gốc **0/12 nghi vấn** (GenConViT 0,093) vs deepfake
+  neural **12/12 nghi vấn (GenConViT 1,000)** — model bắt được cả bản gắn
+  mặt AI tự nhiên.
 - **Quay video trực tiếp từ camera rồi gắn Deepfake & quét lại** — đúng
   kịch bản "vừa quay vừa gắn deepfake rồi cho model phân tích video":
   `python scripts\demo_camera_video_deepfake.py --camera 0 1 --record-seconds 6`

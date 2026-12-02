@@ -83,6 +83,7 @@ def synthesize_face_swap_video(
     smooth_skin: bool = True,
     detect_max_side: int = 640,
     enhance_realism: bool = False,
+    engine: str = "poisson",
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -95,7 +96,18 @@ def synthesize_face_swap_video(
     err = yunet_integrity_error()
     if err is not None:
         raise ValueError(f"Mô hình YuNet chưa sẵn sàng ({err}).")
-    prepared = prepare_source_face(source_bgr, label="video-demo-source")
+    if engine not in {"poisson", "neural"}:
+        raise ValueError(f"engine không hỗ trợ: {engine!r} (poisson|neural)")
+    neural_swapper = None
+    neural_source = None
+    if engine == "neural":
+        from imageguard.evaluation.neural_swap import NeuralFaceSwapper
+
+        neural_swapper = NeuralFaceSwapper()
+        neural_source = neural_swapper.prepare_source(source_bgr)
+        prepared = None
+    else:
+        prepared = prepare_source_face(source_bgr, label="video-demo-source")
 
     cap = cv2.VideoCapture(str(video_in))
     if not cap.isOpened():
@@ -128,12 +140,15 @@ def synthesize_face_swap_video(
                 break
             total += 1
             try:
-                out_frame, _meta = synthesize_face_swap_prepared(
-                    frame, prepared,
-                    blend_mode=blend_mode, smooth_skin=smooth_skin,
-                    detect_max_side=detect_max_side,
-                    enhance_realism=enhance_realism,
-                )
+                if neural_swapper is not None:
+                    out_frame, _meta = neural_swapper.swap(frame, neural_source)
+                else:
+                    out_frame, _meta = synthesize_face_swap_prepared(
+                        frame, prepared,
+                        blend_mode=blend_mode, smooth_skin=smooth_skin,
+                        detect_max_side=detect_max_side,
+                        enhance_realism=enhance_realism,
+                    )
             except ValueError:
                 # khung không có mặt (hoặc affine hỏng) → giữ nguyên khung
                 out_frame = frame
@@ -275,6 +290,7 @@ def run_video_deepfake_control(
     blend_mode: str = "poisson",
     smooth_skin: bool = True,
     enhance_realism: bool = False,
+    engine: str = "poisson",
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -286,6 +302,8 @@ def run_video_deepfake_control(
     khôi phục vi kết cấu + khớp hạt nhiễu (xem face_swap_demo).
     """
     video = Path(video_path)
+    if engine not in {"poisson", "neural"}:
+        raise ValueError(f"engine không hỗ trợ: {engine!r} (poisson|neural)")
     if not video.is_file():
         raise ValueError(f"Không phải file tồn tại: {video.name}")
     out = Path(out_dir)
@@ -316,6 +334,7 @@ def run_video_deepfake_control(
         video, fake_path, source_bgr,
         blend_mode=blend_mode, smooth_skin=smooth_skin,
         enhance_realism=enhance_realism,
+        engine=engine,
         progress_cb=lambda f, s: _p(0.35 + 0.3 * f, s),
         cancel=cancel,
     )
@@ -346,6 +365,7 @@ def run_video_deepfake_control(
         "blend_mode": blend_mode,
         "smooth_skin": smooth_skin,
         "enhance_realism": enhance_realism,
+        "engine": engine,
         "synth": {
             "frames_total": synth["frames_total"],
             "frames_with_face": synth["frames_with_face"],

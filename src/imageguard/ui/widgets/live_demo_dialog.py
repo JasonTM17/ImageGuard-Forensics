@@ -353,6 +353,15 @@ class LiveDemoStudioDialog(QDialog):
         self.spin_burst_frames.setValue(5)
         apply_a11y(self.spin_burst_frames, strings.LIVE_DEMO_BURST_FRAMES_LBL)
         burst_row.addWidget(self.spin_burst_frames)
+        burst_row.addWidget(QLabel("Engine:"))
+        self.cmb_burst_engine = QComboBox()
+        self.cmb_burst_engine.addItem("Poisson (classical)", "poisson")
+        self.cmb_burst_engine.addItem("Neural inswapper (AI)", "neural")
+        self.cmb_burst_engine.setToolTip(
+            "Neural cần scripts/download_neural_swap.py (inswapper_128 + arcface); "
+            "mặt gắn phủ trọn khuôn mặt và tự nhiên hơn Poisson."
+        )
+        burst_row.addWidget(self.cmb_burst_engine)
         rl.addLayout(burst_row)
 
         self.progress = QProgressBar()
@@ -724,6 +733,17 @@ class LiveDemoStudioDialog(QDialog):
             return
         self.stop_live_preview()
         frame_count = int(self.spin_burst_frames.value())
+        engine = str(self.cmb_burst_engine.currentData() or "poisson")
+        if engine == "neural":
+            from imageguard.evaluation.neural_swap import neural_swap_error
+
+            issue = neural_swap_error()
+            if issue is not None:
+                self._show_error(
+                    f"Engine neural chưa sẵn sàng ({issue}) — chạy "
+                    "scripts/download_neural_swap.py rồi thử lại."
+                )
+                return
         self.progress.setValue(3)
         self.lbl_compare_status.setText("Đang dò camera khả dụng…")
         source_bgr = prepared.bgr
@@ -749,6 +769,7 @@ class LiveDemoStudioDialog(QDialog):
                 devices, source_bgr, data_root() / "camera_demo",
                 frame_count=frame_count, frame_interval_s=0.5,
                 warmup_frames=3, methods=["deepfake", "deepfake_ml", "deepfake_screen"],
+                engine=engine,
                 source_face_label=source_label,
                 progress_cb=lambda frac, stage: (
                     None if cancel_ev.is_set()

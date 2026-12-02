@@ -1,0 +1,163 @@
+"""Tải & xác thực 2 model neural face-swap vào ``models/`` (pin SHA-256).
+
+- ``inswapper_128.onnx`` — InsightFace inswapper (face-swap generator, ONNX CPU)
+- ``w600k_r50.onnx`` — ArcFace w600k (embedding mặt nguồn cho inswapper)
+
+Nguồn mirror cộng đồng trên HuggingFace; trọng số gốc InsightFace phát hành
+cho **nghiên cứu phi thương mại** (xem docs/third-party-models.md). Không tự
+tải lúc runtime — chỉ chạy script này một lần.
+
+  .\\.venv\\Scripts\\python.exe scripts\\download_neural_swap.py
+  .\\.venv\\Scripts\\python.exe scripts\\download_neural_swap.py --check
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from imageguard.core.paths import model_root
+
+try:  # chạy trực tiếp (scripts/) hoặc import qua package test
+    from scripts.download_models import (
+        ModelSpec,
+        _HttpsOnlyRedirectHandler,
+        verify_local_file,
+    )
+except ModuleNotFoundError:  # pragma: no cover - đường chạy script trực tiếp
+    from download_models import (  # type: ignore[no-redef]
+        ModelSpec,
+        _HttpsOnlyRedirectHandler,
+        verify_local_file,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class HfSpec:
+    spec: ModelSpec
+    url: str
+
+
+NEURAL_SPECS: tuple[HfSpec, ...] = (
+    HfSpec(
+        ModelSpec(
+            key="inswapper",
+            filename="inswapper_128.onnx",
+            size=554_253_681,
+            sha256="e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af",
+            license_note="InsightFace inswapper — nghiên cứu phi thương mại",
+            role="Neural face-swap generator (engine neural)",
+        ),
+        "https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx",
+    ),
+    HfSpec(
+        ModelSpec(
+            key="arcface",
+            filename="w600k_r50.onnx",
+            size=174_383_860,
+            sha256="4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+            license_note="InsightFace ArcFace w600k — nghiên cứu phi thương mại",
+            role="Face embedding cho inswapper",
+        ),
+        "https://huggingface.co/richarrrddd/w600k_r50_v1/resolve/main/w600k_r50.onnx",
+    ),
+)
+
+
+def _models_dir() -> Path:
+    target = model_root() / "models"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def fetch(spec: HfSpec, models_dir: Path, force: bool = False) -> str:
+    import hashlib
+    import os
+    import ssl
+    import tempfile
+    import urllib.parse
+    import urllib.request
+
+    dest = models_dir / spec.spec.filename
+    ok, _reason = verify_local_file(dest, spec.spec)
+    if ok and not force:
+        return "verified_existing"
+    ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        _HttpsOnlyRedirectHandler(), urllib.request.HTTPSHandler(context=ctx),
+    )
+    req = urllib.request.Request(
+        spec.url, headers={"User-Agent": "ImageGuard-NeuralFetcher/1.0"},
+    )
+    digest = hashlib.sha256()
+    written = 0
+    tmp_path: Path | None = None
+    try:
+        with opener.open(req, timeout=180) as resp:
+            final = str(getattr(resp, "geturl", lambda: spec.url)())
+            if urllib.parse.urlsplit(final).scheme.lower() != "https":
+                raise ValueError(f"URL phản hồi không HTTPS: {final!r}")
+            with tempfile.NamedTemporaryFile(
+                dir=dest.parent, prefix=f".{spec.spec.key}-", suffix=".tmp",
+                delete=False,
+            ) as tmp_fh:
+                tmp_path = Path(tmp_fh.name)
+                while chunk := resp.read(1024 * 1024):
+                    written += len(chunk)
+                    if written > spec.spec.size:
+                        raise ValueError(f"{spec.spec.filename}: vượt size pin")
+                    digest.update(chunk)
+                    tmp_fh.write(chunk)
+                tmp_fh.flush()
+                os.fsync(tmp_fh.fileno())
+        if written != spec.spec.size:
+            raise ValueError(
+                f"{spec.spec.filename}: size {written} != pin {spec.spec.size}"
+            )
+        if digest.hexdigest() != spec.spec.sha256:
+            raise ValueError(f"{spec.spec.filename}: sha256 không khớp pin")
+        tmp_path.replace(dest)
+        return "downloaded"
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--check", action="store_true", help="chỉ verify, không tải")
+    ap.add_argument("--force", action="store_true", help="tải lại")
+    args = ap.parse_args()
+
+    dest_dir = _models_dir()
+    failures = 0
+    for spec in NEURAL_SPECS:
+        dest = dest_dir / spec.spec.filename
+        if args.check:
+            ok, reason = verify_local_file(dest, spec.spec)
+            print(f"{'OK ' if ok else 'BAD'} {spec.spec.filename}: {reason}")
+            failures += 0 if ok else 1
+            continue
+        try:
+            status = fetch(spec, dest_dir, force=args.force)
+            print(f"{status:17s} {spec.spec.filename} ({spec.spec.size} bytes)")
+        except Exception as exc:  # noqa: BLE001 - báo gọn cho CLI
+            print(f"FAIL             {spec.spec.filename}: {exc}")
+            failures += 1
+    if failures:
+        print(f"{failures} mục thất bại", file=sys.stderr)
+        return 1
+    if not args.check:
+        print(f"xong — model tại {dest_dir}; dùng scripts/demo_camera_video_deepfake.py --neural")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

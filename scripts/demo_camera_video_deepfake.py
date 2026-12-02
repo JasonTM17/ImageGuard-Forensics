@@ -89,6 +89,9 @@ def main() -> int:
     ap.add_argument("--realism", action="store_true",
                     help="chế độ khó: gắn mặt có khôi phục vi kết cấu + khớp "
                          "hạt nhiễu cảm biến (khó phát hiện hơn)")
+    ap.add_argument("--neural", action="store_true",
+                    help="dùng engine neural inswapper_128+arcface (mặt gắn tự "
+                         "nhiên phủ trọn khuôn mặt; cần scripts/download_neural_swap.py)")
     ap.add_argument("--self-face", action="store_true",
                     help="dùng chính khung đầu của clip làm mặt nguồn (self-swap: "
                          "cùng danh tính + cùng ánh sáng — kịch bản khó nhất)")
@@ -119,7 +122,8 @@ def main() -> int:
     print(f"Camera     : device {indices} · quay {args.record_seconds}s @ {args.fps}fps")
     print(f"Mặt nguồn : {source_path.name}"
           + (" → SELF-FACE (khung đầu mỗi clip)" if args.self_face else ""))
-    print(f"Chế độ     : {'KHÓ (realism)' if args.realism else 'chuẩn'}")
+    print(f"Chế độ     : {'KHÓ (realism)' if args.realism else 'chuẩn'}"
+          + (" · engine NEURAL (inswapper_128)" if args.neural else " · engine Poisson"))
     print(f"Evidence   : {out_root}")
     print()
 
@@ -148,6 +152,7 @@ def main() -> int:
                 methods=methods,
                 max_frames=args.max_frames,
                 enhance_realism=args.realism,
+                engine="neural" if args.neural else "poisson",
             )
         except ValueError as exc:
             print(f"  LỖI đối chứng: {exc}")

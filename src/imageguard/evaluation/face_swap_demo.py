@@ -153,10 +153,13 @@ def synthesize_face_swap_prepared(
     )
 
     _, _, tw, th = target_bbox
+    # Tâm ellipse theo trung bình 5 mốc; bán trục rộng hơn bản cũ để phủ
+    # gần trọn khuôn mặt (má/cằm/trán) thay vì chỉ vùng giữa — người xem
+    # trước đây thấy "không bao quát mặt".
     cx = round(float(np.mean(dst_pts[:, 0])))
-    cy = round(float(np.mean(dst_pts[:, 1])) + 0.03 * th)
-    ax = max(14, round(tw * 0.44))
-    ay = max(18, round(th * 0.50))
+    cy = round(float(np.mean(dst_pts[:, 1])) + 0.02 * th)
+    ax = max(16, round(tw * 0.50))
+    ay = max(20, round(th * 0.60))
 
     mask = np.zeros((h, w), dtype=np.uint8)
     cv2.ellipse(mask, (cx, cy), (ax, ay), 0, 0, 360, 255, -1)
