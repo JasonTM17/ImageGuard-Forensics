@@ -59,6 +59,8 @@ def _match_lab_color(
     t_lab = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     w_lab = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     region = mask_u8 > 0
+    if not np.any(region):
+        return warped_bgr.copy()
     for ch in range(3):
         t_mean = float(t_lab[:, :, ch][region].mean())
         t_std = float(t_lab[:, :, ch][region].std()) + 1e-5
@@ -70,6 +72,77 @@ def _match_lab_color(
             255.0,
         )
     return cv2.cvtColor(w_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def laplacian_pyramid_blend(
+    target_bgr: np.ndarray,
+    warped_bgr: np.ndarray,
+    alpha_1ch: np.ndarray,
+    *,
+    levels: int = 4,
+) -> np.ndarray:
+    """Hòa trộn đa băng tần Laplacian Pyramid (Burt & Adelson, ACM TOG 1983).
+
+    Chỉ xử lý trên bounding box vùng mask (+ lề) để giữ tốc độ cao trên khung
+    720p/1080p: tần số thấp chuyển màu/sáng mượt, tần số cao giữ sắc nét chi tiết.
+    """
+    ys, xs = np.where(alpha_1ch > 0.002)
+    if ys.size == 0:
+        return target_bgr.copy()
+    h, w = target_bgr.shape[:2]
+    pad = 1 << (levels + 1)
+    y0, y1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + pad + 1)
+    x0, x1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + pad + 1)
+    rh, rw = y1 - y0, x1 - x0
+    min_dim = 1 << levels
+    if rh < min_dim or rw < min_dim:
+        a = np.clip(alpha_1ch, 0.0, 1.0)[:, :, None]
+        blended = target_bgr.astype(np.float32) * (1.0 - a) + warped_bgr.astype(np.float32) * a
+        return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+
+    ph = (min_dim - rh % min_dim) % min_dim
+    pw = (min_dim - rw % min_dim) % min_dim
+    t_roi = cv2.copyMakeBorder(
+        target_bgr[y0:y1, x0:x1].astype(np.float32), 0, ph, 0, pw, cv2.BORDER_REFLECT_101,
+    )
+    s_roi = cv2.copyMakeBorder(
+        warped_bgr[y0:y1, x0:x1].astype(np.float32), 0, ph, 0, pw, cv2.BORDER_REFLECT_101,
+    )
+    a_roi = cv2.copyMakeBorder(
+        np.clip(alpha_1ch[y0:y1, x0:x1], 0.0, 1.0).astype(np.float32),
+        0, ph, 0, pw, cv2.BORDER_CONSTANT, value=0.0,
+    )
+
+    gp_a = [a_roi[:, :, None]]
+    gp_t = [t_roi]
+    gp_s = [s_roi]
+    for _ in range(levels):
+        nxt_a = cv2.pyrDown(gp_a[-1])
+        gp_a.append(nxt_a[:, :, None] if nxt_a.ndim == 2 else nxt_a)
+        gp_t.append(cv2.pyrDown(gp_t[-1]))
+        gp_s.append(cv2.pyrDown(gp_s[-1]))
+
+    lp_t = [gp_t[-1]]
+    lp_s = [gp_s[-1]]
+    for i in range(levels - 1, -1, -1):
+        up_t = cv2.pyrUp(gp_t[i + 1], dstsize=(gp_t[i].shape[1], gp_t[i].shape[0]))
+        up_s = cv2.pyrUp(gp_s[i + 1], dstsize=(gp_s[i].shape[1], gp_s[i].shape[0]))
+        lp_t.append(gp_t[i] - up_t)
+        lp_s.append(gp_s[i] - up_s)
+
+    ls = []
+    for l_t, l_s, m_a in zip(lp_t, lp_s, gp_a[::-1], strict=True):
+        if m_a.ndim == 2:
+            m_a = m_a[:, :, None]
+        ls.append(l_t * (1.0 - m_a) + l_s * m_a)
+
+    acc = ls[0]
+    for i in range(1, len(ls)):
+        acc = cv2.pyrUp(acc, dstsize=(ls[i].shape[1], ls[i].shape[0])) + ls[i]
+
+    out = target_bgr.copy()
+    out[y0:y1, x0:x1] = np.clip(np.rint(acc[:rh, :rw]), 0, 255).astype(np.uint8)
+    return out
 
 
 def prepare_source_face(
@@ -152,22 +225,67 @@ def synthesize_face_swap_prepared(
         borderMode=cv2.BORDER_REFLECT_101,
     )
 
+    # 1) Mặt nạ phần khuôn mặt hợp lệ của ảnh nguồn sau warp (loại nền/tường/áo
+    #    ngoài source_bbox và tránh vệt phản chiếu cạnh ảnh).
+    sh, sw = source_bgr.shape[:2]
+    sbx, sby, sbw, sbh = source_bbox
+    src_valid = np.zeros((sh, sw), dtype=np.uint8)
+    scx = round(sbx + sbw * 0.5)
+    scy = round(sby + sbh * 0.5)
+    sax = max(8, round(sbw * 0.45))
+    say = max(10, round(sbh * 0.50))
+    cv2.ellipse(src_valid, (scx, scy), (sax, say), 0, 0, 360, 255, -1)
+    src_margin = max(2, min(sh, sw) // 32)
+    if sh > 2 * src_margin and sw > 2 * src_margin:
+        src_valid[:src_margin, :] = 0
+        src_valid[-src_margin:, :] = 0
+        src_valid[:, :src_margin] = 0
+        src_valid[:, -src_margin:] = 0
+    warped_valid = cv2.warpAffine(
+        src_valid,
+        mat,
+        (w, h),
+        flags=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+
+    # 2) Oval giải phẫu xoay theo góc nghiêng hai mắt (tránh tràn xuống cổ/áo).
     _, _, tw, th = target_bbox
-    # Tâm ellipse theo trung bình 5 mốc; bán trục rộng hơn bản cũ để phủ
-    # gần trọn khuôn mặt (má/cằm/trán) thay vì chỉ vùng giữa — người xem
-    # trước đây thấy "không bao quát mặt".
-    cx = round(float(np.mean(dst_pts[:, 0])))
-    cy = round(float(np.mean(dst_pts[:, 1])) + 0.02 * th)
-    ax = max(16, round(tw * 0.50))
-    ay = max(20, round(th * 0.60))
+    dst_f = np.asarray(dst_pts, dtype=np.float32)
+    eye_mid = 0.5 * (dst_f[0] + dst_f[1])
+    mouth_mid = 0.5 * (dst_f[3] + dst_f[4])
+    eye_dist = float(np.linalg.norm(dst_f[1] - dst_f[0]))
+    face_h = float(np.linalg.norm(mouth_mid - eye_mid))
+    angle_deg = float(np.degrees(np.arctan2(dst_f[1, 1] - dst_f[0, 1], dst_f[1, 0] - dst_f[0, 0])))
+    center_pt = eye_mid + 0.48 * (mouth_mid - eye_mid)
+    cx = max(0, min(w - 1, round(float(center_pt[0]))))
+    cy = max(0, min(h - 1, round(float(center_pt[1]))))
+    ax = max(16, round(max(tw * 0.54, eye_dist * 1.30)))
+    ay = max(20, round(max(th * 0.64, face_h * 1.62)))
 
     mask = np.zeros((h, w), dtype=np.uint8)
-    cv2.ellipse(mask, (cx, cy), (ax, ay), 0, 0, 360, 255, -1)
-    # Giữ vùng mặt nạ cách viền tối thiểu 1 px để cv2.seamlessClone không lỗi biên.
-    mask[0, :] = 0
-    mask[-1, :] = 0
-    mask[:, 0] = 0
-    mask[:, -1] = 0
+    cv2.ellipse(mask, (cx, cy), (ax, ay), angle_deg, 0, 360, 255, -1)
+    mask = cv2.bitwise_and(mask, warped_valid)
+
+    # 3) Loại pixel không phải da (như cổ áo trắng của ảnh nguồn) ở vùng dưới miệng.
+    ycrcb = cv2.cvtColor(warped, cv2.COLOR_BGR2YCrCb)
+    cr = ycrcb[:, :, 1]
+    cb = ycrcb[:, :, 2]
+    skin = ((cr >= 126) & (cr <= 185) & (cb >= 72) & (cb <= 135)).astype(np.uint8) * 255
+    skin_dil = cv2.dilate(skin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    mouth_cut_y = round(float(mouth_mid[1]) + 0.12 * face_h)
+    if 0 <= mouth_cut_y < h:
+        chin_band = np.zeros_like(mask)
+        chin_band[mouth_cut_y:, :] = 255
+        non_skin_chin = cv2.bitwise_and(chin_band, cv2.bitwise_not(skin_dil))
+        mask = cv2.bitwise_and(mask, cv2.bitwise_not(non_skin_chin))
+
+    # Giữ vùng mặt nạ cách viền tối thiểu 2 px để blend/seamlessClone an toàn.
+    mask[:2, :] = 0
+    mask[-2:, :] = 0
+    mask[:, :2] = 0
+    mask[:, -2:] = 0
     ys, xs = np.where(mask > 0)
     if ys.size == 0 or xs.size == 0:
         raise ValueError("Vùng mặt nạ ghép nằm ngoài biên ảnh đích.")
@@ -204,18 +322,14 @@ def synthesize_face_swap_prepared(
             ).astype(np.uint8)
 
     if blend_mode == "poisson":
-        center_x = max(1, min(w - 2, int((xs.min() + xs.max()) // 2)))
-        center_y = max(1, min(h - 2, int((ys.min() + ys.max()) // 2)))
-        swapped = cv2.seamlessClone(
-            warped_matched, target_bgr, mask, (center_x, center_y), cv2.NORMAL_CLONE
-        )
+        # Laplacian Pyramid blend cho chuyển tiếp gradient tự nhiên (tránh bệt trắng
+        # khi seamlessClone chạm tóc/gọng kính), giữ tương thích tên mode 'poisson'.
+        sigma_f = max(6.0, 0.06 * float(min(tw, th)))
+        alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), sigma_f)
+        swapped = laplacian_pyramid_blend(target_bgr, warped_matched, alpha, levels=4)
     else:
-        alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (21, 21), 7.0)[:, :, None]
-        blended = (
-            target_bgr.astype(np.float32) * (1.0 - alpha)
-            + warped_matched.astype(np.float32) * alpha
-        )
-        swapped = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+        alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (21, 21), 7.0)
+        swapped = laplacian_pyramid_blend(target_bgr, warped_matched, alpha, levels=4)
 
     metadata: dict[str, Any] = {
         "target_bbox": [int(v) for v in target_bbox],
