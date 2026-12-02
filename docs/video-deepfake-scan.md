@@ -97,6 +97,45 @@ bộ cũ (DFDC/FF++/Celeb-DF), drift domain với Remaker AI; không dùng nó �
 khẳng định "phát hiện mọi deepfake". Evidence JSON đầy đủ:
 `data/video_demo/sdfvd_video_scan.json` (mỗi lần `--scan` ghi lại).
 
+## Hiệu chuẩn ngưỡng model trên dữ liệu có nhãn (calibration)
+
+Ngưỡng mặc định của bộ dò là `provisional` — script calibration đo đúng thứ
+khoa học cần: **ROC-AUC từng detector + ngưỡng tối đa Youden J** trên các
+video real/fake đã biết nhãn, rồi xuất JSON để scanner dùng:
+
+```powershell
+# đo AUC + ngưỡng trên SDFVD (8 video) + clip tự quay (4 video)
+.\.venv\Scripts\python.exe scripts\calibrate_video_deepfake.py
+
+# quét với ngưỡng đã hiệu chuẩn (không sửa thresholds.yaml)
+.\.venv\Scripts\python.exe -m imageguard video <clip.mp4> `
+  --calibration data\video_demo\video_calibration.json
+```
+
+- Nguồn nhãn tự động: `sdfvd_real_vN.mp4`=real / `sdfvd_fake_vsN.mp4`=fake;
+  `devN_recorded.mp4`=real / `devN_video/*_deepfake.mp4`=fake.
+- Output: `AUC`, `threshold`, `TPR/FPR/J`, `recommended_overrides` (kẹp trong
+  range khai báo của `thresholds.yaml`; **bỏ qua detector có AUC < 0,6** —
+  ngưỡng Youden trên detector không phân biệt được hai lớp chỉ là nhiễu).
+- Kết quả đo trên bộ 12 video hiện có: GenConViT **AUC 0,8151** với J tối đa
+  tại ngưỡng 0,3466 (TPR 64,3% / FPR 8,6%); CoC AUC 0,7292 nhưng ngưỡng tối
+  ưu ~0,0003 (không phân biệt trên video camera thường) → rule AUC/ngưỡng vô
+  nghĩa sẽ bỏ CoC khỏi override.
+- **Tác động thực đo trên clip tự quay** (ngưỡng gốc 0,7 → calibration 0,3466):
+  clip deepfake USB **9/12 → 11/12 khung nghi vấn (+2)**, clip gốc cùng máy
+  **0/12 → 0/12 false suspicious** (verdict chuyển `no_indication` →
+  `inconclusive`, thận trọng hơn — không khẳng định sạch).
+- Giới hạn ghi trong file: frame cùng video tương quan → AUC cấp khung lạc
+  quan; cỡ mẫu nhỏ — minh hoạ quy trình, không phải benchmark.
+
+## Sharpness-aware sampling (lọc khung mờ)
+
+Scanner đọc thêm tối đa `video_scan.sharpness_retries` khung kế khi khung
+mục tiêu có Laplacian variance < `video_scan.min_sharpness` (mặc định 35 —
+đồng bộ ngưỡng "mờ" của camera) và chọn khung nét nhất; nếu vẫn mờ thì ghi
+limitation rõ ràng. Cấu hình tập trung trong `configs/thresholds.yaml` mục
+`video_scan`; mỗi `FrameScanResult` có trường `sharpness` để truy vết.
+
 ## Quay video trực tiếp từ Camera rồi gắn Deepfake & quét lại (video thật)
 
 Luồng đúng kịch bản "vừa quay vừa gắn deepfake rồi cho model phân tích video":

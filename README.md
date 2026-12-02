@@ -75,6 +75,12 @@ Hai nhánh sàng lọc mới (2026-12-02):
   Thực đo: webcam gốc 1/12 → **9/12 khung nghi vấn (GenConViT 0,115 → 1,000)**;
   USB gốc 0/12 → **8/12 (0,020 → 0,731)** — phát hiện được ở cấp video, kèm
   số liệu trung thực về khung mờ/không bám mặt để trả lời phản biện.
+- **Hiệu chuẩn model trên dữ liệu có nhãn** —
+  `scripts/calibrate_video_deepfake.py`: đo ROC-AUC + ngưỡng Youden cho
+  GenConViT/CoC trên 12 video real/fake (SDFVD + clip tự quay), xuất
+  `video_calibration.json`; quét lại với `--calibration` mà không đổi
+  thresholds.yaml. Scanner cũng có **sharpness-aware sampling**: né khung
+  mờ (Laplacian) trước khi chấm điểm, ghi `sharpness` từng khung.
 - **Đối chứng khép kín cấp video** (để demo có số liệu chứng minh): cùng một
   video, quét bản gốc → tổng hợp gắn mặt Deepfake từng khung → quét lại bản
   ghép, xuất evidence pack JSON + Markdown + plate slide vào

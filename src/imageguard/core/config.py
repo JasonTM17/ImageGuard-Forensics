@@ -74,6 +74,40 @@ class ThresholdSet:
         return self.config_hash
 
 
+def clone_with_overrides(
+    cfg: ThresholdSet, overrides: dict[str, dict[str, float]],
+) -> ThresholdSet:
+    """Nhân bản config rồi ghi đè ``{section: {key: value}}`` (không sửa bản gốc).
+
+    Dùng cho hiệu chuẩn (calibration): nạp ngưỡng đã fit từ dữ liệu có nhãn
+    mà không đổi ``configs/thresholds.yaml`` gốc. Chỉ ghi đè node dạng
+    ``{value: ...}`` đã tồn tại; section/key lạ bị bỏ qua (fail-safe) và
+    hash cấu hình được tính lại để report phản ánh đúng ngưỡng đã dùng.
+    """
+    import copy
+
+    if not isinstance(overrides, dict):
+        raise TypeError("overrides phải là dict {section: {key: value}}")
+    raw = copy.deepcopy(cfg.raw)
+    for section, values in overrides.items():
+        node = raw.get(section)
+        if not isinstance(node, dict) or not isinstance(values, dict):
+            continue
+        for key, value in values.items():
+            existing = node.get(key)
+            if (
+                isinstance(existing, dict)
+                and "value" in existing
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+            ):
+                existing["value"] = value
+    canonical = json.dumps(raw, sort_keys=True, default=str).encode()
+    return ThresholdSet(
+        raw=raw, config_hash=hashlib.sha256(canonical).hexdigest()[:16],
+    )
+
+
 def load_thresholds(path: Path | None = None) -> ThresholdSet:
     p = path or config_path()
     data = yaml.safe_load(p.read_text(encoding="utf-8"))

@@ -53,7 +53,7 @@ freq:
 
 
 deepfake_ml:
-  fake_thresh: { value: 0.7, source: "provisional - ngưỡng thử nghiệm; chưa hiệu chuẩn hoặc xác nhận trên bộ độc lập có nhãn", range: [0.5, 1.0] }
+  fake_thresh: { value: 0.7, source: "provisional - ngưỡng thử nghiệm; chưa hiệu chuẩn hoặc xác nhận trên bộ độc lập có nhãn", range: [0.3, 1.0] }
   real_thresh: { value: 0.3, source: "provisional — ngưỡng dưới của vùng xám; đối xứng fake_thresh quanh quy tắc argmax gốc 0.5", range: [0.0, 0.5] }
   detect_max_side: { value: 1280, unit: px, source: "default — cap cỡ ảnh cho YuNet detection; crop vẫn từ pixel gốc" }
   max_faces: { value: 4, unit: faces, source: "default — số khuôn mặt tối đa sàng lọc trên ảnh nhóm (ưu tiên diện tích lớn nhất)", range: [1, 16] }
@@ -122,3 +122,12 @@ aigen_cues:
   resid_cov: { value: 0.16, unit: ratio, source: "default — CoV σ theo block < ngưỡng → dư quá đồng nhất", range: [0.0, 1.0] }
   # Bật cờ số: cần ≥ support_flags trong 3 cue (phổ, dốc, nhiễu) mới lên INCONCLUSIVE.
   support_flags: { value: 1, unit: flags, source: "default — tối thiểu cue bật để verdict INCONCLUSIVE thay vì NO_INDICATION", range: [1, 3] }
+
+# Tham số quét video khung-khung (forensics/video/scan.py).
+video_scan:
+  # Sharpness-aware sampling: khung Laplacian variance dưới ngưỡng bị coi là
+  # mờ; scanner đọc thêm tối đa 4 khung kế để chọn khung nét nhất cho chỉ số
+  # (khung blur làm GenConViT chấm sai cả hai phía). 35 = ngưỡng "mờ" đã
+  # dùng trong detect_exposure_warning của camera; 0 = tắt lọc.
+  min_sharpness: { value: 35.0, unit: laplacian-var, source: "default — đồng bộ ngưỡng mờ camera (detect_exposure_warning); chưa hiệu chuẩn trên video có nhãn", range: [0.0, 2000.0] }
+  sharpness_retries: { value: 4, unit: frames, source: "default — số khung đọc thêm để né khung mờ", range: [0, 12] }

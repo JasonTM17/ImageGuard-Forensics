@@ -97,6 +97,7 @@ class FrameScanResult:
     outcomes: list[MethodOutcome] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     verdict: Verdict = Verdict.INCONCLUSIVE
+    sharpness: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -108,6 +109,7 @@ class FrameScanResult:
             "face_count": self.face_count,
             "face_boxes": [list(map(int, box)) for box in self.face_boxes],
             "verdict": self.verdict.value,
+            "sharpness": round(self.sharpness, 2),
             "warnings": list(self.warnings),
             "methods": [
                 {
@@ -304,6 +306,12 @@ def _outcome_from_exception(spec: str, exc: Exception) -> MethodOutcome:
     )
 
 
+def _frame_sharpness(bgr: np.ndarray) -> float:
+    """Laplacian variance của khung — thước đo độ nét (thấp = mờ)."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
 class VideoDeepfakeScanner:
     """Scanner deepfake trên file video — headless, cooperative cancel."""
 
@@ -427,6 +435,11 @@ class VideoDeepfakeScanner:
             method_instances = [(spec, load_method(spec)) for spec in specs]
             indices = _frame_indices(total, max_frames)
             min_side = self.cfg.limit("min_side", limits.MIN_SIDE)
+            try:
+                min_sharpness = float(self.cfg.value("video_scan", "min_sharpness"))
+                sharp_retries = int(self.cfg.value("video_scan", "sharpness_retries"))
+            except KeyError:
+                min_sharpness, sharp_retries = 35.0, 4
             cur = 0
             frames_with_face = 0
             was_cancelled = False
@@ -437,7 +450,8 @@ class VideoDeepfakeScanner:
                     was_cancelled = True
                     break
                 # grab tuần tự tới TRƯỚC khung đích (seek theo codec không tin
-                # được); read() consume chính khung đích (grab+retrieve).
+                # được); read() consume chính khung đích (grab+retrieve) và
+                # tự tăng con trỏ — KHÔNG tăng thêm lần nữa (lệch khung).
                 # grab lỗi giữa chừng = decoder gãy → dừng quét sớm.
                 reached = True
                 while cur < target:
@@ -454,7 +468,29 @@ class VideoDeepfakeScanner:
                         f"không đọc/decode được khung mục tiêu {target} — dừng quét sớm"
                     )
                     break
-                cur += 1
+
+                # Sharpness-aware sampling: khung mờ làm detector chấm sai cả
+                # hai phía — đọc thêm tối đa `sharp_retries` khung kế và chọn
+                # khung nét nhất; vẫn mờ thì ghi limitation để đọc điểm đúng.
+                sharpness = _frame_sharpness(frame)
+                if min_sharpness > 0.0 and sharpness < min_sharpness and sharp_retries > 0:
+                    best_s, best_f = sharpness, frame
+                    for _ in range(sharp_retries):
+                        ok2, cand = cap.read()
+                        if not ok2 or cand is None or not isinstance(cand, np.ndarray):
+                            break
+                        cur += 1
+                        s2 = _frame_sharpness(cand)
+                        if s2 > best_s:
+                            best_s, best_f = s2, cand
+                        if best_s >= min_sharpness:
+                            break
+                    sharpness, frame = best_s, best_f
+                    if sharpness < min_sharpness:
+                        report.limitations.append(
+                            f"khung ~{target} còn mờ (sharpness={sharpness:.0f} "
+                            f"< {min_sharpness:.0f}) — điểm khung này kém tin cậy"
+                        )
 
                 if progress_cb is not None:
                     stage = (
@@ -533,6 +569,7 @@ class VideoDeepfakeScanner:
                     outcomes=outcomes,
                     warnings=warnings,
                     verdict=frame_verdict,
+                    sharpness=sharpness,
                 )
                 report.frame_results.append(fr)
                 report.sampled_frames = len(report.frame_results)

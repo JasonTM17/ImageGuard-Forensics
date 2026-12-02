@@ -88,6 +88,15 @@ def main() -> None:
         metavar="N",
         help="số khung tối đa lấy mẫu chia đều (mặc định 48, trần 600)",
     )
+    video_p.add_argument(
+        "--calibration",
+        type=Path,
+        default=None,
+        help=(
+            "file JSON calibration (scripts/calibrate_video_deepfake.py) — "
+            "áp ngưỡng đã hiệu chuẩn cho bộ dò, không sửa thresholds.yaml"
+        ),
+    )
     ingest_p = sub.add_parser("ingest", help="theo dõi thư mục ảnh tĩnh", parents=[_ver])
     ingest_sub = ingest_p.add_subparsers(dest="ingest_mode", required=True)
     for mode in ("watch", "once"):
@@ -294,6 +303,23 @@ def _run_video_command(args: argparse.Namespace) -> None:
         print(f"error: cannot load configuration: {error}", file=sys.stderr)
         raise SystemExit(2) from error
 
+    calibration = None
+    overrides = None
+    calib_path = getattr(args, "calibration", None)
+    if calib_path is not None:
+        from imageguard.core.config import clone_with_overrides
+
+        try:
+            calibration = json.loads(Path(calib_path).read_text(encoding="utf-8"))
+            overrides = calibration.get("recommended_overrides") or {}
+            cfg = clone_with_overrides(cfg, overrides)
+        except (OSError, ValueError, TypeError) as error:
+            print(f"error: cannot load calibration: {error}", file=sys.stderr)
+            raise SystemExit(2) from error
+        if calibration.get("kind") != "video_deepfake_calibration":
+            print("error: file không phải video_deepfake_calibration", file=sys.stderr)
+            raise SystemExit(2)
+
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
     max_frames = int(args.max_frames)
     if max_frames < 1:
@@ -323,8 +349,14 @@ def _run_video_command(args: argparse.Namespace) -> None:
         print(json.dumps(err_payload, ensure_ascii=False, default=str, indent=1))
         sys.exit(1)
 
+    payload = video_scan_report_to_dict(result)
+    if calibration is not None:
+        payload["calibration"] = {
+            "file": Path(calib_path).name,
+            "overrides": overrides,
+        }
     print(json.dumps(
-        video_scan_report_to_dict(result), ensure_ascii=False, default=str, indent=1,
+        payload, ensure_ascii=False, default=str, indent=1,
     ))
     sys.exit(0)
 
