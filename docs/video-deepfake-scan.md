@@ -140,9 +140,13 @@ dùng burst reader `ingest.camera` + face-swap `face_swap_demo`); test
 offline-safe patch burst reader (`tests/test_camera_deepfake_demo.py`) —
 gồm test một camera bận không huỷ camera kia.
 
-GUI đã có sẵn bản tương tác từng-khung-đơn trong **Trình diễn trực tiếp
-(Ctrl+Shift+D) → Chụp && Đối chứng Khép kín (F5)**; script này là bản burst
-nhiều khung + đa thiết bị tự động để xuất bằng chứng.
+GUI đã có sẵn **hai bản tương tác** trong *Phòng trình diễn trực tiếp
+(Ctrl+Shift+D)*: **Chụp && Đối chứng Khép kín (F5)** — từng-khung-đơn, và
+**Đối chứng Burst đa Camera (F9)** — N khung × mọi camera đang mở được
+(checkbox số khung 3–12, tự probe thiết bị, bảng `dev X: gốc a/n vs
+deepfake b/n`, cards cập nhật khung đầu, camera lỗi không huỷ camera
+còn lại, evidence lưu `data/camera_demo/dev<idx>/`); script CLI là bản
+headless cho server/CI.
 
 ## Đối chứng khép kín cấp video (để demo/báo cáo có số liệu)
 

@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -337,6 +338,23 @@ class LiveDemoStudioDialog(QDialog):
         extra_demo_row.addWidget(self.btn_live_copymove, 1)
         rl.addLayout(extra_demo_row)
 
+        burst_row = QHBoxLayout()
+        self.btn_burst_control = QPushButton(strings.LIVE_DEMO_BURST_BTN)
+        self.btn_burst_control.setToolTip(
+            "Phím tắt: F9 — mọi camera đang mở được đều chạy một vòng burst "
+            "gắn Deepfake rồi dò lại từng khung; evidence lưu data/camera_demo."
+        )
+        apply_a11y(self.btn_burst_control, strings.A11Y_LIVE_DEMO_BURST)
+        self.btn_burst_control.clicked.connect(self.run_burst_multi_camera_control)
+        burst_row.addWidget(self.btn_burst_control, 1)
+        burst_row.addWidget(QLabel(strings.LIVE_DEMO_BURST_FRAMES_LBL))
+        self.spin_burst_frames = QSpinBox()
+        self.spin_burst_frames.setRange(3, 12)
+        self.spin_burst_frames.setValue(5)
+        apply_a11y(self.spin_burst_frames, strings.LIVE_DEMO_BURST_FRAMES_LBL)
+        burst_row.addWidget(self.spin_burst_frames)
+        rl.addLayout(burst_row)
+
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         rl.addWidget(self.progress)
@@ -431,6 +449,12 @@ class LiveDemoStudioDialog(QDialog):
         self._sc_live = QShortcut(QKeySequence("F8"), self)
         self._sc_live.activated.connect(
             lambda: self._toggle_live() if self.btn_live.isEnabled() else None
+        )
+        self._sc_burst = QShortcut(QKeySequence("F9"), self)
+        self._sc_burst.activated.connect(
+            lambda: self.run_burst_multi_camera_control()
+            if self.btn_burst_control.isEnabled()
+            else None
         )
 
     def _make_compare_card(self, title: str) -> tuple[QFrame, QLabel, QLabel, QLabel, QLabel]:
@@ -689,6 +713,51 @@ class LiveDemoStudioDialog(QDialog):
         self.stop_live_preview()
         self.lbl_telemetry.setText("Đang dò các cổng camera (index 0..3)…")
         self._start_worker("probe", lambda _p, _c: probe_camera_details(max_index=4, warmup_frames=4))
+
+    def run_burst_multi_camera_control(self) -> None:
+        """Burst N khung trên MỌI camera đang mở: gắn Deepfake từng khung rồi dò lại."""
+        if self._worker is not None or self._closed:
+            return
+        prepared = self._get_prepared_donor()
+        if prepared is None:
+            self._show_error("Chưa chọn ảnh khuôn mặt nguồn hợp lệ để ghép Deepfake.")
+            return
+        self.stop_live_preview()
+        frame_count = int(self.spin_burst_frames.value())
+        self.progress.setValue(3)
+        self.lbl_compare_status.setText("Đang dò camera khả dụng…")
+        source_bgr = prepared.bgr
+        source_label = prepared.label or "donor"
+
+        def _task(emit_prog: Callable[[int, str], None],
+                  cancel_ev: threading.Event) -> dict[str, Any]:
+            from imageguard.evaluation.camera_deepfake_demo import (
+                run_multi_camera_deepfake_control,
+            )
+            from imageguard.ingest.camera import probe_camera_indices
+
+            devices = probe_camera_indices(max_index=4)
+            if not devices:
+                devices = [self._current_camera_index()]
+            emit_prog(
+                4,
+                strings.LIVE_DEMO_BURST_RUNNING.format(
+                    devices=", ".join(f"dev {i}" for i in devices),
+                ),
+            )
+            return run_multi_camera_deepfake_control(
+                devices, source_bgr, data_root() / "camera_demo",
+                frame_count=frame_count, frame_interval_s=0.5,
+                warmup_frames=3, methods=["deepfake", "deepfake_ml", "deepfake_screen"],
+                source_face_label=source_label,
+                progress_cb=lambda frac, stage: (
+                    None if cancel_ev.is_set()
+                    else emit_prog(max(5, int(frac * 99)), stage)
+                ),
+                cancel=cancel_ev,
+            )
+
+        self._start_worker("burst", _task)
 
     def run_closed_loop_comparison(self, frame_bgr: np.ndarray | None = None) -> None:
         if self._worker is not None or self._closed:
@@ -961,6 +1030,77 @@ class LiveDemoStudioDialog(QDialog):
             self.btn_open_orig.setText("Mở ảnh Dual-Camera vào Phân tích")
             self.btn_open_enhance.setVisible(True)
             self._set_busy(False)
+        elif op == "burst" and isinstance(value, dict):
+            self._render_burst_control(value)
+
+    def _render_burst_control(self, combined: dict[str, Any]) -> None:
+        """Hiển thị kết quả burst đa camera: bảng từng thiết bị + cards."""
+        legs_text: list[str] = []
+        for dev in combined.get("devices", []):
+            clean, fake = dev["legs"][0], dev["legs"][1]
+
+            def _pct(leg: dict) -> str:
+                return f"{100 * leg['suspicious_ratio']:.1f}%".replace(".", ",")
+
+            legs_text.append(strings.LIVE_DEMO_BURST_LEG_FMT.format(
+                idx=dev["device_index"],
+                a=clean["suspicious_frames"], na=clean["frames"], pa=_pct(clean),
+                b=fake["suspicious_frames"], nb=fake["frames"], pb=_pct(fake),
+            ))
+        for fail in combined.get("failures", []):
+            legs_text.append(f"dev {fail['device_index']}: lỗi — {fail['message']}")
+        evidence = data_root() / "camera_demo"
+        n_total = len(combined.get("devices", [])) + len(combined.get("failures", []))
+        self.lbl_delta.setText(
+            strings.LIVE_DEMO_BURST_DONE_FMT.format(
+                ok=len(combined.get("devices", [])), n=n_total,
+                evidence=str(evidence),
+            )
+            + "<br>" + strings.LIVE_DEMO_BURST_STATUS_FMT.format(
+                legs=" · ".join(legs_text),
+            )
+        )
+        self.lbl_delta.show()
+        self.lbl_compare_status.setText(strings.LIVE_DEMO_BURST_STATUS_FMT.format(
+            legs=" · ".join(legs_text),
+        ))
+
+        # Cards: khung gốc/ghép đầu tiên của camera đầu thành công.
+        devices = combined.get("devices", [])
+        if devices:
+            dev_dir = evidence / f"dev{devices[0]['device_index']}"
+            orig_png = dev_dir / "camera_orig_f00.png"
+            fake_png = dev_dir / "camera_deepfake_f00.png"
+            self.lbl_orig_head.setText(f"1. Khung gốc — dev {devices[0]['device_index']}")
+            self.lbl_fake_head.setText("2. Khung sau gắn Deepfake (burst)")
+            if orig_png.is_file() and fake_png.is_file():
+                raw_o = np.fromfile(str(orig_png), dtype=np.uint8)
+                raw_f = np.fromfile(str(fake_png), dtype=np.uint8)
+                bgr_o = cv2.imdecode(raw_o, cv2.IMREAD_COLOR)
+                bgr_f = cv2.imdecode(raw_f, cv2.IMREAD_COLOR)
+                if bgr_o is not None and bgr_f is not None:
+                    self.lbl_orig_thumb.setPixmap(ndarray_to_qpixmap(bgr_o))
+                    self.lbl_fake_thumb.setPixmap(ndarray_to_qpixmap(bgr_f))
+                clean, fake = devices[0]["legs"]
+                self.lbl_orig_verdict.setText(
+                    f"{clean['suspicious_frames']}/{clean['frames']} khung nghi vấn"
+                )
+                self.lbl_fake_verdict.setText(
+                    f"{fake['suspicious_frames']}/{fake['frames']} khung nghi vấn"
+                )
+                ml_clean = clean["mean_scores"].get("deepfake_ml")
+                ml_fake = fake["mean_scores"].get("deepfake_ml")
+                self.lbl_orig_scores.setText(
+                    "GenConViT TB: " + ("—" if ml_clean is None else f"{ml_clean:.3f}".replace(".", ","))
+                )
+                self.lbl_fake_scores.setText(
+                    "GenConViT TB: " + ("—" if ml_fake is None else f"{ml_fake:.3f}".replace(".", ","))
+                )
+        if not devices:
+            self._show_error(
+                "; ".join(f["message"] for f in combined.get("failures", []))
+                or strings.LIVE_DEMO_BURST_NO_CAMERA,
+            )
 
     def _apply_probe_details(self, infos: list) -> None:
         names = friendly_camera_names()

@@ -61,9 +61,13 @@ Hai nhánh sàng lọc mới (2026-12-02):
   `python scripts\demo_camera_deepfake.py --probe` dò thiết bị + chẩn đoán
   quang học; `--camera 0 1` chạy vòng đối chứng độc lập trên nhiều camera
   (webcam + camera USB ngoài), mỗi camera một evidence subdir, camera lỗi
-  không huỷ camera còn lại. Thực đo trên webcam máy: khung gốc **0/5 nghi
-  vấn** (GenConViT TB 0,092) vs khung gắn deepfake **5/5 nghi vấn
-  (GenConViT TB 1,000, CoC 0,950)** — bằng chứng demo trực quan nhất.
+  không huỷ camera còn lại. **GUI:** trong Phòng trình diễn trực tiếp
+  (Ctrl+Shift+D), nút **Đối chứng Burst đa Camera (F9)** chạy cùng luồng
+  này ngay trên app. Thực đo trên webcam máy: khung gốc **0/5 nghi vấn**
+  (GenConViT TB 0,092) vs khung gắn deepfake **5/5 nghi vấn (GenConViT TB
+  1,000, CoC 0,950)** — bằng chứng demo trực quan nhất; kịch bản bảo vệ
+  5 phút có sẵn bước F9 trong
+  [`docs/report/Kich_ban_Demo_5_phut_ImageGuard.md`](docs/report/Kich_ban_Demo_5_phut_ImageGuard.md).
 - **Đối chứng khép kín cấp video** (để demo có số liệu chứng minh): cùng một
   video, quét bản gốc → tổng hợp gắn mặt Deepfake từng khung → quét lại bản
   ghép, xuất evidence pack JSON + Markdown + plate slide vào

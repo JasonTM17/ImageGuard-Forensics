@@ -335,6 +335,16 @@ DEMO_LIVE_COPYMOVE_DESC = (
 LIVE_DEMO_SCREEN_BTN = "Kiểm chứng Quay màn hình qua USB (CoC + FFT)"
 LIVE_DEMO_COPYMOVE_BTN = "Chụp && Tạo Copy-Move trên ảnh thật"
 
+# --- Đối chứng Burst N khung trên đa Camera (gắn deepfake từng khung rồi dò lại) ---
+LIVE_DEMO_BURST_BTN = "Đối chứng Burst đa Camera (N khung)"
+A11Y_LIVE_DEMO_BURST = "Chụp burst N khung từ mọi camera đang mở, gắn mặt Deepfake từng khung rồi dò lại"
+LIVE_DEMO_BURST_FRAMES_LBL = "Số khung/camera"
+LIVE_DEMO_BURST_RUNNING = "Đang chạy đối chứng burst trên: {devices}…"
+LIVE_DEMO_BURST_NO_CAMERA = "Không camera nào mở được để chạy burst."
+LIVE_DEMO_BURST_DONE_FMT = "Burst xong {ok}/{n} camera · evidence: {evidence}"
+LIVE_DEMO_BURST_LEG_FMT = "dev {idx}: gốc {a}/{na} ({pa}) vs deepfake {b}/{nb} ({pb}) khung nghi vấn"
+LIVE_DEMO_BURST_STATUS_FMT = "Burst đối chứng: {legs}"
+
 # --- Quét Deepfake trên file Video (bắt từng khung + cảnh báo dấu hiệu) ---
 BTN_VIDEO_SCAN = "Quét video Deepfake…"
 A11Y_VIDEO_SCAN = "Mở hộp thoại quét deepfake từng khung trên file video"

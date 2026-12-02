@@ -15,7 +15,7 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
 
 **Phím tắt thao tác một tay khi đang cầm Camera USB:**
 - Trên **Tab Phân tích:** `Ctrl+Shift+D` (Mở Phòng trình diễn trực tiếp), `Ctrl+Shift+C` (Mở Chụp từ Camera), `F5` (Chạy phân tích).
-- Trong **Phòng trình diễn trực tiếp (`LiveDemoStudioDialog`):** `F8` (Bật/Dừng Camera trực tiếp), `F5` (Đối chứng Face-Swap khép kín), `F6` (Kiểm chứng Quay màn hình qua USB), `F7` (Chụp & Tạo Copy-Move trên ảnh thật).
+- Trong **Phòng trình diễn trực tiếp (`LiveDemoStudioDialog`):** `F8` (Bật/Dừng Camera trực tiếp), `F5` (Đối chứng Face-Swap khép kín), `F6` (Kiểm chứng Quay màn hình qua USB), `F7` (Chụp & Tạo Copy-Move trên ảnh thật), `F9` (Đối chứng Burst đa Camera N khung).
 
 **Kiểm tra nhanh trên bảng preflight:**
 - Cả 4 mô hình ONNX (`YuNet`, `GenConViT-ED`, `CoC Xception`, `NAFNet`) đều báo `[PASS]`.
@@ -43,6 +43,11 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
    - **Bên trái (Ảnh gốc Camera):** `GenConViT-ED ≈ 0,009–0,08`, `CoC Xception ≈ 0,01`, `Ensemble` thấp (âm tính trên vùng mặt; chú ý ảnh PNG không có EXIF JPEG nên tổng thể ở trạng thái *Không đủ bằng chứng* / *Không phát hiện dấu hiệu*).
    - **Bên phải (Ảnh sau gắn Face-Swap):** Các thẻ nhảy vọt lên **`GenConViT-ED ≈ 1,0000`**, **`CoC Xception ≈ 0,994–0,998`**, **`Ensemble ≈ 0,86` (`Có dấu hiệu nghi vấn`)** kèm **lớp phủ đỏ** định vị chính xác vùng mặt đã hoán đổi.
 5. Nhấn **Lưu ảnh ghép đối chứng (.png)** (tùy chọn) hoặc bấm **Mở ảnh Deepfake vào Phân tích** để quay về màn hình chính xem chi tiết từng *MethodCard*.
+6. **Đối chứng Burst đa Camera (F9)** — nâng cấp của bước 3 lên cấp *N khung × nhiều cảm biến*:
+   - Chọn số khung (mặc định 5/camera), bấm ***Đối chứng Burst đa Camera (N khung)*** — hệ thống tự dò mọi camera đang mở được (`Webcam [0]` + `USB [1]`), chụp burst từng camera, gắn mặt Deepfake lên TỪNG khung rồi dò lại.
+   - Hai thẻ so sánh cập nhật theo khung đầu tiên; dòng tổng hợp dạng `dev 0: gốc 0/5 (0,0%) vs deepfake 5/5 (100,0%) khung nghi vấn` hiện ngay dưới.
+   - Bằng chứng chi tiết từng khung lưu tại `data/camera_demo/dev<index>/` (PNG gốc + PNG gắn, `camera_control.md` bảng điểm từng khung, plate slide) — mở nhanh khi cần trả lời phản biện "điểm nhảy thế nào theo từng khung".
+   - Nếu một camera đang bận/che, hệ thống ghi lỗi riêng thiết bị đó và camera còn lại vẫn chạy trọn — minh họa tính chịu lỗi của pipeline.
 
 ---
 

@@ -148,6 +148,64 @@ def test_list_demo_source_faces_and_prepared_swap() -> None:
     assert meta["mask_area_frac"] > 0.01
 
 
+def test_live_demo_studio_has_burst_control_controls(qtbot, services) -> None:
+    """Nút F9 + spinner burst đa camera phải tồn tại với mặc định hợp lệ."""
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    analysis, _history = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    assert dlg.btn_burst_control.isEnabled()
+    assert dlg.spin_burst_frames.value() == 5
+    assert 3 <= dlg.spin_burst_frames.minimum()
+    dlg.close()
+
+
+def test_live_demo_burst_render_two_devices(qtbot, services) -> None:
+    """_render_burst_control hiển thị đúng bảng 2 thiết bị + không crash khi rỗng."""
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    analysis, _history = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    combined = {
+        "devices": [
+            {
+                "device_index": 0,
+                "legs": [
+                    {"suspicious_frames": 0, "frames": 5, "suspicious_ratio": 0.0,
+                     "mean_scores": {"deepfake_ml": 0.09}},
+                    {"suspicious_frames": 5, "frames": 5, "suspicious_ratio": 1.0,
+                     "mean_scores": {"deepfake_ml": 1.0}},
+                ],
+            },
+            {
+                "device_index": 1,
+                "legs": [
+                    {"suspicious_frames": 1, "frames": 5, "suspicious_ratio": 0.2,
+                     "mean_scores": {"deepfake_ml": 0.2}},
+                    {"suspicious_frames": 4, "frames": 5, "suspicious_ratio": 0.8,
+                     "mean_scores": {"deepfake_ml": 0.9}},
+                ],
+            },
+        ],
+        "failures": [],
+    }
+    dlg._render_burst_control(combined)
+    delta = dlg.lbl_delta.text()
+    assert "dev 0" in delta and "dev 1" in delta
+    assert "0/5" in delta and "5/5" in delta
+    assert dlg.lbl_delta.isVisibleTo(dlg)
+
+    # nhánh thất bại toàn bộ: chỉ failures, không devices — vẫn không crash
+    dlg._render_burst_control({
+        "devices": [],
+        "failures": [{"device_index": 0, "message": "camera bị chiếm dụng"}],
+    })
+    assert "camera bị chiếm dụng" in dlg.lbl_compare_status.text()
+    dlg.close()
+
+
 def test_camera_dialog_live_preview_lifecycle(qtbot, tmp_path: Path, monkeypatch) -> None:
     rng = np.random.default_rng(99)
     frame = rng.integers(60, 180, (240, 320, 3), dtype=np.uint8)
