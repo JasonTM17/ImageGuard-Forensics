@@ -1,6 +1,6 @@
 # ImageGuard Forensics
 
-Ứng dụng **desktop** (Python + PySide6) phân tích **dấu hiệu nghi vấn** trên ảnh số và luồng thu nhận đa camera. Trọng tâm: phát hiện copy-move (keypoint SIFT/ORB, block DCT), ELA cho JPEG, các tín hiệu phụ (noise/local-MAD, tần số, splicing, và phát hiện dấu hiệu Deepfake/AI 6 trụ cột hỗ trợ Dual-Camera Cross-Sensor), thu nhận trực tiếp từ Webcam/USB/IoT Camera kèm chẩn đoán quang học, module Khôi phục & Hiệu chuẩn Camera (Super-Resolution, Match Histogram, lọc tần số FFT), fusion verdict 5 trạng thái thận trọng và khung đánh giá có seed cố định.
+Ứng dụng **desktop** (Python + PySide6) phân tích **dấu hiệu nghi vấn** trên ảnh số, luồng thu nhận đa camera và **file video**. Trọng tâm: phát hiện copy-move (keypoint SIFT/ORB, block DCT), ELA cho JPEG, các tín hiệu phụ (noise/local-MAD, tần số, splicing), phát hiện dấu hiệu Deepfake/AI 6 trụ cột hỗ trợ Dual-Camera Cross-Sensor, **cue ảnh sinh bởi AI (phổ lưới upsampling, dốc phổ, nhiễu dư)**, **quét Deepfake từng khung trên video kèm cảnh báo mốc thời gian**, thu nhận trực tiếp từ Webcam/USB/IoT Camera kèm chẩn đoán quang học, module Khôi phục & Hiệu chuẩn Camera (Super-Resolution, Match Histogram, lọc tần số FFT), fusion verdict 5 trạng thái thận trọng và khung đánh giá có seed cố định.
 
 > **Ranh giới khoa học:** Công cụ chỉ báo *dấu hiệu có thể liên quan tới chỉnh sửa copy-move hoặc bất thường nén/metadata* — **không** khẳng định ảnh giả, **không** chứng minh ảnh nguyên bản. ELA/EXIF/noise là bằng chứng khám phá; khi không đủ tín hiệu, verdict là `INCONCLUSIVE`. Báo cáo tổng hợp mang tính *gợi ý điều tra*, không thay thế phân tích chuyên gia.
 
@@ -30,6 +30,55 @@ trên 13 đặc trưng DIP, không cần GPU hoặc thư viện học sâu. Dùn
 trong giao diện. Mặc định vẫn dùng heuristic; repo không kèm trọng số Deepfake
 đã huấn luyện. Quy trình học giữ các frame cùng nguồn trong cùng fold,
 chuẩn hóa riêng trên fold train và kiểm tra trùng nguồn/ảnh khi chạy test.
+
+### Cue ảnh sinh bởi AI (`aigen_cues`) và Quét video Deepfake
+
+Hai nhánh sàng lọc mới (2026-12-02):
+
+- **`aigen_cues` — dấu hiệu ảnh tổng hợp full-image (GAN/diffusion)**, thuần
+  Xử lý ảnh số, không cần model: (1) đỉnh phổ lưới upsampling trên profile
+  vành median/top-percentile, (2) dốc phổ cao tần, (3) nhiễu dư đồng nhất
+  (thiếu PRNU). Theo contract AUX **không bao giờ trả SUSPICIOUS** — chỉ
+  `INCONCLUSIVE` (có cue bật, cần đối chiếu) / `NO_INDICATION` /
+  `NOT_APPLICABLE`. Đối chứng: 5 khung webcam thật → `no_indication` (0 cue);
+  ảnh mô phỏng lưới GAN (zero-stuff/checkerboard) → `inconclusive` với cue
+  phổ bật (đỉnh đo 8–56σ vs ảnh thật 3–7σ). Ngưỡng mặc định chưa hiệu chuẩn
+  trên bộ lớn — xem section `aigen_cues` trong `configs/thresholds.yaml`.
+  Chạy một ảnh:
+  `python -m imageguard analyze <ảnh> --methods aigen_cues --no-persist`.
+  Nếu muốn lane ML cho ảnh sinh AI, thêm model classifier ONNX nhỏ (kiểu
+  UniFD) theo đúng pattern GenConViT/CoC hiện có — không cần VLM lớn.
+- **Quét video Deepfake từng khung** — mở file video, bắt từng khung chia đều
+  thời lượng, chạy bộ dò (cues + GenConViT + CoC + ensemble) trên từng khung,
+  cảnh báo dấu hiệu kèm mốc giây và verdict tổng thận trọng. CLI:
+  `python -m imageguard video <video> [--methods ...] [--max-frames N]` in
+  JSON (`kind: video_deepfake_scan`); GUI: nút **Quét video Deepfake…** trên
+  tab Phân tích với khung xem trước + bảng cảnh báo từng khung + xuất JSON.
+  Chi tiết contract: [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md).
+  Method ONNX chưa cài model tự bị bỏ khỏi quét kèm limitation — không lỗi
+  từng khung.
+- **Đối chứng Deepfake trực tiếp trên CAMERA SỐNG — đa camera & USB** —
+  `python scripts\demo_camera_deepfake.py --probe` dò thiết bị + chẩn đoán
+  quang học; `--camera 0 1` chạy vòng đối chứng độc lập trên nhiều camera
+  (webcam + camera USB ngoài), mỗi camera một evidence subdir, camera lỗi
+  không huỷ camera còn lại. Thực đo trên webcam máy: khung gốc **0/5 nghi
+  vấn** (GenConViT TB 0,092) vs khung gắn deepfake **5/5 nghi vấn
+  (GenConViT TB 1,000, CoC 0,950)** — bằng chứng demo trực quan nhất.
+- **Đối chứng khép kín cấp video** (để demo có số liệu chứng minh): cùng một
+  video, quét bản gốc → tổng hợp gắn mặt Deepfake từng khung → quét lại bản
+  ghép, xuất evidence pack JSON + Markdown + plate slide vào
+  `data/video_demo/`. Một lệnh:
+  `python scripts\demo_video_deepfake.py <video> --max-frames 16`, hoặc nút
+  **Đối chứng khép kín** trong hộp thoại quét video. Đối chứng thực: điểm
+  GenConViT TB 0,305 (gốc) → **1,000** (deepfake, 12/12 khung), CoC
+  0,001 → 0,980.
+- **Đánh giá trên video deepfake thật có nhãn (SDFVD)** —
+  `scripts/fetch_deepfake_video_samples.py` tải 4 cặp video thật/giả
+  (53+53 clip dataset SDFVD, face-swap Remaker AI, pin SHA-256), `--scan`
+  quét labeled và ghi evidence JSON. Kết quả trung thực ghi trong
+  [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md): GenConViT
+  bắt 2/4 video giả, bỏ sót 2/4, báo nhầm 1/4 video thật — dùng làm minh hoạ
+  giới hạn drift domain, không phải benchmark độ chính xác.
 
 Đã [đối chứng nhánh DIP trên ảnh quay lại màn hình có nhãn](docs/deepfake-evaluation.md#đối-chứng-dip-trên-caught-on-camera-2026-11-28).
 Mô hình DIP thử nghiệm báo nhầm nhiều hơn nên không thay trọng số mặc định.
@@ -91,6 +140,13 @@ Yêu cầu: Python ≥ 3.13 (phát triển trên 3.14). Không cần kích hoạ
 ```powershell
 .\.venv\Scripts\python.exe -m imageguard analyze <đường-dẫn-ảnh> `
   [--methods keypoint,block,ela] [--no-persist]
+
+# Quét Deepfake từng khung trên file video (JSON ra stdout, không lưu DB)
+.\.venv\Scripts\python.exe -m imageguard video <đường-dẫn-video> `
+  --methods deepfake,deepfake_ml,deepfake_screen --max-frames 48
+
+# Sàng lọc cue ảnh sinh bởi AI trên một ảnh
+.\.venv\Scripts\python.exe -m imageguard analyze <ảnh> --methods aigen_cues --no-persist
 ```
 
 Stdout là `ForensicReport` JSON (cùng cấu trúc artifact khi bật persist). Exit khác 0 = lỗi mở/đọc file (`ErrorResult`), không phải verdict forensics.
@@ -120,6 +176,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/dataset-strategy.md`](docs/dataset-strategy.md) | synthforge, CoMoFoD, split |
 | [`docs/evaluation-methodology.md`](docs/evaluation-methodology.md) | Metric R1–R5, runner |
 | [`docs/deepfake-evaluation.md`](docs/deepfake-evaluation.md) | Manifest, huấn luyện DIP, grouped CV, test, coverage và chống rò rỉ dữ liệu |
+| [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md) | Quét Deepfake từng khung trên video: CLI/GUI, contract JSON, luật verdict |
 | [`docs/experiments.md`](docs/experiments.md) | Ghi chép thử nghiệm |
 | [`docs/failure-cases.md`](docs/failure-cases.md) | Mẫu lỗi đã quan sát |
 | [`docs/limitations.md`](docs/limitations.md) | Giới hạn đã biết, không thêm số mới |

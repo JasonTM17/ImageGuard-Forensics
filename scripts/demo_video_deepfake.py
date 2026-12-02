@@ -1,0 +1,129 @@
+"""Chạy đối chứng khép kín cấp VIDEO: bản gốc vs bản gắn mặt Deepfake.
+
+Evidence pack xuất ra ``--out`` (mặc định ``data/video_demo/``):
+  - ``<video>_deepfake.mp4``  — bản video đã ghép mặt (YuNet + CIELab + Poisson)
+  - ``<video>_control.json``  — payload tổng hợp hai chân đối chứng
+  - ``<video>_control.md``    — báo cáo Markdown (bảng so sánh điểm từng bộ dò)
+  - ``<video>_control_plate.png`` — plate hai cột khung đại diện (cho slide)
+
+Ví dụ (PowerShell):
+  .\\.venv\\Scripts\\python.exe scripts\\demo_video_deepfake.py <video.mp4> `
+    --source-face data\\deepfake-coc-pilot\\case-03.png --max-frames 16
+
+Không có ``--source-face``: dùng ảnh nguồn mặc định nếu có trên máy
+(CoC case-03). YuNet phải khả dụng (``models/face_detection_yunet_*.onnx``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from imageguard.core.paths import data_root
+from imageguard.evaluation.face_swap_demo import (
+    default_demo_face_paths,
+)
+from imageguard.forensics.ml.face_detect import yunet_integrity_error
+
+
+def _load_face(path: Path) -> np.ndarray:
+    raw = np.fromfile(str(path), dtype=np.uint8)
+    bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise SystemExit(f"Không đọc được ảnh mặt nguồn: {path.name}")
+    return bgr
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(
+        description="Đối chứng khép kín: quét video gốc vs video gắn mặt Deepfake",
+    )
+    ap.add_argument("video", type=Path, help="file video đầu vào (mp4/avi/mkv…)")
+    ap.add_argument(
+        "--source-face", type=Path, default=None,
+        help="ảnh chân dung làm mặt nguồn gắn vào (mặc định: CoC case-03 nếu có)",
+    )
+    ap.add_argument(
+        "--out", type=Path, default=None,
+        help="thư mục xuất evidence pack (mặc định: data/video_demo)",
+    )
+    ap.add_argument(
+        "--methods", default="deepfake,deepfake_ml,deepfake_screen",
+        help="bộ dò quét từng khung (mặc định: cues + GenConViT + CoC)",
+    )
+    ap.add_argument(
+        "--max-frames", type=int, default=16,
+        help="số khung lấy mẫu mỗi chân (mặc định 16 để demo nhanh)",
+    )
+    args = ap.parse_args()
+
+    yunet_err = yunet_integrity_error()
+    if yunet_err is not None:
+        print(f"YuNet chưa sẵn sàng ({yunet_err}) — chạy scripts/download_models.py")
+        return 2
+
+    source_path = args.source_face
+    if source_path is None:
+        _target, source_path = default_demo_face_paths(data_root())
+    if source_path is None or not source_path.is_file():
+        print("Chưa có ảnh mặt nguồn — dùng --source-face <ảnh chân dung>")
+        return 2
+
+    from imageguard.evaluation.video_deepfake_demo import (
+        run_video_deepfake_control,
+    )
+
+    out_dir = args.out or (data_root() / "video_demo")
+    methods = [m.strip() for m in args.methods.split(",") if m.strip()]
+    print(f"Video    : {args.video.name}")
+    print(f"Mặt nguồn: {source_path.name}")
+    print(f"Evidence : {out_dir}")
+    print("Đang chạy đối chứng (quét gốc → ghép mặt từng khung → quét deepfake)…")
+
+    def _progress(frac: float, stage: str) -> None:
+        print(f"  [{frac * 100:5.1f}%] {stage}")
+
+    try:
+        payload = run_video_deepfake_control(
+            args.video, out_dir,
+            source_bgr=_load_face(source_path),
+            methods=methods,
+            max_frames=args.max_frames,
+            progress_cb=_progress,
+        )
+    except ValueError as exc:
+        print(f"LỖI: {exc}")
+        return 1
+
+    print()
+    print("== KẾT QUẢ ĐỐI CHỨNG ==")
+    for leg in payload["legs"]:
+        pct = f"{100 * leg['suspicious_ratio']:.1f}%".replace(".", ",")
+        print(
+            f"  {leg['label']:9s} {leg['video_name']}: {leg['overall']} — "
+            f"{leg['suspicious_frames']}/{leg['sampled_frames']} khung ({pct})"
+        )
+        for spec, score in leg["mean_scores"].items():
+            txt = "—" if score is None else f"{score:.3f}".replace(".", ",")
+            print(f"      TB {spec:16s} {txt}")
+    print()
+    files = payload["evidence_files"]
+    print(f"Báo cáo Markdown : {out_dir / files['markdown']}")
+    print(f"Payload JSON     : {out_dir / files['json']}")
+    if files["plate"]:
+        print(f"Plate slide      : {out_dir / files['plate']}")
+    print(f"Video deepfake   : {out_dir / files['fake_video']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
