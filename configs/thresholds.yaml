@@ -95,3 +95,30 @@ deepfake:
   freq_support: { value: 0.55, unit: index, source: "default — chưa hiệu chuẩn; hỗ trợ nhóm phổ", range: [0.0, 1.0] }
   seam_support: { value: 0.65, unit: index, source: "default — chưa hiệu chuẩn; hỗ trợ nhóm biên", range: [0.0, 1.0] }
   hough_support: { value: 0.70, unit: index, source: "default — chưa hiệu chuẩn; hỗ trợ nhóm biên", range: [0.0, 1.0] }
+
+# Cue ảnh sinh bởi AI (aigen_cues) — heuristic khám phá cho ảnh tổng hợp
+# full-image (GAN/diffusion). Mặc định CHƯA hiệu chuẩn trên bộ có nhãn;
+# đổi giá trị không tự khẳng định độ chính xác.
+aigen_cues:
+  min_side: { value: 128, unit: px, source: "default — phổ/nhiễu cần cạnh ≥128px mới đủ tín hiệu; nhỏ hơn → INCONCLUSIVE", range: [64, 1024] }
+  spec_max_side: { value: 1024, unit: px, source: "default — cap cạnh cho FFT (complex128 nặng); downscale đều trước khi đo phổ", range: [256, 4096] }
+  # Cue 1 — đỉnh phổ lưới upsampling: đỉnh azimuthal vượt baseline địa phương
+  # ≥ peak_z lần σ local thì tính là 1 đỉnh; đủ ≥ min_peaks đỉnh → cờ phổ bật.
+  # Mặc định 8.0: đỉnh demosaic/codec của ảnh camera thật đo được ~3–7σ;
+  # lưới upsampling GAN/diffusion đo 8–56σ (đối chứng burst webcam 2026-12-02).
+  peak_z: { value: 8.0, unit: z, source: "default — đối chứng burst webcam thật: đỉnh sensor/codec ~3-7σ, lưới tổng hợp 8-56σ; chưa hiệu chuẩn trên bộ lớn", range: [3.0, 20.0] }
+  peak_window: { value: 9, unit: bins, source: "default — nửa cửa sổ median-filter làm baseline phổ", range: [3, 31] }
+  min_peaks: { value: 2, unit: peaks, source: "default — số đỉnh tuần hoàn tối thiểu để bật cờ phổ", range: [1, 8] }
+  peak_min_freq: { value: 0.05, unit: frac, source: "default — bỏ đỉnh quá gần tâm (thành phần cấu trúc ảnh thật)", range: [0.01, 0.25] }
+  # Cue 2 — dốc phổ cao-tần: slope log-spectrum hướng tâm; ngoài dải
+  # [slope_low, slope_high] coi là bất thường (quá phẳng/quá gắt).
+  hf_band: { value: 0.5, unit: frac, source: "default — ranh giới dải cao tần theo bán kính chuẩn hoá", range: [0.3, 0.9] }
+  slope_low: { value: -3.4, unit: log/frac, source: "default — dốc phổ ảnh chụp camera thường dốc hơn; ảnh tổng hợp thường phẳng hơn", range: [-6.0, -1.0] }
+  slope_high: { value: -1.4, unit: log/frac, source: "default — dốc quá phẳng/-gắt đều ghi nhận là cue", range: [-6.0, -0.5] }
+  # Cue 3 — nhiễu dư đồng nhất: ảnh camera thật mang nhiễu cảm biến (PRNU)
+  # không đồng nhất; ảnh tổng hợp dư thường quá phẳng và đồng nhất.
+  resid_block: { value: 16, unit: px, source: "default — block đo σ residual nhiễu", range: [4, 64] }
+  resid_sigma_floor: { value: 0.55, unit: gray, source: "default — σ residual TB < ngưỡng → thiếu nhiễu cảm biến", range: [0.1, 4.0] }
+  resid_cov: { value: 0.16, unit: ratio, source: "default — CoV σ theo block < ngưỡng → dư quá đồng nhất", range: [0.0, 1.0] }
+  # Bật cờ số: cần ≥ support_flags trong 3 cue (phổ, dốc, nhiễu) mới lên INCONCLUSIVE.
+  support_flags: { value: 1, unit: flags, source: "default — tối thiểu cue bật để verdict INCONCLUSIVE thay vì NO_INDICATION", range: [1, 3] }

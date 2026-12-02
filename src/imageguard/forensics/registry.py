@@ -22,6 +22,7 @@ METHOD_SPECS = {
     "deepfake_ml": "imageguard.forensics.ml.deepfake_genconvit:DeepfakeGenConViT",
     "deepfake_screen": "imageguard.forensics.ml.deepfake_screen_coc:DeepfakeScreenCoC",
     "deepfake_ensemble": "imageguard.forensics.ml.deepfake_ensemble:DeepfakeEnsemble",
+    "aigen_cues": "imageguard.forensics.auxiliary.aigen_cues:AigenCues",
 }
 
 

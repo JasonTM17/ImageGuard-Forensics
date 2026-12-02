@@ -1,10 +1,11 @@
-"""Course lock: AUX_METHODS stays the six exploratory cue names."""
+"""Course lock: AUX_METHODS stays the exploratory cue names."""
 
 from __future__ import annotations
 
 from imageguard.forensics.fusion import AUX_METHODS
 
 _LOCKED = [
+    "aigen_cues",
     "deepfake_cues",
     "ela",
     "exif_audit",

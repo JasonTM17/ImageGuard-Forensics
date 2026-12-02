@@ -7,6 +7,7 @@ import pytest
 from imageguard.forensics.registry import METHOD_SPECS, load_method
 
 _LOCKED_SPECS = [
+    "aigen_cues",
     "block",
     "deepfake",
     "deepfake_ensemble",
