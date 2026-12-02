@@ -142,10 +142,13 @@ video real/fake đã biết nhãn, rồi xuất JSON để scanner dùng:
   128 đúng thuật toán facefusion), cos identity nguồn **0,83**.
   `--boost 1/2/4` = 128/256/512px; mask feather rộng, color-match Lab +
   histogram matching từng kênh, detail-transfer 0,25 giữ gọng kính, landmark
-  EMA + jump-guard chống rung. **Trần pixel-fit đo được**: self-swap boost=4
-  + hist-match đạt **SSIM 0,9906 / PSNR 30,3 dB** (sweep 60 tổ hợp chọn
-  ellipse 58×72, sigma 8); GFPGAN làm giảm pixel-fit (0,9637) nên chỉ dùng
-  tùy chọn cho thẩm mỹ.
+  EMA + jump-guard chống rung. **Đạt pixel-fit**: engine auto = **hyperswap
+  256** (đúng chuẩn: embedding L2 + BGR thuần + composite mask output thứ 2;
+  grid 16 tổ hợp self-SSIM 0,9997 trong crop) + **edge-aware compositing**
+  (Sobel target p95, alpha = mask×(1−edge)^0,75, giữ cạnh gọng kính gốc) →
+  self-swap qua pipeline **SSIM 0,9992 / PSNR 41,5 dB** (vượt mục tiêu
+  ≥0,995); inswapper fallback 0,9957/34,5; 2 nguồn ảnh camera thật
+  0,9987/44 dB. GFPGAN làm giảm pixel-fit nên chỉ dùng tùy chọn thẩm mỹ.
 - **Chọn ảnh mặt nguồn**: `--source-face <ảnh>` (CLI) hoặc combo "Khuôn mặt
   nguồn" + **Chọn tệp…** trong Phòng trình diễn (GUI, áp dụng cho F5 và F9).
 - Kết quả neural thực đo (5s webcam, 12 khung mẫu): gốc 0/12 (GenConViT TB
