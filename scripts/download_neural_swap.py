@@ -67,6 +67,17 @@ NEURAL_SPECS: tuple[HfSpec, ...] = (
     ),
     HfSpec(
         ModelSpec(
+            key="hyperswap",
+            filename="hyperswap_1a_256.onnx",
+            size=402_742_682,
+            sha256="c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add",
+            license_note="FaceFusion hyperswap — ResearchRAIL",
+            role="Neural face-swap 256px (engine mặc định khi có)",
+        ),
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/hyperswap_1a_256.onnx",
+    ),
+    HfSpec(
+        ModelSpec(
             key="gfpgan",
             filename="gfpgan_1.4.onnx",
             size=340_299_087,

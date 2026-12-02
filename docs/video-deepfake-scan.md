@@ -132,13 +132,16 @@ video real/fake đã biết nhãn, rồi xuất JSON để scanner dùng:
 
 - **Poisson classical** (mặc định, không cần model): YuNet + CIELab + Poisson
   hòa trộn trên ellipse phủ má/cằm/trán (bán trục 0.50W×0.60H).
-- **NEURAL inswapper** (`--neural` / combo "Engine: Neural" trong GUI F9):
-  tải 2 model ONNX một lần bằng `scripts/download_neural_swap.py` (pin
-  SHA-256): `inswapper_128.onnx` (554 MB, sinh mặt 128×128) +
-  `w600k_r50.onnx` (174 MB, ArcFace embedding mặt nguồn). Mặt gắn **phủ trọn
-  khuôn mặt**, tự nhiên hơn hẳn Poisson — chạy CPU ~1,2 s/khung. Licence
-  InsightFace: nghiên cứu phi thương mại (dùng trên người đồng ý cho kịch
-  bản kiểm chứng).
+- **NEURAL** (`--neural` / combo "Engine: Neural" trong GUI F9): hai engine
+  ONNX (tải một lần bằng `scripts/download_neural_swap.py`, pin SHA-256):
+  **hyperswap_1a_256** (403 MB, ưu tiên — model face-swap 256px mới của
+  FaceFusion) hoặc **inswapper_128** (554 MB) + **ArcFace w600k** (174 MB,
+  embedding mặt nguồn) + tùy chọn **GFPGAN 1.4** (340 MB, phục hồi chi tiết).
+  Ghi chú kỹ thuật đã đối chứng trên máy: hyperswap_1a_256.onnx (models-3.3.0)
+  dùng embedding **RAW** (sensitivity 0,425; embedding_norm chỉ 0,045) —
+  ngược với giả định trong source facefusion; mask viền feather rộng
+  (`facefusion` khuyến nghị 0,3×size), color-match Lab, detail-transfer giữ
+  gọng kính, landmark EMA + jump-guard chống rung khi mặt di chuyển.
 - **Chọn ảnh mặt nguồn**: `--source-face <ảnh>` (CLI) hoặc combo "Khuôn mặt
   nguồn" + **Chọn tệp…** trong Phòng trình diễn (GUI, áp dụng cho F5 và F9).
 - Kết quả neural thực đo (5s webcam, 12 khung mẫu): gốc 0/12 (GenConViT TB

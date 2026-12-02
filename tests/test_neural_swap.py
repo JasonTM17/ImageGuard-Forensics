@@ -38,7 +38,8 @@ def test_neural_swap_covers_face_and_changes_pixels() -> None:
     assert swapped.shape == target.shape
     assert swapped.dtype == np.uint8
     assert not np.array_equal(swapped, target)
-    assert meta["engine"].startswith("inswapper_128")
+    # auto ưu tiên hyperswap nếu đã tải, fallback inswapper
+    assert meta["engine"].startswith(("inswapper_128", "hyperswap_256"))
     # mask phủ trọn vùng mặt: >5% khung (ellipse 128 bán trục 58×72)
     assert meta["mask_area_frac"] > 0.05
 
@@ -46,10 +47,10 @@ def test_neural_swap_covers_face_and_changes_pixels() -> None:
 def test_neural_swap_requires_models(monkeypatch, tmp_path: Path) -> None:
     missing = tmp_path / "missing.onnx"
     monkeypatch.setattr(neural_swap, "INSWAPPER_PATH", missing)
-    issue = neural_swap_error()
+    issue = neural_swap_error("inswapper")
     assert issue is not None and "inswapper" in issue
     with pytest.raises(ValueError, match="download_neural_swap"):
-        NeuralFaceSwapper()
+        NeuralFaceSwapper(model="inswapper")
 
 
 def test_invalid_engine_rejected_in_video_control(tmp_path: Path) -> None:

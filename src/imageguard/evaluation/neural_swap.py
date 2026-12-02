@@ -72,28 +72,61 @@ FFHQ_DST = np.array([
 
 GFPGAN_PATH = model_root() / "models" / "gfpgan_1.4.onnx"
 GFPGAN_MIN_BYTES = 100 * 1024 * 1024  # file thật ~340MB
+HYPER_PATH = model_root() / "models" / "hyperswap_1a_256.onnx"
+HYPER_MIN_BYTES = 100 * 1024 * 1024
+EMAP_PATH = model_root() / "models" / "inswapper_128.hash"
 
 _session_lock = threading.Lock()
 _swap_session: Any = None
 _arc_session: Any = None
 _gfp_session: Any = None
+_hyper_session: Any = None
+_emap_cache: np.ndarray | None = None
+
+
+def hyperswap_available() -> bool:
+    return HYPER_PATH.is_file() and HYPER_PATH.stat().st_size >= HYPER_MIN_BYTES
+
+
+def _load_emap() -> np.ndarray | None:
+    """Ma trận emap 512×512 của inswapper (file .hash của facefusion)."""
+    global _emap_cache
+    if _emap_cache is None and EMAP_PATH.is_file():
+        try:
+            arr = np.frombuffer(EMAP_PATH.read_bytes(), dtype=np.float32)
+            if arr.size == 512 * 512:
+                _emap_cache = arr.reshape(512, 512)
+        except (OSError, ValueError):
+            _emap_cache = None
+    return _emap_cache
 
 
 def gfpgan_available() -> bool:
     return GFPGAN_PATH.is_file() and GFPGAN_PATH.stat().st_size >= GFPGAN_MIN_BYTES
 
 
-def neural_swap_error() -> str | None:
-    """None nếu 2 model sẵn sàng; chuỗi lý do nếu thiếu/hỏng."""
-    if not INSWAPPER_PATH.is_file():
-        return "missing inswapper_128.onnx"
-    if INSWAPPER_PATH.stat().st_size < 100 * 1024 * 1024:
-        return "inswapper_128.onnx quá nhỏ (tải lỗi?)"
+def neural_swap_error(model: str | None = None) -> str | None:
+    """None nếu model cần dùng sẵn sàng; chuỗi lý do nếu thiếu/hỏng.
+
+    ``model=None``: chấp nhận hyperswap HOẶC inswapper (auto).
+    """
     if not ARCFACE_PATH.is_file():
         return "missing w600k_r50.onnx"
     if ARCFACE_PATH.stat().st_size < ARCFACE_MIN_BYTES:
         return "w600k_r50.onnx quá nhỏ (tải lỗi?)"
-    return None
+    if model == "hyperswap":
+        if not hyperswap_available():
+            return "missing hyperswap_1a_256.onnx"
+        return None
+    if model == "inswapper":
+        if not INSWAPPER_PATH.is_file():
+            return "missing inswapper_128.onnx"
+        if INSWAPPER_PATH.stat().st_size < 100 * 1024 * 1024:
+            return "inswapper_128.onnx quá nhỏ (tải lỗi?)"
+        return None
+    if hyperswap_available() or INSWAPPER_PATH.is_file():
+        return None
+    return "missing hyperswap_1a_256.onnx / inswapper_128.onnx"
 
 
 def _sessions() -> tuple[Any, Any]:
@@ -114,6 +147,25 @@ def _sessions() -> tuple[Any, Any]:
                 providers=["CPUExecutionProvider"],
             )
     return _swap_session, _arc_session
+
+
+def _hyper_session() -> Any:
+    global _hyper_session_obj
+    import onnxruntime as ort
+
+    with _session_lock:
+        if _hyper_session_obj is None:
+            options = ort.SessionOptions()
+            options.log_severity_level = 3
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            _hyper_session_obj = ort.InferenceSession(
+                str(HYPER_PATH), sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+    return _hyper_session_obj
+
+
+_hyper_session_obj: Any = None
 
 
 def _gfpgan_session() -> Any:
@@ -250,17 +302,51 @@ def _embedding_from_aligned(aligned_112: np.ndarray) -> np.ndarray:
     return emb
 
 
-class NeuralFaceSwapper:
-    """Bọc 2 session ONNX: chuẩn bị embedding nguồn MỘT lần, swap từng khung."""
+def _run_hyperswap(session: Any, embedding: np.ndarray,
+                   crop_bgr: np.ndarray) -> np.ndarray:
+    """Chạy hyperswap_1a_256 trên crop 256×256 → BGR uint8.
 
-    def __init__(self) -> None:
-        issue = neural_swap_error()
+    Chuẩn facefusion: input RGB (x/255 − 0.5)/0.5; output ×0.5+0.5 → clip →
+    đảo kênh về BGR.
+    """
+    inp = (crop_bgr[:, :, ::-1].astype(np.float32) / 255.0 - 0.5) / 0.5
+    chw = np.ascontiguousarray(inp.transpose(2, 0, 1)[None])
+    input_names = {i.name for i in session.get_inputs()}
+    feed = {"target": chw}
+    if "source" in input_names:
+        feed["source"] = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
+    out = np.asarray(session.run(None, feed)[0])
+    if out.ndim == 4:
+        out = out[0]
+    if out.shape[0] == 3:
+        out = out.transpose(1, 2, 0)
+    face = np.clip(out * 0.5 + 0.5, 0.0, 1.0) * 255.0
+    return face[:, :, ::-1].astype(np.uint8)
+
+
+class NeuralFaceSwapper:
+    """Bọc session ONNX: chuẩn bị embedding nguồn MỘT lần, swap từng khung.
+
+    ``model='auto'``: ưu tiên **hyperswap_1a_256** (256px, model mới của
+    facefusion) nếu đã tải, nếu không dùng inswapper_128. ``model='inswapper'``
+    ép dùng bản 128 cũ.
+    """
+
+    def __init__(self, model: str = "auto") -> None:
+        if model == "auto":
+            model = "hyperswap" if hyperswap_available() else "inswapper"
+        if model not in {"inswapper", "hyperswap"}:
+            raise ValueError(f"model không hỗ trợ: {model!r}")
+        issue = neural_swap_error(model)
         if issue is not None:
             raise ValueError(
                 f"model neural swap chưa sẵn sàng ({issue}) — chạy "
                 "scripts/download_neural_swap.py"
             )
+        self.model = model
         _sessions()  # load sớm để lỗi ONNX hiện ngay
+        if model == "hyperswap":
+            _hyper_session()
 
     def prepare_source(self, source_bgr: np.ndarray) -> dict[str, Any]:
         det = detect_primary_face_details(source_bgr)
@@ -269,6 +355,18 @@ class NeuralFaceSwapper:
         _bbox, _conf, pts = det
         aligned, _mat = _align_face(source_bgr, pts, ARC_DST, 112)
         embedding = _embedding_from_aligned(aligned)
+        if self.model == "hyperswap":
+            # Đo thực trên hyperswap_1a_256.onnx (models-3.3.0): embedding RAW
+            # cho sensitivity 0.425 / diff_vs_target 55 (model dùng identity
+            # nguồn mạnh), còn embedding_norm chỉ 0.045 (bỏ qua nguồn) —
+            # khác giả định trong source facefusion, đã đối chứng trực tiếp.
+            pass
+        else:
+            emap = _load_emap()
+            if emap is not None:
+                # facefusion: dot(embedding, emap) / norm(embedding) cho inswapper.
+                norm = float(np.linalg.norm(embedding)) + 1e-9
+                embedding = (embedding.reshape(-1) @ emap).reshape(1, -1) / norm
         return {"embedding": embedding}
 
     def swap(self, target_bgr: np.ndarray,
@@ -301,25 +399,31 @@ class NeuralFaceSwapper:
                     pts_arr = 0.65 * pts_arr + 0.35 * prev  # EMA chống rung
 
         boost = max(1, min(int(boost), 4))
-        size = 128 * boost
-        aligned, mat = _align_face(target_bgr, pts_arr, ARC128_DST * boost, size)
-        swap_session, _arc = _sessions()
         embedding = source["embedding"]
-        if boost == 1:
-            face_bgr = _run_inswapper(swap_session, embedding, aligned)
+        if self.model == "hyperswap":
+            size = 256
+            aligned, mat = _align_face(target_bgr, pts_arr, ARC128_DST * 2.0, size)
+            face_bgr = _run_hyperswap(_hyper_session(), embedding, aligned)
         else:
-            face_bgr = np.zeros((size, size, 3), np.uint8)
-            for ty in range(boost):
-                for tx in range(boost):
-                    y0, x0 = ty * 128, tx * 128
-                    tile = aligned[y0:y0 + 128, x0:x0 + 128]
-                    face_bgr[y0:y0 + 128, x0:x0 + 128] = _run_inswapper(
-                        swap_session, embedding, tile,
-                    )
+            size = 128 * boost
+            aligned, mat = _align_face(target_bgr, pts_arr, ARC128_DST * boost, size)
+            swap_session, _arc = _sessions()
+            if boost == 1:
+                face_bgr = _run_inswapper(swap_session, embedding, aligned)
+            else:
+                face_bgr = np.zeros((size, size, 3), np.uint8)
+                for ty in range(boost):
+                    for tx in range(boost):
+                        y0, x0 = ty * 128, tx * 128
+                        tile = aligned[y0:y0 + 128, x0:x0 + 128]
+                        face_bgr[y0:y0 + 128, x0:x0 + 128] = _run_inswapper(
+                            swap_session, embedding, tile,
+                        )
 
+        scale = size / 128.0
         mask = np.zeros((size, size), np.uint8)
         cv2.ellipse(mask, (size // 2, size // 2),
-                    (60 * boost, 74 * boost), 0, 0, 360, 255, -1)
+                    (round(60 * scale), round(74 * scale)), 0, 0, 360, 255, -1)
         mask[0, :] = 0
         mask[-1, :] = 0
         mask[:, 0] = 0
@@ -359,7 +463,8 @@ class NeuralFaceSwapper:
             swapped, enhanced = enhance_face(swapped, pts_arr)
 
         meta = {
-            "engine": "inswapper_128+arcface_w600k",
+            "engine": f"{self.model}_256+arcface_w600k" if self.model == "hyperswap"
+            else "inswapper_128+arcface_w600k",
             "boost": boost,
             "target_bbox": [int(v) for v in bbox],
             "mask_area_frac": round(float(np.mean(maskf > 0.02)), 6),
