@@ -402,7 +402,7 @@ class NeuralFaceSwapper:
              *,
              boost: int = 1,
              prev_landmarks: np.ndarray | None = None,
-             detail_transfer: float = 0.5,
+             detail_transfer: float = 0.25,
              enhance: bool = False) -> tuple[np.ndarray, dict[str, Any]]:
         """Swap mặt vào khung; boost≥2 = pixel-boost (chia tile 128 như facefusion).
 
