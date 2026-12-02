@@ -92,8 +92,9 @@ def main() -> int:
     ap.add_argument("--neural", action="store_true",
                     help="dùng engine neural inswapper_128+arcface (mặt gắn tự "
                          "nhiên phủ trọn khuôn mặt; cần scripts/download_neural_swap.py)")
-    ap.add_argument("--boost", type=int, default=1, choices=(1, 2, 4),
-                    help="pixel-boost neural (2 = 256px, 4 = 512px; nét hơn, chậm hơn)")
+    ap.add_argument("--boost", type=int, default=2, choices=(1, 2, 4),
+                    help="pixel-boost neural (2 = 256px mặc định cân bằng; 4 = 512px "
+                         "chất lượng cao nhất, chậm ~16x; 1 = 128px nhanh)")
     ap.add_argument("--enhance", action="store_true",
                     help="GFPGAN 1.4 phục hồi chi tiết da/kính từng khung đã swap")
     ap.add_argument("--self-face", action="store_true",
