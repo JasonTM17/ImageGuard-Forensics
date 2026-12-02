@@ -303,6 +303,109 @@ def probe_camera_indices(max_index: int = 3) -> list[int]:
     return available
 
 
+def record_device_video(
+    device_index: int = 0,
+    out_path: Path | None = None,
+    *,
+    duration_s: float = 5.0,
+    fps: float = 15.0,
+    warmup_frames: int = 3,
+    max_side: int = 1280,
+) -> Path:
+    """Quay một đoạn video ngắn từ webcam/camera USB (MP4 mp4v, Qt-free).
+
+    Đọc khung theo đồng hồ thực (``time.monotonic``) trong ``duration_s``
+    giây, ghi ``fps`` khung/giây; trả đường dẫn file. Dùng cho demo "quay
+    đoạn có gắn Deepfake rồi cho model quét lại toàn video".
+
+    Validate: ``duration_s`` trong (0, 60], ``fps`` trong (1, 60], khung
+    thu được ≥ 1 giây dữ liệu mới coi là hợp lệ. Camera bận/không mở được
+    raise ``RuntimeError`` — caller quyết định hiển thị.
+    """
+    idx = _validate_non_negative_int(device_index, "device_index", minimum=0)
+    if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+        raise TypeError("duration_s must be a number")
+    duration = float(duration_s)
+    if not 0.0 < duration <= 60.0:
+        raise ValueError("duration_s phải trong (0, 60] giây")
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)):
+        raise TypeError("fps must be a number")
+    rate = float(fps)
+    if not 1.0 <= rate <= 60.0:
+        raise ValueError("fps phải trong [1, 60]")
+    if isinstance(max_side, bool) or not isinstance(max_side, int) or max_side < 64:
+        raise ValueError("max_side phải là số nguyên >= 64")
+    warmup = _validate_non_negative_int(warmup_frames, "warmup_frames", minimum=1)
+
+    cap = _open_capture(idx)
+    try:
+        if not cap.isOpened():
+            raise RuntimeError(
+                f"Không mở được thiết bị camera (index={idx}) để quay video."
+            )
+        for _ in range(warmup):
+            cap.read()
+        ok, first = cap.read()
+        if not ok or not _is_valid_bgr_frame(first):
+            raise RuntimeError(
+                f"Không đọc được khung hình hợp lệ từ camera (index={idx})."
+            )
+        h, w = first.shape[:2]
+        side = max(h, w)
+        if side > max_side:
+            factor = max_side / float(side)
+            w, h = max(1, round(w * factor)), max(1, round(h * factor))
+            first = cv2.resize(first, (w, h), interpolation=cv2.INTER_AREA)
+
+        if out_path is None:
+            target_dir = data_root() / "captures"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            utc_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            out_path = target_dir / f"camera_dev{idx}_clip_{utc_stamp}.mp4"
+        else:
+            out_path = Path(out_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        writer = cv2.VideoWriter(
+            str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), rate, (w, h),
+        )
+        if not writer.isOpened():
+            raise RuntimeError("codec mp4v không khả dụng để ghi video camera.")
+
+        written = 0
+        try:
+            frame = first
+            started = time.monotonic()
+            next_at = started
+            while True:
+                now = time.monotonic()
+                if now - started >= duration:
+                    break
+                if now >= next_at:
+                    if frame.shape[0] != h or frame.shape[1] != w:
+                        frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
+                    writer.write(frame)
+                    written += 1
+                    next_at += 1.0 / rate
+                ok, candidate = cap.read()
+                if not ok or not _is_valid_bgr_frame(candidate):
+                    continue
+                frame = candidate
+        finally:
+            writer.release()
+        # Kỳ vọng tối thiểu: ≥50% số khung lý thuyết (duration×fps), sàn 2 khung.
+        expected = max(2, int(duration * rate * 0.5))
+        if written < expected:
+            raise RuntimeError(
+                f"Video quá ngắn ({written}/{expected} khung tối thiểu) — "
+                "kiểm tra camera rồi quay lại."
+            )
+        return out_path
+    finally:
+        cap.release()
+
+
+
 @dataclass(frozen=True)
 class CameraProbeInfo:
     """Thông tin kiểm tra chi tiết từng thiết bị camera cục bộ."""

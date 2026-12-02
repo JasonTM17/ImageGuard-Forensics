@@ -97,6 +97,33 @@ bộ cũ (DFDC/FF++/Celeb-DF), drift domain với Remaker AI; không dùng nó �
 khẳng định "phát hiện mọi deepfake". Evidence JSON đầy đủ:
 `data/video_demo/sdfvd_video_scan.json` (mỗi lần `--scan` ghi lại).
 
+## Quay video trực tiếp từ Camera rồi gắn Deepfake & quét lại (video thật)
+
+Luồng đúng kịch bản "vừa quay vừa gắn deepfake rồi cho model phân tích video":
+quay `--record-seconds` giây từ từng camera → tổng hợp bản gắn mặt Deepfake
+**từng khung** → chạy `VideoDeepfakeScanner` trên CẢ hai bản và đối chiếu.
+
+```powershell
+.\.venv\Scripts\python.exe scripts\demo_camera_video_deepfake.py `
+  --camera 0 1 --record-seconds 6 --fps 15 --max-frames 12
+```
+
+Kết quả **thực đo trên máy** (6s @ 15fps mỗi camera, 12 khung lấy mẫu):
+
+| Camera | Ghép được | Bản gốc | Bản gắn Deepfake | GenConViT TB |
+| --- | --- | --- | --- | --- |
+| dev 0 (webcam) | 80/90 khung | suspicious 1/12 (8,3%) | **suspicious 9/12 (75%)** | 0,115 → **1,000** |
+| dev 1 (USB) | 90/90 khung | no_indication 0/12 (0%) | **suspicious 8/12 (66,7%)** | 0,020 → **0,731** |
+
+Đọc trung thực: model **phát hiện được** deepfake ở cấp video trên cả hai
+camera (verdict tổng `suspicious_indication`, cảnh báo kèm mốc giây), nhưng
+không đạt 100% khung — khung mờ do chuyển động và ~10% khung webcam không
+bám được mặt (giữ nguyên) pha loãng tỉ lệ. Đây là dữ liệu để trả lời phản
+biện và là cơ sở cho kế hoạch cải thiện: quét dày hơn (max-frames 24–48),
+lọc khung sắc nét (Laplacian) trước khi chấm, và temporal voting theo tỉ lệ
+khung nghi vấn. Evidence: `data/camera_demo/dev<idx>_video/` (2 video + JSON
++ Markdown + plate) và `data/camera_demo/camera_video_control.json`.
+
 ## Đối chứng trực tiếp trên CAMERA SỐNG — hỗ trợ ĐA CAMERA & camera USB
 
 Luồng một-lệnh cho demo: **bật camera → chụp burst N khung người thật → gắn

@@ -68,6 +68,13 @@ Hai nhánh sàng lọc mới (2026-12-02):
   1,000, CoC 0,950)** — bằng chứng demo trực quan nhất; kịch bản bảo vệ
   5 phút có sẵn bước F9 trong
   [`docs/report/Kich_ban_Demo_5_phut_ImageGuard.md`](docs/report/Kich_ban_Demo_5_phut_ImageGuard.md).
+- **Quay video trực tiếp từ camera rồi gắn Deepfake & quét lại** — đúng
+  kịch bản "vừa quay vừa gắn deepfake rồi cho model phân tích video":
+  `python scripts\demo_camera_video_deepfake.py --camera 0 1 --record-seconds 6`
+  quay clip thật → gắn mặt deepfake từng khung → quét cả hai bản.
+  Thực đo: webcam gốc 1/12 → **9/12 khung nghi vấn (GenConViT 0,115 → 1,000)**;
+  USB gốc 0/12 → **8/12 (0,020 → 0,731)** — phát hiện được ở cấp video, kèm
+  số liệu trung thực về khung mờ/không bám mặt để trả lời phản biện.
 - **Đối chứng khép kín cấp video** (để demo có số liệu chứng minh): cùng một
   video, quét bản gốc → tổng hợp gắn mặt Deepfake từng khung → quét lại bản
   ghép, xuất evidence pack JSON + Markdown + plate slide vào
