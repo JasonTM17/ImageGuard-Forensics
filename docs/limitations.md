@@ -179,6 +179,12 @@ Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest 
   suốt. Nếu thiếu BiSeNet hoặc chạy vòng video (tắt overlay để giữ tốc độ)
   thì temple vẫn có thể lộ — dùng neural cho demo có kính. Mask neural có thể
   giữ gọng kính/tóc của đích — đây là chủ ý (occlusion), không phải lỗi.
+  **Đo 03/12 (`preserve_glasses`)** trên 2 camera có kính: mặc định `False`
+  làm hỏng **85,8% / 90,2%** pixel vùng gọng (BiSeNet class 6); bật `True` giảm
+  còn **57,8% / 59,9%** — cải thiện thật nhưng vẫn hỏng hơn nửa vì overlay chỉ
+  giữ pixel *tối* trong class 6, phần gọng sáng/tròng vẫn bị thay. Kết luận
+  thực nghiệm: **demo có kính → dùng engine neural** (mask XSeg giữ occlusion
+  đúng theo thiết kế); classical chỉ là fallback.
 - BiSeNet/XSeg/GFPGAN/HyperSwap có điều khoản nghiên cứu phi thương mại;
   thiếu model thì pipeline tự hạ về fallback, không được coi là đã đo chất
   lượng neural.
