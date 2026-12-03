@@ -60,8 +60,13 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
   `docs/aigen-calibration.md` đo ROC-AUC/Youden/operating point trên hai thư
   mục ảnh thật/sinh do người dùng cung cấp, xuất JSON nhưng **không tự sửa**
   `configs/thresholds.yaml`; test offline `tests/test_aigen_calibration.py`.
+- **Chống mất dấu vết trên media nén `4:2:0`:** `deepfake_physics` bổ sung
+  Haar HH/DCT-8 luma-deficit trên kênh Y 4:4:4; `scan.py` thêm temporal
+  shimmer + pulse-jitter (FakeCatcher) và không cho physics bị nén che cảnh
+  báo classifier. Trên `dev0_recorded` mp4v: thật 0/10, HyperSwap 8/10,
+  Poisson 10/10 khung nghi vấn; ảnh đơn nén mạnh vẫn là giới hạn.
 
-### Package B + Hardening (`DeepfakeEnsemble` Domain-Gated, `DIP v2`, Multi-Face YuNet, Fast Chunked Keypoint & Dual-Camera Isolation) — 2026-11-30
+### Package B + Hardening (`DeepfakeEnsemble` Domain-Gated, `DIP v2`, Multi-Face YuNet, Fast Chunked Keypoint & Dual-Camera Isolation) - 2026-11-30
 
 - **Domain-Gated `DeepfakeEnsemble`:** Bổ sung `promotion_ml_thresh = 0.90` và `screen_clear_veto = 0.50` trong `configs/thresholds.yaml` + `deepfake_ensemble.py` (sửa lỗi chia đôi mẫu cụm ở `fusion_dev_driver.py` trong `fusion-dev-results-v2.json`), tách chính xác `promotion_blocked_by_screen_veto` và `promotion_blocked_reason` (`screen_clear_veto` vs `below_promotion_ml_thresh`) kèm giải thích tường minh trong `limitations[0]`. Trên 1.040 ảnh `dev`, `C6_domain_gated` đạt `decided TPR = 82.93%` và `decided FPR = 4.97% <= 5%`; replay một lần trên 716 ảnh `test` CoC giảm báo nhầm từ `35.3%` xuống `3.89%` (`flag_yield_fake = 87.36%`). Lưu ý: trên deepfake số thuần (`CoC <= 0.50`), `deepfake_ml` vẫn cảnh báo độc lập trong `Chế độ Camera / AI`.
 - **`DIP Logistic v2` (`imageguard-dip-logistic-v2`):** Giữ tương thích ngược 100% với `v1`, bổ sung `log1p` cho đặc trưng đuôi nặng (`lbp_chi2`, `fft_hf_peak_ratio`, `spectral_rolloff`), winsorize 1%–99%, chuẩn hóa robust IQR, `--auto-l2` và hiệu chuẩn ngưỡng không-NaN theo trần `--fpr-cap` hoàn toàn bên trong train fold.

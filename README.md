@@ -84,7 +84,10 @@ Hai nhánh sàng lọc mới (2026-12-02):
   cosine, 68-point EAR/MAR/yaw). Trên mẫu thử cục bộ: ảnh camera thật
   `no_indication` (0 % FPR), ảnh HyperSwap/GFPGAN `suspicious`; hai camera
   thật cùng người `cos_id` 0,632–0,677, một camera bị gắn mặt còn 0,125.
-  Đây là đối chứng trên mẫu nhỏ, không thay thế benchmark.
+  Đây là đối chứng trên mẫu nhỏ, không thay thế benchmark. Bản 03/12 bổ sung
+  nhánh luma 4:4:4 (Haar HH/DCT-8) + temporal shimmer/pulse cho MP4/JPEG
+  4:2:0: `dev0_recorded` mp4v thật 0/10 khung nghi vấn, HyperSwap 8/10,
+  Poisson 10/10 — mở khóa giới hạn nén trước đây (ảnh đơn nén mạnh vẫn khó).
 - **Quay video trực tiếp từ camera rồi gắn Deepfake & quét lại** — đúng
   kịch bản "vừa quay vừa gắn deepfake rồi cho model phân tích video":
   `python scripts\demo_camera_video_deepfake.py --camera 0 1 --record-seconds 6`
