@@ -136,6 +136,30 @@ DFDC/FF++/Celeb-DF/DeepfakeTIMIT nên CÓ THỂ trả `SUSPICIOUS_INDICATION` kh
 - `SUSPICIOUS_INDICATION` từ method này promote overall verdict qua fusion —
   vẫn là dấu hiệu cần đối chiếu chuyên gia, không phải bằng chứng giả mạo.
 
+- **Độ ổn định của bộ nhận diện (đo 03/12, `scripts/verify_recognition_robustness.py`):**
+  bộ test 8 deepfake **digital** mới (4 ảnh chân dung người thật Unsplash → mặt
+  tác giả, 2 camera, lossless PNG) + 2 ảnh gốc, mỗi ảnh qua các biến đổi:
+
+  | Biến đổi | physics (fake / real-FP) | GenConViT (fake / real-FP) |
+  | --- | --- | --- |
+  | Gốc lossless | **8/8** / 0/2 | 0/8 / 0/2 |
+  | Tối ×0,7 / Sáng ×1,3 | 8/8 / 0/2 | 0/8 / 1/2 (sáng) |
+  | Xoay 4° | 2/8 / 0/2 | 3/8 / 0/2 |
+  | Nhòe Gaussian σ=1,5 | 0/8 / 0/2 | **7/8** / 1/2 |
+  | JPEG q92 | 0/8 / 0/2 | 0/8 / 0/2 |
+
+  **Nhận xét:** ensemble bắt **8/8** deepfake lossless, **0 báo nhầm** — nhưng
+  chỉ nhờ **một mình physics** (0,90–0,99); GenConViT và CoC đều **0/8** trên
+  deepfake digital mới (TTA đa crop cũng không cứu: `max` 2/8, mean thật 0,43 ≈
+  giả 0,49). Physics **không ổn định dưới biến đổi hình học/nén** vì nó đo vết
+  Bayer CFA trên lưới pixel gốc; GenConViT ngược lại, **bật mạnh khi ảnh bị
+  nhòe** (0,76) — hai lane **bù nhau**. Đã thử AND mềm (11/32) và OR có kiểm
+  soát (nhòe 0/8 → 7/8 nhưng luôn 1 ảnh thật báo nhầm, do ảnh thật bị nhòe làm
+  GenConViT lên 0,85 — không tách được bằng nội dung). **Kết luận trung thực:**
+  với ảnh lossless từ cảm biến hệ thống rất chắc; với ảnh đã xoay/nén/nhòe qua
+  mạng xã hội thì **bỏ sót** — đây là giới hạn của hai model hiện có, cần
+  fine-tune trên deepfake cùng generator mới để cải thiện thêm.
+
 ## Deepfake screen-recapture (`deepfake_screen`, CoC Xception)
 
 `deepfake_screen` dùng CoC Xception cho miền video deepfake phát trên màn hình
