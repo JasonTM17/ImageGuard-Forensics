@@ -186,7 +186,11 @@ def main() -> int:
         print("Không có target/donor mặc định — truyền đường dẫn thủ công")
         return 2
 
-    sw = NeuralFaceSwapper()
+    # Dùng preset identity (InSwapper-128, khớp nguồn hơn — đo 03/12 cos_src
+    # cao hơn HyperSwap ở 6/6 ca) để kiểm toán đúng engine tốt nhất.
+    from imageguard.evaluation.swap_goals import build_swapper
+
+    sw, boost = build_swapper("identity")
     don = cv2.imread(str(donor))
     prep = sw.prepare_source(don)
     all_st = []
