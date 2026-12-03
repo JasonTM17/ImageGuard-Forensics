@@ -112,7 +112,7 @@ Tổng hợp **12 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 
 ### Câu 17. Chạy trên người khác, ngoài tác giả, thì sao?
 **Trả lời:**
-- Mini-benchmark `docs/report/mini_benchmark.json` chấm `deepfake_physics` trên **16 ảnh** `data/deepfake-coc-pilot/case-01.png` … `case-16.png` (người khác, nhiều góc; không dùng webcam tác giả), rồi nén lại chính các ảnh đó ở JPEG q95 và q70 (48 lượt, 0 ảnh mất mặt).
+- Mini-benchmark `docs/report/mini_benchmark.json` chấm `deepfake_physics` trên **16 ảnh** `data/deepfake-coc-pilot/case-01.png` … `case-16.png` (người khác; không dùng webcam tác giả). Metadata `cases.json` gắn bốn điều kiện thật: `normal`, `dark`, `angle` (cấu hình `h30-v30`, góc ngang 30° và dọc 30° trong `configurations.csv`) và `moire`. Tập này không có nhãn kính, nên bảng không ghi kính. Mỗi ảnh được nén lại ở JPEG q95 và q70 (48 lượt, 0 ảnh mất mặt).
 - PNG: điểm trung bình **`0,0110`**, min `0`, max `0,1000`, **`0/16` nghi vấn**.
 - JPEG q95: trung bình **`0,1191`**, max `0,7600`, **`0/16` nghi vấn** (có ca `inconclusive`).
 - JPEG q70: trung bình **`0,1486`**, max `0,6470`, **`1/16` nghi vấn**.

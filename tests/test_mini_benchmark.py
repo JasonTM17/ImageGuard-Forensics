@@ -16,6 +16,32 @@ from imageguard.evaluation.mini_benchmark import (
 )
 
 
+def test_case_tags_come_from_coc_metadata() -> None:
+    from imageguard.evaluation.mini_benchmark import case_tags, load_angle_table, load_case_index
+
+    root = Path("data/deepfake-coc-pilot")
+    if not (root / "cases.json").is_file():
+        pytest.skip("Thiếu metadata CoC")
+    cases = load_case_index(root / "cases.json")
+    angles = load_angle_table(root / "configurations.csv")
+    tilted = case_tags(cases["case-09.png"], angles)
+    assert tilted["condition"] == "angle"
+    assert tilted["source"] == "data/deepfake-coc-pilot/case-09.png"
+    assert tilted["horizontal_angle_deg"] == 30
+    assert tilted["vertical_angle_deg"] == 30
+    assert "glasses" not in tilted
+    plain = case_tags(cases["case-01.png"], angles)
+    assert plain["condition"] == "normal"
+    assert plain["label"] == "real"
+    assert "glasses" not in plain
+    assert plain["horizontal_angle_deg"] == 0
+    assert plain["vertical_angle_deg"] == 0
+    moire = case_tags(cases["case-13.png"], angles)
+    assert moire["condition"] == "moire"
+    assert "glasses" not in moire
+    assert "horizontal_angle_deg" not in moire
+
+
 def test_jpeg_roundtrip_changes_bytes_and_keeps_shape() -> None:
     rng = np.random.default_rng(3)
     src = rng.integers(0, 255, (48, 64, 3), dtype=np.uint8)

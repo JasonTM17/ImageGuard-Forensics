@@ -34,6 +34,14 @@
   },
   "rows": [
     {
+      "source": "data/deepfake-coc-pilot/case-01.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/real/id51_0005/frame_000115.png",
+      "label": "real",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "id51_0005",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-01.png",
       "encode": "png",
       "score": 0.0,
@@ -43,6 +51,14 @@
       "cd_srm_ratio": 1.2064
     },
     {
+      "source": "data/deepfake-coc-pilot/case-01.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/real/id51_0005/frame_000115.png",
+      "label": "real",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "id51_0005",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-01.png",
       "encode": "jpeg_q95",
       "score": 0.0,
@@ -52,6 +68,14 @@
       "cd_srm_ratio": 1.099
     },
     {
+      "source": "data/deepfake-coc-pilot/case-01.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/real/id51_0005/frame_000115.png",
+      "label": "real",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "id51_0005",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-01.png",
       "encode": "jpeg_q70",
       "score": 0.2653,
@@ -61,6 +85,14 @@
       "cd_srm_ratio": 0.6905
     },
     {
+      "source": "data/deepfake-coc-pilot/case-02.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/real/00232/frame_000329.png",
+      "label": "real",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "00232",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-02.png",
       "encode": "png",
       "score": 0.0,
@@ -70,6 +102,14 @@
       "cd_srm_ratio": 1.3353
     },
     {
+      "source": "data/deepfake-coc-pilot/case-02.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/real/00232/frame_000329.png",
+      "label": "real",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "00232",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-02.png",
       "encode": "jpeg_q95",
       "score": 0.3185,
@@ -79,6 +119,14 @@
       "cd_srm_ratio": 1.6705
     },
     {
+      "source": "data/deepfake-coc-pilot/case-02.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/real/00232/frame_000329.png",
+      "label": "real",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "00232",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-02.png",
       "encode": "jpeg_q70",
       "score": 0.647,
@@ -88,6 +136,14 @@
       "cd_srm_ratio": 1.1394
     },
     {
+      "source": "data/deepfake-coc-pilot/case-03.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/fake/id35_id4_0002/frame_000114.png",
+      "label": "fake",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "id35_id4_0002",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-03.png",
       "encode": "png",
       "score": 0.0,
@@ -97,6 +153,14 @@
       "cd_srm_ratio": 1.2285
     },
     {
+      "source": "data/deepfake-coc-pilot/case-03.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/fake/id35_id4_0002/frame_000114.png",
+      "label": "fake",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "id35_id4_0002",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-03.png",
       "encode": "jpeg_q95",
       "score": 0.0877,
@@ -106,6 +170,14 @@
       "cd_srm_ratio": 1.3484
     },
     {
+      "source": "data/deepfake-coc-pilot/case-03.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/fake/id35_id4_0002/frame_000114.png",
+      "label": "fake",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "id35_id4_0002",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-03.png",
       "encode": "jpeg_q70",
       "score": 0.0985,
@@ -115,6 +187,14 @@
       "cd_srm_ratio": 0.8878
     },
     {
+      "source": "data/deepfake-coc-pilot/case-04.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/fake/id43_id40_0005/frame_000299.png",
+      "label": "fake",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "id43_id40_0005",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-04.png",
       "encode": "png",
       "score": 0.0,
@@ -124,6 +204,14 @@
       "cd_srm_ratio": 1.5468
     },
     {
+      "source": "data/deepfake-coc-pilot/case-04.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/fake/id43_id40_0005/frame_000299.png",
+      "label": "fake",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "id43_id40_0005",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-04.png",
       "encode": "jpeg_q95",
       "score": 0.76,
@@ -133,6 +221,14 @@
       "cd_srm_ratio": 1.9012
     },
     {
+      "source": "data/deepfake-coc-pilot/case-04.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__normal/fake/id43_id40_0005/frame_000299.png",
+      "label": "fake",
+      "condition": "normal",
+      "configuration": "controlled_light__vivo-v21__seewo__normal",
+      "source_video_id": "id43_id40_0005",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-04.png",
       "encode": "jpeg_q70",
       "score": 0.0,
@@ -142,6 +238,14 @@
       "cd_srm_ratio": 1.1291
     },
     {
+      "source": "data/deepfake-coc-pilot/case-05.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/real/id55_0007/frame_000240.png",
+      "label": "real",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "id55_0007",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-05.png",
       "encode": "png",
       "score": 0.0,
@@ -151,6 +255,14 @@
       "cd_srm_ratio": 1.3253
     },
     {
+      "source": "data/deepfake-coc-pilot/case-05.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/real/id55_0007/frame_000240.png",
+      "label": "real",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "id55_0007",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-05.png",
       "encode": "jpeg_q95",
       "score": 0.19,
@@ -160,6 +272,14 @@
       "cd_srm_ratio": 1.8362
     },
     {
+      "source": "data/deepfake-coc-pilot/case-05.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/real/id55_0007/frame_000240.png",
+      "label": "real",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "id55_0007",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-05.png",
       "encode": "jpeg_q70",
       "score": 0.0106,
@@ -169,6 +289,14 @@
       "cd_srm_ratio": 1.2769
     },
     {
+      "source": "data/deepfake-coc-pilot/case-06.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/real/00250/frame_000268.png",
+      "label": "real",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "00250",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-06.png",
       "encode": "png",
       "score": 0.0,
@@ -178,6 +306,14 @@
       "cd_srm_ratio": 1.0435
     },
     {
+      "source": "data/deepfake-coc-pilot/case-06.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/real/00250/frame_000268.png",
+      "label": "real",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "00250",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-06.png",
       "encode": "jpeg_q95",
       "score": 0.0,
@@ -187,6 +323,14 @@
       "cd_srm_ratio": 1.3211
     },
     {
+      "source": "data/deepfake-coc-pilot/case-06.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/real/00250/frame_000268.png",
+      "label": "real",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "00250",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-06.png",
       "encode": "jpeg_q70",
       "score": 0.0013,
@@ -196,6 +340,14 @@
       "cd_srm_ratio": 0.8554
     },
     {
+      "source": "data/deepfake-coc-pilot/case-07.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/fake/id29_id20_0008/frame_000135.png",
+      "label": "fake",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "id29_id20_0008",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-07.png",
       "encode": "png",
       "score": 0.0,
@@ -205,6 +357,14 @@
       "cd_srm_ratio": 1.0324
     },
     {
+      "source": "data/deepfake-coc-pilot/case-07.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/fake/id29_id20_0008/frame_000135.png",
+      "label": "fake",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "id29_id20_0008",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-07.png",
       "encode": "jpeg_q95",
       "score": 0.0,
@@ -214,6 +374,14 @@
       "cd_srm_ratio": 1.3563
     },
     {
+      "source": "data/deepfake-coc-pilot/case-07.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/fake/id29_id20_0008/frame_000135.png",
+      "label": "fake",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "id29_id20_0008",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-07.png",
       "encode": "jpeg_q70",
       "score": 0.1802,
@@ -223,6 +391,14 @@
       "cd_srm_ratio": 0.9672
     },
     {
+      "source": "data/deepfake-coc-pilot/case-08.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/fake/id28_id31_0008/frame_000239.png",
+      "label": "fake",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "id28_id31_0008",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-08.png",
       "encode": "png",
       "score": 0.0,
@@ -232,6 +408,14 @@
       "cd_srm_ratio": 0.861
     },
     {
+      "source": "data/deepfake-coc-pilot/case-08.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/fake/id28_id31_0008/frame_000239.png",
+      "label": "fake",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "id28_id31_0008",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-08.png",
       "encode": "jpeg_q95",
       "score": 0.0,
@@ -241,6 +425,14 @@
       "cd_srm_ratio": 1.2423
     },
     {
+      "source": "data/deepfake-coc-pilot/case-08.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_light__vivo-v21__seewo__dark/fake/id28_id31_0008/frame_000239.png",
+      "label": "fake",
+      "condition": "dark",
+      "configuration": "controlled_light__vivo-v21__seewo__dark",
+      "source_video_id": "id28_id31_0008",
+      "horizontal_angle_deg": 0,
+      "vertical_angle_deg": 0,
       "file": "case-08.png",
       "encode": "jpeg_q70",
       "score": 0.0382,
@@ -250,6 +442,14 @@
       "cd_srm_ratio": 0.952
     },
     {
+      "source": "data/deepfake-coc-pilot/case-09.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/real/id33_0003/frame_000049.png",
+      "label": "real",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id33_0003",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-09.png",
       "encode": "png",
       "score": 0.0,
@@ -259,6 +459,14 @@
       "cd_srm_ratio": 1.0779
     },
     {
+      "source": "data/deepfake-coc-pilot/case-09.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/real/id33_0003/frame_000049.png",
+      "label": "real",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id33_0003",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-09.png",
       "encode": "jpeg_q95",
       "score": 0.1694,
@@ -268,6 +476,14 @@
       "cd_srm_ratio": 1.2078
     },
     {
+      "source": "data/deepfake-coc-pilot/case-09.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/real/id33_0003/frame_000049.png",
+      "label": "real",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id33_0003",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-09.png",
       "encode": "jpeg_q70",
       "score": 0.25,
@@ -277,6 +493,14 @@
       "cd_srm_ratio": 0.8707
     },
     {
+      "source": "data/deepfake-coc-pilot/case-10.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/real/id13_0014/frame_000194.png",
+      "label": "real",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id13_0014",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-10.png",
       "encode": "png",
       "score": 0.0,
@@ -286,6 +510,14 @@
       "cd_srm_ratio": 1.1975
     },
     {
+      "source": "data/deepfake-coc-pilot/case-10.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/real/id13_0014/frame_000194.png",
+      "label": "real",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id13_0014",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-10.png",
       "encode": "jpeg_q95",
       "score": 0.0,
@@ -295,6 +527,14 @@
       "cd_srm_ratio": 1.1459
     },
     {
+      "source": "data/deepfake-coc-pilot/case-10.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/real/id13_0014/frame_000194.png",
+      "label": "real",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id13_0014",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-10.png",
       "encode": "jpeg_q70",
       "score": 0.0842,
@@ -304,6 +544,14 @@
       "cd_srm_ratio": 1.1697
     },
     {
+      "source": "data/deepfake-coc-pilot/case-11.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/fake/id37_id16_0000/frame_000250.png",
+      "label": "fake",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id37_id16_0000",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-11.png",
       "encode": "png",
       "score": 0.0,
@@ -313,6 +561,14 @@
       "cd_srm_ratio": 0.9443
     },
     {
+      "source": "data/deepfake-coc-pilot/case-11.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/fake/id37_id16_0000/frame_000250.png",
+      "label": "fake",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id37_id16_0000",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-11.png",
       "encode": "jpeg_q95",
       "score": 0.0,
@@ -322,6 +578,14 @@
       "cd_srm_ratio": 0.9698
     },
     {
+      "source": "data/deepfake-coc-pilot/case-11.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/fake/id37_id16_0000/frame_000250.png",
+      "label": "fake",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id37_id16_0000",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-11.png",
       "encode": "jpeg_q70",
       "score": 0.0,
@@ -331,6 +595,14 @@
       "cd_srm_ratio": 0.7635
     },
     {
+      "source": "data/deepfake-coc-pilot/case-12.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/fake/id46_id44_0003/frame_000087.png",
+      "label": "fake",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id46_id44_0003",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-12.png",
       "encode": "png",
       "score": 0.0,
@@ -340,6 +612,14 @@
       "cd_srm_ratio": 1.0481
     },
     {
+      "source": "data/deepfake-coc-pilot/case-12.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/fake/id46_id44_0003/frame_000087.png",
+      "label": "fake",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id46_id44_0003",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-12.png",
       "encode": "jpeg_q95",
       "score": 0.0,
@@ -349,6 +629,14 @@
       "cd_srm_ratio": 1.0545
     },
     {
+      "source": "data/deepfake-coc-pilot/case-12.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_angle__vivo-v21__seewo__h30-v30/fake/id46_id44_0003/frame_000087.png",
+      "label": "fake",
+      "condition": "angle",
+      "configuration": "controlled_angle__vivo-v21__seewo__h30-v30",
+      "source_video_id": "id46_id44_0003",
+      "horizontal_angle_deg": 30,
+      "vertical_angle_deg": 30,
       "file": "case-12.png",
       "encode": "jpeg_q70",
       "score": 0.1187,
@@ -358,6 +646,12 @@
       "cd_srm_ratio": 0.9971
     },
     {
+      "source": "data/deepfake-coc-pilot/case-13.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/real/00071/frame_000456.png",
+      "label": "real",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "00071",
       "file": "case-13.png",
       "encode": "png",
       "score": 0.0,
@@ -367,6 +661,12 @@
       "cd_srm_ratio": 0.4936
     },
     {
+      "source": "data/deepfake-coc-pilot/case-13.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/real/00071/frame_000456.png",
+      "label": "real",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "00071",
       "file": "case-13.png",
       "encode": "jpeg_q95",
       "score": 0.1938,
@@ -376,6 +676,12 @@
       "cd_srm_ratio": 0.434
     },
     {
+      "source": "data/deepfake-coc-pilot/case-13.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/real/00071/frame_000456.png",
+      "label": "real",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "00071",
       "file": "case-13.png",
       "encode": "jpeg_q70",
       "score": 0.0,
@@ -385,6 +691,12 @@
       "cd_srm_ratio": 0.3631
     },
     {
+      "source": "data/deepfake-coc-pilot/case-14.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/real/00177/frame_000052.png",
+      "label": "real",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "00177",
       "file": "case-14.png",
       "encode": "png",
       "score": 0.0,
@@ -394,6 +706,12 @@
       "cd_srm_ratio": 0.56
     },
     {
+      "source": "data/deepfake-coc-pilot/case-14.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/real/00177/frame_000052.png",
+      "label": "real",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "00177",
       "file": "case-14.png",
       "encode": "jpeg_q95",
       "score": 0.0,
@@ -403,6 +721,12 @@
       "cd_srm_ratio": 0.5845
     },
     {
+      "source": "data/deepfake-coc-pilot/case-14.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/real/00177/frame_000052.png",
+      "label": "real",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "00177",
       "file": "case-14.png",
       "encode": "jpeg_q70",
       "score": 0.25,
@@ -412,6 +736,12 @@
       "cd_srm_ratio": 0.3382
     },
     {
+      "source": "data/deepfake-coc-pilot/case-15.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/fake/id26_id37_0009/frame_000233.png",
+      "label": "fake",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "id26_id37_0009",
       "file": "case-15.png",
       "encode": "png",
       "score": 0.0752,
@@ -421,6 +751,12 @@
       "cd_srm_ratio": 0.7786
     },
     {
+      "source": "data/deepfake-coc-pilot/case-15.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/fake/id26_id37_0009/frame_000233.png",
+      "label": "fake",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "id26_id37_0009",
       "file": "case-15.png",
       "encode": "jpeg_q95",
       "score": 0.0882,
@@ -430,6 +766,12 @@
       "cd_srm_ratio": 0.5862
     },
     {
+      "source": "data/deepfake-coc-pilot/case-15.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/fake/id26_id37_0009/frame_000233.png",
+      "label": "fake",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "id26_id37_0009",
       "file": "case-15.png",
       "encode": "jpeg_q70",
       "score": 0.084,
@@ -439,6 +781,12 @@
       "cd_srm_ratio": 0.462
     },
     {
+      "source": "data/deepfake-coc-pilot/case-16.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/fake/id17_id31_0000/frame_000030.png",
+      "label": "fake",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "id17_id31_0000",
       "file": "case-16.png",
       "encode": "png",
       "score": 0.1,
@@ -448,6 +796,12 @@
       "cd_srm_ratio": 0.8261
     },
     {
+      "source": "data/deepfake-coc-pilot/case-16.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/fake/id17_id31_0000/frame_000030.png",
+      "label": "fake",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "id17_id31_0000",
       "file": "case-16.png",
       "encode": "jpeg_q95",
       "score": 0.0976,
@@ -457,6 +811,12 @@
       "cd_srm_ratio": 0.7361
     },
     {
+      "source": "data/deepfake-coc-pilot/case-16.png",
+      "member": "CoC_Dataset_zenodo/data/benchmark_inputs/controlled_moire__vivo-v21__redmi__induced/fake/id17_id31_0000/frame_000030.png",
+      "label": "fake",
+      "condition": "moire",
+      "configuration": "controlled_moire__vivo-v21__redmi__induced",
+      "source_video_id": "id17_id31_0000",
       "file": "case-16.png",
       "encode": "jpeg_q70",
       "score": 0.3493,

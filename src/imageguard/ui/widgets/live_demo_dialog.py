@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import threading
@@ -184,6 +185,38 @@ def _score_lines(report: ForensicReport, mode: str = "faceswap") -> list[str]:
     for key, label in items:
         lines.append(f"{label}: {_fmt_score(by_m.get(key))}")
     return lines
+
+
+def _json_ready(value: Any) -> Any:
+    """Đưa số numpy về kiểu JSON. Bỏ mảng ảnh."""
+    if isinstance(value, dict):
+        return {str(key): _json_ready(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return None
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, float) and (np.isnan(value) or np.isinf(value)):
+        return None
+    return value
+
+
+def _brief_report(report: ForensicReport) -> dict[str, Any]:
+    return {
+        "verdict": report.overall_verdict.value,
+        "image_name": report.image_name,
+        "methods": [
+            {
+                "method": item.method.value,
+                "verdict": item.verdict.value,
+                "score": item.score,
+            }
+            for item in report.methods
+        ],
+    }
 
 
 def _extract_primary_mask(
@@ -1690,7 +1723,10 @@ class LiveDemoStudioDialog(QDialog):
             )
             self._set_pixmap_fit(self.lbl_live, value["orig_bgr"], 500, 375)
             self._refresh_compare_views()
-            self._remember_results_dir(self._out_dir)
+            if self._compare_mode == "faceswap":
+                self._remember_results_dir(self._persist_closed_loop_pack(value))
+            else:
+                self._remember_results_dir(self._out_dir)
             self._set_busy(False)
         elif op == "screen" and isinstance(value, dict):
             self._compare_result = value
@@ -2165,6 +2201,53 @@ class LiveDemoStudioDialog(QDialog):
                 self._format_faceswap_delta(comp, by_orig, by_fake, v0, v1)
             )
         self.lbl_delta.show()
+
+    def _persist_closed_loop_pack(self, comp: dict[str, Any]) -> Path:
+        """Ghi plate, Markdown và JSON của F5 vào một thư mục bằng chứng."""
+        folder = data_root() / "camera_demo" / "closed_loop"
+        folder.mkdir(parents=True, exist_ok=True)
+        plate = self._build_compare_plate_image(comp, "faceswap")
+        ok, buf = cv2.imencode(".png", plate)
+        if not ok:
+            raise RuntimeError("Không mã hóa được plate đối chứng F5.")
+        plate_name = "closed_loop_plate.png"
+        (folder / plate_name).write_bytes(buf.tobytes())
+        orig_report = comp["orig_report"]
+        fake_report = comp["fake_report"]
+        payload = {
+            "kind": "closed_loop_faceswap",
+            "plate": plate_name,
+            "markdown": "closed_loop.md",
+            "json": "closed_loop.json",
+            "fit_metrics": _json_ready(comp.get("fit_metrics") or {}),
+            "swap_meta": _json_ready(comp.get("swap_meta") or {}),
+            "orig": _brief_report(orig_report),
+            "fake": _brief_report(fake_report),
+        }
+        lines = [
+            "# Đối chứng khép kín F5 — ảnh gốc và ảnh gắn mặt",
+            "",
+            "## Ảnh gốc",
+            "",
+            *_score_lines(orig_report, mode="faceswap"),
+            "",
+            "## Ảnh sau gắn Deepfake",
+            "",
+            *_score_lines(fake_report, mode="faceswap"),
+            "",
+        ]
+        fit = comp.get("fit_metrics") or {}
+        if fit.get("cos_src") is not None:
+            lines.append(
+                f"- ArcFace cos_src: {fit['cos_src']}"
+            )
+        lines.append("")
+        (folder / "closed_loop.md").write_text("\n".join(lines), encoding="utf-8")
+        (folder / "closed_loop.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
+        return folder
 
     def _remember_results_dir(self, folder: Path | str | None) -> None:
         """Ghi nhớ thư mục Plate/Markdown/JSON và bật nút mở."""

@@ -16,7 +16,10 @@ from PIL import Image, ImageDraw
 
 from imageguard.core.config import load_thresholds
 from imageguard.evaluation.mini_benchmark import (
+    case_tags,
     jpeg_roundtrip,
+    load_angle_table,
+    load_case_index,
     score_bgr,
     summarize_rows,
 )
@@ -40,8 +43,14 @@ def collect_sources(limit: int = 18) -> list[Path]:
 
 def run(limit: int = 18) -> dict:
     cfg = load_thresholds()
+    case_index = load_case_index(SOURCE_DIR / "cases.json")
+    angles = load_angle_table(SOURCE_DIR / "configurations.csv")
     rows: list[dict] = []
     for path in collect_sources(limit):
+        case = case_index.get(path.name)
+        if case is None:
+            continue
+        tags = case_tags(case, angles)
         bgr = _load_bgr(path)
         if bgr is None:
             continue
@@ -50,6 +59,7 @@ def run(limit: int = 18) -> dict:
             measured = score_bgr(view, cfg)
             rows.append(
                 {
+                    **tags,
                     "file": path.name,
                     "encode": label,
                     "score": None if measured is None else measured["score"],

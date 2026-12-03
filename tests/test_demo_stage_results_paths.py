@@ -1,4 +1,4 @@
-"""F5 và F10 phải bật đúng thư mục kết quả."""
+"""F5, F9, F10 và đối chứng video mở thư mục có plate, Markdown và JSON."""
 
 from __future__ import annotations
 
@@ -7,12 +7,16 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import cv2
 import numpy as np
 import pytest
 
 pytest.importorskip("PySide6")
 
 from PySide6.QtGui import QDesktopServices
+
+from imageguard.core.enums import MethodName, Verdict
+from imageguard.core.models import AlgorithmResult, ForensicReport
 
 
 class _NotCancelled:
@@ -24,60 +28,322 @@ class _Worker:
     cancelled = _NotCancelled()
 
 
-def test_f5_and_f10_open_their_result_folders(qtbot, tmp_path, monkeypatch) -> None:
-    from imageguard.ui.app import build_services
-    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
-
-    analysis, _history = build_services(
-        db_path=tmp_path / "demo.db", artifacts_root=tmp_path / "art"
-    )
-    f5_dir = tmp_path / "f5"
-    f10_dir = tmp_path / "cross_camera"
-    f5_dir.mkdir()
-    f10_dir.mkdir()
-    dlg = LiveDemoStudioDialog(analysis, out_dir=f5_dir)
-    qtbot.addWidget(dlg)
-    opened: list[str] = []
+def _opened(monkeypatch) -> list[str]:
+    found: list[str] = []
 
     def _fake_open(url) -> bool:
-        opened.append(url.toLocalFile())
+        found.append(url.toLocalFile())
         return True
 
     monkeypatch.setattr(QDesktopServices, "openUrl", _fake_open)
-    monkeypatch.setattr(dlg, "_refresh_compare_views", lambda: None)
+    return found
+
+
+def _assert_pack(folder: Path, names: tuple[str, str, str]) -> None:
+    plate, markdown, payload = names
+    assert (folder / plate).is_file()
+    assert (folder / plate).stat().st_size > 100
+    assert (folder / markdown).is_file()
+    assert (folder / markdown).read_text(encoding="utf-8").strip()
+    assert (folder / payload).is_file()
+    assert (folder / payload).read_text(encoding="utf-8").strip().startswith("{")
+
+
+def _report(name: str, score: float, verdict: Verdict) -> ForensicReport:
+    return ForensicReport(
+        report_id="r-" + name,
+        image_sha256="a" * 64,
+        image_name=name,
+        image_width=32,
+        image_height=24,
+        created_at="2026-12-03T00:00:00Z",
+        tool_version="test",
+        overall_verdict=verdict,
+        methods=[
+            AlgorithmResult(
+                method=MethodName.DEEPFAKE_PHYSICS,
+                verdict=verdict,
+                score=score,
+                score_definition="điểm physics trên vùng mặt",
+            )
+        ],
+    )
+
+
+def test_f5_writes_and_opens_plate_markdown_json(qtbot, tmp_path, monkeypatch) -> None:
+    from imageguard.ui.app import build_services
+    from imageguard.ui.widgets import live_demo_dialog as live_mod
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setattr(live_mod, "data_root", lambda: tmp_path)
+    analysis, _history = build_services(
+        db_path=tmp_path / "demo.db", artifacts_root=tmp_path / "art"
+    )
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path / "temp-pngs")
+    qtbot.addWidget(dlg)
+    opened = _opened(monkeypatch)
+    orig = np.full((32, 40, 3), 90, dtype=np.uint8)
+    fake = orig.copy()
+    fake[8:24, 10:30] = (20, 20, 200)
     dlg._worker = _Worker()
     dlg._on_worker_done(
         "compare",
-        {"orig_bgr": np.zeros((8, 8, 3), dtype=np.uint8)},
+        {
+            "orig_bgr": orig,
+            "fake_bgr": fake,
+            "orig_report": _report("goc.png", 0.05, Verdict.NO_INDICATION),
+            "fake_report": _report("fake.png", 0.8, Verdict.SUSPICIOUS_INDICATION),
+            "fit_metrics": {"cos_src": 0.62},
+            "swap_meta": {},
+        },
         "",
     )
-    assert dlg._results_dir == f5_dir
+    folder = Path(opened[-1]) if opened else dlg._results_dir
+    assert folder == tmp_path / "camera_demo" / "closed_loop"
+    _assert_pack(folder, ("closed_loop_plate.png", "closed_loop.md", "closed_loop.json"))
     dlg.btn_open_results.click()
+    assert Path(opened[-1]) == folder.resolve()
+    dlg.close()
 
-    dlg._render_cross_camera_control(
-        {
-            "real_pair": {
-                "verdict": "no_indication",
-                "cos_id": 0.86,
-                "identity_status": "identity_matched",
-                "suspect_camera": "none",
-                "left": {"label": "Webcam"},
-                "right": {"label": "USB"},
-            },
-            "fake_pair": {
-                "verdict": "suspicious_indication",
-                "cos_id": 0.087,
-                "identity_status": "identity_mismatch",
-                "suspect_camera": "right",
-                "left": {"label": "Webcam"},
-                "right": {"label": "USB"},
-            },
-            "out_dir": str(f10_dir),
+
+def test_f9_multi_pack_opens_plate_markdown_json(qtbot, tmp_path, monkeypatch) -> None:
+    from imageguard.evaluation import camera_deepfake_demo as demo
+    from imageguard.ui.app import build_services
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    def _stub_run(idx, source_bgr, out_dir, **kwargs):
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        frame = np.full((36, 48, 3), 100, dtype=np.uint8)
+        swapped = frame.copy()
+        swapped[4:18, 8:28] = (0, 0, 210)
+        clean = {
+            "label": "goc",
+            "suspicious_frames": 0,
+            "frames": 1,
+            "suspicious_ratio": 0.0,
+            "mean_scores": {"deepfake": 0.1},
+            "per_frame": [],
+        }
+        forged = {
+            "label": "deepfake",
+            "suspicious_frames": 1,
+            "frames": 1,
+            "suspicious_ratio": 1.0,
+            "mean_scores": {"deepfake": 0.9},
+            "per_frame": [],
+        }
+        payload = {
+            "created_at": "2026-12-03T00:00:00+00:00",
+            "device_index": idx,
+            "frame_count": 1,
+            "frame_interval_s": 0.5,
+            "source_face": "donor",
+            "engine": "poisson",
+            "swap_goal": "identity",
+            "boost": 1,
+            "methods": ["deepfake"],
+            "frame_width": 48,
+            "frame_height": 36,
             "face_fit": {},
+            "legs": [clean, forged],
+        }
+        demo._write_camera_evidence_pack(
+            out, payload, [frame], [swapped], frame, swapped, [clean, forged]
+        )
+        return payload
+
+    monkeypatch.setattr(demo, "run_camera_deepfake_control", _stub_run)
+    combined = demo.run_multi_camera_deepfake_control(
+        [0], np.zeros((16, 16, 3), dtype=np.uint8), tmp_path / "camera_demo"
+    )
+    analysis, _history = build_services(
+        db_path=tmp_path / "demo.db", artifacts_root=tmp_path / "art"
+    )
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path / "unused")
+    qtbot.addWidget(dlg)
+    opened = _opened(monkeypatch)
+    dlg._render_burst_control(combined)
+    folder = dlg._results_dir
+    assert folder == tmp_path / "camera_demo"
+    _assert_pack(
+        folder,
+        (
+            "camera_multi_control_plate.png",
+            "camera_multi_control.md",
+            "camera_multi_control.json",
+        ),
+    )
+    dlg.btn_open_results.click()
+    assert Path(opened[-1]) == folder.resolve()
+    dlg.close()
+
+
+def test_f10_cross_pack_opens_plate_markdown_json(qtbot, tmp_path, monkeypatch) -> None:
+    from imageguard.evaluation import camera_deepfake_demo as demo
+    from imageguard.ui.app import build_services
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setattr(demo, "yunet_integrity_error", lambda: None)
+
+    def _capture(primary, secondary, out_dir):
+        image = np.full((32, 64, 3), 120, dtype=np.uint8)
+        image[:, 32:] = 30
+        path = Path(out_dir) / "dual.png"
+        ok, buf = cv2.imencode(".png", image)
+        assert ok
+        path.write_bytes(buf.tobytes())
+        return path
+
+    def _swap(right_real, source_bgr, *, engine, swap_goal, enhance):
+        forged = right_real.copy()
+        forged[:10] = 15
+        return forged, {"engine": engine}
+
+    def _pair(left, right, cfg, cancel=None, *, left_label, right_label):
+        return {
+            "verdict": "no_indication",
+            "cos_id": 0.5,
+            "suspect_camera": "none",
+            "left": {
+                "label": left_label,
+                "physics_verdict": "no_indication",
+                "ml_verdict": "no_indication",
+            },
+            "right": {
+                "label": right_label,
+                "physics_verdict": "no_indication",
+                "ml_verdict": "no_indication",
+            },
+        }
+
+    monkeypatch.setattr(
+        "imageguard.ingest.camera.capture_dual_device_frames", _capture
+    )
+    monkeypatch.setattr(demo, "_synthesize_cross_camera_target", _swap)
+    monkeypatch.setattr(
+        "imageguard.forensics.ml.multi_camera_forensics.analyze_dual_camera_pair",
+        _pair,
+    )
+    monkeypatch.setattr(
+        "imageguard.evaluation.swap_goals.compute_facefit_metrics",
+        lambda *args, **kwargs: {"cos_src": 0.4},
+    )
+    out = tmp_path / "cross_camera"
+    payload = demo.run_cross_camera_deepfake_control(
+        0, 1, np.full((24, 24, 3), 80, dtype=np.uint8), out
+    )
+    payload["out_dir"] = str(out)
+    analysis, _history = build_services(
+        db_path=tmp_path / "demo.db", artifacts_root=tmp_path / "art"
+    )
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path / "unused")
+    qtbot.addWidget(dlg)
+    opened = _opened(monkeypatch)
+    dlg._render_cross_camera_control(payload)
+    folder = dlg._results_dir
+    assert folder == out
+    _assert_pack(
+        folder,
+        (
+            "multicam_fake_plate.png",
+            "cross_camera_control.md",
+            "cross_camera_control.json",
+        ),
+    )
+    dlg.btn_open_results.click()
+    assert Path(opened[-1]) == folder.resolve()
+    dlg.close()
+
+
+def test_video_control_opens_plate_markdown_json(qtbot, tmp_path, monkeypatch) -> None:
+    from imageguard.core.config import load_thresholds
+    from imageguard.evaluation.video_deepfake_demo import (
+        ControlLeg,
+        _leg_to_dict,
+        _write_video_control_artifacts,
+    )
+    from imageguard.forensics.video.scan import VideoScanReport
+    from imageguard.ui.widgets.video_deepfake_dialog import VideoDeepfakeDialog
+
+    out = tmp_path / "video_demo"
+    out.mkdir()
+    orig = np.full((28, 36, 3), 70, dtype=np.uint8)
+    swapped = orig.copy()
+    swapped[6:18, 8:24] = (10, 10, 180)
+    scan = VideoScanReport(
+        report_id="vid",
+        video_name="clip.mp4",
+        video_bytes=12,
+        width=36,
+        height=28,
+        fps=8.0,
+        total_frames=4,
+        duration_s=0.5,
+        sampled_frames=2,
+        methods=["deepfake"],
+    )
+    clean = ControlLeg(
+        label="goc",
+        video_name="clip.mp4",
+        video_sha256="aa",
+        overall="no_indication",
+        sampled_frames=2,
+        suspicious_frames=0,
+        suspicious_ratio=0.0,
+        mean_scores={"deepfake": 0.1},
+        max_scores={"deepfake": 0.2},
+    )
+    forged = ControlLeg(
+        label="deepfake",
+        video_name="clip_swap.mp4",
+        video_sha256="bb",
+        overall="suspicious_indication",
+        sampled_frames=2,
+        suspicious_frames=2,
+        suspicious_ratio=1.0,
+        mean_scores={"deepfake": 0.9},
+        max_scores={"deepfake": 0.95},
+    )
+    payload = {
+        "created_at": "2026-12-03T00:00:00+00:00",
+        "video_name": "clip.mp4",
+        "video_bytes": 12,
+        "blend_mode": "poisson",
+        "smooth_skin": True,
+        "methods": ["deepfake"],
+        "max_frames": 2,
+    }
+    _write_video_control_artifacts(
+        out,
+        Path("clip.mp4"),
+        out / "clip_swap.mp4",
+        scan,
+        [clean, forged],
+        {
+            "sample_orig": orig,
+            "sample_swapped": swapped,
+            "frames_swapped": 2,
+            "frames_total": 2,
+        },
+        payload,
+    )
+    dlg = VideoDeepfakeDialog(load_thresholds())
+    qtbot.addWidget(dlg)
+    opened = _opened(monkeypatch)
+    dlg._on_control_done(
+        {
+            "legs": [_leg_to_dict(clean), _leg_to_dict(forged)],
+            "evidence_files": payload["evidence_files"],
+            "out_dir": str(out),
         }
     )
-    assert dlg._results_dir == f10_dir
+    folder = dlg._results_dir
+    assert folder == out
+    _assert_pack(
+        folder,
+        ("clip_control_plate.png", "clip_control.md", "clip_control.json"),
+    )
     dlg.btn_open_results.click()
-    assert Path(opened[0]) == f5_dir.resolve()
-    assert Path(opened[1]) == f10_dir.resolve()
+    assert Path(opened[-1]) == folder.resolve()
     dlg.close()

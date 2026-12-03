@@ -808,6 +808,19 @@ def run_multi_camera_deepfake_control(
         "evidence_dir": str(out),
         "disclaimer": CAMERA_CONTROL_DISCLAIMER,
     }
+    plate_name = None
+    for device in devices:
+        src_plate = out / str(device["evidence_dir"]) / "camera_control_plate.png"
+        if src_plate.is_file():
+            dest_plate = out / "camera_multi_control_plate.png"
+            dest_plate.write_bytes(src_plate.read_bytes())
+            plate_name = dest_plate.name
+            break
+    combined["evidence_files"] = {
+        "json": "camera_multi_control.json",
+        "markdown": "camera_multi_control.md",
+        "plate": plate_name,
+    }
     (out / "camera_multi_control.json").write_text(
         json.dumps(combined, ensure_ascii=False, indent=1),
         encoding="utf-8",
@@ -817,6 +830,35 @@ def run_multi_camera_deepfake_control(
         encoding="utf-8",
     )
     return combined
+
+
+def _cross_markdown(payload: dict[str, Any]) -> str:
+    """Báo cáo Markdown đặt cạnh JSON của vòng tráo mặt hai camera."""
+
+    def _cos(pair: dict[str, Any]) -> str:
+        value = pair.get("cos_id")
+        return "—" if value is None else f"{float(value):.3f}"
+
+    real = payload["real_pair"]
+    fake = payload["fake_pair"]
+    lines = [
+        "# Đối chứng tráo mặt đa camera",
+        "",
+        f"- Thời điểm: {payload['created_at']}",
+        f"- Công cụ: ImageGuard Forensics v{__version__}",
+        (
+            f"- Camera: dev {payload['primary_index']} và "
+            f"dev {payload['secondary_index']}"
+        ),
+        f"- Engine: {payload['engine']} ({payload['swap_goal']})",
+        f"- ArcFace cos_id cặp thật: {_cos(real)} · verdict {real.get('verdict')}",
+        f"- ArcFace cos_id cặp tráo: {_cos(fake)} · verdict {fake.get('verdict')}",
+        f"- Plate: {', '.join(payload['plates'])}",
+        "",
+        f"- {payload['disclaimer']}",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def _extract_dual_split_x(raw: bytes, width: int) -> int:
@@ -988,7 +1030,16 @@ def run_cross_camera_deepfake_control(
         "fake_pair": _serialize(fake_pair),
         "plates": ["multicam_real_plate.png", "multicam_fake_plate.png"],
         "disclaimer": CAMERA_CONTROL_DISCLAIMER,
+        "evidence_files": {
+            "json": "cross_camera_control.json",
+            "markdown": "cross_camera_control.md",
+            "plate": "multicam_fake_plate.png",
+        },
     }
+    (out / "cross_camera_control.md").write_text(
+        _cross_markdown(payload),
+        encoding="utf-8",
+    )
     (out / "cross_camera_control.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=1),
         encoding="utf-8",
