@@ -140,6 +140,38 @@ Vẫn miss (không nới, vì ảnh thật có case GenConViT `0,52`): swap nén
 USB nén (gen chỉ `0,15–0,19`). Regression: `tests/test_ensemble_physics_corroborator.py`
 (11 test, fail trên code cũ).
 
+## 2c. Đo mọi lane trên 16 ảnh CoC có nhãn + guard "CFA không tin cậy" (2026-12-03)
+
+Ảnh pilot CoC là ảnh **quay lại màn hình** (caught-on-camera), có nhãn thật/giả.
+Đây là miền khác với camera trực tiếp nên cần đo từng lane riêng:
+
+| Lane | PNG thật / giả | JPEG q70 thật / giả | Vai trò |
+| --- | --- | --- | --- |
+| **ensemble** | 0/8 — **7/8** | **0/8** — 6/8 | tốt nhất tổng thể |
+| CoC Xception | 0/8 — 7/8 | 0/8 — 6/8 | lane chính cho ảnh màn hình |
+| GenConViT | 0/8 — 3/8 | 0/8 — 4/8 | yếu trên miền này |
+| `deepfake_physics` | 0/8 — 0/8 | **0/8** — 0/8 | không có tín hiệu (đúng thiết kế) |
+
+**Phát hiện và sửa:** trước guard, physics báo **nhầm 1 ảnh THẬT** ở q70
+(`case-02`: `cfa_kv_gap=0,241`). Nguyên nhân: ảnh màn hình + JPEG mạnh làm
+ratio chẵn/lẻ sắc độ giảm còn 0,82 (vẫn lọt ngưỡng 4:2:0 chặt 0,55) nên cue
+SRM thành nhiễu — đo thêm: ở q70 `xray` bật trên **2/8 ảnh thật, 0/8 ảnh giả**.
+Trên CoC, `cfa_kv_gap` thật/giả trùng nhau ở mọi mức (q70: mean 0,053 vs
+0,080, max thật 0,241 **cao hơn** giả 0,166) → không có tín hiệu để tách.
+
+**Guard `cfa_trust_ratio = 0,90`:** dưới ngưỡng này mọi cue dựa trên tương quan
+SRM (cfa/cd/xray/bag) không được tự quyết SUSPICIOUS; chỉ cue lưới sắc độ còn
+được, nếu không có gì đạt thì abstain. Camera lossless có ratio ≥ 1,0, swap
+neural lossless 1,01–1,34 → **không bị chặn** (vẫn bắt 0,96 / 1,0).
+Kết quả: báo nhầm thật **1/8 → 0/8** cho cả physics và ensemble, không mất
+ảnh giả nào. Regression `tests/test_physics_cfa_trust_guard.py` (9 failed trên
+code cũ → 9 passed).
+
+**Kết luận trung thực về "chuyên sâu":** mỗi lane phụ trách một miền —
+physics cho ảnh/video **từ cảm biến trực tiếp** (bắt 100% swap lossless),
+CoC + ensemble cho ảnh **quay lại màn hình** (7/8), GenConViT hỗ trợ.
+Không có lane nào phủ cả hai; ensemble gộp lại là lựa chọn mặc định an toàn.
+
 ## 3. Đối chứng khép kín trên CAMERA SỐNG (yêu cầu: webcam + USB)
 
 ### dev0 — webcam laptop, burst 6 khung, engine NEURAL

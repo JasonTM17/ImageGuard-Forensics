@@ -5,6 +5,20 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
 
 ## [Unreleased]
 
+### Guard "CFA không tin cậy" — bỏ báo nhầm ảnh màn hình nén — 2026-12-03
+
+- **`deepfake_physics` thêm `cfa_trust_ratio` (0,90):** ảnh quay lại màn hình
+  hoặc JPEG mạnh làm ratio chẵn/lẻ sắc độ giảm còn 0,46–0,84 (lọt ngưỡng 4:2:0
+  0,55), khiến các cue tương quan SRM (cfa/cd/xray/bag) thành nhiễu — đo pilot
+  CoC q70: có ảnh THẬT `cfa_kv_gap=0,241` bị báo nhầm, `xray` bật trên 2/8 ảnh
+  thật và 0/8 ảnh giả. Dưới ngưỡng, cue SRM không được tự quyết SUSPICIOUS.
+  Camera lossless (ratio ≥ 1,0) và swap lossless (1,01–1,34) không bị ảnh hưởng.
+- **Đo mọi lane trên 16 ảnh CoC có nhãn:** ensemble 0/8 thật — 7/8 giả (PNG),
+  0/8 — 6/8 (q70); sau guard báo nhầm thật giảm 1/8 → 0/8 cho cả physics và
+  ensemble, không mất ảnh giả nào. Regression
+  `tests/test_physics_cfa_trust_guard.py` (9 failed → 9 passed).
+- Full suite trên cây ổn định: **2469 passed, 9 skipped**.
+
 ### Chọn generator theo mục tiêu — khớp mặt nguồn hơn — 2026-12-03
 
 - **`imageguard.evaluation.swap_goals`** (`swap_for_identity`, preset
