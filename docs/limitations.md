@@ -223,3 +223,24 @@ Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest 
   4/8 (50%)** chỉ để bắt thêm 1 ảnh giả (7/8 → 8/8). Nhánh này chỉ an toàn trên
   ảnh số trực tiếp (0/40 khung camera thật), **không** trên miền quay màn hình
   — nên giữ `1.01` mặc định; bật có chủ đích khi chắc chắn đầu vào là ảnh số.
+- **Giới hạn vật lý: swap neural trên camera USB sau khi nén JPEG (03/12).**
+  Đã đo **toàn bộ** thành phần thô của `deepfake_physics` trên cùng một khung
+  USB (`dev1`) ở thật và swap, qua các mức nén:
+
+  | Thành phần | Thật (q60–q80) | Swap nén (q60–q80) | Swap lossless |
+  | --- | --- | --- | --- |
+  | `cfa_kv_gap` | 0,009–0,122 | 0,037–0,154 | **0,558** |
+  | `cd_srm_ratio` | 1,12–1,15 | 0,97–1,08 | 1,96 |
+  | `dwt_hh_deficit` | −0,29…−0,02 | −0,36…+0,04 | −0,30 |
+  | `dct8_zero_deficit` | 0,0005–0,002 | 0,004–0,006 | 0,037 |
+
+  Tín hiệu **tồn tại đầy đủ trước nén** (`cfa_kv_gap 0,558` ↔ thật `0,09`) và
+  bị JPEG 4:2:0 **xoá sạch** (0,558 → 0,154 → 0,037), các thành phần còn lại
+  giao nhau với ảnh thật. GenConViT cũng chỉ đạt `0,15–0,19` ở mọi crop
+  (tight/aligned/context). Kết luận: đây là **giới hạn dữ liệu** — JPEG loại bỏ
+  chính dải tần số mang vết ghép; không có hậu xử lý nào khôi phục được. Ba cue
+  nội dung ("mặt ≠ cổ", "da quá mượt", "đường biên ghép") đều đo âm tính vì
+  engine tự xoá bằng shading/lab matching và Laplacian blending. **Khuyến nghị
+  vận hành:** ghi/video USB ở nguồn lossless (PNG, FFV1 `.mkv` — mặc định của
+  `record_device_video`) hoặc JPEG ≥ q92 trên camera laptop; không dùng ảnh USB
+  đã nén mạnh làm bằng chứng nghiệm thu.
