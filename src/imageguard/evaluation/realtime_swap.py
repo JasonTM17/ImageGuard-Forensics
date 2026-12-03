@@ -139,6 +139,7 @@ class RealtimeFaceSwapper:
                 "ms": round(ms, 1),
                 "fps": round(self.stats.fps, 2),
                 "bbox": [int(v) for v in bbox],
+                "landmarks": np.asarray(pts_f, dtype=np.float32).tolist(),
                 "mask_cached": self._mask_cache is not None,
             }
 

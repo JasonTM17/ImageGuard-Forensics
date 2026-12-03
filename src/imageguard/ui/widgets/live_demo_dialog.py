@@ -282,6 +282,8 @@ class LiveDemoStudioDialog(QDialog):
         self._live_euro_filter: Any = None
         self._live_neural_error = ""
         self._live_rt_swappers: dict[str, Any] = {}
+        self._live_comp: Any = None
+        self._live_swap_fresh = False
 
         self._compare_result: dict[str, Any] | None = None
         self._compare_mode: str = "faceswap"
@@ -722,6 +724,9 @@ class LiveDemoStudioDialog(QDialog):
             self._live_neural_prev_pts = None
             self._live_euro_filter = None
             self._live_neural_error = ""
+            self._live_swap_fresh = False
+        if self._live_comp is not None:
+            self._live_comp.reset()
 
     def _refresh_donor_thumb(self) -> None:
         if not hasattr(self, "lbl_donor_thumb"):
@@ -856,6 +861,9 @@ class LiveDemoStudioDialog(QDialog):
             self._live_neural_prev_pts = None
             self._live_euro_filter = None
             self._live_neural_error = ""
+            self._live_swap_fresh = False
+        if self._live_comp is not None:
+            self._live_comp.reset()
         if hasattr(self, "btn_live"):
             self.btn_live.setText(strings.LIVE_DEMO_START)
 
@@ -905,6 +913,7 @@ class LiveDemoStudioDialog(QDialog):
                         if swapped_out is not None:
                             self._live_neural_result = swapped_out
                             self._live_neural_prev_pts = new_pts
+                            self._live_swap_fresh = True
                         self._live_neural_error = err_msg
                     self._live_neural_busy = False
 
@@ -916,6 +925,15 @@ class LiveDemoStudioDialog(QDialog):
         đầy đủ khi cần chất lượng tối đa (F5/F9 luôn dùng pipeline đầy đủ)."""
         cb = getattr(self, "chk_live_fast", None)
         return bool(cb.isChecked()) if cb is not None else True
+
+    def _live_compositor(self):
+        if self._live_comp is None:
+            from imageguard.evaluation.tracker_compositor import (
+                FaceTrackerCompositor,
+            )
+
+            self._live_comp = FaceTrackerCompositor()
+        return self._live_comp
 
     def _get_realtime_swapper(self, source_path: Path):
         rt = self._live_rt_swappers.get(str(source_path))
@@ -940,13 +958,28 @@ class LiveDemoStudioDialog(QDialog):
             and Path(donor_str).is_file()
         ):
             self._schedule_live_neural_swap(frame, Path(donor_str))
+            # Tracker-compositor: nền = khung camera MỚI, mặt = kết quả swap
+            # gần nhất warp theo mốc hiện tại → hiển thị full fps camera thay
+            # vì đứng yên ~0,5 s giữa hai lần swap (đo 03/12: 2 → 16–18 fps).
+            comp = self._live_compositor()
             with self._live_neural_lock:
-                shown = (
-                    self._live_neural_result
-                    if self._live_neural_result is not None
-                    else frame
+                fresh = self._live_swap_fresh
+                pts_new = self._live_neural_prev_pts
+                swapped = self._live_neural_result
+                self._live_swap_fresh = False
+                err = self._live_neural_error
+            if fresh and swapped is not None and pts_new is not None:
+                comp.update(swapped, pts_new)
+            try:
+                from imageguard.forensics.ml.face_detect import (
+                    detect_primary_face_details,
                 )
-                return shown, self._live_neural_error
+
+                det = detect_primary_face_details(frame, 640)
+                shown, _state = comp.composite(frame, None if det is None else det[2])
+            except Exception:  # noqa: BLE001 - tracker là tuỳ chọn, không làm đơ live
+                shown = frame
+            return shown, err
         try:
             prep = self._get_prepared_donor()
             if prep is None:
