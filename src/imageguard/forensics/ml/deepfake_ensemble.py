@@ -354,8 +354,9 @@ class DeepfakeEnsemble:
             score is not None
             and verdict is not Verdict.SUSPICIOUS_INDICATION
             and combined["members_available"] >= min_members
-            and run_member is None
         ):
+            # Chạy bất kể run_member (service truyền run_member để cache 3
+            # member); physics là detector RIÊNG, không nằm trong cache đó.
             physics_detail = self._physics_corroborator(doc, cfg, cancel)
 
         if (
