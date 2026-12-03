@@ -56,6 +56,39 @@ Plate trực quan (orig | swap | heatmap): `data/camera_demo/dev0/zone_audit_f00
 trùm KHÍT toàn mặt từ trán xuống cằm, tóc/kính/cổ/nền tối đen (không đổi).
 Regression khóa số này: `tests/test_fullface_zones.py` (mọi vùng >25%, nền <10%).
 
+## 1c. Chọn generator theo mục tiêu — khớp mặt nguồn hơn (2026-12-03)
+
+Bạn phản hồi "chưa khớp mặt". Đo lại engine hiện tại cho thấy HyperSwap-256
+(theo mặc định cũ) tái tạo mặt theo **danh tính** (cos_src 0,62–0,72) nhưng
+tương quan cấu trúc từng vùng với nguồn rất thấp (mắt 0,07–0,66, mũi âm) —
+đây là hành vi của model, không phải lỗi pipeline (self-swap corr 0,9895
+chứng minh alignment chính xác; HF sau ghép giữ 90–96% nên không phải mất
+độ phân giải; phóng embedding không tăng cos_src → model đã dùng hết thông
+tin). Các thử nghiệm **bác bỏ**: eye-detail transfer từ nguồn (mắt không
+trùng vị trí → double image, cos giảm), GFPGAN (mắt nét hơn nhưng cos_src
+giảm 0,718→0,674 vì hallucinate theo prior).
+
+**Giải pháp có bằng chứng:** so sánh trực tiếp hai generator trên cùng cặp
+ảnh — `inswapper_128` (boost 2, latent `emb @ emap / ||emb||`) khớp nguồn
+hơn ở **6/6 ca** (3 mặt nguồn × 2 camera):
+
+| Cặp | HyperSwap-256 (mặc định) | **InSwapper-128 (identity)** | Δ |
+| --- | --- | --- | --- |
+| case-03 / dev0 | 0,574 | **0,620** | +0,046 |
+| case-03 / dev1 (USB) | 0,487 | **0,607** | +0,120 |
+| case-04 / dev0 | 0,721 | **0,760** | +0,039 |
+| case-04 / dev1 (USB) | 0,622 | **0,752** | +0,130 |
+| case-07 / dev0 | 0,656 | **0,705** | +0,049 |
+| case-07 / dev1 (USB) | 0,517 | **0,729** | +0,212 |
+
+Đồng thời phủ **toàn mặt rộng hơn** (cả mặt 77–78% vs 68–77%; trán 44–67% vs
+34–40%; hàm 78–79% vs 68–76%) và nền vẫn sạch (1–2%). HyperSwap trước đây
+được chọn theo self-swap SSIM (đo tái tạo, không đo danh tính) — với mục tiêu
+"khớp mặt nguồn" thì InSwapper tốt hơn. Dùng:
+`from imageguard.evaluation.swap_goals import swap_for_identity` (preset
+`identity`); mặc định `NeuralFaceSwapper` giữ nguyên để không đụng file của
+phiên khác. Regression: `tests/test_swap_goals.py`.
+
 ## 2. Detector chuyên sâu — `deepfake_physics` đo độc lập
 
 Kiểm chứng bằng chứng độc lập (không dùng script nội bộ của người sửa) trên:

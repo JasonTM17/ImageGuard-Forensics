@@ -5,6 +5,20 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
 
 ## [Unreleased]
 
+### Chọn generator theo mục tiêu — khớp mặt nguồn hơn — 2026-12-03
+
+- **`imageguard.evaluation.swap_goals`** (`swap_for_identity`, preset
+  `identity` = InSwapper-128 boost 2): đo trên 3 mặt nguồn × 2 camera, cos_src
+  cao hơn HyperSwap-256 (mặc định cũ) ở **6/6 ca** (+0,04…+0,21; lớn nhất trên
+  camera USB 0,517 → 0,729) và phủ toàn mặt rộng hơn (77–78% vs 68–77%), nền
+  vẫn sạch 1–2%. HyperSwap được chọn trước đây theo self-swap SSIM (đo tái tạo,
+  không đo danh tính). Mặc định `NeuralFaceSwapper` không đổi.
+- Các hướng đo **bác bỏ** (ghi để không lặp): eye-detail transfer từ nguồn
+  (mắt không trùng vị trí → double image), GFPGAN cho mắt (cos_src giảm
+  0,718 → 0,674 do hallucinate prior), phóng embedding nguồn (cos không tăng),
+  blur feather (mask crop đã phủ hàm 98%, không phải thủ phạm).
+- Regression `tests/test_swap_goals.py` (5 test, gồm 1 test model thật).
+
 ### Ensemble xác nhận chéo Physics — sửa bỏ lỡ swap & ảnh đơn nén JPEG — 2026-12-03
 
 - **`deepfake_ensemble` đọc `deepfake_physics` làm bên xác nhận** (không vào
