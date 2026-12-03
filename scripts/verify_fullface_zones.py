@@ -190,7 +190,7 @@ def main() -> int:
     # cao hơn HyperSwap ở 6/6 ca) để kiểm toán đúng engine tốt nhất.
     from imageguard.evaluation.swap_goals import build_swapper
 
-    sw, boost = build_swapper("identity")
+    sw, _boost = build_swapper("identity")
     don = cv2.imread(str(donor))
     prep = sw.prepare_source(don)
     all_st = []
