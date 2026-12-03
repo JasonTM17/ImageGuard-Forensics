@@ -69,7 +69,12 @@ Hai nhánh sàng lọc mới (2026-12-02):
   "Khuôn mặt nguồn → Chọn tệp…" trong GUI. Đo trên webcam thật (script
   `verify_facefit_physics.py`, 03/12): `cos_src` 0,573 / `cos_tgt` 0,144,
   landmark drift 6,2 px, SSIM khung 0,970; ảnh gốc
-  0/6 nghi vấn so với deepfake 6/6. **Lỗi "chỉ phủ nửa mặt" của engine
+  0/6 nghi vấn so với deepfake 6/6. **Kiểm toán TOÀN MẶT theo vùng**
+  (`scripts/verify_fullface_zones.py`, 03/12): trên capture live cả hai
+  camera, mọi vùng giải phẫu đều đổi — trán 34–40%, mày 79–91%, mắt 95–98%,
+  mũi 74–77%, má 58–85%, miệng 81–89%, viền hàm 68–76% (cả mặt 68–77%),
+  ngoài mặt chỉ 1,1–1,2%; plate heatmap + regression `test_fullface_zones.py`.
+  **Lỗi "chỉ phủ nửa mặt" của engine
   classical đã được sửa** bằng mask source-space + khớp tông da median; fallback
   vẫn có thể lộ gọng kính nên dùng neural cho demo — chi tiết:
   [`docs/deepfake-facefit-validation-2026-12-02.md`](docs/deepfake-facefit-validation-2026-12-02.md).

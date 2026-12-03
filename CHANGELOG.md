@@ -43,6 +43,12 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
   sách retry = 0 (regression `test_scan_sharpness_field_and_retry_limitation`),
   index/timestamp khớp khung thật đã chọn; `demo_video_deepfake.py` mặc định
   quét cả `deepfake_physics`.
+- **Kiểm toán TOÀN MẶT theo vùng (`scripts/verify_fullface_zones.py`):** đo %
+  pixel đổi theo 68 mốc 2DFAN-4 trên capture live CẢ HAI camera — mọi vùng
+  giải phẫu đều đổi (trán 34–40%, mày 79–91%, mắt 95–98%, mũi 74–77%, má
+  58–85%, miệng 81–89%, viền hàm 68–76%; cả mặt 68–77%) trong khi ngoài mặt
+  chỉ 1,1–1,2%; plate heatmap xác nhận trực quan; regression
+  `tests/test_fullface_zones.py` khóa ngưỡng (mọi vùng >25%, nền <10%).
 - **Tài liệu đối chứng ca trực:** `docs/deepfake-facefit-validation-2026-12-02.md`
   (toàn bộ số liệu ở trên tái hiện được bằng lệnh ghi trong file).
 

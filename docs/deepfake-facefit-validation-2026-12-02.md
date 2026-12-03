@@ -32,6 +32,30 @@ tháp Laplacian 4 tầng + local shading CIELab) đo trên ảnh camera thật
 Regression test `tests/test_neural_swap.py::test_neural_swap_identity_and_pose_transfer`
 giữ các ngưỡng (cos_src > 0,30; drift < 15% chéo mặt; SSIM > 0,90) cho mọi lượt sửa sau này.
 
+## 1b. Kiểm toán "TOÀN MẶT" theo vùng giải phẫu (2026-12-03)
+
+`scripts\verify_fullface_zones.py` — đo % pixel thay đổi theo 68 mốc 2DFAN-4
+trên PNG capture live của CẢ HAI camera (donor case-04, engine neural hiện tại):
+
+| Vùng | dev0 webcam (%px đổi) | dev1 USB (%px đổi) |
+| --- | --- | --- |
+| Trán | 39,8% | 34,5% |
+| Lông mày | 79,1% | 90,6% |
+| Mắt trái | 94,9% | 97,4% |
+| Mắt phải | 97,0% | 98,0% |
+| Mũi | 74,2% | 77,4% |
+| Má trái | 85,0% | 58,4% |
+| Má phải | 74,1% | 79,9% |
+| Miệng | 80,5% | 88,6% |
+| Viền hàm | 67,8% | 76,3% |
+| **Cả mặt** | **68,0%** | **76,6%** |
+| Ngoài mặt (tóc/nền) | **1,2%** | **1,1%** |
+
+Plate trực quan (orig | swap | heatmap): `data/camera_demo/dev0/zone_audit_f00_plate.png`,
+`data/camera_demo/dev1/zone_audit_f00_plate.png` — heatmap cho thấy vùng đổi
+trùm KHÍT toàn mặt từ trán xuống cằm, tóc/kính/cổ/nền tối đen (không đổi).
+Regression khóa số này: `tests/test_fullface_zones.py` (mọi vùng >25%, nền <10%).
+
 ## 2. Detector chuyên sâu — `deepfake_physics` đo độc lập
 
 Kiểm chứng bằng chứng độc lập (không dùng script nội bộ của người sửa) trên:
@@ -156,6 +180,9 @@ trên phần cứng thật, sửa tận gốc thay vì retry mù.
 ```powershell
 # 1) Face-fit + tách lớp physics (in đúng bảng mục 1–2, không mở camera):
 .\.venv\Scripts\python.exe scripts\verify_facefit_physics.py
+
+# 1b) Kiểm toán TOÀN MẶT theo vùng giải phẫu (cả hai camera, có plate):
+.\.venv\Scripts\python.exe scripts\verify_fullface_zones.py
 
 # 2) Đối chứng khép kín camera sống (webcam 0 + USB 1):
 python scripts\demo_camera_deepfake.py --camera 0 1 --frames 6 --engine neural
