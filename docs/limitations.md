@@ -216,3 +216,8 @@ Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest 
   `q70` vẫn miss (tight `0,44` / aligned `0,48` < `0,70`; biên với ảnh thật
   worst `0,40` chỉ còn `0,08` — không nới). Crop mặc định của `deepfake_ml`
   vẫn là tight (không đổi hành vi C6); aligned chỉ dùng trong corroborator.
+- **Quyết định mặc định — TẮT, có số liệu (03/12):** đo nhánh `0.70` trên 16 ảnh
+  pilot CoC có nhãn (ảnh quay lại màn hình): báo nhầm ảnh thật tăng **0/8 →
+  4/8 (50%)** chỉ để bắt thêm 1 ảnh giả (7/8 → 8/8). Nhánh này chỉ an toàn trên
+  ảnh số trực tiếp (0/40 khung camera thật), **không** trên miền quay màn hình
+  — nên giữ `1.01` mặc định; bật có chủ đích khi chắc chắn đầu vào là ảnh số.

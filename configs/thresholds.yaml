@@ -86,6 +86,9 @@ deepfake_ensemble:
   # đo 03/12 trên 20 khung thật (GenConViT thật tối đa 0,52) ↔ swap neural
   # q80/q92 (GenConViT 0,75-0,82): bật 0.70 bắt được swap nén mà không đổi
   # verdict ảnh thật; chưa hiệu chuẩn trên cohort CoC lớn — bật có chủ đích.
+  # QUYẾT ĐỊNH 03/12 (đo pilot CoC 16 ảnh có nhãn): bật 0.70 làm báo nhầm ảnh
+  # THẬT 0/8 -> 4/8 trên ảnh quay lại màn hình → KHÔNG bật mặc định; chỉ dùng
+  # khi đầu vào chắc chắn là ảnh số trực tiếp.
   physics_corroborated_ml_thresh: { value: 1.01, unit: score, source: "default 1.01 = TẮT (giữ hành vi C6 đã hiệu chuẩn); bật 0.70 để cho phép 'physics sạch + GenConViT >= 0.70' promote trên ảnh đơn nén — đo 03/12: thật tối đa 0,52 ↔ swap nén 0,75+", range: [0.5, 1.01] }
 
 splicing:
