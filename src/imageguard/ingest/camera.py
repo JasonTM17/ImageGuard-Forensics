@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import cv2
 import numpy as np
@@ -569,7 +569,7 @@ def detect_exposure_warning(bgr: np.ndarray) -> str | None:
 class _MutedProcessStderr:
     """Tắt fd 2 trong lúc mở cổng. Plugin FFmpeg bỏ qua log level của OpenCV."""
 
-    def __enter__(self) -> "_MutedProcessStderr":
+    def __enter__(self) -> Self:
         import os
 
         self._null = os.open(os.devnull, os.O_WRONLY)

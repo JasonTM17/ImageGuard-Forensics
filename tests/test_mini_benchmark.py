@@ -17,7 +17,11 @@ from imageguard.evaluation.mini_benchmark import (
 
 
 def test_case_tags_come_from_coc_metadata() -> None:
-    from imageguard.evaluation.mini_benchmark import case_tags, load_angle_table, load_case_index
+    from imageguard.evaluation.mini_benchmark import (
+        case_tags,
+        load_angle_table,
+        load_case_index,
+    )
 
     root = Path("data/deepfake-coc-pilot")
     if not (root / "cases.json").is_file():

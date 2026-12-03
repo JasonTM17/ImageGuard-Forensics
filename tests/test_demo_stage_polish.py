@@ -18,7 +18,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication
 
-from imageguard.ingest.camera import probe_camera_details, silence_opencv_probe_logs
+from imageguard.ingest.camera import silence_opencv_probe_logs
 from imageguard.ui.curtain import curtain_composite
 
 
@@ -67,7 +67,7 @@ def test_preflight_silences_before_camera_probe(monkeypatch) -> None:
         return []
 
     monkeypatch.setattr(module, "probe_camera_details", _fake_probe)
-    monkeypatch.setattr(module, "friendly_camera_names", lambda: [])
+    monkeypatch.setattr(module, "friendly_camera_names", list)
     module._check_cameras()
     assert seen["level"] == "SILENT"
     assert seen["max_index"] == "4"

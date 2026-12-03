@@ -26,12 +26,10 @@ def curtain_composite(
         raise ValueError("position phải nằm trong [0, 1]")
     height, width = left_bgr.shape[:2]
     if right_bgr.shape[:2] != (height, width):
-        right = cv2.resize(
-            right_bgr, (width, height), interpolation=cv2.INTER_AREA
-        )
+        right = cv2.resize(right_bgr, (width, height), interpolation=cv2.INTER_AREA)
     else:
         right = right_bgr
-    cut = max(0, min(width, int(round(pos * width))))
+    cut = max(0, min(width, round(pos * width)))
     out = np.array(right, copy=True)
     if cut > 0:
         out[:, :cut] = left_bgr[:, :cut]

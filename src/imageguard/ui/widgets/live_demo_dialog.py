@@ -63,12 +63,12 @@ from imageguard.services.analysis_service import AnalysisRequest, AnalysisServic
 from imageguard.ui import strings
 from imageguard.ui.a11y import apply_a11y
 from imageguard.ui.curtain import curtain_composite
-from imageguard.ui.results_folder import open_results_directory
 from imageguard.ui.error_redaction import (
     redact_paths_in_message,
     sanitize_exception_text,
 )
 from imageguard.ui.method_presets import CAMERA_AI_METHODS, DEMO_COPYMOVE_METHODS
+from imageguard.ui.results_folder import open_results_directory
 from imageguard.ui.widgets.camera_dialog import analyze_camera_frame_ipkit
 from imageguard.ui.widgets.camera_utils import (
     draw_live_hud,
@@ -2238,9 +2238,7 @@ class LiveDemoStudioDialog(QDialog):
         ]
         fit = comp.get("fit_metrics") or {}
         if fit.get("cos_src") is not None:
-            lines.append(
-                f"- ArcFace cos_src: {fit['cos_src']}"
-            )
+            lines.append(f"- ArcFace cos_src: {fit['cos_src']}")
         lines.append("")
         (folder / "closed_loop.md").write_text("\n".join(lines), encoding="utf-8")
         (folder / "closed_loop.json").write_text(
