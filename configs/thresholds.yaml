@@ -170,7 +170,13 @@ deepfake_physics:
   dwt_def_high: { value: 0.18, source: "calibrated:jpg72-haar-dwt-20261203 — bão hòa suy hao sóng con chéo HH1/HH2 do warpAffine", range: [0.05, 0.6] }
   dct_def_low: { value: 0.005, source: "calibrated:jpg72-dct8-20261203 — lệch tỷ lệ hệ số AC DCT 8x8 triệt tiêu", range: [-0.05, 0.2] }
   dct_def_high: { value: 0.035, source: "calibrated:jpg72-dct8-20261203 — bão hòa lệch độ thưa lượng tử DCT 8x8", range: [0.01, 0.4] }
-  chroma_420_ratio_thresh: { value: 0.55, source: "calibrated:mp4v-vs-mjpg-20261202 — true 4:2:0 / mp4v <= 0.45, webcam MJPG FFV1 >= 0.67", range: [0.3, 0.95] }
+  chroma_420_ratio_thresh: { value: 0.55, source: "calibrated:mp4v-vs-mjpg-20261202 - true 4:2:0 / mp4v <= 0.45, webcam MJPG FFV1 >= 0.67", range: [0.3, 0.95] }
+  # Guard "CFA không tin cậy": ratio chẵn/lẻ sắc độ dưới ngưỡng này → cfa_kv_gap
+  # và cd_srm_ratio KHÔNG được tự quyết SUSPICIOUS (cần cue cấu trúc khác đồng ý).
+  # Đo pilot CoC 03/12: ảnh màn hình JPEG q70/q85 ratio 0,46–0,84, có ảnh THẬT
+  # cfa_kv_gap 0,241 bị báo nhầm; camera lossless ratio >= 1,0, swap lossless
+  # 1,01–1,34 (không bị chặn). Giữ 0,90 để không đụng ngưỡng 4:2:0 đã hiệu chuẩn.
+  cfa_trust_ratio: { value: 0.90, unit: ratio, source: "default 2026-12-03 — đo pilot CoC: ratio<0.90 là ảnh đã mất CFA (màn hình/JPEG mạnh); loại 1 báo nhầm thật, không mất swap lossless nào", range: [0.5, 1.0] }
   detect_max_side: { value: 1280, unit: px, source: "default — cap cạnh YuNet detection; đo CFA/SRM trên pixel gốc chưa warp" }
   max_faces: { value: 4, unit: faces, source: "default — số khuôn mặt tối đa phân tích", range: [1, 16] }
 

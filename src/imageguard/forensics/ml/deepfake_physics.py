@@ -445,6 +445,8 @@ def _score_physics_components(
     cfg: ThresholdSet,
     raw: dict[str, float],
     chroma_420_sub: bool,
+    *,
+    cfa_untrusted: bool = False,
 ) -> tuple[dict[str, float], float, Verdict, float]:
     """Hợp nhất điểm thành phần & quyết định Verdict cho một khuôn mặt."""
     phys_raw = cfg.raw.get("deepfake_physics", {})
@@ -501,7 +503,19 @@ def _score_physics_components(
 
     if not chroma_420_sub or sensor_physics >= fake_thresh:
         score = float(np.clip(sensor_physics + 0.10 * s_fft, 0.0, 1.0))
-        strong_cue = s_cfa >= 0.45 or s_cd >= 0.45 or s_grid >= 0.65 or s_bag >= 0.60
+        # Khi CFA không tin cậy (ảnh màn hình/JPEG mạnh), MỌI cue dựa trên tương
+        # quan SRM (cfa/cd/xray/bag) đều là nhiễu: đo pilot CoC q70 03/12, xray
+        # bật trên 2/8 ảnh THẬT và 0/8 ảnh giả. Chỉ cue lưới sắc độ (grid) được
+        # giữ; không cue nào đạt → abstain (không bao giờ SUSPICIOUS từ nhiễu).
+        if cfa_untrusted:
+            strong_cue = s_grid >= 0.65
+        else:
+            strong_cue = (
+                s_cfa >= 0.45 or s_cd >= 0.45 or s_grid >= 0.65 or s_bag >= 0.60
+            )
+        if cfa_untrusted and not strong_cue:
+            # Hạ trần về vùng xám / không chỉ báo: điểm SRM không còn ý nghĩa.
+            score = float(min(score, max(real_thresh + 1e-3, 0.30 * s_grid)))
         verdict = (
             Verdict.SUSPICIOUS_INDICATION
             if score >= fake_thresh and strong_cue
@@ -648,6 +662,18 @@ def analyze_face_physics_native(
     chroma_420_sub, chroma_420_ratio = detect_chroma_420(
         roi_bgr, ratio_thresh=c420_thresh
     )
+    # Guard "CFA không tin cậy": ảnh qua màn hình / JPEG mạnh làm ratio chẵn/lẻ
+    # sắc độ giảm xuống 0,6–0,85 (đo pilot CoC 03/12) mà vẫn lọt ngưỡng 4:2:0
+    # chặt (0,55) → cfa_kv_gap nhiễu, có ảnh THẬT lên 0,241 và bị báo nhầm.
+    # Dưới cfa_trust_ratio, cfa/cd KHÔNG được tự quyết SUSPICIOUS; cần cue khác
+    # (grid/bag/xray) đồng ý. Camera lossless ratio >= 1,0 nên không bị ảnh hưởng.
+    phys_raw_all = cfg.raw.get("deepfake_physics", {})
+    cfa_trust_ratio = (
+        float(cfg.value("deepfake_physics", "cfa_trust_ratio"))
+        if "cfa_trust_ratio" in phys_raw_all
+        else 0.90
+    )
+    cfa_untrusted = chroma_420_ratio < cfa_trust_ratio
     ycc_roi = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2YCrCb).astype(np.float32)
     in_h, in_v = _chroma_grid_ratio_masked(ycc_roi, skin_core)
     out_h, out_v = _chroma_grid_ratio_masked(ycc_roi, outer)
@@ -664,7 +690,7 @@ def analyze_face_physics_native(
         "dct8_zero_deficit": dct8_zero_deficit,
     }
     scores, score, verdict, cd_hi = _score_physics_components(
-        cfg, raw_metrics, chroma_420_sub
+        cfg, raw_metrics, chroma_420_sub, cfa_untrusted=cfa_untrusted
     )
     heatmap_local = _build_local_physics_heatmap(
         r_rg,
@@ -698,6 +724,7 @@ def analyze_face_physics_native(
         "chroma_grid_gap": round(chroma_grid_gap, 4),
         "chroma_420_detected": chroma_420_sub,
         "chroma_420_ratio": chroma_420_ratio,
+        "cfa_untrusted": bool(cfa_untrusted),
         "bisenet_used": bisenet_used,
         "sensor_intact": sensor_intact,
         **{k: round(v, 4) for k, v in scores.items()},
@@ -915,6 +942,7 @@ class DeepfakePhysics:
                 "chroma_grid_gap": best["chroma_grid_gap"],
                 "chroma_420_detected": best["chroma_420_detected"],
                 "chroma_420_ratio": best["chroma_420_ratio"],
+                "cfa_untrusted": bool(best.get("cfa_untrusted", False)),
                 "sensor_intact": best["sensor_intact"],
                 "components": {
                     k: best[k]
