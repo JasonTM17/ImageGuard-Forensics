@@ -64,17 +64,29 @@ def build_swapper(goal: str = "identity") -> tuple[Any, int]:
 def swap_for_identity(
     target_bgr: np.ndarray,
     donor_bgr: np.ndarray,
+    *,
+    eye_detail: float = 0.5,
     **swap_kwargs: Any,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Ghép mặt **khớp nguồn nhất** (InSwapper-128 boost 2) — dùng cho demo.
+    """Ghép mặt **khớp nguồn nhất** (InSwapper-128 boost 2) + chi tiết mắt nguồn.
 
-    ``swap_kwargs`` truyền thẳng cho ``NeuralFaceSwapper.swap`` (boost,
-    enhance, prev_landmarks, landmark_filter…).
+    ``eye_detail`` (mặc định 0,5): chuyển high-pass mắt từ ảnh nguồn vào ảnh
+    ghép — mắt nét gấp 2–3 lần với HyperSwap (mắt mờ sẵn), cos_src gần như
+    không đổi. **Lưu ý đo 03/12:** InSwapper-128 đã cho mắt nét sẵn nên bước
+    này không cần (đôi khi làm mắt giảm nét: p2 419→318) — với engine
+    InSwapper nên truyền ``eye_detail=0``; mặc định giữ 0,5 để tương thích
+    hành vi trước đó. ``swap_kwargs`` truyền cho ``NeuralFaceSwapper.swap``.
     """
     swapper, boost = build_swapper("identity")
     prepared = swapper.prepare_source(donor_bgr)
     swap_kwargs.setdefault("boost", boost)
-    return swapper.swap(target_bgr, prepared, **swap_kwargs)
+    swapped, meta = swapper.swap(target_bgr, prepared, **swap_kwargs)
+    if eye_detail > 0.0:
+        from imageguard.evaluation.eye_detail import transfer_eye_detail
+
+        swapped, eye_meta = transfer_eye_detail(swapped, donor_bgr, strength=eye_detail)
+        meta = {**meta, "eye_detail": eye_meta.get("eye_detail", 0.0)}
+    return swapped, meta
 
 
 def measure_identity(
