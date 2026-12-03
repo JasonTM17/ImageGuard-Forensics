@@ -126,7 +126,9 @@ NEURAL_SPECS: tuple[HfSpec, ...] = (
             filename="2dfan4.onnx",
             size=97_904_803,
             sha256="678c6fa539d52335a31c980feefdf4a6e02d781d83dce00af8a894f114557285",
-            license_note="2DFAN-4 (Bulat & Tzimiropoulos ICCV 2017 / FaceFusion) — BSD-3-Clause",
+            license_note=(
+                "2DFAN-4 (Bulat & Tzimiropoulos ICCV 2017 / FaceFusion) — BSD-3-Clause"
+            ),
             role="68-point facial landmark refinement & jawline contour",
         ),
         "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/2dfan4.onnx",
@@ -226,7 +228,8 @@ def main() -> int:
         return 1
     if not args.check:
         print(
-            f"xong — model tại {dest_dir}; dùng scripts/demo_camera_video_deepfake.py --neural"
+            f"xong — model tại {dest_dir}; dùng "
+            "scripts/demo_camera_video_deepfake.py --neural"
         )
     return 0
 

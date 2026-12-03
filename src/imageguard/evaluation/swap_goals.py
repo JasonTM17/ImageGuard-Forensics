@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import cv2
 import numpy as np
 
 # Mục tiêu → (model, boost). "identity" = khớp mặt nguồn nhất (đo 03/12).
@@ -34,7 +35,7 @@ SWAP_PRESETS: dict[str, tuple[str, int]] = {
 
 
 def build_swapper(goal: str = "identity") -> tuple[Any, int]:
-    """Trả ``(NeuralFaceSwapper, boost)`` cho ``goal``; fallback an toàn nếu thiếu model.
+    """Trả ``(NeuralFaceSwapper, boost)`` theo ``goal``; tự fallback nếu thiếu model.
 
     ``goal="identity"``: InSwapper-128 + pixel-boost 2 (khớp nguồn nhất).
     ``goal="reconstruction"``: HyperSwap-256 (mặc định cũ).
@@ -53,9 +54,10 @@ def build_swapper(goal: str = "identity") -> tuple[Any, int]:
         other = "hyperswap" if model == "inswapper" else "inswapper"
         if neural_swap_error(other) is not None:
             raise ValueError(
-                "không có model neural swap khả dụng — chạy scripts/download_neural_swap.py"
+                "không có model neural swap khả dụng — "
+                "chạy scripts/download_neural_swap.py"
             )
-        model, boost = SWAP_PRESETS.get(other, (other, 1))
+        model, boost = other, 2
     return NeuralFaceSwapper(model=model), boost
 
 
@@ -99,3 +101,84 @@ def measure_identity(
         "cos_src": None if e_s is None or e_d is None else round(float(e_s @ e_d), 4),
         "cos_tgt": None if e_s is None or e_t is None else round(float(e_s @ e_t), 4),
     }
+
+
+def _frame_ssim_gray(a: np.ndarray, b: np.ndarray) -> float | None:
+    if a.shape[:2] != b.shape[:2] or min(a.shape[:2]) < 16:
+        return None
+    ga = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY).astype(np.float64)
+    gb = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY).astype(np.float64)
+    c1, c2 = (0.01 * 255.0) ** 2, (0.03 * 255.0) ** 2
+    mu_a = cv2.GaussianBlur(ga, (11, 11), 1.5)
+    mu_b = cv2.GaussianBlur(gb, (11, 11), 1.5)
+    sa = cv2.GaussianBlur(ga * ga, (11, 11), 1.5) - mu_a * mu_a
+    sb = cv2.GaussianBlur(gb * gb, (11, 11), 1.5) - mu_b * mu_b
+    sab = cv2.GaussianBlur(ga * gb, (11, 11), 1.5) - mu_a * mu_b
+    s = ((2.0 * mu_a * mu_b + c1) * (2.0 * sab + c2)) / (
+        (mu_a**2 + mu_b**2 + c1) * (sa + sb + c2)
+    )
+    return round(float(np.clip(s.mean(), 0.0, 1.0)), 4)
+
+
+def compute_facefit_metrics(
+    swapped_bgr: np.ndarray,
+    donor_bgr: np.ndarray | None,
+    target_bgr: np.ndarray,
+    *,
+    swap_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Đo định lượng chất lượng khớp mặt (ArcFace cos, drift mốc, SSIM nền).
+
+    An toàn khi thiếu ArcFace/YuNet: chỉ bỏ trống trường tương ứng, không raise.
+    """
+    from imageguard.evaluation.neural_swap import ARCFACE_MIN_BYTES, ARCFACE_PATH
+    from imageguard.forensics.ml.face_detect import (
+        detect_primary_face_details,
+        yunet_integrity_error,
+    )
+
+    out: dict[str, Any] = {
+        "cos_src": None,
+        "cos_tgt": None,
+        "drift_px": None,
+        "drift_pct": None,
+        "ssim": _frame_ssim_gray(target_bgr, swapped_bgr),
+    }
+    if swap_meta:
+        for k in (
+            "engine",
+            "boost",
+            "mask_area_frac",
+            "semantic_mask",
+            "landmarks_68_used",
+            "nonrigid_tps_used",
+            "glasses_rim_preserved",
+            "glasses_frame_preserved",
+            "enhanced",
+        ):
+            if k in swap_meta:
+                out[k] = swap_meta[k]
+
+    if yunet_integrity_error() is not None:
+        return out
+    try:
+        det_t = detect_primary_face_details(target_bgr)
+        det_s = detect_primary_face_details(swapped_bgr)
+        if det_t is not None and det_s is not None:
+            pts_t = np.asarray(det_t[2], dtype=np.float32)
+            pts_s = np.asarray(det_s[2], dtype=np.float32)
+            drift = float(np.mean(np.linalg.norm(pts_s - pts_t, axis=1)))
+            diag = max(float(np.hypot(det_t[0][2], det_t[0][3])), 1.0)
+            out["drift_px"] = round(drift, 2)
+            out["drift_pct"] = round(100.0 * drift / diag, 2)
+        if (
+            donor_bgr is not None
+            and ARCFACE_PATH.is_file()
+            and ARCFACE_PATH.stat().st_size >= ARCFACE_MIN_BYTES
+        ):
+            ident = measure_identity(swapped_bgr, donor_bgr, target_bgr)
+            out["cos_src"] = ident["cos_src"]
+            out["cos_tgt"] = ident["cos_tgt"]
+    except Exception:  # noqa: BLE001 - metric đo bổ sung không làm hỏng pipeline
+        return out
+    return out

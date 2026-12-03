@@ -197,7 +197,9 @@ def test_tps_warp_crop_identity_and_translation() -> None:
     )
     same = _tps_warp_crop(img, pts, pts, grid_step=8, reg=12.0)
     assert same.shape == img.shape
-    assert float(np.mean(np.abs(same.astype(np.float32) - img.astype(np.float32)))) < 1.0
+    assert (
+        float(np.mean(np.abs(same.astype(np.float32) - img.astype(np.float32)))) < 1.0
+    )
 
     dst = pts.copy()
     dst[:, 0] += 3.0

@@ -75,6 +75,10 @@ def test_sample_dialog_faceswap_option(qtbot, tmp_path: Path) -> None:
     dlg.txt_fs_target.setText(str(target))
     dlg.txt_fs_source.setText(str(source))
     dlg.create_now()
+    qtbot.waitUntil(
+        lambda: dlg._worker is None and dlg.generated_path is not None,
+        timeout=60_000,
+    )
 
     assert dlg.generated_path is not None and dlg.generated_path.is_file()
     assert dlg.recommended_methods == list(DEMO_DEEPFAKE_METHODS)
@@ -191,7 +195,7 @@ def test_classical_mask_never_pastes_source_background(monkeypatch) -> None:
 
     monkeypatch.setattr(fsd, "yunet_integrity_error", lambda: None)
 
-    def _fake_detect(img, detect_max_side=1280):
+    def _fake_detect(img, **_kwargs):
         if img.shape[0] == source.shape[0] and img.shape[1] == source.shape[1]:
             return source_bbox, 0.99, src_pts
         return target_bbox, 0.99, dst_pts

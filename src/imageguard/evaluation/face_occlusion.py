@@ -27,7 +27,8 @@ def _eye_ellipses(
     """Mask of the two eye interiors (exclude pupils/iris from the frame mask)."""
     le, re = np.asarray(pts[0], np.float32), np.asarray(pts[1], np.float32)
     w_e = float(np.linalg.norm(re - le))
-    d = float(np.linalg.norm(np.asarray(pts[3:5], np.float32).mean(axis=0) - (le + re) / 2))
+    mouth_mid = np.asarray(pts[3:5], np.float32).mean(axis=0)
+    d = float(np.linalg.norm(mouth_mid - (le + re) / 2))
     angle = float(np.degrees(np.arctan2(re[1] - le[1], re[0] - le[0])))
     out = np.zeros(gray_shape, np.uint8)
     for eye in (le, re):
@@ -64,27 +65,13 @@ def glasses_frame_mask(
         if det is None:
             return None
         bbox, _conf, pts = det
-        from imageguard.evaluation.neural_swap import (
-            _IMAGENET_MEAN,
-            _IMAGENET_STD,
-            _bisenet_session,
-        )
+        from imageguard.evaluation.neural_swap import predict_bisenet_classes
 
-        session = _bisenet_session()
         x, y, w, h = (int(v) for v in bbox)
         if w < 24 or h < 24:
             return None
         crop = target_bgr[y : y + h, x : x + w]
-        c512 = cv2.resize(crop, (512, 512), interpolation=cv2.INTER_LINEAR)[:, :, ::-1]
-        inp = (
-            (c512.astype(np.float32) / 255.0 - _IMAGENET_MEAN) / _IMAGENET_STD
-        ).transpose(2, 0, 1)[None]
-        input_name = session.get_inputs()[0].name
-        try:
-            logits = np.asarray(session.run(["output"], {input_name: np.ascontiguousarray(inp)})[0])[0]
-        except Exception:  # noqa: BLE001 - some exports use a numeric output name
-            logits = np.asarray(session.run(None, {input_name: np.ascontiguousarray(inp)})[0])[0]
-        cls = logits.argmax(axis=0)
+        cls = predict_bisenet_classes(crop)
         glasses = (cls == 6).astype(np.uint8) * 255
         glasses = cv2.resize(glasses, (w, h), interpolation=cv2.INTER_NEAREST)
         full = np.zeros(target_bgr.shape[:2], np.uint8)
@@ -95,10 +82,8 @@ def glasses_frame_mask(
         gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY)
         frame = ((full > 0) & (gray < int(dark_threshold))).astype(np.uint8) * 255
         # Remove pupils/iris so the donor's eyes remain visible through lenses.
-        frame = cv2.bitwise_and(
-            frame,
-            cv2.bitwise_not(_eye_ellipses(pts, frame.shape, scale_x=0.22, scale_y=0.16)),
-        )
+        eyes = _eye_ellipses(pts, frame.shape, scale_x=0.22, scale_y=0.16)
+        frame = cv2.bitwise_and(frame, cv2.bitwise_not(eyes))
         # Remove speckles, bridge tiny gaps, then grow the thin frame slightly.
         frame = cv2.morphologyEx(frame, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
         frame = cv2.morphologyEx(frame, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
@@ -113,7 +98,7 @@ def glasses_frame_mask(
         if frac < 0.0005 or frac > 0.08:
             return None
         return frame
-    except Exception:  # noqa: BLE001 - optional occlusion helper must never break the swap
+    except Exception:  # noqa: BLE001 - optional occlusion helper keeps swap intact
         return None
 
 
@@ -138,7 +123,10 @@ def apply_glasses_overlay(
     if frame is None:
         return swapped_bgr, meta
     soft = cv2.GaussianBlur(frame.astype(np.float32) / 255.0, (0, 0), 1.0)[:, :, None]
-    out = swapped_bgr.astype(np.float32) * (1.0 - soft) + target_bgr.astype(np.float32) * soft
+    out = (
+        swapped_bgr.astype(np.float32) * (1.0 - soft)
+        + target_bgr.astype(np.float32) * soft
+    )
     meta["glasses_frame_preserved"] = True
     meta["glasses_frame_frac"] = round(float(np.mean(frame > 0)), 6)
     return np.clip(np.rint(out), 0, 255).astype(np.uint8), meta

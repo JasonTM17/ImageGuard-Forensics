@@ -1,11 +1,11 @@
-"""Neural face-swap (HyperSwap 256 / InsightFace inswapper_128 + ArcFace w600k) — ONNX CPU.
+"""Neural face-swap (HyperSwap 256 / InsightFace inswapper_128 + ArcFace w600k).
 
 Pipeline khoa học bám chuẩn kiến trúc FaceFusion + Semantic Face Parsing +
-Multi-Band Laplacian Blending:
+Multi-Band Laplacian Blending (ONNX CPU):
 1. ArcFace w600k_r50 (112×112 RGB) trích embedding 512-D của khuôn mặt nguồn.
 2. Căn chỉnh 5 điểm mốc YuNet (``arcface_128``):
    - ``hyperswap_1a_256`` (ưu tiên): 256×256 RGB ``[-1, 1]``, L2 embedding.
-   - ``inswapper_128`` (fallback): 128×128 RGB ``[0, 1]``, latent ``emb @ emap / ||emb||``,
+   - ``inswapper_128`` (fallback): 128×128 RGB ``[0, 1]``, embedding chiếu qua ``emap``,
      hỗ trợ strided sub-pixel boost (``aligned[ty::boost, tx::boost]``).
 3. Mặt nạ ngữ nghĩa & che khuất (tùy chọn khi có model):
    - ``bisenet_resnet_34`` (Yu et al., ECCV 2018): phân đoạn 19 lớp khuôn mặt
@@ -206,24 +206,36 @@ def _ort_options() -> Any:
     return options
 
 
-def _sessions() -> tuple[Any, Any]:
-    global _swap_session, _arc_session
+def _arcface_session() -> Any:
+    global _arc_session
     import onnxruntime as ort
 
     with _session_lock:
-        if _swap_session is None or _arc_session is None:
-            opts = _ort_options()
-            _swap_session = ort.InferenceSession(
-                str(inswapper_path()),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
+        if _arc_session is None:
             _arc_session = ort.InferenceSession(
                 str(ARCFACE_PATH),
-                sess_options=opts,
+                sess_options=_ort_options(),
                 providers=["CPUExecutionProvider"],
             )
-    return _swap_session, _arc_session
+    return _arc_session
+
+
+def _inswapper_session() -> Any:
+    global _swap_session
+    import onnxruntime as ort
+
+    with _session_lock:
+        if _swap_session is None:
+            _swap_session = ort.InferenceSession(
+                str(inswapper_path()),
+                sess_options=_ort_options(),
+                providers=["CPUExecutionProvider"],
+            )
+    return _swap_session
+
+
+def _sessions() -> tuple[Any, Any]:
+    return _inswapper_session(), _arcface_session()
 
 
 def _hyper_session() -> Any:
@@ -268,6 +280,23 @@ def _bisenet_session() -> Any:
     return _bisenet_session_obj
 
 
+def predict_bisenet_classes(crop_bgr: np.ndarray) -> np.ndarray:
+    """Chạy BiSeNet 19-lớp trên crop BGR và trả về bản đồ nhãn uint8 512×512."""
+    sess = _bisenet_session()
+    c512 = cv2.resize(crop_bgr, (512, 512), interpolation=cv2.INTER_LINEAR)[:, :, ::-1]
+    inp = np.ascontiguousarray(
+        ((c512.astype(np.float32) / 255.0 - _IMAGENET_MEAN) / _IMAGENET_STD).transpose(
+            2, 0, 1
+        )[None]
+    )
+    in_name = sess.get_inputs()[0].name
+    try:
+        logits = np.asarray(sess.run(["output"], {in_name: inp})[0])[0]
+    except Exception:  # noqa: BLE001 - một số bản export ONNX đặt tên output dạng số
+        logits = np.asarray(sess.run(None, {in_name: inp})[0])[0]
+    return logits.argmax(axis=0).astype(np.uint8)
+
+
 def _xseg_session() -> Any:
     global _xseg_session_obj
     import onnxruntime as ort
@@ -297,7 +326,7 @@ def _fan68_session() -> Any:
 
 
 class OneEuroLandmarkFilter:
-    """Bộ lọc thông thấp thích nghi One-Euro cho chuỗi mốc mặt video (Casiez et al., CHI 2012)."""
+    """Bộ lọc thông thấp thích nghi One-Euro cho chuỗi mốc mặt (Casiez et al., CHI)."""
 
     def __init__(
         self,
@@ -334,7 +363,7 @@ class OneEuroLandmarkFilter:
             self._dx_prev = np.zeros_like(cur, dtype=np.float32)
             return cur.copy()
 
-        # Bảo vệ nhảy outlier đột ngột: reset nếu dịch chuyển > 3.5× khoảng cách hai mắt.
+        # Bảo vệ nhảy outlier đột ngột: reset nếu lệch > 3.5× khoảng cách hai mắt.
         if cur.shape[0] >= 2:
             eye_dist = max(12.0, float(np.linalg.norm(cur[1] - cur[0])))
             jump = float(np.mean(np.linalg.norm(cur - self._x_prev, axis=1)))
@@ -359,7 +388,7 @@ def refine_landmarks_68(
     bbox: tuple[int, int, int, int],
     pts5: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Tinh chỉnh 5 mốc mắt/mũi/miệng + đường viền hàm 68 điểm qua 2DFAN-4 (ICCV 2017)."""
+    """Tinh chỉnh 5 mốc mắt/mũi/miệng + 68 điểm viền hàm qua 2DFAN-4 (ICCV 2017)."""
     pts5_arr = np.asarray(pts5, dtype=np.float32).reshape(-1, 2)
     if not fan68_available():
         return pts5_arr, None
@@ -494,7 +523,9 @@ def _tps_warp_crop(
     dq = q[:, None, :] - p[None, :, :]
     rq2 = np.sum(dq * dq, axis=2)
     kq = np.where(rq2 > 1e-10, rq2 * np.log(np.maximum(rq2, 1e-10)) * 0.5, 0.0)
-    disp = kq @ w_tps + np.hstack([np.ones((q.shape[0], 1), dtype=np.float64), q]) @ a_aff
+    disp = (
+        kq @ w_tps + np.hstack([np.ones((q.shape[0], 1), dtype=np.float64), q]) @ a_aff
+    )
     max_shift = 0.055 * float(max(h, w))
     dx = np.clip(disp[:, 0].reshape(xx.shape), -max_shift, max_shift).astype(np.float32)
     dy = np.clip(disp[:, 1].reshape(yy.shape), -max_shift, max_shift).astype(np.float32)
@@ -683,7 +714,10 @@ def enhance_face(
     try:
         session = _gfpgan_session()
         aligned, mat = _align_face(frame_bgr, pts, FFHQ_DST, 512)
-        if target_ref_bgr is not None and target_ref_bgr.shape[:2] == frame_bgr.shape[:2]:
+        if (
+            target_ref_bgr is not None
+            and target_ref_bgr.shape[:2] == frame_bgr.shape[:2]
+        ):
             ref_aligned = cv2.warpAffine(
                 target_ref_bgr,
                 mat,
@@ -718,7 +752,9 @@ def enhance_face(
         face_rgb = (np.clip(pred * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
         face_bgr = face_rgb[:, :, ::-1].copy()
 
-        sem_mask, pure_skin, lens_mask = _parse_crop_semantics(ref_aligned)
+        sem_mask, pure_skin, lens_mask, _rim_mask = _parse_crop_semantics(
+            ref_aligned, eye_centers_512=(FFHQ_DST[0], FFHQ_DST[1])
+        )
         if sem_mask is not None:
             mask_u8 = (sem_mask > 0.25).astype(np.uint8) * 255
             maskf_crop = sem_mask
@@ -775,90 +811,220 @@ def _align_face(
     return aligned, mat
 
 
+def _eye_exclusion_mask_512(
+    cls: np.ndarray,
+    crop_size: int,
+    pts68_crop: np.ndarray | None = None,
+    eye_centers_512: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Mặt nạ bool 512×512 loại trừ hoàn toàn hai mắt/mí mắt khỏi gọng kính.
+
+    BiSeNet CelebAMask-HQ gán toàn bộ vùng kính+mắt vào lớp 6 (``eye_g``) và
+    thường trả 0 pixel cho lớp 4/5 (``l_eye``/``r_eye``). Do đó bắt buộc phải
+    kết hợp hình học 68 điểm 2DFAN-4 (hoặc tâm mắt căn chỉnh) để không bao giờ
+    đè đồng tử/mí mắt của ảnh đích lên mắt người nguồn.
+    """
+    excl = (
+        cv2.dilate(
+            ((cls == 4) | (cls == 5)).astype(np.uint8),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)),
+        )
+        > 0
+    )
+    geom = np.zeros((512, 512), dtype=np.uint8)
+    scale = 512.0 / max(float(crop_size), 1.0)
+    if (
+        pts68_crop is not None
+        and pts68_crop.shape[0] >= 68
+        and np.isfinite(pts68_crop).all()
+    ):
+        pts512 = pts68_crop.astype(np.float32) * scale
+        for sl in (slice(36, 42), slice(42, 48)):
+            eye = pts512[sl]
+            center = eye.mean(axis=0)
+            ew = max(12.0, float(np.linalg.norm(eye[3] - eye[0])))
+            eh = max(
+                float(np.linalg.norm(eye[1] - eye[5])),
+                float(np.linalg.norm(eye[2] - eye[4])),
+                0.35 * ew,
+            )
+            ang = float(
+                np.degrees(np.arctan2(eye[3, 1] - eye[0, 1], eye[3, 0] - eye[0, 0]))
+            )
+            cv2.ellipse(
+                geom,
+                (round(float(center[0])), round(float(center[1]))),
+                (max(14, round(0.78 * ew)), max(11, round(0.95 * eh + 0.16 * ew))),
+                ang,
+                0,
+                360,
+                255,
+                -1,
+            )
+    else:
+        le, re = (
+            eye_centers_512
+            if eye_centers_512 is not None
+            else (ARC128_DST[0] * 4.0, ARC128_DST[1] * 4.0)
+        )
+        le_a = np.asarray(le, dtype=np.float32)
+        re_a = np.asarray(re, dtype=np.float32)
+        ed = max(32.0, float(np.linalg.norm(re_a - le_a)))
+        ang = float(np.degrees(np.arctan2(re_a[1] - le_a[1], re_a[0] - le_a[0])))
+        for eye_c in (le_a, re_a):
+            cv2.ellipse(
+                geom,
+                (round(float(eye_c[0])), round(float(eye_c[1]))),
+                (max(16, round(0.28 * ed)), max(12, round(0.18 * ed))),
+                ang,
+                0,
+                360,
+                255,
+                -1,
+            )
+    return excl | (geom > 0)
+
+
+def _extract_glasses_rim_512(
+    cls: np.ndarray,
+    crop_bgr: np.ndarray,
+    size: int,
+    *,
+    eye_excl: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Tách mặt nạ vành gọng kính (cả gọng tối & gọng sáng/kim loại), trừ hai mắt."""
+    glasses_u8 = (cls == 6).astype(np.uint8) * 255
+    if int(np.count_nonzero(glasses_u8)) < 400:
+        return None
+    excl = eye_excl if eye_excl is not None else _eye_exclusion_mask_512(cls, size)
+    inner_thin = cv2.erode(
+        glasses_u8,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)),
+    )
+    border_rim = (glasses_u8 > 0) & (inner_thin == 0)
+    inner_deep = cv2.erode(
+        glasses_u8,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23)),
+    )
+    outer_band = (glasses_u8 > 0) & (inner_deep == 0)
+    gray512 = cv2.cvtColor(
+        cv2.resize(crop_bgr, (512, 512), interpolation=cv2.INTER_LINEAR),
+        cv2.COLOR_BGR2GRAY,
+    )
+    dark_frame = outer_band & (gray512 < 115)
+    rim = ((border_rim | dark_frame) & (~excl)).astype(np.uint8) * 255
+    rim = cv2.morphologyEx(rim, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    rim = cv2.morphologyEx(rim, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    rim = cv2.dilate(rim, np.ones((3, 3), np.uint8))
+    rim[excl] = 0
+    frac = float(np.mean(rim > 0))
+    if frac < 0.001 or frac > 0.16:
+        return None
+    rim_f = rim.astype(np.float32) / 255.0
+    if size != 512:
+        rim_f = cv2.resize(rim_f, (size, size), interpolation=cv2.INTER_LINEAR)
+    return np.clip(rim_f, 0.0, 1.0).astype(np.float32)
+
+
+def _parse_bisenet_layer(
+    crop_bgr: np.ndarray,
+    size: int,
+    *,
+    pts68_crop: np.ndarray | None = None,
+    eye_centers_512: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None] | None:
+    """Chạy BiSeNet 19-lớp trên crop BGR → ``(face_bi, pure_skin, lens, rim)``."""
+    try:
+        cls = predict_bisenet_classes(crop_bgr)
+    except Exception:
+        logging.getLogger(__name__).debug("bisenet mask bỏ qua", exc_info=True)
+        return None
+    face_bi = np.isin(cls, _BISENET_FACE_CLASSES).astype(np.float32)
+    skin_bi = (cls == 1).astype(np.float32)
+    eye_excl = _eye_exclusion_mask_512(
+        cls, size, pts68_crop=pts68_crop, eye_centers_512=eye_centers_512
+    )
+    lens_bi = ((cls == 6).astype(np.uint8) & (~eye_excl)).astype(np.float32)
+    rim_mask = _extract_glasses_rim_512(cls, crop_bgr, size, eye_excl=eye_excl)
+    if size != 512:
+        face_bi = cv2.resize(face_bi, (size, size), interpolation=cv2.INTER_LINEAR)
+        skin_bi = cv2.resize(skin_bi, (size, size), interpolation=cv2.INTER_NEAREST)
+        lens_bi = cv2.resize(lens_bi, (size, size), interpolation=cv2.INTER_LINEAR)
+    skin_ero = (
+        cv2.erode(
+            (skin_bi > 0.5).astype(np.uint8),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+        )
+        > 0
+    )
+    pure_skin = skin_ero if int(np.count_nonzero(skin_ero)) >= 128 else None
+    lens_mask = (
+        np.clip(lens_bi, 0.0, 1.0).astype(np.float32)
+        if float(np.max(lens_bi)) > 0.02
+        else None
+    )
+    return np.clip(face_bi, 0.0, 1.0), pure_skin, lens_mask, rim_mask
+
+
+def _parse_xseg_layer(crop_bgr: np.ndarray, size: int) -> np.ndarray | None:
+    """Chạy XSeg tách che khuất gọng kính/tóc mái → ``x_sharp`` [0, 1] hoặc ``None``."""
+    try:
+        sess = _xseg_session()
+        c256 = cv2.resize(crop_bgr, (256, 256), interpolation=cv2.INTER_LINEAR)[
+            :, :, ::-1
+        ]
+        inp_x = np.ascontiguousarray((c256.astype(np.float32) / 255.0)[None])
+        inp_name = sess.get_inputs()[0].name
+        x_out = np.asarray(sess.run(None, {inp_name: inp_x})[0])[0, :, :, 0]
+        x_mask = np.clip(x_out, 0.0, 1.0).astype(np.float32)
+        if size != 256:
+            x_mask = cv2.resize(x_mask, (size, size), interpolation=cv2.INTER_LINEAR)
+        return np.clip((x_mask - 0.32) / 0.48, 0.0, 1.0).astype(np.float32)
+    except Exception:
+        logging.getLogger(__name__).debug("xseg mask bỏ qua", exc_info=True)
+        return None
+
+
 def _parse_crop_semantics(
     crop_bgr: np.ndarray,
     pts68_crop: np.ndarray | None = None,
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-    """Phân đoạn BiSeNet 19-lớp + XSeg + viền hàm → (sem_mask, pure_skin, lens_mask)."""
+    *,
+    eye_centers_512: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    """Phân đoạn BiSeNet 19-lớp + XSeg + viền hàm → (sem, pure_skin, lens, rim)."""
     has_bi = bisenet_available()
     has_xs = xseg_available()
     if not has_bi and not has_xs and pts68_crop is None:
-        return None, None, None
+        return None, None, None, None
     size = int(crop_bgr.shape[0])
     mask = np.ones((size, size), dtype=np.float32)
     pure_skin: np.ndarray | None = None
     lens_mask: np.ndarray | None = None
-    x_sharp = np.ones((size, size), dtype=np.float32)
+    rim_mask: np.ndarray | None = None
 
     if has_bi:
-        try:
-            sess = _bisenet_session()
-            c512 = cv2.resize(crop_bgr, (512, 512), interpolation=cv2.INTER_LINEAR)[
-                :, :, ::-1
-            ]
-            inp_b = (
-                (c512.astype(np.float32) / 255.0 - _IMAGENET_MEAN) / _IMAGENET_STD
-            ).transpose(2, 0, 1)[None]
-            inp_name = sess.get_inputs()[0].name
-            logits = np.asarray(
-                sess.run(["output"], {inp_name: np.ascontiguousarray(inp_b)})[0]
-            )[0]
-            cls = logits.argmax(axis=0)
-            face_bi = np.isin(cls, _BISENET_FACE_CLASSES).astype(np.float32)
-            skin_bi = (cls == 1).astype(np.float32)
-            eyes_bi = cv2.dilate(
-                ((cls == 4) | (cls == 5)).astype(np.uint8),
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
-            )
-            lens_bi = ((cls == 6).astype(np.uint8) & (~(eyes_bi > 0))).astype(
-                np.float32
-            )
-            if size != 512:
-                face_bi = cv2.resize(
-                    face_bi, (size, size), interpolation=cv2.INTER_LINEAR
-                )
-                skin_bi = cv2.resize(
-                    skin_bi, (size, size), interpolation=cv2.INTER_NEAREST
-                )
-                lens_bi = cv2.resize(
-                    lens_bi, (size, size), interpolation=cv2.INTER_LINEAR
-                )
-            mask *= np.clip(face_bi, 0.0, 1.0)
-            skin_ero = (
-                cv2.erode(
-                    (skin_bi > 0.5).astype(np.uint8),
-                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
-                )
-                > 0
-            )
-            if int(np.count_nonzero(skin_ero)) >= 128:
-                pure_skin = skin_ero
-            if float(np.max(lens_bi)) > 0.02:
-                lens_mask = np.clip(lens_bi, 0.0, 1.0).astype(np.float32)
-        except Exception:
-            logging.getLogger(__name__).debug("bisenet mask bỏ qua", exc_info=True)
+        bi_out = _parse_bisenet_layer(
+            crop_bgr,
+            size,
+            pts68_crop=pts68_crop,
+            eye_centers_512=eye_centers_512,
+        )
+        if bi_out is not None:
+            face_bi, pure_skin, lens_mask, rim_mask = bi_out
+            mask *= face_bi
 
     if has_xs:
-        try:
-            sess = _xseg_session()
-            c256 = cv2.resize(crop_bgr, (256, 256), interpolation=cv2.INTER_LINEAR)[
-                :, :, ::-1
-            ]
-            inp_x = np.ascontiguousarray((c256.astype(np.float32) / 255.0)[None])
-            inp_name = sess.get_inputs()[0].name
-            x_out = np.asarray(sess.run(None, {inp_name: inp_x})[0])[0, :, :, 0]
-            x_mask = np.clip(x_out, 0.0, 1.0).astype(np.float32)
-            if size != 256:
-                x_mask = cv2.resize(
-                    x_mask, (size, size), interpolation=cv2.INTER_LINEAR
-                )
-            x_sharp = np.clip((x_mask - 0.32) / 0.48, 0.0, 1.0).astype(np.float32)
+        x_sharp = _parse_xseg_layer(crop_bgr, size)
+        if x_sharp is not None:
             mask *= x_sharp
             if pure_skin is not None:
                 ps_clean = pure_skin & (x_sharp > 0.6)
                 pure_skin = ps_clean if int(np.count_nonzero(ps_clean)) >= 128 else None
-        except Exception:
-            logging.getLogger(__name__).debug("xseg mask bỏ qua", exc_info=True)
 
     if pts68_crop is not None:
         jaw_mask = _jaw_forehead_mask(size, pts68_crop)
@@ -870,14 +1036,14 @@ def _parse_crop_semantics(
     mask[-2:, :] = 0.0
     mask[:, :2] = 0.0
     mask[:, -2:] = 0.0
-    return np.clip(mask, 0.0, 1.0).astype(np.float32), pure_skin, lens_mask
+    return np.clip(mask, 0.0, 1.0).astype(np.float32), pure_skin, lens_mask, rim_mask
 
 
 def _semantic_occlusion_mask(
     crop_bgr: np.ndarray,
     pts68_crop: np.ndarray | None = None,
 ) -> np.ndarray | None:
-    """Tạo mask khuôn mặt ngữ nghĩa kết hợp BiSeNet 19-lớp, XSeg occlusion & viền hàm 68 điểm."""
+    """Tạo mask ngữ nghĩa từ BiSeNet 19-lớp, XSeg occlusion và viền hàm 68 điểm."""
     return _parse_crop_semantics(crop_bgr, pts68_crop=pts68_crop)[0]
 
 
@@ -901,7 +1067,7 @@ def _run_inswapper(
 
 
 def _embedding_from_aligned(aligned_112: np.ndarray) -> np.ndarray:
-    _swap, arc = _sessions()
+    arc = _arcface_session()
     blob = cv2.dnn.blobFromImage(
         aligned_112,
         1.0 / 127.5,
@@ -968,9 +1134,11 @@ class NeuralFaceSwapper:
                 "scripts/download_neural_swap.py"
             )
         self.model = model
-        _sessions()
+        _arcface_session()
         if model == "hyperswap":
             _hyper_session()
+        else:
+            _inswapper_session()
 
     def prepare_source(self, source_bgr: np.ndarray) -> dict[str, Any]:
         det = detect_primary_face_details(source_bgr)
@@ -988,117 +1156,139 @@ class NeuralFaceSwapper:
                 embedding = (embedding.reshape(-1) @ emap).reshape(1, -1) / norm
             else:
                 embedding = embedding / (np.linalg.norm(embedding) + 1e-9)
-        return {"embedding": embedding}
+        source_wears_glasses = False
+        if bisenet_available():
+            try:
+                src_crop, _ = _align_face(source_bgr, pts, ARC128_DST * 2.0, 256)
+                src_cls = predict_bisenet_classes(src_crop)
+                source_wears_glasses = float(np.mean(src_cls == 6)) >= 0.015
+            except Exception:  # noqa: BLE001 - kiểm tra kính nguồn là tùy chọn
+                source_wears_glasses = False
+        return {
+            "embedding": embedding,
+            "source_wears_glasses": source_wears_glasses,
+        }
 
-    def swap(
-        self,
+    @staticmethod
+    def _prepare_landmarks(
         target_bgr: np.ndarray,
-        source: dict[str, Any],
-        *,
-        boost: int = 1,
-        prev_landmarks: np.ndarray | None = None,
-        landmark_filter: OneEuroLandmarkFilter | None = None,
-        local_shading: bool = True,
-        detail_transfer: float = 0.0,
-        enhance: bool = False,
-        nonrigid_align: bool = True,
-        micrograin: bool = True,
-    ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Swap toàn bộ khuôn mặt vào khung đích; hỗ trợ 68-pt 2DFAN-4, One-Euro, shading & strided boost."""
-        det = detect_primary_face_details(target_bgr)
-        if det is None:
-            raise ValueError("Không phát hiện được mặt trên ảnh đích.")
-        bbox, _conf, pts = det
-        raw5 = np.asarray(pts, dtype=np.float32)
+        bbox: tuple[int, int, int, int],
+        raw5: np.ndarray,
+        prev_landmarks: np.ndarray | None,
+        landmark_filter: OneEuroLandmarkFilter | None,
+    ) -> tuple[np.ndarray, np.ndarray | None, bool]:
         pts_arr, pts68 = refine_landmarks_68(target_bgr, bbox, raw5)
-        held = False
         if landmark_filter is not None:
-            pts_arr = landmark_filter.filter(pts_arr)
-        elif prev_landmarks is not None:
+            return landmark_filter.filter(pts_arr), pts68, False
+        if prev_landmarks is not None:
             prev = np.asarray(prev_landmarks, dtype=np.float32)
             if prev.shape == pts_arr.shape:
                 jump = float(np.mean(np.linalg.norm(pts_arr - prev, axis=1)))
                 if jump > 0.30 * max(bbox[2], bbox[3]):
-                    pts_arr = prev
-                    held = True
-                else:
-                    pts_arr = 0.65 * pts_arr + 0.35 * prev
+                    return prev, pts68, True
+                return 0.65 * pts_arr + 0.35 * prev, pts68, False
+        return pts_arr, pts68, False
 
-        boost = max(1, min(int(boost), 4))
-        embedding = source["embedding"]
-        model_mask: np.ndarray | None = None
-        if self.model == "hyperswap":
-            size = 256 * boost
-            aligned, mat = _align_face(
-                target_bgr, pts_arr, ARC128_DST * (2.0 * boost), size
-            )
-            hyper_sess = _hyper_session()
-            if boost == 1:
-                face_bgr, model_mask = _run_hyperswap(
-                    hyper_sess,
-                    embedding,
-                    aligned,
-                )
-            else:
-                face_bgr = np.zeros((size, size, 3), np.uint8)
-                model_mask = np.zeros((size, size), np.float32)
-                for ty in range(boost):
-                    for tx in range(boost):
-                        sub = aligned[ty::boost, tx::boost]
-                        sub_bgr, sub_mask = _run_hyperswap(hyper_sess, embedding, sub)
-                        face_bgr[ty::boost, tx::boost] = sub_bgr
-                        if sub_mask is not None:
-                            model_mask[ty::boost, tx::boost] = sub_mask
+    def _run_generator(
+        self,
+        target_bgr: np.ndarray,
+        pts_arr: np.ndarray,
+        embedding: np.ndarray,
+        boost: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, int]:
+        is_hyper = self.model == "hyperswap"
+        size = (256 if is_hyper else 128) * boost
+        dst_tpl = ARC128_DST * (2.0 * boost if is_hyper else boost)
+        aligned, mat = _align_face(target_bgr, pts_arr, dst_tpl, size)
+
+        if is_hyper:
+            sess = _hyper_session()
+
+            def _infer(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+                return _run_hyperswap(sess, embedding, tile)
+
         else:
-            size = 128 * boost
-            aligned, mat = _align_face(target_bgr, pts_arr, ARC128_DST * boost, size)
-            swap_session, _arc = _sessions()
-            if boost == 1:
-                face_bgr = _run_inswapper(swap_session, embedding, aligned)
-            else:
-                # Strided sub-pixel tiling theo chuẩn FaceFusion pixel-boost.
-                face_bgr = np.zeros((size, size, 3), np.uint8)
-                for ty in range(boost):
-                    for tx in range(boost):
-                        sub = aligned[ty::boost, tx::boost]
-                        face_bgr[ty::boost, tx::boost] = _run_inswapper(
-                            swap_session,
-                            embedding,
-                            sub,
-                        )
+            sess = _inswapper_session()
 
-        pts68_crop = None
-        if pts68 is not None:
-            ones = np.ones((pts68.shape[0], 1), dtype=np.float32)
-            pts68_crop = (np.hstack([pts68, ones]) @ mat.T).astype(np.float32)
+            def _infer(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+                return _run_inswapper(sess, embedding, tile), None
 
-        nonrigid_used = False
-        if nonrigid_align and pts68_crop is not None:
-            pts68_gen = _landmarks_68_in_crop(face_bgr)
-            if pts68_gen is not None and float(
-                np.mean(np.linalg.norm(pts68_crop - pts68_gen, axis=1))
-            ) <= 0.14 * float(size):
-                alpha_pts = np.full((68, 1), 0.85, dtype=np.float32)
-                alpha_pts[0:17] = 0.92
-                alpha_pts[17:27] = 0.88
-                alpha_pts[27:36] = 0.55
-                dst68 = pts68_gen + alpha_pts * (pts68_crop - pts68_gen)
-                face_bgr = _tps_warp_crop(face_bgr, pts68_gen, dst68, grid_step=8, reg=18.0)
-                if model_mask is not None:
-                    model_mask = _tps_warp_crop(
-                        model_mask, pts68_gen, dst68, grid_step=8, reg=18.0
-                    )
-                nonrigid_used = True
+        if boost == 1:
+            face_bgr, model_mask = _infer(aligned)
+            return face_bgr, aligned, mat, model_mask, size
 
-        sem_mask, pure_skin, lens_mask = _parse_crop_semantics(
+        # Strided sub-pixel tiling theo chuẩn FaceFusion pixel-boost.
+        face_bgr = np.zeros((size, size, 3), np.uint8)
+        mask_buf = np.zeros((size, size), np.float32) if is_hyper else None
+        saw_mask = False
+        for ty in range(boost):
+            for tx in range(boost):
+                sub = aligned[ty::boost, tx::boost]
+                sub_bgr, sub_mask = _infer(sub)
+                face_bgr[ty::boost, tx::boost] = sub_bgr
+                if mask_buf is not None and sub_mask is not None:
+                    mask_buf[ty::boost, tx::boost] = sub_mask
+                    saw_mask = True
+        return face_bgr, aligned, mat, (mask_buf if saw_mask else None), size
+
+    @staticmethod
+    def _apply_tps_alignment(
+        face_bgr: np.ndarray,
+        model_mask: np.ndarray | None,
+        pts68: np.ndarray | None,
+        mat: np.ndarray,
+        size: int,
+        nonrigid_align: bool,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, bool]:
+        if pts68 is None:
+            return face_bgr, model_mask, None, False
+        ones = np.ones((pts68.shape[0], 1), dtype=np.float32)
+        pts68_crop = (np.hstack([pts68, ones]) @ mat.T).astype(np.float32)
+        if not nonrigid_align:
+            return face_bgr, model_mask, pts68_crop, False
+
+        pts68_gen = _landmarks_68_in_crop(face_bgr)
+        if pts68_gen is None:
+            return face_bgr, model_mask, pts68_crop, False
+        drift = float(np.mean(np.linalg.norm(pts68_crop - pts68_gen, axis=1)))
+        if drift > 0.14 * float(size):
+            return face_bgr, model_mask, pts68_crop, False
+
+        alpha_pts = np.full((68, 1), 0.85, dtype=np.float32)
+        alpha_pts[0:17] = 0.92
+        alpha_pts[17:27] = 0.88
+        alpha_pts[27:36] = 0.55
+        dst68 = pts68_gen + alpha_pts * (pts68_crop - pts68_gen)
+        warped_face = _tps_warp_crop(face_bgr, pts68_gen, dst68, grid_step=8, reg=18.0)
+        warped_mask = (
+            _tps_warp_crop(model_mask, pts68_gen, dst68, grid_step=8, reg=18.0)
+            if model_mask is not None
+            else None
+        )
+        return warped_face, warped_mask, pts68_crop, True
+
+    @staticmethod
+    def _build_crop_blend_mask(
+        aligned: np.ndarray,
+        pts68_crop: np.ndarray | None,
+        model_mask: np.ndarray | None,
+        size: int,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+        np.ndarray | None,
+        bool,
+    ]:
+        sem_mask, pure_skin, lens_mask, rim_mask = _parse_crop_semantics(
             aligned, pts68_crop=pts68_crop
         )
         if sem_mask is not None:
-            maskf_crop = sem_mask
+            maskf = sem_mask
         elif model_mask is not None:
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
             dilated = cv2.dilate(model_mask, kernel)
-            maskf_crop = np.maximum(model_mask, dilated * 0.85)
+            maskf = np.maximum(model_mask, dilated * 0.85)
         else:
             mask_u8 = np.zeros((size, size), np.uint8)
             cv2.ellipse(
@@ -1111,13 +1301,34 @@ class NeuralFaceSwapper:
                 255,
                 -1,
             )
-            maskf_crop = mask_u8.astype(np.float32) / 255.0
+            maskf = mask_u8.astype(np.float32) / 255.0
 
-        maskf_crop[:2, :] = 0.0
-        maskf_crop[-2:, :] = 0.0
-        maskf_crop[:, :2] = 0.0
-        maskf_crop[:, -2:] = 0.0
+        maskf[:2, :] = 0.0
+        maskf[-2:, :] = 0.0
+        maskf[:, :2] = 0.0
+        maskf[:, -2:] = 0.0
+        return maskf, pure_skin, lens_mask, rim_mask, sem_mask is not None
 
+    def _finish_swap_composite(
+        self,
+        target_bgr: np.ndarray,
+        aligned: np.ndarray,
+        face_bgr: np.ndarray,
+        mat: np.ndarray,
+        bbox: tuple[int, int, int, int],
+        pts_arr: np.ndarray,
+        maskf_crop: np.ndarray,
+        pure_skin: np.ndarray | None,
+        lens_mask: np.ndarray | None,
+        rim_mask: np.ndarray | None,
+        boost: int,
+        *,
+        local_shading: bool,
+        detail_transfer: float,
+        enhance: bool,
+        micrograin: bool,
+        preserve_glasses: bool,
+    ) -> tuple[np.ndarray, np.ndarray, bool, bool]:
         mask_u8 = (maskf_crop > 0.25).astype(np.uint8) * 255
         if np.any(mask_u8 > 0):
             color_alpha = 0.72 if self.model == "hyperswap" else 0.78
@@ -1149,12 +1360,7 @@ class NeuralFaceSwapper:
             flags=cv2.INTER_CUBIC,
             borderMode=cv2.BORDER_REFLECT_101,
         )
-        maskf = cv2.warpAffine(
-            maskf_crop,
-            inv,
-            (w, h),
-            flags=cv2.INTER_LINEAR,
-        )
+        maskf = cv2.warpAffine(maskf_crop, inv, (w, h), flags=cv2.INTER_LINEAR)
         feather_sigma = max(2.5, 0.02 * float(min(bbox[2], bbox[3])))
         maskf = cv2.GaussianBlur(maskf, (0, 0), feather_sigma)
         swapped = _laplacian_pyramid_blend(target_bgr, warped, maskf, levels=4)
@@ -1168,19 +1374,94 @@ class NeuralFaceSwapper:
             swapped = _transfer_sensor_micrograin(
                 swapped, target_bgr, maskf, strength=0.55
             )
+        glasses_preserved = False
+        if preserve_glasses and rim_mask is not None:
+            warped_rim = cv2.warpAffine(rim_mask, inv, (w, h), flags=cv2.INTER_LINEAR)
+            soft_rim = np.clip(cv2.GaussianBlur(warped_rim, (0, 0), 0.9), 0.0, 1.0)[
+                :, :, None
+            ]
+            if float(np.max(soft_rim)) > 0.05:
+                swapped = np.clip(
+                    np.rint(
+                        swapped.astype(np.float32) * (1.0 - soft_rim)
+                        + target_bgr.astype(np.float32) * soft_rim
+                    ),
+                    0,
+                    255,
+                ).astype(np.uint8)
+                glasses_preserved = True
+        return swapped, maskf, enhanced, glasses_preserved
 
+    def swap(
+        self,
+        target_bgr: np.ndarray,
+        source: dict[str, Any],
+        *,
+        boost: int = 1,
+        prev_landmarks: np.ndarray | None = None,
+        landmark_filter: OneEuroLandmarkFilter | None = None,
+        local_shading: bool = True,
+        detail_transfer: float = 0.0,
+        enhance: bool = False,
+        nonrigid_align: bool = True,
+        micrograin: bool = True,
+        preserve_glasses: bool = True,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Swap toàn bộ khuôn mặt vào khung đích với 68-pt TPS & đa băng tần."""
+        det = detect_primary_face_details(target_bgr)
+        if det is None:
+            raise ValueError("Không phát hiện được mặt trên ảnh đích.")
+        bbox, _conf, pts = det
+        raw5 = np.asarray(pts, dtype=np.float32)
+        pts_arr, pts68, held = self._prepare_landmarks(
+            target_bgr, bbox, raw5, prev_landmarks, landmark_filter
+        )
+        boost = max(1, min(int(boost), 4))
+        face_bgr, aligned, mat, model_mask, size = self._run_generator(
+            target_bgr, pts_arr, source["embedding"], boost
+        )
+        face_bgr, model_mask, pts68_crop, nonrigid_used = self._apply_tps_alignment(
+            face_bgr, model_mask, pts68, mat, size, nonrigid_align
+        )
+        maskf_crop, pure_skin, lens_mask, rim_mask, sem_used = (
+            self._build_crop_blend_mask(aligned, pts68_crop, model_mask, size)
+        )
+        apply_rim = bool(preserve_glasses) and not bool(
+            source.get("source_wears_glasses")
+        )
+        swapped, maskf, enhanced, glasses_preserved = self._finish_swap_composite(
+            target_bgr,
+            aligned,
+            face_bgr,
+            mat,
+            bbox,
+            pts_arr,
+            maskf_crop,
+            pure_skin,
+            lens_mask,
+            rim_mask,
+            boost,
+            local_shading=local_shading,
+            detail_transfer=detail_transfer,
+            enhance=enhance,
+            micrograin=micrograin,
+            preserve_glasses=apply_rim,
+        )
         meta = {
-            "engine": f"{self.model}_256+arcface_w600k"
-            if self.model == "hyperswap"
-            else "inswapper_128+arcface_w600k",
+            "engine": (
+                f"{self.model}_256+arcface_w600k"
+                if self.model == "hyperswap"
+                else "inswapper_128+arcface_w600k"
+            ),
             "boost": boost,
             "target_bbox": [int(v) for v in bbox],
             "mask_area_frac": round(float(np.mean(maskf > 0.02)), 6),
-            "semantic_mask": sem_mask is not None,
+            "semantic_mask": sem_used,
             "landmarks_68_used": pts68 is not None,
             "nonrigid_tps_used": nonrigid_used,
             "micrograin": bool(micrograin),
             "local_shading": local_shading,
+            "glasses_rim_preserved": glasses_preserved,
             "landmarks": pts_arr.tolist(),
             "landmark_held": held,
             "enhanced": enhanced,
