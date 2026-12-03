@@ -117,6 +117,48 @@ def preprocess_crop(crop_bgr: np.ndarray) -> np.ndarray:
     return (arr - _MEAN) / _STD
 
 
+# ArcFace 5-point template (112×112) — dùng cho crop ALIGNED (không phải tight bbox).
+_ARC_TEMPLATE = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float64,
+)
+
+
+def aligned_face_crop(
+    bgr: np.ndarray, landmarks: np.ndarray, size: int = INPUT_SIZE
+) -> np.ndarray | None:
+    """Crop mặt căn chỉnh theo 5 landmark (similarity → ArcFace template).
+
+    Khác ``crop_face`` (tight bbox): crop này chuẩn hoá tỉ lệ/pose mặt nên
+    GenConViT thấy mặt giống phân phối train hơn. Đo 03/12 trên 20 khung thật
+    × 2 mức nén: crop tight cho worst fake_frac 0,85 (một ảnh thật nén q60),
+    crop aligned chỉ 0,40 — giảm báo nhầm thật; không mất swap nào đang bắt.
+    Trả None khi không ước lượng được affine (caller giữ tight crop).
+    """
+    pts = np.asarray(landmarks, dtype=np.float64)
+    if pts.shape != (5, 2) or not np.isfinite(pts).all():
+        return None
+    mat, _ = cv2.estimateAffinePartial2D(pts, _ARC_TEMPLATE * (size / 112.0))
+    if mat is None or mat.shape != (2, 3) or not np.isfinite(mat).all():
+        return None
+    return cv2.warpAffine(bgr, mat, (size, size), flags=cv2.INTER_LINEAR)
+
+
+def fake_frac_aligned(bgr: np.ndarray, landmarks: np.ndarray) -> float | None:
+    """fake_frac của GenConViT trên crop ALIGNED; None nếu không căn chỉnh được."""
+    crop = aligned_face_crop(bgr, landmarks)
+    if crop is None:
+        return None
+    frac, _sf, _sr = aggregate_fake_frac(infer_sigmoids(preprocess_crop(crop)))
+    return float(frac)
+
+
 def infer_sigmoids(tensor: np.ndarray) -> np.ndarray:
     """Trả sigmoid logits (N,2) — cột 0 = fake, cột 1 = real (quy ước tác giả)."""
     (logits,) = _session().run(["output"], {"input": tensor})
@@ -143,7 +185,9 @@ def aggregate_fake_frac(sigmoids: np.ndarray) -> tuple[float, float, float]:
     return frac, float(mean_sig[0]), float(mean_sig[1])
 
 
-def verdict_for_score(fake_frac: float, fake_thresh: float, real_thresh: float) -> Verdict:
+def verdict_for_score(
+    fake_frac: float, fake_thresh: float, real_thresh: float
+) -> Verdict:
     if fake_frac >= fake_thresh:
         return Verdict.SUSPICIOUS_INDICATION
     if fake_frac <= real_thresh:
@@ -168,17 +212,26 @@ class DeepfakeGenConViT:
             "hiệu năng ngoài phân phối train (generator/codec/nén mạng xã hội mới) chưa được đảm bảo",
             "SUSPICIOUS_INDICATION là dấu hiệu nghi vấn cần đối chiếu — không phải bằng chứng giả mạo",
         ]
-        evidence: dict[str, Any] = {"variant": "genconvit_ed_onnx", "model_available": False}
+        evidence: dict[str, Any] = {
+            "variant": "genconvit_ed_onnx",
+            "model_available": False,
+        }
         if doc.capture_layout != "single":
             return self._done(
-                Verdict.NOT_APPLICABLE, None, t0,
-                ["GenConViT chỉ hỗ trợ ảnh đơn; cần phân tích từng ảnh camera riêng"] + lim,
+                Verdict.NOT_APPLICABLE,
+                None,
+                t0,
+                ["GenConViT chỉ hỗ trợ ảnh đơn; cần phân tích từng ảnh camera riêng"]
+                + lim,
                 {**evidence, "unavailable_reason": "unsupported_capture_layout"},
             )
 
         if cancelled(cancel):
             return self._done(
-                Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                Verdict.INCONCLUSIVE,
+                None,
+                t0,
+                ["cancelled"] + lim,
                 {**evidence, "unavailable_reason": "cancelled"},
             )
 
@@ -192,7 +245,10 @@ class DeepfakeGenConViT:
                 Verdict.ERROR,
                 None,
                 t0,
-                [f"file model deepfake ML sai integrity ({integrity}) — tải lại đúng bản pin"] + lim,
+                [
+                    f"file model deepfake ML sai integrity ({integrity}) — tải lại đúng bản pin"
+                ]
+                + lim,
                 evidence,
             )
         yunet_err = yunet_integrity_error()
@@ -202,7 +258,9 @@ class DeepfakeGenConViT:
                 if yunet_err == "missing"
                 else f"file YuNet sai integrity ({yunet_err}) — tải lại đúng bản pin"
             )
-            verdict = Verdict.NOT_APPLICABLE if yunet_err == "missing" else Verdict.ERROR
+            verdict = (
+                Verdict.NOT_APPLICABLE if yunet_err == "missing" else Verdict.ERROR
+            )
             return self._done(verdict, None, t0, [note] + lim, evidence)
         try:
             import onnxruntime  # noqa: F401
@@ -211,29 +269,41 @@ class DeepfakeGenConViT:
                 Verdict.NOT_APPLICABLE,
                 None,
                 t0,
-                ["thiếu onnxruntime — cài extra 'lama' hoặc 'pip install onnxruntime'"] + lim,
+                ["thiếu onnxruntime — cài extra 'lama' hoặc 'pip install onnxruntime'"]
+                + lim,
                 evidence,
             )
 
         if cancelled(cancel):
             return self._done(
-                Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                Verdict.INCONCLUSIVE,
+                None,
+                t0,
+                ["cancelled"] + lim,
                 {**evidence, "unavailable_reason": "cancelled"},
             )
 
         detect_max = int(cfg.value("deepfake_ml", "detect_max_side"))
         ml_raw = cfg.raw.get("deepfake_ml", {})
-        max_faces = int(cfg.value("deepfake_ml", "max_faces")) if "max_faces" in ml_raw else 4
+        max_faces = (
+            int(cfg.value("deepfake_ml", "max_faces")) if "max_faces" in ml_raw else 4
+        )
         if detect_primary_face is not _DEFAULT_DETECT_PRIMARY_FACE or max_faces <= 1:
             single = detect_primary_face(doc.array, detect_max)
             detections = [single] if single is not None else []
         else:
             detections = [
-                (r, c) for r, c, _lm in detect_faces_details(doc.array, detect_max, max_faces=max_faces)
+                (r, c)
+                for r, c, _lm in detect_faces_details(
+                    doc.array, detect_max, max_faces=max_faces
+                )
             ]
         if cancelled(cancel):
             return self._done(
-                Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                Verdict.INCONCLUSIVE,
+                None,
+                t0,
+                ["cancelled"] + lim,
                 {**evidence, "unavailable_reason": "cancelled"},
             )
         if not detections:
@@ -241,18 +311,26 @@ class DeepfakeGenConViT:
                 Verdict.NOT_APPLICABLE,
                 None,
                 t0,
-                ["không phát hiện khuôn mặt đủ lớn — model chỉ áp dụng cho ảnh có mặt người"] + lim,
+                [
+                    "không phát hiện khuôn mặt đủ lớn — model chỉ áp dụng cho ảnh có mặt người"
+                ]
+                + lim,
                 {**evidence, "face_detected": False},
             )
 
         fake_thresh = float(cfg.value("deepfake_ml", "fake_thresh"))
         real_thresh = float(cfg.value("deepfake_ml", "real_thresh"))
 
-        scored_faces: list[tuple[float, float, float, float, tuple[int, int, int, int], float, Verdict]] = []
+        scored_faces: list[
+            tuple[float, float, float, float, tuple[int, int, int, int], float, Verdict]
+        ] = []
         for idx, (f_rect, f_conf) in enumerate(detections):
             if idx > 0 and cancelled(cancel):
                 return self._done(
-                    Verdict.INCONCLUSIVE, None, t0, ["cancelled"] + lim,
+                    Verdict.INCONCLUSIVE,
+                    None,
+                    t0,
+                    ["cancelled"] + lim,
                     {**evidence, "unavailable_reason": "cancelled"},
                 )
             crop = crop_face(doc.array, f_rect, INPUT_SIZE)
@@ -273,11 +351,15 @@ class DeepfakeGenConViT:
                 )
             f_frac, f_sig_fake, f_sig_real = aggregate_fake_frac(sigmoids)
             f_verdict = verdict_for_score(f_frac, fake_thresh, real_thresh)
-            scored_faces.append((f_frac, f_sig_fake, f_sig_real, float(idx), f_rect, f_conf, f_verdict))
+            scored_faces.append(
+                (f_frac, f_sig_fake, f_sig_real, float(idx), f_rect, f_conf, f_verdict)
+            )
 
         best = max(scored_faces, key=lambda item: (item[0], -item[3]))
         fake_frac, sig_fake, sig_real, _idx, rect, det_conf, verdict = best
-        n_suspicious_faces = sum(1 for item in scored_faces if item[6] is Verdict.SUSPICIOUS_INDICATION)
+        n_suspicious_faces = sum(
+            1 for item in scored_faces if item[6] is Verdict.SUSPICIOUS_INDICATION
+        )
 
         evidence.update(
             {

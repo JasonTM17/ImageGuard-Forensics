@@ -118,6 +118,19 @@ def _ml_score(members_detail: dict[str, Any]) -> float | None:
     return None
 
 
+def _corroborated_ml_hit(
+    physics_detail: dict[str, Any],
+    members_detail: dict[str, Any],
+    thresh: float,
+) -> bool:
+    """GenConViT đạt ``thresh`` ở tight HOẶC crop aligned (lượt xem thứ hai)."""
+    tight = _ml_score(members_detail)
+    if tight is not None and tight >= thresh:
+        return True
+    aligned = physics_detail.get("aligned_fake_frac")
+    return isinstance(aligned, float) and aligned >= thresh
+
+
 def ml_member_suspicious(
     members_detail: dict[str, Any],
     *,
@@ -219,12 +232,33 @@ class DeepfakeEnsemble:
                 "available": False,
                 "reason": r.evidence.get("unavailable_reason", r.verdict.value),
             }
-        return {
+        detail: dict[str, Any] = {
             "available": True,
             "verdict": r.verdict.value,
             "score": None if r.score is None else round(float(r.score), 4),
             "chroma_420_detected": bool(r.evidence.get("chroma_420_detected")),
         }
+        # Crop ALIGNED của GenConViT (5 landmark, không phải tight bbox): đo
+        # 03/12 cho worst fake_frac trên ảnh thật 0,40 (tight: 0,85) nên là
+        # chế độ xem thứ hai an toàn hơn khi tight miss. Chỉ tính khi cần —
+        # physics im (ảnh nén) — để không tốn thêm suy luận trên ảnh lossless.
+        if (
+            r.verdict is Verdict.NO_INDICATION
+            and r.score is not None
+            and float(r.score) < 0.30
+        ):
+            try:
+                from imageguard.forensics.ml.deepfake_genconvit import fake_frac_aligned
+                from imageguard.forensics.ml.face_detect import (
+                    detect_primary_face_details,
+                )
+
+                det = detect_primary_face_details(doc.array)
+                if det is not None:
+                    detail["aligned_fake_frac"] = fake_frac_aligned(doc.array, det[2])
+            except Exception as exc:  # noqa: BLE001 - crop aligned là tuỳ chọn
+                detail["aligned_error"] = type(exc).__name__
+        return detail
 
     def analyze(
         self,
@@ -383,14 +417,17 @@ class DeepfakeEnsemble:
                 physics_detail is not None
                 and physics_detail.get("available")
                 and physics_detail.get("verdict") == Verdict.NO_INDICATION.value
-                and _ml_score(members_detail) is not None
-                and float(_ml_score(members_detail)) >= physics_corroborated_ml_thresh
+                and _corroborated_ml_hit(
+                    physics_detail, members_detail, physics_corroborated_ml_thresh
+                )
             ):
                 # Ảnh nén (mọi JPEG đều 4:2:0) làm cue CFA tắt → physics im,
                 # nhưng GenConViT (đọc nội dung, không đọc nhiễu) vẫn cao. Vì
                 # physics không thấy vết gì trên ảnh THẬT (score ~0) trong khi
                 # GenConViT thật đo tối đa 0,52, ngưỡng 0,70 của nhánh này giữ
                 # biên an toàn. Điều kiện 4:2:0 KHÔNG dùng vì JPEG luôn 4:2:0.
+                # Có 2 lượt xem: tight (member deepfake_ml) rồi crop ALIGNED
+                # (worst thật 0,40) — bắt swap nén q60 mà tight bỏ (0,19).
                 verdict = Verdict.SUSPICIOUS_INDICATION
                 promoted_from = "deepfake_ml+physics_clean"
             else:

@@ -140,6 +140,76 @@ def test_physics_corroborated_ml_thresh_on_spares_real_below_threshold(
     assert res.verdict is not Verdict.SUSPICIOUS_INDICATION
 
 
+def test_physics_corroborated_aligned_crop_catches_when_tight_misses(
+    monkeypatch,
+) -> None:
+    """Lượt xem thứ hai: tight 0,19 (miss) nhưng crop ALIGNED 0,71 → bắt (dev0 q60)."""
+    res = _run(
+        monkeypatch,
+        0.19,
+        {
+            "available": True,
+            "verdict": Verdict.NO_INDICATION.value,
+            "score": 0.25,
+            "aligned_fake_frac": 0.71,
+        },
+        _on_cfg(),
+    )
+    assert res.verdict is Verdict.SUSPICIOUS_INDICATION
+    assert res.evidence["promoted_from_member"] == "deepfake_ml+physics_clean"
+
+
+def test_physics_corroborated_aligned_crop_alone_never_promotes_when_off(
+    monkeypatch,
+) -> None:
+    """Nhánh TẮT (mặc định): aligned 0,71 cũng không promote — giữ đúng C6."""
+    res = _run(
+        monkeypatch,
+        0.19,
+        {
+            "available": True,
+            "verdict": Verdict.NO_INDICATION.value,
+            "score": 0.25,
+            "aligned_fake_frac": 0.71,
+        },
+    )
+    assert res.verdict is not Verdict.SUSPICIOUS_INDICATION
+
+
+def test_physics_corroborated_aligned_below_threshold_does_not_promote(
+    monkeypatch,
+) -> None:
+    """q70: tight 0,44 / aligned 0,48 < 0,70 → không bắt (không nới ngưỡng)."""
+    res = _run(
+        monkeypatch,
+        0.44,
+        {
+            "available": True,
+            "verdict": Verdict.NO_INDICATION.value,
+            "score": 0.004,
+            "aligned_fake_frac": 0.48,
+        },
+        _on_cfg(),
+    )
+    assert res.verdict is not Verdict.SUSPICIOUS_INDICATION
+
+
+def test_physics_corroborated_real_aligned_worst_case_spared(monkeypatch) -> None:
+    """Ảnh thật worst aligned 0,40 (đo thực tế) → không bị bắt."""
+    res = _run(
+        monkeypatch,
+        0.30,
+        {
+            "available": True,
+            "verdict": Verdict.NO_INDICATION.value,
+            "score": 0.1,
+            "aligned_fake_frac": 0.40,
+        },
+        _on_cfg(),
+    )
+    assert res.verdict is not Verdict.SUSPICIOUS_INDICATION
+
+
 def test_physics_unavailable_keeps_legacy_behaviour(monkeypatch) -> None:
     """Thiếu YuNet / physics lỗi → ensemble về đúng hành vi cũ, không ERROR."""
     res = _run(monkeypatch, 0.88, {"available": False, "reason": "yunet_unavailable"})

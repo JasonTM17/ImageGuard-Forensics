@@ -206,3 +206,13 @@ Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest 
   (không nới thêm vì ảnh thật đã có case GenConViT `0,52`): swap nén `q ≤ 70` và
   swap trên camera USB nén `q ≤ 92` (GenConViT chỉ `0,15–0,19`). Chi tiết:
   [`deepfake-facefit-validation-2026-12-02.md`](deepfake-facefit-validation-2026-12-02.md).
+- **Lượt xem thứ hai — crop ALIGNED của GenConViT (03/12):** khi physics im,
+  corroborator chạy thêm GenConViT trên crop căn chỉnh 5 landmark (ArcFace
+  template) thay vì tight bbox. Đo trên 20 khung thật × 2 mức nén: crop tight
+  cho worst fake_frac **0,85** (một ảnh thật nén q60), crop aligned chỉ
+  **0,40** → aligned an toàn hơn và bắt được swap nén q60 mà tight bỏ
+  (`dev0`: tight `0,19` → aligned `0,71`). Vùng phủ swap (bật `0,70`):
+  **2/10 → 5/10** (q100/q92/q80/q60 dev0 + q100 dev1), **0/40** ảnh thật đổi.
+  `q70` vẫn miss (tight `0,44` / aligned `0,48` < `0,70`; biên với ảnh thật
+  worst `0,40` chỉ còn `0,08` — không nới). Crop mặc định của `deepfake_ml`
+  vẫn là tight (không đổi hành vi C6); aligned chỉ dùng trong corroborator.
