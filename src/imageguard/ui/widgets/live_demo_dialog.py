@@ -281,6 +281,7 @@ class LiveDemoStudioDialog(QDialog):
         self._live_neural_prev_pts: np.ndarray | None = None
         self._live_euro_filter: Any = None
         self._live_neural_error = ""
+        self._live_rt_swappers: dict[str, Any] = {}
 
         self._compare_result: dict[str, Any] | None = None
         self._compare_mode: str = "faceswap"
@@ -350,6 +351,13 @@ class LiveDemoStudioDialog(QDialog):
         swap_row = QHBoxLayout()
         self.chk_live_swap = QCheckBox(strings.LIVE_DEMO_SWAP_CHK)
         swap_row.addWidget(self.chk_live_swap)
+        self.chk_live_fast = QCheckBox("Nhanh")
+        self.chk_live_fast.setChecked(True)
+        self.chk_live_fast.setToolTip(
+            "Mặt cập nhật ~2 fps (HyperSwap-256 + cache mask) thay vì ~0,2 fps; "
+            "tắt để dùng pipeline đầy đủ. Ảnh chụp F5/F9 luôn dùng pipeline đầy đủ."
+        )
+        swap_row.addWidget(self.chk_live_fast)
 
         self.lbl_donor_thumb = QLabel("Nguồn")
         self.lbl_donor_thumb.setFixedSize(44, 44)
@@ -866,6 +874,7 @@ class LiveDemoStudioDialog(QDialog):
 
         snap = frame_bgr.copy()
         swap_goal = self._selected_swap_goal()
+        use_rt = self._live_realtime_fast()
 
         def _run() -> None:
             err_msg = ""
@@ -874,13 +883,19 @@ class LiveDemoStudioDialog(QDialog):
             try:
                 if self._closed:
                     return
-                swapper, prepared, _boost = self._get_neural_swapper_and_source(
-                    source_path, goal=swap_goal
-                )
-                swapped_out, meta = swapper.swap(
-                    snap, prepared, boost=1, landmark_filter=euro
-                )
-                if meta.get("landmarks"):
+                if use_rt:
+                    rt = self._get_realtime_swapper(source_path)
+                    swapped_out, meta = rt.swap(snap)
+                    if swapped_out is None:
+                        swapped_out = None
+                else:
+                    swapper, prepared, _boost = self._get_neural_swapper_and_source(
+                        source_path, goal=swap_goal
+                    )
+                    swapped_out, meta = swapper.swap(
+                        snap, prepared, boost=1, landmark_filter=euro
+                    )
+                if swapped_out is not None and meta.get("landmarks"):
                     new_pts = np.asarray(meta["landmarks"], dtype=np.float32)
             except Exception as exc:  # noqa: BLE001 - không làm đơ luồng live
                 err_msg = str(exc)
@@ -894,6 +909,26 @@ class LiveDemoStudioDialog(QDialog):
                     self._live_neural_busy = False
 
         threading.Thread(target=_run, daemon=True).start()
+
+    def _live_realtime_fast(self) -> bool:
+        """Chế độ 'Nhanh' cho live viewfinder: HyperSwap-256 + cache mask (~2 fps
+        thay vì ~0,2 fps của pipeline đầy đủ). Mặc định bật; tắt để dùng pipeline
+        đầy đủ khi cần chất lượng tối đa (F5/F9 luôn dùng pipeline đầy đủ)."""
+        cb = getattr(self, "chk_live_fast", None)
+        return bool(cb.isChecked()) if cb is not None else True
+
+    def _get_realtime_swapper(self, source_path: Path):
+        rt = self._live_rt_swappers.get(str(source_path))
+        if rt is None:
+            from imageguard.evaluation.realtime_swap import RealtimeFaceSwapper
+
+            raw = np.fromfile(str(source_path), dtype=np.uint8)
+            bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise ValueError("Không giải mã được tệp ảnh mặt nguồn.")
+            rt = RealtimeFaceSwapper(bgr)
+            self._live_rt_swappers[str(source_path)] = rt
+        return rt
 
     def _apply_live_swap(self, frame: np.ndarray) -> tuple[np.ndarray, str]:
         if not self.chk_live_swap.isChecked():

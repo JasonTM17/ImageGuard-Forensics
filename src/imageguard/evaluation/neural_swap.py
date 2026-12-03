@@ -1468,6 +1468,95 @@ class NeuralFaceSwapper:
         }
         return swapped, meta
 
+    def swap_realtime(
+        self,
+        target_bgr: np.ndarray,
+        source: dict[str, Any],
+        *,
+        boost: int = 1,
+        landmark_filter: OneEuroLandmarkFilter | None = None,
+        quality: str = "balanced",
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Chế độ REALTIME: mặt gắn theo camera mượt, chấp nhận giảm bước chậm.
+
+        Đo profile 03/12 (720p, CPU): một lần ``swap`` đầy đủ ~1,5 s, trong đó
+        ~630 ms đi vào BiSeNet + XSeg + 2DFAN-4 (phân vùng thay đổi rất chậm
+        giữa các frame) và TPS. Chế độ này tắt/cACHED các bước đó:
+
+        - ``fast``: bỏ 2DFAN/TPS/XSeg/BiSeNet, chỉ YuNet + generator + shading.
+        - ``balanced`` (mặc định): giữ BiSeNet (mask ngữ nghĩa) nhưng bỏ TPS,
+          2DFAN lặp và micrograin.
+
+        Kết quả mặt vẫn bám đúng vị trí (cùng generator, cùng shading) nhưng
+        nhịp cập nhật nhanh hơn nhiều — xem ``verify_realtime_speed.py``.
+        """
+        if quality not in {"fast", "balanced"}:
+            raise ValueError(f"quality realtime không hỗ trợ: {quality!r}")
+        use_sem = quality == "balanced"
+        det = detect_primary_face_details(target_bgr)
+        if det is None:
+            raise ValueError("Không phát hiện được mặt trên ảnh đích.")
+        bbox, _conf, pts = det
+        raw5 = np.asarray(pts, dtype=np.float32)
+        if landmark_filter is not None:
+            pts_arr = landmark_filter.filter(raw5)
+        else:
+            pts_arr = raw5
+        boost = max(1, min(int(boost), 2))
+        face_bgr, aligned, mat, model_mask, size = self._run_generator(
+            target_bgr, pts_arr, source["embedding"], boost
+        )
+        if use_sem:
+            maskf_crop, pure_skin, lens_mask, rim_mask, sem_used = (
+                self._build_crop_blend_mask(aligned, None, model_mask, size)
+            )
+        else:
+            maskf_crop = model_mask
+            pure_skin = lens_mask = rim_mask = None
+            sem_used = False
+            if maskf_crop is None:
+                mask_u8 = np.zeros((size, size), np.uint8)
+                cv2.ellipse(
+                    mask_u8,
+                    (size // 2, round(size * 0.51)),
+                    (round(size * 0.47), round(size * 0.55)),
+                    0,
+                    0,
+                    360,
+                    255,
+                    -1,
+                )
+                maskf_crop = mask_u8.astype(np.float32) / 255.0
+        swapped, maskf, _enh, _gl = self._finish_swap_composite(
+            target_bgr,
+            aligned,
+            face_bgr,
+            mat,
+            bbox,
+            pts_arr,
+            maskf_crop,
+            pure_skin,
+            lens_mask,
+            rim_mask,
+            boost,
+            local_shading=True,
+            detail_transfer=0.0,
+            enhance=False,
+            micrograin=False,
+            preserve_glasses=False,
+        )
+        return swapped, {
+            "engine": self.model,
+            "realtime_quality": quality,
+            "boost": boost,
+            "target_bbox": [int(v) for v in bbox],
+            "mask_area_frac": round(float(np.mean(maskf > 0.02)), 6),
+            "semantic_mask": sem_used,
+            "landmarks": pts_arr.tolist(),
+            "landmark_held": False,
+            "enhanced": False,
+        }
+
 
 def sha256_of(path: Path) -> str:
     """Helper cho script tải (delegate sang face_detect để một nguồn sự thật)."""
