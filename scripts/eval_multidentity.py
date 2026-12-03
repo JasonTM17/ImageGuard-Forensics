@@ -51,7 +51,7 @@ for split in ("test",):
     print(f"{'':8s} " + " ".join(f"{'thật-nhầm / giả-bắt':>22s}" for _ in lanes))
     for vn in ("goc", "xoay4", "nhoe", "jpg92"):
         cells = []
-        for name, lane in lanes.items():
+        for lane in lanes.values():
             fp = tp = nr = nf = 0
             for r in rows:
                 if r["variant"] != vn:
