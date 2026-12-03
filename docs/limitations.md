@@ -159,6 +159,17 @@ DFDC/FF++/Celeb-DF/DeepfakeTIMIT nên CÓ THỂ trả `SUSPICIOUS_INDICATION` kh
   với ảnh lossless từ cảm biến hệ thống rất chắc; với ảnh đã xoay/nén/nhòe qua
   mạng xã hội thì **bỏ sót** — đây là giới hạn của hai model hiện có, cần
   fine-tune trên deepfake cùng generator mới để cải thiện thêm.
+- **Đã thử train bộ phân loại mới trên dữ liệu tự sinh (04/12) — không đạt, ghi
+  để không lặp.** Sinh 248 mẫu từ 20 khung gốc (2 camera + burst) × 3 nguồn
+  ghép × 4 biến đổi (gốc/xoay/nhòe/JPEG q92), chia train/test **theo khung
+  gốc**: (a) 12 đặc trưng thủ công bền biến đổi + logistic regression → AUC
+  test **0,721**, nhưng ở ngưỡng FPR=0 báo nhầm **21/40 ảnh thật** → không dùng
+  được; (b) học lại đầu ra GenConViT → AUC test **0,297** (dưới ngẫu nhiên):
+  tín hiệu của model không khái quát sang khung khác. Lần chạy đầu cho AUC
+  1,000 là **rò rỉ dữ liệu** (chia theo tên khung trùng giữa 2 camera) — đã
+  sửa; số trên là sau khi sửa. **Kết luận:** với 20 khung của một người, không
+  train được detector tốt hơn; cần dữ liệu nhiều người + nhiều generator, hoặc
+  fine-tune trên GPU. Script: `scripts/train_swap_classifier.py`.
 
 ## Deepfake screen-recapture (`deepfake_screen`, CoC Xception)
 
