@@ -170,6 +170,23 @@ DFDC/FF++/Celeb-DF/DeepfakeTIMIT nên CÓ THỂ trả `SUSPICIOUS_INDICATION` kh
   sửa; số trên là sau khi sửa. **Kết luận:** với 20 khung của một người, không
   train được detector tốt hơn; cần dữ liệu nhiều người + nhiều generator, hoặc
   fine-tune trên GPU. Script: `scripts/train_swap_classifier.py`.
+- **Đã thử với 16 danh tính (04/12) — vẫn không đạt, và lộ ra giới hạn lớn hơn.**
+  Tải 16 chân dung người thật (Unsplash, xác nhận 16 người khác nhau: cos tối đa
+  giữa 2 người 0,152), ghép chéo 3 nguồn mỗi người, sinh **256 ảnh** (208 train
+  / 48 test), chia test theo **người** (4 người chưa từng xuất hiện ở train):
+  - **Các detector hiện có trên ảnh người thật tải về (không qua camera):
+    gần như thất bại** — ensemble **0/9** gốc, **0/9** xoay, **0/9** nhòe,
+    **1/9** JPEG; physics 0/9 (trừ 1/9 JPEG); GenConViT 2–4/9 nhưng báo nhầm
+    1/3 ảnh thật.
+  - Classifier học trên 15 đặc trưng (điểm physics + GenConViT + 12 thủ công):
+    **AUC test 0,465**, bắt **0/9** ở mọi biến đổi.
+  **Phát hiện quan trọng:** kết quả "physics bắt 8/8" trước đây **chỉ đúng cho
+  ảnh chụp trực tiếp từ camera cảm biến** (còn vết Bayer CFA). Ảnh đã qua bất kỳ
+  bước nén/quay màn hình nào đều mất vết này. Đây là giới hạn **loại đặc trưng**,
+  không phải thiếu dữ liệu: cần đặc trưng học sâu train trên deepfake digital
+  (GPU), không thể khắc phục bằng học nông trên đặc trưng thủ công.
+  Scripts: `build_multidentity_dataset.py`, `eval_multidentity.py`,
+  `train_multidentity.py`.
 
 ## Deepfake screen-recapture (`deepfake_screen`, CoC Xception)
 
