@@ -490,7 +490,7 @@ class AnalyzeScreen(QWidget):
             chk.setChecked(spec in selected)
 
     def _enable_screening_if_face(self, doc: ImageDocument) -> None:
-        """Refresh auto-selected methods for this image, preserving deliberate selections."""
+        """Làm mới các bộ dò tự chọn cho ảnh, giữ nguyên lựa chọn chủ động."""
         from imageguard.forensics.ml.face_detect import (
             detect_primary_face,
             yunet_integrity_error,
@@ -635,38 +635,30 @@ class AnalyzeScreen(QWidget):
         self.btn_send_enhance.setEnabled(True)
         self._refresh_ref_status()
 
+    _METHOD_CHECKBOXES: tuple[tuple[str, str], ...] = (
+        ("chk_kp", "keypoint"),
+        ("chk_bl", "block"),
+        ("chk_ela", "ela"),
+        ("chk_noise", "noise"),
+        ("chk_nloc", "noise_local"),
+        ("chk_freq", "freq"),
+        ("chk_spl", "splicing"),
+        ("chk_df", "deepfake"),
+        ("chk_dfphys", "deepfake_physics"),
+        ("chk_dfml", "deepfake_ml"),
+        ("chk_dfscreen", "deepfake_screen"),
+        ("chk_dfmc", "deepfake_multicam"),
+        ("chk_dfens", "deepfake_ensemble"),
+        ("chk_aigen", "aigen_cues"),
+    )
+
     # --- run ---
     def _methods(self) -> list[str]:
-        m = []
-        if self.chk_kp.isChecked():
-            m.append("keypoint")
-        if self.chk_bl.isChecked():
-            m.append("block")
-        if self.chk_ela.isChecked():
-            m.append("ela")
-        if self.chk_noise.isChecked():
-            m.append("noise")
-        if self.chk_nloc.isChecked():
-            m.append("noise_local")
-        if self.chk_freq.isChecked():
-            m.append("freq")
-        if self.chk_spl.isChecked():
-            m.append("splicing")
-        if self.chk_df.isChecked():
-            m.append("deepfake")
-        if self.chk_dfphys.isChecked():
-            m.append("deepfake_physics")
-        if self.chk_dfml.isChecked():
-            m.append("deepfake_ml")
-        if self.chk_dfscreen.isChecked():
-            m.append("deepfake_screen")
-        if self.chk_dfmc.isChecked():
-            m.append("deepfake_multicam")
-        if self.chk_dfens.isChecked():
-            m.append("deepfake_ensemble")
-        if self.chk_aigen.isChecked():
-            m.append("aigen_cues")
-        return m
+        return [
+            spec
+            for attr, spec in self._METHOD_CHECKBOXES
+            if getattr(self, attr).isChecked()
+        ]
 
     def _run(self) -> None:
         if not self._path or self._doc is None or self._worker is not None:
@@ -714,6 +706,45 @@ class AnalyzeScreen(QWidget):
         self.lbl_status.setText("")
         self.lbl_err.setText(redact_paths_in_message(msg))
 
+    def _populate_result_overlays(self, methods: list) -> None:
+        self.overlay_box.blockSignals(True)
+        self.overlay_box.clear()
+        self.overlay_box.addItem(strings.OVERLAY_NONE, None)
+        mask_priority = {
+            "deepfake_physics": 0,
+            "deepfake_multicam": 0,
+            "deepfake_ensemble": 1,
+            "deepfake_screen_coc": 2,
+            "deepfake_ml": 3,
+        }
+        best_mask_idx: int | None = None
+        best_mask_rank = 99
+        for m in methods:
+            self.cards_layout.addWidget(MethodCard(m))
+            label = strings.METHOD_LABEL.get(m.method.value, m.method.value)
+            if m.mask is not None:
+                idx = self.overlay_box.count()
+                self.overlay_box.addItem(
+                    strings.OVERLAY_MASK_FMT.format(label=label), ("mask", m)
+                )
+                if m.verdict.value == "suspicious_indication" and bool(m.mask.any()):
+                    rank = mask_priority.get(m.method.value, 3)
+                    if rank < best_mask_rank:
+                        best_mask_rank = rank
+                        best_mask_idx = idx
+            if m.heatmap is not None:
+                self.overlay_box.addItem(
+                    strings.OVERLAY_HEATMAP_FMT.format(label=label), ("heat", m)
+                )
+            if m.evidence.get("pairs_image") is not None:
+                self.overlay_box.addItem(
+                    strings.OVERLAY_PAIRS_FMT.format(label=label), ("pairs", m)
+                )
+        self.cards_layout.addStretch(1)
+        if best_mask_idx is not None:
+            self.overlay_box.setCurrentIndex(best_mask_idx)
+        self.overlay_box.blockSignals(False)
+
     def _on_result(self, out) -> None:
         self._worker = None
         self._set_running(False)
@@ -745,41 +776,7 @@ class AnalyzeScreen(QWidget):
             detail=f"Deepfake: {deepfake_screening_detail(out.methods)}",
         )
         self.banner.show()
-        self.overlay_box.blockSignals(True)
-        self.overlay_box.clear()
-        self.overlay_box.addItem(strings.OVERLAY_NONE, None)
-        mask_priority = {
-            "deepfake_ensemble": 0,
-            "deepfake_screen_coc": 1,
-            "deepfake_ml": 2,
-        }
-        best_mask_idx: int | None = None
-        best_mask_rank = 99
-        for m in out.methods:
-            self.cards_layout.addWidget(MethodCard(m))
-            method_label = strings.METHOD_LABEL.get(m.method.value, m.method.value)
-            if m.mask is not None:
-                idx = self.overlay_box.count()
-                self.overlay_box.addItem(
-                    strings.OVERLAY_MASK_FMT.format(label=method_label), ("mask", m)
-                )
-                if m.verdict.value == "suspicious_indication" and bool(m.mask.any()):
-                    rank = mask_priority.get(m.method.value, 3)
-                    if rank < best_mask_rank:
-                        best_mask_rank = rank
-                        best_mask_idx = idx
-            if m.heatmap is not None:
-                self.overlay_box.addItem(
-                    strings.OVERLAY_HEATMAP_FMT.format(label=method_label), ("heat", m)
-                )
-            if m.evidence.get("pairs_image") is not None:
-                self.overlay_box.addItem(
-                    strings.OVERLAY_PAIRS_FMT.format(label=method_label), ("pairs", m)
-                )
-        self.cards_layout.addStretch(1)
-        if best_mask_idx is not None:
-            self.overlay_box.setCurrentIndex(best_mask_idx)
-        self.overlay_box.blockSignals(False)
+        self._populate_result_overlays(out.methods)
         self.overlay_box.show()
         self.btn_export.show()
         self._apply_overlay()
@@ -803,7 +800,8 @@ class AnalyzeScreen(QWidget):
 
         from imageguard.services.report_service import ReportService
 
-        default_name = f"report_{self._path.stem if self._path else 'image'}_{self._report.report_id[:8]}.md"
+        stem = self._path.stem if self._path else "image"
+        default_name = f"report_{stem}_{self._report.report_id[:8]}.md"
         save_path, _ = QFileDialog.getSaveFileName(
             self, "Xuất báo cáo phân tích", default_name, "Markdown (*.md)"
         )
@@ -812,7 +810,7 @@ class AnalyzeScreen(QWidget):
         rep_svc = ReportService(self._svc.store)
         try:
             res = rep_svc.export_markdown(self._report.report_id, Path(save_path))
-        except Exception as e:  # noqa: BLE001 - ranh giới UI: báo lỗi cho người dùng, không crash
+        except Exception as e:  # noqa: BLE001 - ranh giới UI: báo lỗi cho người dùng
             QMessageBox.warning(
                 self,
                 "Xuất thất bại",
@@ -831,6 +829,36 @@ class AnalyzeScreen(QWidget):
             self, "Thành công", f"Đã xuất báo cáo phân tích thành công:\n{save_path}"
         )
 
+    def _build_overlay_pixmap(self, kind: str, m, shape: tuple[int, int]):
+        """Tạo ``(QPixmap, alpha)`` cho một overlay đã kiểm tra kích thước."""
+        assert self._doc is not None
+        if kind == "mask" and m.mask is not None:
+            arr = m.mask
+            valid = arr.shape[:2] == shape and (
+                arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] == 1)
+            )
+            if not valid:
+                return None, "mask", arr.shape
+            blend = overlay_mask(self._doc.array, arr, color=(0, 0, 255), alpha=0.4)
+            return (ndarray_to_qpixmap(blend), 1.0), "mask", arr.shape
+        if kind == "heat" and m.heatmap is not None:
+            arr = m.heatmap
+            valid = arr.shape[:2] == shape and (
+                arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] > 0)
+            )
+            if not valid:
+                return None, "heatmap", arr.shape
+            return (heat_to_qpixmap(arr, shape), 0.55), "heatmap", arr.shape
+        if kind == "pairs" and m.evidence.get("pairs_image") is not None:
+            arr = m.evidence["pairs_image"]
+            valid = arr.shape[:2] == shape and (
+                arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] in (1, 3, 4))
+            )
+            if not valid:
+                return None, "pairs", arr.shape
+            return (ndarray_to_qpixmap(arr), 1.0), "pairs", arr.shape
+        return False, "", ()
+
     def _apply_overlay(self) -> None:
         data = self.overlay_box.currentData()
         if data is None or self._doc is None:
@@ -839,85 +867,29 @@ class AnalyzeScreen(QWidget):
             return
         kind, m = data
         shape = self._doc.array.shape[:2]
-        if kind == "mask" and m.mask is not None:
-            if (
-                m.mask.shape[:2] != shape
-                or m.mask.ndim not in (2, 3)
-                or (m.mask.ndim == 3 and m.mask.shape[2] != 1)
-            ):
-                self.canvas.set_overlay(None)
-                self.lbl_err.setText(
-                    strings.FMT_OVERLAY_SKIP_DIMS.format(
-                        kind="mask", dims=m.mask.shape, shape=shape
-                    )
-                )
-                return
-            try:
-                blend = overlay_mask(
-                    self._doc.array, m.mask, color=(0, 0, 255), alpha=0.4
-                )
-                pix = ndarray_to_qpixmap(blend)
-            except ValueError:
-                self.canvas.set_overlay(None)
-                self.lbl_err.setText(
-                    strings.FMT_OVERLAY_SKIP_DIMS.format(
-                        kind="mask", dims=m.mask.shape, shape=shape
-                    )
-                )
-                return
-            self.lbl_err.setText("")
-            self.canvas.set_overlay(pix, alpha=1.0)
-        elif kind == "heat" and m.heatmap is not None:
-            if (
-                m.heatmap.shape[:2] != shape
-                or m.heatmap.ndim not in (2, 3)
-                or (m.heatmap.ndim == 3 and m.heatmap.shape[2] <= 0)
-            ):
-                self.canvas.set_overlay(None)
-                self.lbl_err.setText(
-                    strings.FMT_OVERLAY_SKIP_DIMS.format(
-                        kind="heatmap", dims=m.heatmap.shape, shape=shape
-                    )
-                )
-                return
-            try:
-                pix = heat_to_qpixmap(m.heatmap, shape)
-            except ValueError:
-                self.canvas.set_overlay(None)
-                self.lbl_err.setText(
-                    strings.FMT_OVERLAY_SKIP_DIMS.format(
-                        kind="heatmap", dims=m.heatmap.shape, shape=shape
-                    )
-                )
-                return
-            self.lbl_err.setText("")
-            self.canvas.set_overlay(pix, alpha=0.55)
-        elif kind == "pairs" and m.evidence.get("pairs_image") is not None:
-            pi = m.evidence["pairs_image"]
-            if (
-                pi.shape[:2] != shape
-                or pi.ndim not in (2, 3)
-                or (pi.ndim == 3 and pi.shape[2] not in (1, 3, 4))
-            ):
-                self.canvas.set_overlay(None)
-                self.lbl_err.setText(
-                    strings.FMT_OVERLAY_SKIP_DIMS.format(
-                        kind="pairs", dims=pi.shape, shape=shape
-                    )
-                )
-                return
-            try:
-                pix = ndarray_to_qpixmap(pi)
-            except ValueError:
-                self.canvas.set_overlay(None)
-                self.lbl_err.setText(
-                    strings.FMT_OVERLAY_SKIP_DIMS.format(
-                        kind="pairs", dims=pi.shape, shape=shape
-                    )
-                )
-                return
-            self.lbl_err.setText("")
-            self.canvas.set_overlay(pix, alpha=1.0)
-        else:
+        try:
+            built, label_kind, dims = self._build_overlay_pixmap(kind, m, shape)
+        except ValueError:
+            built = None
+            label_kind = "heatmap" if kind == "heat" else kind
+            arr = (
+                m.heatmap
+                if kind == "heat"
+                else (m.mask if kind == "mask" else m.evidence.get("pairs_image"))
+            )
+            dims = arr.shape if arr is not None else ()
+        if built is False:
             self.lbl_err.setText("")
             self.canvas.set_overlay(None)
+            return
+        if built is None:
+            self.canvas.set_overlay(None)
+            self.lbl_err.setText(
+                strings.FMT_OVERLAY_SKIP_DIMS.format(
+                    kind=label_kind, dims=dims, shape=shape
+                )
+            )
+            return
+        pix, alpha = built
+        self.lbl_err.setText("")
+        self.canvas.set_overlay(pix, alpha=alpha)

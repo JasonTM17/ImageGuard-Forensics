@@ -40,10 +40,28 @@ def _load_face(path: Path) -> np.ndarray:
     return bgr
 
 
-def main() -> int:
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+def _print_video_summary(payload: dict, out_dir: Path) -> None:
+    print()
+    print("== KẾT QUẢ ĐỐI CHỨNG ==")
+    for leg in payload["legs"]:
+        pct = f"{100 * leg['suspicious_ratio']:.1f}%".replace(".", ",")
+        print(
+            f"  {leg['label']:9s} {leg['video_name']}: {leg['overall']} — "
+            f"{leg['suspicious_frames']}/{leg['sampled_frames']} khung ({pct})"
+        )
+        for spec, score in leg["mean_scores"].items():
+            txt = "—" if score is None else f"{score:.3f}".replace(".", ",")
+            print(f"      TB {spec:16s} {txt}")
+    print()
+    files = payload["evidence_files"]
+    print(f"Báo cáo Markdown : {out_dir / files['markdown']}")
+    print(f"Payload JSON     : {out_dir / files['json']}")
+    if files["plate"]:
+        print(f"Plate slide      : {out_dir / files['plate']}")
+    print(f"Video deepfake   : {out_dir / files['fake_video']}")
+
+
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Đối chứng khép kín: quét video gốc vs video gắn mặt Deepfake",
     )
@@ -75,7 +93,16 @@ def main() -> int:
         "--engine",
         choices=("auto", "neural", "poisson"),
         default="auto",
-        help="engine ghép mặt (mặc định auto: ưu tiên neural full-face nếu đã tải model)",
+        help="engine ghép mặt (auto: ưu tiên neural full-face nếu đã tải model)",
+    )
+    ap.add_argument(
+        "--swap-goal",
+        choices=("identity", "reconstruction"),
+        default="identity",
+        help=(
+            "mục tiêu neural swap: identity = InSwapper-128 khớp nguồn nhất "
+            "(mặc định); reconstruction = HyperSwap-256"
+        ),
     )
     ap.add_argument(
         "--neural",
@@ -85,23 +112,42 @@ def main() -> int:
     ap.add_argument(
         "--boost",
         type=int,
-        default=2,
+        default=1,
         choices=(1, 2, 4),
-        help="pixel-boost neural (2 = mặc định cân bằng; 4 = tối đa; 1 = nhanh)",
+        help=(
+            "pixel-boost neural cho video (1 = nhanh & cos_src ~0,75; "
+            "2 = nét hơn; 4 = tối đa)"
+        ),
     )
     ap.add_argument(
         "--enhance",
         action=argparse.BooleanOptionalAction,
-        default=None,
-        help="GFPGAN 1.4 phục hồi 512px (mặc định tự bật nếu có model)",
+        default=False,
+        help="GFPGAN 1.4 phục hồi 512px (mặc định tắt để giữ nguyên danh tính nguồn)",
     )
     ap.add_argument(
         "--lossless",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="xuất FFV1 (.mkv) không nén mất mát (mặc định tự bật khi video đầu vào là .mkv)",
+        help=(
+            "xuất FFV1 (.mkv) không nén mất mát (mặc định bật khi engine neural "
+            "hoặc đầu vào .mkv)"
+        ),
     )
-    args = ap.parse_args()
+    ap.add_argument(
+        "--max-synth-frames",
+        type=int,
+        default=None,
+        help="giới hạn số khung đầu tiên đem tổng hợp deepfake (mặc định: toàn clip)",
+    )
+    return ap
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = _build_parser().parse_args()
 
     yunet_err = yunet_integrity_error()
     if yunet_err is not None:
@@ -129,13 +175,9 @@ def main() -> int:
             else args.engine
         )
     )
-    enhance_flag = (
-        (engine == "neural" and gfpgan_available())
-        if args.enhance is None
-        else bool(args.enhance)
-    )
+    enhance_flag = bool(args.enhance) and engine == "neural" and gfpgan_available()
     lossless_flag = (
-        (args.video.suffix.lower() == ".mkv")
+        (engine == "neural" or args.video.suffix.lower() == ".mkv")
         if args.lossless is None
         else bool(args.lossless)
     )
@@ -143,6 +185,7 @@ def main() -> int:
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
     print(f"Video    : {args.video.name}")
     print(f"Mặt nguồn: {source_path.name}")
+    print(f"Engine   : {engine} (goal={args.swap_goal}, boost={args.boost})")
     print(f"Evidence : {out_dir}")
     print("Đang chạy đối chứng (quét gốc → ghép mặt từng khung → quét deepfake)…")
 
@@ -157,33 +200,18 @@ def main() -> int:
             methods=methods,
             max_frames=args.max_frames,
             engine=engine,
+            swap_goal=args.swap_goal,
             boost=args.boost,
             enhance=enhance_flag,
             lossless=lossless_flag,
+            max_synth_frames=args.max_synth_frames,
             progress_cb=_progress,
         )
     except ValueError as exc:
         print(f"LỖI: {exc}")
         return 1
 
-    print()
-    print("== KẾT QUẢ ĐỐI CHỨNG ==")
-    for leg in payload["legs"]:
-        pct = f"{100 * leg['suspicious_ratio']:.1f}%".replace(".", ",")
-        print(
-            f"  {leg['label']:9s} {leg['video_name']}: {leg['overall']} — "
-            f"{leg['suspicious_frames']}/{leg['sampled_frames']} khung ({pct})"
-        )
-        for spec, score in leg["mean_scores"].items():
-            txt = "—" if score is None else f"{score:.3f}".replace(".", ",")
-            print(f"      TB {spec:16s} {txt}")
-    print()
-    files = payload["evidence_files"]
-    print(f"Báo cáo Markdown : {out_dir / files['markdown']}")
-    print(f"Payload JSON     : {out_dir / files['json']}")
-    if files["plate"]:
-        print(f"Plate slide      : {out_dir / files['plate']}")
-    print(f"Video deepfake   : {out_dir / files['fake_video']}")
+    _print_video_summary(payload, out_dir)
     return 0
 
 

@@ -21,6 +21,7 @@ from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QGridLayout,
@@ -47,6 +48,7 @@ from imageguard.forensics.video import (
 from imageguard.ui import strings
 from imageguard.ui.a11y import apply_a11y
 from imageguard.ui.error_redaction import sanitize_exception_text
+from imageguard.ui.results_folder import open_results_directory
 from imageguard.ui.widgets.image_canvas import ndarray_to_qpixmap
 
 _VIDEO_METHOD_KEYS: tuple[tuple[str, str], ...] = (
@@ -79,12 +81,14 @@ class _VideoScanSignals(QObject):
     frame_done = Signal(object, object)  # FrameScanResult, np.ndarray
     finished = Signal(object)  # VideoScanReport | ErrorResult
     failed = Signal(str)
+    cancelled = Signal()
 
 
 class _ControlSignals(QObject):
     progress = Signal(float, str)
     finished = Signal(object)  # payload dict
     failed = Signal(str)
+    cancelled = Signal()
 
 
 class _ControlWorker(QRunnable):
@@ -97,13 +101,23 @@ class _ControlWorker(QRunnable):
         source_bgr: np.ndarray,
         methods: list[str],
         max_frames: int,
+        *,
+        cfg: ThresholdSet | None = None,
+        engine: str | None = None,
+        swap_goal: str = "identity",
+        max_synth_frames: int | None = None,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(False)
         self._video = video
         self._out_dir = out_dir
         self._source = source_bgr
         self._methods = methods
         self._max_frames = max_frames
+        self._cfg = cfg
+        self._engine = engine
+        self._swap_goal = swap_goal
+        self._max_synth_frames = max_synth_frames
         self.cancelled = threading.Event()
         self.signals = _ControlSignals()
 
@@ -111,16 +125,15 @@ class _ControlWorker(QRunnable):
         self.cancelled.set()
 
     def run(self) -> None:
-        from imageguard.evaluation.neural_swap import (
-            gfpgan_available,
-            neural_swap_error,
-        )
+        from imageguard.evaluation.neural_swap import neural_swap_error
         from imageguard.evaluation.video_deepfake_demo import (
             run_video_deepfake_control,
         )
 
-        engine = "neural" if neural_swap_error() is None else "poisson"
-        enhance_flag = engine == "neural" and gfpgan_available()
+        if self._engine in ("neural", "poisson"):
+            engine = self._engine
+        else:
+            engine = "neural" if neural_swap_error() is None else "poisson"
         try:
             payload = run_video_deepfake_control(
                 self._video,
@@ -128,10 +141,13 @@ class _ControlWorker(QRunnable):
                 source_bgr=self._source,
                 methods=self._methods,
                 max_frames=self._max_frames,
+                cfg=self._cfg,
                 engine=engine,
-                boost=2,
-                enhance=enhance_flag,
+                swap_goal=self._swap_goal,
+                boost=1,
+                enhance=False,
                 lossless=(engine == "neural"),
+                max_synth_frames=self._max_synth_frames,
                 cancel=self.cancelled,
                 progress_cb=lambda frac, stage: (
                     None
@@ -139,10 +155,16 @@ class _ControlWorker(QRunnable):
                     else self.signals.progress.emit(frac, stage)
                 ),
             )
+            payload["out_dir"] = str(self._out_dir)
         except Exception as exc:  # noqa: BLE001 - báo lỗi gọn cho UI
-            self.signals.failed.emit(sanitize_exception_text(exc))
+            if self.cancelled.is_set():
+                self.signals.cancelled.emit()
+            else:
+                self.signals.failed.emit(sanitize_exception_text(exc))
             return
-        if not self.cancelled.is_set():
+        if self.cancelled.is_set():
+            self.signals.cancelled.emit()
+        else:
             self.signals.finished.emit(payload)
 
 
@@ -157,6 +179,7 @@ class _VideoScanWorker(QRunnable):
         max_frames: int,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(False)
         self._scanner = scanner
         self._path = path
         self._methods = methods
@@ -186,9 +209,14 @@ class _VideoScanWorker(QRunnable):
                 ),
             )
         except Exception as exc:  # noqa: BLE001 - báo lỗi gọn cho UI, không crash dialog
-            self.signals.failed.emit(sanitize_exception_text(exc))
+            if self.cancelled.is_set():
+                self.signals.cancelled.emit()
+            else:
+                self.signals.failed.emit(sanitize_exception_text(exc))
             return
-        if not self.cancelled.is_set():
+        if self.cancelled.is_set() and not isinstance(result, VideoScanReport):
+            self.signals.cancelled.emit()
+        else:
             self.signals.finished.emit(result)
 
 
@@ -213,7 +241,10 @@ class VideoDeepfakeDialog(QDialog):
         self._worker: _VideoScanWorker | None = None
         self._control_worker: _ControlWorker | None = None
         self._report: VideoScanReport | None = None
-        self._pool = QThreadPool()
+        self._results_dir: Path | None = None
+        self._video_meta: dict[str, object] | None = None
+        self._frame_previews: list[tuple[np.ndarray, str]] = []
+        self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
 
         root = QVBoxLayout(self)
@@ -246,6 +277,14 @@ class VideoDeepfakeDialog(QDialog):
         self.btn_export.clicked.connect(self._export_json)
         self.btn_export.setEnabled(False)
         row_open.addWidget(self.btn_export, 1)
+        self.btn_open_results = QPushButton("Mở thư mục kết quả")
+        self.btn_open_results.setEnabled(False)
+        apply_a11y(
+            self.btn_open_results,
+            "Mở thư mục chứa Plate, Markdown và JSON của đối chứng video",
+        )
+        self.btn_open_results.clicked.connect(self._open_results_folder)
+        row_open.addWidget(self.btn_open_results, 1)
         right.addLayout(row_open)
         self.lbl_file = QLabel(strings.VIDEO_SELECT_FILE_FIRST)
         self.lbl_file.setWordWrap(True)
@@ -289,6 +328,64 @@ class VideoDeepfakeDialog(QDialog):
         row_run.addWidget(self.btn_cancel, 1)
         right.addLayout(row_run)
 
+        donor_row = QHBoxLayout()
+        donor_row.addWidget(QLabel("Mặt nguồn:"))
+        self.cmb_donor = QComboBox()
+        from imageguard.evaluation.face_swap_demo import list_demo_source_faces
+
+        for label, path in list_demo_source_faces():
+            self.cmb_donor.addItem(label, str(path))
+        donor_row.addWidget(self.cmb_donor, 1)
+        self.btn_pick_donor = QPushButton("Chọn tệp…")
+        self.btn_pick_donor.clicked.connect(self._browse_control_donor)
+        donor_row.addWidget(self.btn_pick_donor)
+        right.addLayout(donor_row)
+
+        eng_row = QHBoxLayout()
+        eng_row.addWidget(QLabel("Engine ghép:"))
+        self.cmb_control_engine = QComboBox()
+        self.cmb_control_engine.addItem(
+            "Neural AI — Khớp mặt tối đa (InSwapper-128)", "neural:identity"
+        )
+        self.cmb_control_engine.addItem(
+            "Neural AI — Tái tạo nét cao (HyperSwap-256)",
+            "neural:reconstruction",
+        )
+        self.cmb_control_engine.addItem(
+            "Classical (Laplacian + Giữ kính)", "poisson:identity"
+        )
+        from imageguard.evaluation.neural_swap import neural_swap_error
+
+        if neural_swap_error() is not None:
+            self.cmb_control_engine.setCurrentIndex(2)
+        eng_row.addWidget(self.cmb_control_engine, 1)
+        right.addLayout(eng_row)
+
+        synth_row = QHBoxLayout()
+        synth_row.addWidget(QLabel("Giới hạn khung demo:"))
+        self.spin_synth_frames = QSpinBox()
+        self.spin_synth_frames.setRange(0, 2000)
+        self.spin_synth_frames.setValue(36)
+        self.spin_synth_frames.setSpecialValueText("Toàn bộ clip")
+        self.spin_synth_frames.setToolTip(
+            "Giới hạn số khung đầu đem gắn mặt Deepfake khi đối chứng trực tiếp "
+            "(mặc định 36 khung ≥ 24 khung rPPG; chọn 0 để chạy toàn bộ clip)."
+        )
+        apply_a11y(self.spin_synth_frames, "Giới hạn số khung tổng hợp demo")
+        synth_row.addWidget(self.spin_synth_frames)
+        synth_row.addStretch(1)
+        right.addLayout(synth_row)
+
+        self.lbl_clip_estimate = QLabel("")
+        self.lbl_clip_estimate.setWordWrap(True)
+        self.lbl_clip_estimate.setStyleSheet("color: #475569; font-size: 12px;")
+        self.lbl_clip_estimate.hide()
+        right.addWidget(self.lbl_clip_estimate)
+
+        self.cmb_control_engine.currentIndexChanged.connect(self._refresh_clip_estimate)
+        self.spin_synth_frames.valueChanged.connect(self._refresh_clip_estimate)
+        self.spin_frames.valueChanged.connect(self._refresh_clip_estimate)
+
         row_control = QHBoxLayout()
         self.btn_control = QPushButton(strings.VIDEO_BTN_CONTROL)
         apply_a11y(self.btn_control, strings.A11Y_VIDEO_CONTROL)
@@ -320,6 +417,7 @@ class VideoDeepfakeDialog(QDialog):
             ]
         )
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.cellClicked.connect(self._on_row_selected)
         root.addWidget(self.table, 2)
 
     # ------------------------------------------------------------- actions
@@ -335,10 +433,105 @@ class VideoDeepfakeDialog(QDialog):
         if not path:
             return
         chosen = Path(path[0])
-        self.lbl_file.setText(chosen.name)
+        self._load_video_metadata(chosen)
+
+    def _load_video_metadata(self, chosen: Path) -> None:
+        from imageguard.evaluation.video_deepfake_demo import probe_video_metadata
+
         self._video_path = chosen
+        meta = probe_video_metadata(chosen)
+        self._video_meta = meta if meta.get("opened") else None
+        if meta.get("opened") and int(meta.get("frame_count", 0)) > 0:
+            fc = int(meta["frame_count"])
+            dur = f"{float(meta['duration_s']):.1f}".replace(".", ",")
+            fps = f"{float(meta['fps']):.1f}".replace(".", ",")
+            dims = f"{int(meta['width'])}×{int(meta['height'])}"
+            self.lbl_file.setText(
+                f"{chosen.name} ({fc} khung · {dur}s @ {fps} fps · {dims})"
+            )
+        else:
+            self.lbl_file.setText(chosen.name)
         self.btn_run.setEnabled(True)
         self.btn_control.setEnabled(True)
+        self._refresh_clip_estimate()
+
+    @staticmethod
+    def _format_est_duration(est_s: float) -> str:
+        if est_s >= 60.0:
+            return f"~{est_s / 60.0:.1f} phút".replace(".", ",")
+        return f"~{round(est_s)} giây"
+
+    def _set_clip_estimate_label(self, text: str, *, warn: bool) -> None:
+        style = (
+            "color: #b45309; font-size: 12px; font-weight: 600;"
+            if warn
+            else "color: #475569; font-size: 12px;"
+        )
+        self.lbl_clip_estimate.setStyleSheet(style)
+        self.lbl_clip_estimate.setText(text)
+        self.lbl_clip_estimate.show()
+
+    def _refresh_clip_estimate(self) -> None:
+        meta = self._video_meta
+        if not meta or not meta.get("opened"):
+            self.lbl_clip_estimate.hide()
+            return
+        from imageguard.evaluation.video_deepfake_demo import (
+            estimate_video_control_seconds,
+        )
+
+        total_frames = int(meta.get("frame_count", 0))
+        raw_mode = str(self.cmb_control_engine.currentData() or "neural:identity")
+        eng = raw_mode.partition(":")[0] or "neural"
+        cap_val = int(self.spin_synth_frames.value())
+        cap_opt = cap_val if cap_val > 0 else None
+        if total_frames <= 0:
+            if cap_opt is None:
+                self._set_clip_estimate_label(
+                    "⚠ Cảnh báo thời lượng: không đọc được tổng số khung của clip "
+                    "và đang chọn Toàn bộ clip. Nên đặt Giới hạn khung demo 24–48 "
+                    "khung để tránh chờ lâu khi bảo vệ.",
+                    warn=True,
+                )
+                return
+            _eff_n, est_s = estimate_video_control_seconds(
+                0,
+                engine=eng,
+                max_synth_frames=cap_opt,
+                max_scan_frames=int(self.spin_frames.value()),
+            )
+            time_txt = self._format_est_duration(est_s)
+            self._set_clip_estimate_label(
+                f"Không đọc được tổng số khung clip; đối chứng sẽ giới hạn tối đa "
+                f"{cap_opt} khung đầu (ước tính {time_txt} trên CPU).",
+                warn=est_s >= 120.0,
+            )
+            return
+
+        eff_n, est_s = estimate_video_control_seconds(
+            total_frames,
+            engine=eng,
+            max_synth_frames=cap_opt,
+            max_scan_frames=int(self.spin_frames.value()),
+        )
+        time_txt = self._format_est_duration(est_s)
+        scope_txt = (
+            f"{eff_n}/{total_frames} khung đầu"
+            if (cap_opt is not None and total_frames > cap_opt)
+            else f"toàn bộ {eff_n} khung"
+        )
+        if est_s >= 120.0:
+            self._set_clip_estimate_label(
+                f"⚠ Cảnh báo thời lượng: đối chứng {scope_txt} ước tính "
+                f"{time_txt} trên CPU. Nên đặt Giới hạn khung demo 24–48 khung "
+                "để tránh chờ lâu khi bảo vệ.",
+                warn=True,
+            )
+        else:
+            self._set_clip_estimate_label(
+                f"Đối chứng sẽ ghép {scope_txt} (ước tính {time_txt} trên CPU).",
+                warn=False,
+            )
 
     def _selected_methods(self) -> list[str]:
         return [
@@ -347,7 +540,22 @@ class VideoDeepfakeDialog(QDialog):
             if chk.isChecked() and chk.isEnabled()
         ]
 
+    def _disable_controls_for_run(self) -> None:
+        self.btn_run.setEnabled(False)
+        self.btn_open.setEnabled(False)
+        self.btn_control.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        for chk in self._method_checks.values():
+            chk.setEnabled(False)
+        self.spin_frames.setEnabled(False)
+        self.spin_synth_frames.setEnabled(False)
+        self.cmb_control_engine.setEnabled(False)
+        self.cmb_donor.setEnabled(False)
+        self.btn_pick_donor.setEnabled(False)
+
     def _run_scan(self) -> None:
+        if self._worker is not None or self._control_worker is not None:
+            return
         path = getattr(self, "_video_path", None)
         if path is None:
             self.lbl_status.setText(strings.VIDEO_SELECT_FILE_FIRST)
@@ -356,18 +564,13 @@ class VideoDeepfakeDialog(QDialog):
         if not methods:
             methods = ["deepfake"]
         self._report = None
+        self._frame_previews.clear()
         self.btn_export.setEnabled(False)
         self.table.setRowCount(0)
         self.lbl_summary.setText("")
         self.lbl_status.setText("")
         self.progress.setValue(0)
-        self.btn_run.setEnabled(False)
-        self.btn_open.setEnabled(False)
-        self.btn_control.setEnabled(False)
-        self.btn_cancel.setEnabled(True)
-        for chk in self._method_checks.values():
-            chk.setEnabled(False)
-        self.spin_frames.setEnabled(False)
+        self._disable_controls_for_run()
         self._worker = _VideoScanWorker(
             self._scanner,
             path,
@@ -378,6 +581,7 @@ class VideoDeepfakeDialog(QDialog):
         self._worker.signals.frame_done.connect(self._on_frame_done)
         self._worker.signals.finished.connect(self._on_finished)
         self._worker.signals.failed.connect(self._on_failed)
+        self._worker.signals.cancelled.connect(self._on_cancelled)
         self._pool.start(self._worker)
 
     def _cancel_scan(self) -> None:
@@ -396,8 +600,26 @@ class VideoDeepfakeDialog(QDialog):
 
     # ------------------------------------------------------------- control
 
+    def _browse_control_donor(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            strings.VIDEO_CONTROL_PICK_FACE,
+            "",
+            "Ảnh (*.png *.jpg *.jpeg *.webp);;Tất cả file (*.*)",
+        )
+        if selected:
+            p = Path(selected)
+            self.cmb_donor.addItem(f"Tệp đã chọn ({p.name})", str(p))
+            self.cmb_donor.setCurrentIndex(self.cmb_donor.count() - 1)
+
     def _default_control_face(self) -> np.ndarray | None:
-        """Ảnh mặt nguồn mặc định (CoC case-03) nếu có trên máy."""
+        """Ảnh mặt nguồn đã chọn (hoặc mặc định CoC case-04/03) nếu có trên máy."""
+        donor_str = self.cmb_donor.currentData() if hasattr(self, "cmb_donor") else None
+        if isinstance(donor_str, str) and Path(donor_str).is_file():
+            raw = np.fromfile(donor_str, dtype=np.uint8)
+            img = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+            if img is not None:
+                return img
         from imageguard.core.paths import data_root
         from imageguard.evaluation.face_swap_demo import default_demo_face_paths
 
@@ -420,6 +642,8 @@ class VideoDeepfakeDialog(QDialog):
         return cv2.imdecode(raw, cv2.IMREAD_COLOR)
 
     def _run_control(self) -> None:
+        if self._worker is not None or self._control_worker is not None:
+            return
         video = getattr(self, "_video_path", None)
         if video is None:
             self.lbl_status.setText(strings.VIDEO_SELECT_FILE_FIRST)
@@ -434,23 +658,31 @@ class VideoDeepfakeDialog(QDialog):
             return
         from imageguard.core.paths import data_root
 
+        raw_mode = str(self.cmb_control_engine.currentData() or "neural:identity")
+        eng, _, goal = raw_mode.partition(":")
+        goal = goal or "identity"
+        cap_val = int(self.spin_synth_frames.value())
+        max_synth = cap_val if cap_val > 0 else None
+        self._frame_previews.clear()
         self._control_worker = _ControlWorker(
             video,
             data_root() / "video_demo",
             source,
             self._selected_methods() or ["deepfake"],
             int(self.spin_frames.value()),
+            cfg=self._cfg,
+            engine=eng,
+            swap_goal=goal,
+            max_synth_frames=max_synth,
         )
-        self.btn_run.setEnabled(False)
-        self.btn_control.setEnabled(False)
-        self.btn_open.setEnabled(False)
-        self.btn_cancel.setEnabled(True)
+        self._disable_controls_for_run()
         self.progress.setValue(0)
         self.lbl_summary.setText("")
         self.lbl_status.setText("Đang chạy đối chứng khép kín…")
         self._control_worker.signals.progress.connect(self._on_progress)
         self._control_worker.signals.finished.connect(self._on_control_done)
         self._control_worker.signals.failed.connect(self._on_control_failed)
+        self._control_worker.signals.cancelled.connect(self._on_cancelled)
         self._pool.start(self._control_worker)
 
     def _on_control_done(self, payload) -> None:
@@ -461,16 +693,29 @@ class VideoDeepfakeDialog(QDialog):
         def _pct(leg: dict) -> str:
             return f"{100 * leg['suspicious_ratio']:.1f}%".replace(".", ",")
 
-        self.lbl_summary.setText(
-            strings.VIDEO_CONTROL_DONE_FMT.format(
-                a=clean["suspicious_frames"],
-                na=clean["sampled_frames"],
-                pa=_pct(clean),
-                b=fake["suspicious_frames"],
-                nb=fake["sampled_frames"],
-                pb=_pct(fake),
-            )
+        summary = strings.VIDEO_CONTROL_DONE_FMT.format(
+            a=clean["suspicious_frames"],
+            na=clean["sampled_frames"],
+            pa=_pct(clean),
+            b=fake["suspicious_frames"],
+            nb=fake["sampled_frames"],
+            pb=_pct(fake),
         )
+        synth_info = payload.get("synth")
+        if isinstance(synth_info, dict) and synth_info.get("truncated"):
+            n_tot = synth_info.get("frames_total", "?")
+            src_n = synth_info.get("source_frames_est") or "?"
+            summary += f"\nGiới hạn tổng hợp: {n_tot}/{src_n} khung đầu."
+        fit = payload.get("face_fit")
+        if isinstance(fit, dict) and fit.get("cos_src") is not None:
+            cs = f"{fit['cos_src']:.3f}".replace(".", ",")
+            ct = (
+                "—"
+                if fit.get("cos_tgt") is None
+                else f"{fit['cos_tgt']:.3f}".replace(".", ",")
+            )
+            summary += f"\nKhớp mặt ArcFace: cos_src={cs} / cos_tgt={ct}"
+        self.lbl_summary.setText(summary)
         self.lbl_summary.setStyleSheet("font-weight: 600;")
         files = payload["evidence_files"]
         self.lbl_status.setText(
@@ -479,6 +724,41 @@ class VideoDeepfakeDialog(QDialog):
                 plate=files["plate"] or "—",
             )
         )
+        # Hiển thị trực tiếp ảnh plate đối chứng trên khung preview.
+        plate_name = files.get("plate")
+        if plate_name:
+            base_dir = Path(
+                payload.get("out_dir")
+                or payload.get("evidence_dir")
+                or "data/video_demo"
+            )
+            self._remember_results_dir(base_dir)
+            plate_path = base_dir / plate_name
+            if plate_path.is_file():
+                bgr_p = cv2.imdecode(
+                    np.fromfile(str(plate_path), dtype=np.uint8), cv2.IMREAD_COLOR
+                )
+                if bgr_p is not None:
+                    pm = ndarray_to_qpixmap(bgr_p)
+                    if not pm.isNull():
+                        tw = (
+                            max(_PREVIEW_MAX_W, self.lbl_preview.width() - 4)
+                            if self.lbl_preview.isVisible()
+                            else _PREVIEW_MAX_W
+                        )
+                        th = (
+                            max(280, self.lbl_preview.height() - 4)
+                            if self.lbl_preview.isVisible()
+                            else 300
+                        )
+                        self.lbl_preview.setPixmap(
+                            pm.scaled(
+                                tw,
+                                th,
+                                Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation,
+                            )
+                        )
         # bảng hiển thị 2 chân đối chứng
         self.table.setRowCount(0)
         for leg in legs:
@@ -491,7 +771,9 @@ class VideoDeepfakeDialog(QDialog):
                 QTableWidgetItem(f"{leg['suspicious_frames']}/{leg['sampled_frames']}"),
             )
             self.table.setItem(row, 2, QTableWidgetItem("—"))
-            self.table.setItem(row, 3, QTableWidgetItem(leg["overall"]))
+            verdict_key = str(leg["overall"])
+            verdict_txt = strings.VERDICT_LABEL.get(verdict_key, verdict_key)
+            self.table.setItem(row, 3, QTableWidgetItem(verdict_txt))
             score_txt = " · ".join(
                 f"{spec}={score:.2f}".replace(".", ",")
                 for spec, score in leg["mean_scores"].items()
@@ -502,6 +784,33 @@ class VideoDeepfakeDialog(QDialog):
                 f"{t:.1f}s".replace(".", ",") for t in leg["warning_timestamps_s"][:6]
             )
             self.table.setItem(row, 5, QTableWidgetItem(warn_ts or "—"))
+
+    def _remember_results_dir(self, folder: Path | str | None) -> None:
+        if folder is None:
+            self.btn_open_results.setEnabled(False)
+            return
+        path = Path(folder)
+        if not path.is_dir():
+            self.btn_open_results.setEnabled(False)
+            return
+        self._results_dir = path
+        self.btn_open_results.setEnabled(True)
+
+    def _open_results_folder(self) -> None:
+        folder = self._results_dir
+        if folder is None or not open_results_directory(folder):
+            self.lbl_status.setText("Chưa có thư mục kết quả để mở.")
+            return
+        self.lbl_status.setText(f"Đã mở thư mục kết quả: {folder.name}")
+
+    def _on_row_selected(self, row: int, _col: int) -> None:
+        if 0 <= row < len(self._frame_previews):
+            overlay, detail = self._frame_previews[row]
+            pm = ndarray_to_qpixmap(overlay)
+            if pm.width() > _PREVIEW_MAX_W:
+                pm = pm.scaledToWidth(_PREVIEW_MAX_W)
+            self.lbl_preview.setPixmap(pm)
+            self.lbl_status.setText(detail)
 
     def _on_control_failed(self, message: str) -> None:
         self._reset_controls()
@@ -549,6 +858,11 @@ class VideoDeepfakeDialog(QDialog):
             fr.face_boxes,
             fr.verdict is Verdict.SUSPICIOUS_INDICATION,
         )
+        detail = (
+            f"Khung #{fr.frame_index} ({fr.timestamp_s:.1f}s) · {verdict_txt} · "
+            f"Nét={fr.sharpness:.0f} · {' · '.join(score_parts) or '—'}"
+        ).replace(".", ",")
+        self._frame_previews.append((overlay, detail))
         pm = ndarray_to_qpixmap(overlay)
         if pm.width() > _PREVIEW_MAX_W:
             pm = pm.scaledToWidth(_PREVIEW_MAX_W)
@@ -595,6 +909,10 @@ class VideoDeepfakeDialog(QDialog):
         self._reset_controls()
         self.lbl_status.setText(message)
 
+    def _on_cancelled(self) -> None:
+        self._reset_controls()
+        self.lbl_status.setText("Đã hủy thao tác.")
+
     def _reset_controls(self) -> None:
         self._worker = None
         self._control_worker = None
@@ -604,6 +922,10 @@ class VideoDeepfakeDialog(QDialog):
         self.btn_open.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.spin_frames.setEnabled(True)
+        self.spin_synth_frames.setEnabled(True)
+        self.cmb_control_engine.setEnabled(True)
+        self.cmb_donor.setEnabled(True)
+        self.btn_pick_donor.setEnabled(True)
         for spec, chk in self._method_checks.items():
             chk.setEnabled(_model_available(spec))
 

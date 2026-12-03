@@ -1,4 +1,4 @@
-"""Kiểm tra sẵn sàng phần cứng Camera USB/Webcam, trọng số ONNX và chạy thử đối chứng khép kín."""
+"""Kiểm tra sẵn sàng Camera USB/Webcam, trọng số ONNX và đối chứng khép kín."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
+os.environ["OPENCV_VIDEOIO_DEBUG"] = "0"
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from imageguard.core.paths import model_root
@@ -23,6 +25,7 @@ from imageguard.forensics.ml import (
 from imageguard.ingest.camera import (
     capture_device_frame,
     probe_camera_details,
+    silence_opencv_probe_logs,
 )
 from imageguard.services.analysis_service import AnalysisRequest
 from imageguard.ui.app import build_services
@@ -48,7 +51,8 @@ def _check_environment_and_models() -> bool:
             "PASS",
             "Thư viện cốt lõi",
             f"Python {sys.version.split()[0]}, OpenCV {cv2.__version__}, "
-            f"NumPy {numpy.__version__}, ORT {onnxruntime.__version__}, PySide6 {PySide6.__version__}",
+            f"NumPy {numpy.__version__}, ORT {onnxruntime.__version__}, "
+            f"PySide6 {PySide6.__version__}",
         )
     except Exception as exc:  # noqa: BLE001
         _print_row("FAIL", "Thư viện cốt lõi", f"{type(exc).__name__}: {exc}")
@@ -81,12 +85,36 @@ def _check_environment_and_models() -> bool:
     _print_row(
         "PASS" if naf.is_file() else "WARN",
         "NAFNet Deblurring (ONNX)",
-        f"Sẵn sàng ({naf.stat().st_size:,} B)" if naf.is_file() else "Không tìm thấy tệp tùy chọn",
+        f"Sẵn sàng ({naf.stat().st_size:,} B)"
+        if naf.is_file()
+        else "Không tìm thấy tệp tùy chọn",
     )
+
+    from imageguard.evaluation import neural_swap as ns
+
+    neural_items = (
+        ("ArcFace w600k_r50 (Identity)", ns.ARCFACE_PATH, ns.ARCFACE_MIN_BYTES),
+        ("InSwapper-128 (Identity Swap)", ns.inswapper_path(), 100 * 1024 * 1024),
+        ("HyperSwap-256 (Recon Swap)", ns.HYPER_PATH, ns.HYPER_MIN_BYTES),
+        ("BiSeNet-19 (Face Parsing)", ns.BISENET_PATH, ns.BISENET_MIN_BYTES),
+        ("XSeg (Occlusion Mask)", ns.XSEG_PATH, ns.XSEG_MIN_BYTES),
+        ("2DFAN-4 (68-pt Landmarks/TPS)", ns.FAN68_PATH, ns.FAN68_MIN_BYTES),
+        ("GFPGAN 1.4 (Face Enhancer)", ns.GFPGAN_PATH, ns.GFPGAN_MIN_BYTES),
+    )
+    for label, path, min_b in neural_items:
+        ready = path.is_file() and path.stat().st_size >= min_b
+        _print_row(
+            "PASS" if ready else "WARN",
+            label,
+            f"Sẵn sàng ({path.stat().st_size // (1024 * 1024)} MB)"
+            if ready
+            else "Chưa tải (tùy chọn — scripts/download_neural_swap.py)",
+        )
     return ok_all
 
 
 def _check_cameras() -> list[int]:
+    silence_opencv_probe_logs()
     names = friendly_camera_names()
     details = probe_camera_details(max_index=4, warmup_frames=4)
     usable: list[int] = []
@@ -107,41 +135,97 @@ def _check_cameras() -> list[int]:
             detail = f"{info.warning or 'Chưa có khung hình sáng (màn hình đen)'}"
         _print_row(status, label, detail)
     if not usable:
-        _print_row("WARN", "Camera phần cứng", "Chưa phát hiện khung hình sáng từ camera (0..3)")
+        _print_row(
+            "WARN",
+            "Camera phần cứng",
+            "Chưa phát hiện khung hình sáng từ camera (0..3)",
+        )
     return usable
 
 
 def _run_smoke_live(camera_index: int) -> bool:
     donors = list_demo_source_faces()
     if not donors:
-        _print_row("FAIL", "Nguồn mặt Face-Swap", "Không tìm thấy ảnh khuôn mặt mẫu trong data/")
+        _print_row(
+            "FAIL",
+            "Nguồn mặt Face-Swap",
+            "Không tìm thấy ảnh khuôn mặt mẫu trong data/",
+        )
         return False
     donor_label, donor_path = donors[0]
     _print_row("PASS", "Nguồn mặt Face-Swap", f"{donor_label} ({donor_path.name})")
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp_dir = Path(tmp)
+        fit: dict = {}
         try:
-            orig_path = capture_device_frame(camera_index, out_dir=tmp_dir, warmup_frames=4)
-            fake_path, meta = synthesize_face_swap_file(
-                orig_path,
-                donor_path,
-                tmp_dir,
-                blend_mode="poisson",
-                smooth_skin=True,
+            import cv2
+            import numpy as np
+
+            from imageguard.evaluation.neural_swap import neural_swap_error
+            from imageguard.evaluation.swap_goals import (
+                build_swapper,
+                compute_facefit_metrics,
             )
+
+            orig_path = capture_device_frame(
+                camera_index, out_dir=tmp_dir, warmup_frames=4
+            )
+            orig_bgr = cv2.imdecode(
+                np.fromfile(str(orig_path), dtype=np.uint8), cv2.IMREAD_COLOR
+            )
+            donor_bgr = cv2.imdecode(
+                np.fromfile(str(donor_path), dtype=np.uint8), cv2.IMREAD_COLOR
+            )
+            if (
+                neural_swap_error() is None
+                and orig_bgr is not None
+                and donor_bgr is not None
+            ):
+                swapper, boost = build_swapper("identity")
+                fake_bgr, meta = swapper.swap(
+                    orig_bgr,
+                    swapper.prepare_source(donor_bgr),
+                    boost=boost,
+                    enhance=False,
+                )
+                fake_path = tmp_dir / "smoke_neural_swap.png"
+                ok, buf = cv2.imencode(".png", fake_bgr)
+                if not ok:
+                    raise RuntimeError("không mã hóa được ảnh smoke swap PNG")
+                fake_path.write_bytes(buf.tobytes())
+                fit = compute_facefit_metrics(
+                    fake_bgr, donor_bgr, orig_bgr, swap_meta=meta
+                )
+            else:
+                fake_path, meta = synthesize_face_swap_file(
+                    orig_path,
+                    donor_path,
+                    tmp_dir,
+                    blend_mode="poisson",
+                    smooth_skin=True,
+                    preserve_glasses=True,
+                    glasses_mode="full",
+                )
         except Exception as exc:  # noqa: BLE001
             _print_row(
                 "WARN",
                 f"Smoke-live camera {camera_index}",
-                f"Chưa tổng hợp được ({exc}). Đưa mặt vào chính diện khung hình rồi thử lại.",
+                f"Chưa tổng hợp được ({exc}). "
+                "Đưa mặt vào chính diện khung hình rồi thử lại.",
             )
             return False
         svc, _hist = build_services(
             db_path=tmp_dir / "preflight.db",
             artifacts_root=tmp_dir / "art",
         )
-        methods = ["deepfake", "deepfake_ml", "deepfake_screen", "deepfake_ensemble"]
+        methods = [
+            "deepfake_physics",
+            "deepfake",
+            "deepfake_ml",
+            "deepfake_screen",
+            "deepfake_ensemble",
+        ]
         try:
             rep_orig = svc.analyze(AnalysisRequest(path=orig_path, methods=methods))
             rep_fake = svc.analyze(AnalysisRequest(path=fake_path, methods=methods))
@@ -160,7 +244,16 @@ def _run_smoke_live(camera_index: int) -> bool:
         return out
 
     print("\n--- KẾT QUẢ SMOKE TEST KHÉP KÍN TRÊN CAMERA THẬT ---")
-    print(f"Camera index={camera_index} | mask_area_frac={meta['mask_area_frac']:.5f}")
+    print(
+        f"Camera index={camera_index} | engine={meta.get('engine', 'classical')} | "
+        f"mask_area_frac={meta['mask_area_frac']:.5f}"
+    )
+    if fit.get("cos_src") is not None:
+        print(
+            f"  Face-Fit : cos_src={fit['cos_src']} · cos_tgt={fit.get('cos_tgt')} · "
+            f"drift={fit.get('drift_px')}px · ssim={fit.get('ssim')} · "
+            f"glasses_rim={fit.get('glasses_rim_preserved')}"
+        )
     print("  1. Ảnh gốc :", _scores(rep_orig))
     print("  2. FaceSwap:", _scores(rep_fake))
     return hasattr(rep_orig, "overall_verdict") and hasattr(rep_fake, "overall_verdict")

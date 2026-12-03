@@ -15,9 +15,10 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
 
 **Phím tắt thao tác một tay khi đang cầm Camera USB:**
 - Trên **Tab Phân tích:** `Ctrl+Shift+D` (Mở Phòng trình diễn trực tiếp), `Ctrl+Shift+C` (Mở Chụp từ Camera), `F5` (Chạy phân tích).
-- Trong **Phòng trình diễn trực tiếp (`LiveDemoStudioDialog`):** `F8` (Bật/Dừng Camera trực tiếp), `F5` (Đối chứng Face-Swap khép kín), `F6` (Kiểm chứng Quay màn hình qua USB), `F7` (Chụp & Tạo Copy-Move trên ảnh thật), `F9` (Đối chứng Burst đa Camera N khung).
+- Trong **Phòng trình diễn trực tiếp (`LiveDemoStudioDialog`):** `F8` (Bật/Dừng Camera trực tiếp), `F5` (Đối chứng Face-Swap khép kín), `F6` (Kiểm chứng Quay màn hình qua USB), `F7` (Chụp & Tạo Copy-Move trên ảnh thật), `F9` (Đối chứng Burst đa Camera N khung), `F10` (Tráo mặt 2 camera).
 
 **Kiểm tra nhanh trên bảng preflight:**
+- Màn hình mở đầu chỉ in các dòng `[PASS]` / `[WARN]`. Bước dò cổng `0..3` tắt log OpenCV (`OPENCV_LOG_LEVEL=SILENT` và `cv2.setLogLevel(0)`), nên không còn `[WARN]` / `[ERROR] Camera index out of range`.
 - Cả 4 mô hình ONNX (`YuNet`, `GenConViT-ED`, `CoC Xception`, `NAFNet`) đều báo `[PASS]`.
 - Hai thiết bị `[0] Integrated Webcam` và `[1] USB Camera` báo `[PASS]` (nếu `[WARN] bão hòa >= 5%`, xoay nhẹ Camera USB tránh đèn trần rọi thẳng vào trán).
 - **Lưu ý kỹ thuật:** Hệ thống luôn đọc camera tuần tự qua `CAP_DSHOW` để tránh treo `CAP_MSMF` và tránh nghẽn băng thông USB 2.0. Khi chuyển từ Webcam `0` sang Camera USB `1`, ứng dụng tự nhả thiết bị trước đó.
@@ -38,16 +39,17 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
    - Đưa khuôn mặt vào chính diện vùng xanh lá (`5 điểm mốc YuNet` màu vàng bám theo mắt–mũi–miệng).
    - Chỉ cho thầy xem thanh thông số thời gian thực phía dưới: `FPS`, độ sáng `Luma`, tỷ lệ bão hòa `Clip%` và độ nét `Laplacian` (đây là các toán tử Xử lý ảnh Chương 2–5 chạy trực tiếp qua `ipkit`).
    - Có thể bật nhanh hộp kiểm **Gắn Deepfake trực tiếp lên khung Camera** vài giây để minh họa ghép mặt theo thời gian thực.
-3. Nhấn tắt hộp kiểm live-swap, giữ **`CoC Deepfake mẫu (case-03)`** + chế độ hòa trộn **`Poisson + Làm mịn da`**, rồi bấm nút xanh ***Chụp và Đối chứng Khép kín: Ảnh gốc so với Gắn Deepfake***.
-4. Chờ thanh tiến trình đạt `100%` (~7–8 giây), chỉ vào **hai thẻ so sánh song song**:
-   - **Bên trái (Ảnh gốc Camera):** `GenConViT-ED ≈ 0,009–0,08`, `CoC Xception ≈ 0,01`, `Ensemble` thấp (âm tính trên vùng mặt; chú ý ảnh PNG không có EXIF JPEG nên tổng thể ở trạng thái *Không đủ bằng chứng* / *Không phát hiện dấu hiệu*).
-   - **Bên phải (Ảnh sau gắn Face-Swap):** Các thẻ nhảy vọt lên **`GenConViT-ED ≈ 1,0000`**, **`CoC Xception ≈ 0,994–0,998`**, **`Ensemble ≈ 0,86` (`Có dấu hiệu nghi vấn`)** kèm **lớp phủ đỏ** định vị chính xác vùng mặt đã hoán đổi.
-5. Nhấn **Lưu ảnh ghép đối chứng (.png)** (tùy chọn) hoặc bấm **Mở ảnh Deepfake vào Phân tích** để quay về màn hình chính xem chi tiết từng *MethodCard*.
+3. Chọn engine **`Neural AI — Khớp mặt tối đa (InSwapper-128)`** (preset `identity`, boost=2). Trên 6/6 cặp đã đo (3 mặt nguồn × 2 camera) preset này có `cos_src` cao hơn HyperSwap-256 từ `+0,039` đến `+0,212` (ví dụ case-04/dev0: `0,760` so với `0,721`). HyperSwap-256 giữ ở preset `reconstruction` khi muốn nói về tái tạo. Nếu người trình bày đeo kính: gọng được giữ bằng BiSeNet lớp kính, loại trừ hai elip mắt; fallback cổ điển dùng `glasses_mode="full"` (hỏng pixel gọng đo được còn `16,4%` / `18,6%`, so với `85,8%` / `90,2%` khi tắt).
+4. Bấm **F5**. Chờ xong, chỉ vào **hai thẻ so sánh song song**. Trên burst neural đã đo ở webcam `dev0` (6 khung, cùng cảm biến):
+   - **Ảnh gốc:** `0/6` khung nghi vấn, `deepfake_physics` trung bình `0,091`.
+   - **Ảnh sau gắn InSwapper:** `6/6` khung nghi vấn, `deepfake_physics` trung bình **`0,827`**. GenConViT trên swap full-face này chỉ còn khoảng `0,054` vì blending đã xóa dấu miền số; `deepfake_physics` là bên xác nhận để `deepfake_ensemble` vẫn promote (`physics` không vào trung bình có trọng số). Bản đồ nhiệt CFA/SRM nằm trên mặt, gọng kính / tóc / nền tối sạch.
+5. Kéo **thanh rèm** trên cùng một khung (`Gốc | Deepfake`, `Gốc | CFA/SRM`, `Deepfake | CFA/SRM`) để hội đồng thấy mắt, mũi, hàm và gọng kính khớp từng vạch pixel. Bấm **Mở thư mục kết quả** để Explorer mở đúng thư mục Plate + Markdown + JSON. Cùng nút này có sau **F9**, **F10** và sau **Đối chứng Video**.
 6. **Đối chứng Burst đa Camera (F9)** — nâng cấp của bước 3 lên cấp *N khung × nhiều cảm biến*:
    - Chọn số khung (mặc định 5/camera), bấm ***Đối chứng Burst đa Camera (N khung)*** — hệ thống tự dò mọi camera đang mở được (`Webcam [0]` + `USB [1]`), chụp burst từng camera, gắn mặt Deepfake lên TỪNG khung rồi dò lại.
    - Hai thẻ so sánh cập nhật theo khung đầu tiên; dòng tổng hợp dạng `dev 0: gốc 0/5 (0,0%) vs deepfake 5/5 (100,0%) khung nghi vấn` hiện ngay dưới.
    - Bằng chứng chi tiết từng khung lưu tại `data/camera_demo/dev<index>/` (PNG gốc + PNG gắn, `camera_control.md` bảng điểm từng khung, plate slide) — mở nhanh khi cần trả lời phản biện "điểm nhảy thế nào theo từng khung".
    - Nếu một camera đang bận/che, hệ thống ghi lỗi riêng thiết bị đó và camera còn lại vẫn chạy trọn — minh họa tính chịu lỗi của pipeline.
+7. **F10 — tráo một camera.** ArcFace `w600k_r50` cộng 68 điểm 2DFAN-4. Cặp thật webcam↔USB đã đo `cos_id = 0,860` (`no_indication`); khi tráo một luồng, `cos_id` rơi xuống `0,087` (và `−0,0047` với `identity` boost=2). Plate đa camera xuất trong `data/camera_demo/cross_camera/`.
 
 ---
 
@@ -75,7 +77,7 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
    - **Tab Lịch sử:** Phiên vừa phân tích được lưu trong `SQLite WAL` cùng mã băm `SHA-256`.
    - **Tab Thống kê:** Thống kê tổng hợp số lượng ca và phân bố kết luận.
    - **Tab Cài đặt:** Cây tham số tập trung `configs/thresholds.yaml` dạng chỉ đọc có nguồn trích dẫn khoa học từng ngưỡng.
-2. **Câu chốt khi thầy hỏi về giới hạn:** *"Hệ thống xuất kết luận sàng lọc dấu hiệu kỹ thuật theo hợp đồng 5 trạng thái (`NOT_APPLICABLE / ERROR / NO_INDICATION / INCONCLUSIVE / SUSPICIOUS_INDICATION`) để hỗ trợ chuyên gia kiểm chứng, tuyệt đối không khẳng định xác suất thật/giả tuyệt đối."*
+2. **Câu chốt khi thầy hỏi về giới hạn:** *"Hệ thống xuất kết luận sàng lọc dấu hiệu kỹ thuật theo hợp đồng 5 trạng thái (`NOT_APPLICABLE / ERROR / NO_INDICATION / INCONCLUSIVE / SUSPICIOUS_INDICATION`) để hỗ trợ chuyên gia kiểm chứng, tuyệt đối không khẳng định xác suất thật/giả tuyệt đối. `deepfake_physics` đọc pixel gốc; JPEG/MP4 nén 4:2:0 mạnh làm mất vết CFA nên trần verdict bị hạ — swap nén q≤70 vẫn có thể lọt, và đó là giới hạn đã đo, không nới ngưỡng."*
 
 ---
 
@@ -86,3 +88,4 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
 | Camera USB `[1]` tối đen hoặc chưa lên hình | Bấm **Dò thiết bị** hoặc rút/cắm lại USB, chuyển qua **`[0] Integrated Webcam`** để không gián đoạn demo. |
 | Hiện khung vàng *Vùng sáng bị bão hòa (≥5%)* | Nghiêng nhẹ Camera USB tránh ánh đèn chiếu thẳng vào trán để tránh báo nhầm `INCONCLUSIVE` trên `GenConViT-ED`. |
 | Không phát hiện được mặt khi nhấn *Đối chứng Khép kín* | Giữ khuôn mặt thẳng, cách camera 40–60 cm trong vùng khung xanh lá YuNet trước khi bấm chụp. |
+| Hội trường ngược sáng hoặc lỏng cáp USB | Mở `demo_backup/`: clip gốc rõ mặt khoảng 4 giây, Plate 3 cột CFA/SRM và Plate Đa Camera đã xuất sẵn. |

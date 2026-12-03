@@ -67,10 +67,110 @@ def _first_face_frame(clip: Path, max_probe: int = 10) -> np.ndarray:
     )
 
 
-def main() -> int:
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+def _run_device_video_leg(
+    idx: int,
+    out_root: Path,
+    args: argparse.Namespace,
+    source_bgr,
+    methods: list[str],
+    engine: str,
+    enhance_flag: bool,
+    lossless_flag: bool,
+) -> dict:
+    """Quay clip trên camera ``idx`` và chạy đối chứng video gốc vs deepfake."""
+    from imageguard.evaluation.video_deepfake_demo import run_video_deepfake_control
+    from imageguard.ingest.camera import record_device_video
+
+    print(f"=== Camera {idx} ===")
+    clip = out_root / f"dev{idx}_recorded{'.mkv' if lossless_flag else '.mp4'}"
+    try:
+        print(
+            f"  [1/3] Quay {args.record_seconds}s → {clip.name} "
+            "(ngồi thẳng trước camera)…"
+        )
+        clip = record_device_video(
+            idx,
+            clip,
+            duration_s=args.record_seconds,
+            fps=args.fps,
+            lossless=lossless_flag,
+        )
+    except (RuntimeError, ValueError, TypeError) as exc:
+        print(f"  LỖI quay: {exc}")
+        return {"device_index": idx, "status": "record_error", "message": str(exc)}
+    try:
+        face_source = _first_face_frame(clip) if args.self_face else source_bgr
+        print(
+            "  [2/3] Quét bản gốc + tổng hợp gắn Deepfake từng khung "
+            "+ quét lại bản deepfake…"
+        )
+        payload = run_video_deepfake_control(
+            clip,
+            out_root / f"dev{idx}_video",
+            source_bgr=face_source,
+            methods=methods,
+            max_frames=args.max_frames,
+            enhance_realism=args.realism,
+            engine=engine,
+            swap_goal=args.swap_goal,
+            boost=args.boost,
+            enhance=enhance_flag,
+            lossless=lossless_flag,
+        )
+    except ValueError as exc:
+        print(f"  LỖI đối chứng: {exc}")
+        return {"device_index": idx, "status": "control_error", "message": str(exc)}
+
+    clean, fake = payload["legs"]
+    phys_clean = clean["mean_scores"].get("deepfake_physics")
+    phys_fake = fake["mean_scores"].get("deepfake_physics")
+    ml_clean = clean["mean_scores"].get("deepfake_ml")
+    ml_fake = fake["mean_scores"].get("deepfake_ml")
+
+    def _fmt(v: float | None) -> str:
+        return "—" if v is None else f"{v:.3f}".replace(".", ",")
+
+    pct_c = f"{100 * clean['suspicious_ratio']:.1f}%".replace(".", ",")
+    pct_f = f"{100 * fake['suspicious_ratio']:.1f}%".replace(".", ",")
+    print(
+        f"  [3/3] KẾT QUẢ: gốc {clean['overall']} "
+        f"({clean['suspicious_frames']}/{clean['sampled_frames']} = {pct_c}) · "
+        f"deepfake {fake['overall']} "
+        f"({fake['suspicious_frames']}/{fake['sampled_frames']} = {pct_f})"
+    )
+    print(
+        f"        Physics CFA/SRM TB: gốc {_fmt(phys_clean)} → "
+        f"deepfake {_fmt(phys_fake)} · "
+        f"GenConViT TB: gốc {_fmt(ml_clean)} → deepfake {_fmt(ml_fake)}"
+    )
+    fit = payload.get("face_fit")
+    if isinstance(fit, dict) and fit.get("cos_src") is not None:
+        print(
+            f"        Face-Fit ArcFace  : cos_src={_fmt(fit.get('cos_src'))} / "
+            f"cos_tgt={_fmt(fit.get('cos_tgt'))} · drift={_fmt(fit.get('drift_px'))} px"
+        )
+    print()
+    return {
+        "device_index": idx,
+        "status": "ok",
+        "clip": clip.name,
+        "evidence_dir": f"dev{idx}_video",
+        "clean": {
+            "overall": clean["overall"],
+            "suspicious_frames": clean["suspicious_frames"],
+            "sampled_frames": clean["sampled_frames"],
+            "mean_scores": clean["mean_scores"],
+        },
+        "deepfake": {
+            "overall": fake["overall"],
+            "suspicious_frames": fake["suspicious_frames"],
+            "sampled_frames": fake["sampled_frames"],
+            "mean_scores": fake["mean_scores"],
+        },
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument(
         "--camera",
@@ -126,7 +226,16 @@ def main() -> int:
         "--engine",
         choices=("auto", "neural", "poisson"),
         default="auto",
-        help="engine ghép mặt (mặc định auto: ưu tiên neural full-face nếu đã tải model)",
+        help="engine ghép mặt (auto: ưu tiên neural full-face nếu đã tải model)",
+    )
+    ap.add_argument(
+        "--swap-goal",
+        choices=("identity", "reconstruction"),
+        default="identity",
+        help=(
+            "mục tiêu neural swap: identity = InSwapper-128 khớp nguồn nhất "
+            "(mặc định); reconstruction = HyperSwap-256"
+        ),
     )
     ap.add_argument(
         "--boost",
@@ -139,8 +248,8 @@ def main() -> int:
     ap.add_argument(
         "--enhance",
         action=argparse.BooleanOptionalAction,
-        default=None,
-        help="GFPGAN 1.4 phục hồi 512px (mặc định tự bật nếu có model)",
+        default=False,
+        help="GFPGAN 1.4 phục hồi 512px (mặc định tắt để giữ nguyên danh tính nguồn)",
     )
     ap.add_argument(
         "--lossless",
@@ -155,7 +264,14 @@ def main() -> int:
         help="dùng chính khung đầu của clip làm mặt nguồn (self-swap: "
         "cùng danh tính + cùng ánh sáng — kịch bản khó nhất)",
     )
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = _build_parser().parse_args()
 
     yunet_err = yunet_integrity_error()
     if yunet_err is not None:
@@ -169,10 +285,6 @@ def main() -> int:
         return 2
 
     from imageguard.evaluation.neural_swap import gfpgan_available, neural_swap_error
-    from imageguard.evaluation.video_deepfake_demo import (
-        run_video_deepfake_control,
-    )
-    from imageguard.ingest.camera import record_device_video
 
     engine = (
         "neural"
@@ -183,7 +295,7 @@ def main() -> int:
             else args.engine
         )
     )
-    enhance_flag = gfpgan_available() if args.enhance is None else bool(args.enhance)
+    enhance_flag = bool(args.enhance) and engine == "neural" and gfpgan_available()
     lossless_flag = bool(args.lossless)
     out_root = args.out or (data_root() / "camera_demo")
     out_root.mkdir(parents=True, exist_ok=True)
@@ -211,89 +323,19 @@ def main() -> int:
     print(f"Evidence   : {out_root}")
     print()
 
-    results: list[dict] = []
-    for idx in indices:
-        print(f"=== Camera {idx} ===")
-        clip = out_root / f"dev{idx}_recorded{'.mkv' if lossless_flag else '.mp4'}"
-        try:
-            print(
-                f"  [1/3] Quay {args.record_seconds}s → {clip.name} "
-                "(ngồi thẳng trước camera)…"
-            )
-            clip = record_device_video(
-                idx,
-                clip,
-                duration_s=args.record_seconds,
-                fps=args.fps,
-                lossless=lossless_flag,
-            )
-        except (RuntimeError, ValueError, TypeError) as exc:
-            print(f"  LỖI quay: {exc}")
-            results.append(
-                {"device_index": idx, "status": "record_error", "message": str(exc)}
-            )
-            continue
-        try:
-            face_source = _first_face_frame(clip) if args.self_face else source_bgr
-            print(
-                "  [2/3] Quét bản gốc + tổng hợp gắn Deepfake từng khung "
-                "+ quét lại bản deepfake…"
-            )
-            payload = run_video_deepfake_control(
-                clip,
-                out_root / f"dev{idx}_video",
-                source_bgr=face_source,
-                methods=methods,
-                max_frames=args.max_frames,
-                enhance_realism=args.realism,
-                engine=engine,
-                boost=args.boost,
-                enhance=enhance_flag,
-                lossless=lossless_flag,
-            )
-        except ValueError as exc:
-            print(f"  LỖI đối chứng: {exc}")
-            results.append(
-                {"device_index": idx, "status": "control_error", "message": str(exc)}
-            )
-            continue
-        clean, fake = payload["legs"]
-        ml_clean = clean["mean_scores"].get("deepfake_ml")
-        ml_fake = fake["mean_scores"].get("deepfake_ml")
-
-        def _fmt(v: float | None) -> str:
-            return "—" if v is None else f"{v:.3f}".replace(".", ",")
-
-        pct_c = f"{100 * clean['suspicious_ratio']:.1f}%".replace(".", ",")
-        pct_f = f"{100 * fake['suspicious_ratio']:.1f}%".replace(".", ",")
-        print(
-            f"  [3/3] KẾT QUẢ: gốc {clean['overall']} "
-            f"({clean['suspicious_frames']}/{clean['sampled_frames']} = {pct_c}) · "
-            f"deepfake {fake['overall']} "
-            f"({fake['suspicious_frames']}/{fake['sampled_frames']} = {pct_f})"
+    results = [
+        _run_device_video_leg(
+            idx,
+            out_root,
+            args,
+            source_bgr,
+            methods,
+            engine,
+            enhance_flag,
+            lossless_flag,
         )
-        print(f"        GenConViT TB: gốc {_fmt(ml_clean)} → deepfake {_fmt(ml_fake)}")
-        results.append(
-            {
-                "device_index": idx,
-                "status": "ok",
-                "clip": clip.name,
-                "evidence_dir": f"dev{idx}_video",
-                "clean": {
-                    "overall": clean["overall"],
-                    "suspicious_frames": clean["suspicious_frames"],
-                    "sampled_frames": clean["sampled_frames"],
-                    "mean_scores": clean["mean_scores"],
-                },
-                "deepfake": {
-                    "overall": fake["overall"],
-                    "suspicious_frames": fake["suspicious_frames"],
-                    "sampled_frames": fake["sampled_frames"],
-                    "mean_scores": fake["mean_scores"],
-                },
-            }
-        )
-        print()
+        for idx in indices
+    ]
 
     ok = [r for r in results if r["status"] == "ok"]
     summary = {

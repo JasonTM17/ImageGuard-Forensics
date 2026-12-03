@@ -86,3 +86,34 @@ Tổng hợp **12 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 ### Câu 12. Nút thắt hiệu năng lớn nhất hiện nay của hệ thống nằm ở đâu và hướng tối ưu?
 **Trả lời:**
 - Qua đo *wall-clock* và hồ sơ `cProfile` từ `256²` đến `2048²`: trước tối ưu, `copy_move_keypoint` (`BFMatcher.knnMatch`, `nfeatures = 0`) vọt lên `47,60 s` tại `2048 px`. Ở bản `v0.2`, nhóm giới hạn top **`8.000` điểm SIFT** + **chunked OpenCV `BFMatcher` (hỗ trợ `cancel`, không sai số cancellation như SGEMM float32)** hạ thời gian `2048 px` xuống còn **`0,91 s` (`52,4×` nhanh hơn)** và tối ưu `Block-DCT` chỉ chiếu 24 hệ số zigzag xuống **`2,70 s`**, đưa toàn pipeline mặc định `AnalysisService` từ `51,22 s` xuống **`3,34 s` (`15,3×` nhanh hơn)**.
+
+---
+
+### Câu 13. Vì sao preset mặc định trên sân khấu là InSwapper-128 (`identity`) chứ không phải HyperSwap-256 (`reconstruction`)?
+**Trả lời:**
+- Cùng 6 cặp (3 mặt nguồn CoC × webcam `dev0` và USB `dev1`), InSwapper-128 boost=2 có `cos_src` cao hơn ở **6/6** ca. Khoảng đã đo: HyperSwap `0,487–0,721`, InSwapper `0,607–0,760` (Δ `+0,039` đến `+0,212`). Phủ mặt rộng hơn (`77–78%`) trong khi nền ngoài mặt chỉ đổi `1–2%`.
+- HyperSwap-256 vẫn nằm ở preset `reconstruction` khi câu hỏi là độ tái tạo self-swap, không phải khớp danh tính nguồn. Self-swap SSIM từng được dùng để chọn HyperSwap; mục tiêu "khớp mặt nguồn" thì số liệu identity thắng.
+
+### Câu 14. Người đeo kính thì gọng có bị xóa không?
+**Trả lời:**
+- Neural: BiSeNet-19 lấy lớp kính (`eye_g`) rồi loại hai elip mắt (`_extract_glasses_rim_512`) để giữ vành gọng của người đích và không đè đồng tử mặt nguồn (`glasses_rim_preserved=True`).
+- Classical fallback `glasses_mode="full"`: hỏng pixel vùng gọng giảm từ **`85,8% / 90,2%`** (tắt) và **`57,8% / 59,9%`** (chế độ `dark`) xuống **`16,4% / 18,6%`**.
+
+### Câu 15. `deepfake_physics` promote `DeepfakeEnsemble` như thế nào, và JPEG thì sao?
+**Trả lời:**
+- Physics là bên xác nhận, không vào trung bình có trọng số của 3 member đã hiệu chuẩn. Swap lossless webcam: GenConViT `0,88` / physics `0,97` từ `inconclusive` thành `suspicious`. USB lossless: Gen `0,38` / physics `0,975` từ `no_indication` thành `suspicious`.
+- JPEG q92 và q80 trên dev0 (Gen `0,75` / `0,82`) được promote khi physics sạch cộng Gen ≥ `0,70`. 20 khung thật × q92/q80: **`0/40` cờ**.
+- Không nới thêm: swap nén **q≤70** và swap USB đã nén (Gen chỉ `0,15–0,19`) vẫn miss. `deepfake_physics` đọc pixel gốc; JPEG/MP4 **4:2:0** mạnh san vết Bayer CFA nên trần verdict bị hạ. Đó là giới hạn dữ liệu, không phải ngưỡng bị nới cho đẹp số.
+
+### Câu 16. Hai camera thì bắt tráo mặt bằng gì?
+**Trả lời:**
+- `deepfake_multicam`: cosine ArcFace `w600k_r50` cộng 68 điểm 2DFAN-4 (EAR/MAR/yaw). Cặp thật `dev0`↔`dev1` đo `cos_id = 0,860` (`no_indication`). Tráo một luồng: `cos_id = 0,087` (và `−0,0047` với identity boost=2), kèm CFA/SRM từng luồng để chỉ đúng cảm biến nghi vấn.
+- Hai USB đọc tuần tự qua `CAP_DSHOW`, không đồng bộ phần cứng mức micro giây.
+
+### Câu 17. Chạy trên người khác, ngoài tác giả, thì sao?
+**Trả lời:**
+- Mini-benchmark `docs/report/mini_benchmark.json` chấm `deepfake_physics` trên **16 ảnh** `data/deepfake-coc-pilot/case-01.png` … `case-16.png` (người khác, nhiều góc; không dùng webcam tác giả), rồi nén lại chính các ảnh đó ở JPEG q95 và q70 (48 lượt, 0 ảnh mất mặt).
+- PNG: điểm trung bình **`0,0110`**, min `0`, max `0,1000`, **`0/16` nghi vấn**.
+- JPEG q95: trung bình **`0,1191`**, max `0,7600`, **`0/16` nghi vấn** (có ca `inconclusive`).
+- JPEG q70: trung bình **`0,1486`**, max `0,6470`, **`1/16` nghi vấn**.
+- Đọc cho hội đồng: trên người khác, ảnh chưa nén lại gần như không bị physics gắn cờ; nén JPEG làm điểm tăng và có thể sinh 1 cờ ở q70. Khớp giới hạn 4:2:0 đã ghi, không phải ngưỡng bị nới. Biểu đồ là Hình 4.10.

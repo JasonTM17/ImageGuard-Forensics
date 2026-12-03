@@ -274,8 +274,14 @@ DEEPFAKE_REFERENCE_STATUS = {
     "no_difference_flag": "Mốc phiên: chênh lệch kết cấu dưới ngưỡng tham chiếu.",
     "same_frame": "Mốc phiên trùng khung đang phân tích; chưa có so sánh độc lập.",
     "face_unavailable": "Mốc phiên: chưa tìm được vùng mặt ở cả hai khung.",
-    "quality_unavailable": "Mốc phiên: vùng mặt thiếu chất lượng để đối chiếu (kích thước, tương phản hoặc phơi sáng).",
-    "comparison_unavailable": "Mốc phiên: cấu trúc hai vùng mặt chưa khớp để so sánh texture; hãy chụp cùng góc và khoảng cách.",
+    "quality_unavailable": (
+        "Mốc phiên: vùng mặt thiếu chất lượng để đối chiếu "
+        "(kích thước, tương phản hoặc phơi sáng)."
+    ),
+    "comparison_unavailable": (
+        "Mốc phiên: cấu trúc hai vùng mặt chưa khớp để so sánh texture; "
+        "hãy chụp cùng góc và khoảng cách."
+    ),
     "unavailable": "Mốc phiên chưa áp dụng vì phân tích vùng mặt không khả dụng.",
     "unsupported_capture_layout": "Mốc phiên chưa hỗ trợ so sánh ảnh ghép hai camera.",
 }
@@ -325,20 +331,22 @@ LIVE_DEMO_SWAP_CHK = "Gắn Deepfake trực tiếp lên khung Camera"
 LIVE_DEMO_HUD_CHK = "Hiện 5 mốc YuNet && chẩn đoán sáng"
 LIVE_DEMO_COMPARE_BTN = "Chụp && Đối chứng Khép kín: Ảnh gốc so với Gắn Deepfake"
 LIVE_DEMO_DUAL_BTN = "Chụp đối chứng 2 Camera (Webcam + USB)"
+LIVE_DEMO_CROSS_CAM_BTN = "Đối chứng Tráo mặt 2 Camera (ArcFace)"
 LIVE_DEMO_OPEN_ORIG = "Mở ảnh gốc vào Phân tích"
 LIVE_DEMO_OPEN_FAKE = "Mở ảnh Deepfake vào Phân tích"
 LIVE_DEMO_SAVE_PLATE = "Lưu ảnh ghép đối chứng (.png)"
 LIVE_DEMO_DISCLAIMER = (
-    "Quy trình trình diễn khép kín: chụp ảnh gốc trực tiếp từ cảm biến camera, kiểm chứng sạch "
-    "rồi tổng hợp ghép mặt Deepfake trên chính khung hình đó để đối chiếu phản ứng của mô hình. "
-    "Kết quả mang tính sàng lọc dấu hiệu kỹ thuật, không khẳng định danh tính hay kết luận pháp lý."
+    "Quy trình trình diễn khép kín: chụp ảnh gốc trực tiếp từ cảm biến camera, "
+    "kiểm chứng sạch rồi tổng hợp ghép mặt Deepfake trên chính khung hình đó để đối "
+    "chiếu phản ứng của mô hình. Kết quả mang tính sàng lọc dấu hiệu kỹ thuật, "
+    "không khẳng định danh tính hay kết luận pháp lý."
 )
 DEMO_LIVE_COPYMOVE_RADIO = (
     "6. Sao chép vùng tự động trên ảnh thật / Camera USB (Live Copy-Move)"
 )
 DEMO_LIVE_COPYMOVE_DESC = (
-    "Tự động chọn vùng giàu chi tiết trên ảnh đang mở (hoặc ảnh chụp Camera USB) để nhân bản "
-    "dịch vị trí, phục vụ kiểm chứng trực tiếp SIFT Keypoint và Block-DCT."
+    "Tự động chọn vùng giàu chi tiết trên ảnh đang mở (hoặc ảnh chụp Camera USB) "
+    "để nhân bản dịch vị trí, phục vụ kiểm chứng trực tiếp SIFT Keypoint và Block-DCT."
 )
 LIVE_DEMO_SCREEN_BTN = "Kiểm chứng Quay màn hình qua USB (CoC + FFT)"
 LIVE_DEMO_COPYMOVE_BTN = "Chụp && Tạo Copy-Move trên ảnh thật"
