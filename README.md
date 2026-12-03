@@ -211,6 +211,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/evaluation-methodology.md`](docs/evaluation-methodology.md) | Metric R1–R5, runner |
 | [`docs/deepfake-evaluation.md`](docs/deepfake-evaluation.md) | Manifest, huấn luyện DIP, grouped CV, test, coverage và chống rò rỉ dữ liệu |
 | [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md) | Quét Deepfake từng khung trên video: CLI/GUI, contract JSON, luật verdict |
+| [`docs/aigen-calibration.md`](docs/aigen-calibration.md) | Hiệu chuẩn `aigen_cues` trên bộ ảnh thật/sinh có nhãn: AUC, Youden, operating point; không tự sửa YAML |
 | [`docs/deepfake-facefit-validation-2026-12-02.md`](docs/deepfake-facefit-validation-2026-12-02.md) | Đối chứng ca trực 2026-12-02: đo face-fit (cos/drift/SSIM), vật lý detector trên swap neural, camera sống dev0/dev1 |
 | [`docs/experiments.md`](docs/experiments.md) | Ghi chép thử nghiệm |
 | [`docs/failure-cases.md`](docs/failure-cases.md) | Mẫu lỗi đã quan sát |

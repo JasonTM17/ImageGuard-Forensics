@@ -153,6 +153,14 @@ chấm ONNX. Giới hạn:
 - Trọng số/code nguồn chịu điều khoản CC BY-NC 4.0 và điều khoản dữ liệu nguồn;
   chỉ dùng phi thương mại.
 
+## AI-generated image cues (`aigen_cues`)
+
+- Ngưỡng mặc định vẫn **chưa hiệu chuẩn** trên bộ lớn. `scripts/calibrate_aigen_cues.py`
+  đo AUC/Youden/operating point trên hai thư mục ảnh thật/sinh do người dùng
+  cung cấp và xuất JSON, nhưng **không tự sửa** `configs/thresholds.yaml`.
+- Cue chỉ trả `INCONCLUSIVE`/`NO_INDICATION`; operating point không phải xác
+  suất và không chuyển giao nguyên sang miền nén/chụp lại màn hình.
+
 ## Bảo mật đầu vào (không phải độ chính xác forensics)
 
 Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest HTTP — [`docs/security-error-handling.md`](security-error-handling.md), [`docs/ingest.md`](ingest.md). DNS rebinding vẫn là rủi ro còn lại khi dùng HTTP snapshot.
@@ -165,13 +173,16 @@ Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest 
   Laplacian Pyramid) là **công cụ tạo kịch bản kiểm chứng**, không phải bộ
   phát hiện; `cos_src`/SSIM đo trên cặp ảnh tự tạo, không phải benchmark
   danh tính hay chất lượng deepfake ngoài đời.
-- Engine classical (fallback) sau sửa không còn dán background nguồn, nhưng
-  mask hình học không phủ hết temple/gọng kính nếu donor khác pose; dùng
-  neural cho demo có kính. Mask neural có thể giữ gọng kính/tóc của đích —
-  đây là chủ ý (occlusion), không phải lỗi.
+- Engine classical (fallback) sau sửa không còn dán background nguồn. GUI F5
+  bật `preserve_glasses=True` — dùng BiSeNet class 6 + dark pixels để giữ
+  khung kính của ảnh đích, nên gọng kính không còn bị cắt đôi; lens vẫn trong
+  suốt. Nếu thiếu BiSeNet hoặc chạy vòng video (tắt overlay để giữ tốc độ)
+  thì temple vẫn có thể lộ — dùng neural cho demo có kính. Mask neural có thể
+  giữ gọng kính/tóc của đích — đây là chủ ý (occlusion), không phải lỗi.
 - BiSeNet/XSeg/GFPGAN/HyperSwap có điều khoản nghiên cứu phi thương mại;
   thiếu model thì pipeline tự hạ về fallback, không được coi là đã đo chất
   lượng neural.
-- `deepfake_physics` đo trên pixel gốc; video/ảnh qua nén 4:2:0 mạnh bị hạ
-  trần verdict (guard chủ động abstain), nên `NO_INDICATION` trên clip nén
-  không chứng minh nội dung sạch.
+- `deepfake_physics` đo trên pixel gốc; trên video nén `4:2:0` (`MP4`), bộ quét bổ sung
+  Haar DWT + DCT 8×8 cùng dao động vi cấu trúc/nhịp màu liên khung (`temporal 4:2:0`).
+  Tuy nhiên trên **ảnh đơn tĩnh nén `4:2:0` mạnh** không có thông tin thời gian,
+  vi nhiễu CFA bị san phẳng nên `NO_INDICATION` vẫn không chứng minh ảnh sạch.

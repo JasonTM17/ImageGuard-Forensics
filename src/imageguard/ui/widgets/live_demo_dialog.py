@@ -1027,6 +1027,7 @@ class LiveDemoStudioDialog(QDialog):
                     self._out_dir,
                     blend_mode=blend_mode,
                     smooth_skin=smooth_skin,
+                    preserve_glasses=True,
                 )
                 self._track_temp_path(fake_path)
                 fake_raw = np.fromfile(str(fake_path), dtype=np.uint8)

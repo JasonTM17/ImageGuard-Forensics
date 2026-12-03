@@ -139,6 +139,10 @@ video real/fake đã biết nhãn, rồi xuất JSON để scanner dùng:
   hai mắt, giới hạn trong vùng mặt hợp lệ của `source_bbox` (chống vệt cắt
   cạnh) + lọc cổ áo không phải da ở cằm bằng YCrCb + khớp màu CIELab + hòa
   trộn đa băng tần **Laplacian Pyramid** 4 tầng (Burt & Adelson, 1983).
+  GUI F5 bật `preserve_glasses=True`: dùng BiSeNet class 6 (`eye_g`) + dark
+  pixels để đặt lại **khung kính của ảnh đích** lên mặt đã ghép, lens vẫn
+  trong suốt; nhờ đó gọng kính không còn bị cắt đôi. Thiếu BiSeNet hoặc
+  vòng video (tắt overlay để giữ tốc độ) thì temple vẫn có thể lộ.
 - **NEURAL (`--engine auto/neural`, mặc định khi đã tải model)**: ONNX offline
   (tải một lần bằng `scripts/download_neural_swap.py`, pin SHA-256):
   - **HyperSwap 256 (`hyperswap_1a_256.onnx`, ưu tiên)** hoặc **InSwapper 128

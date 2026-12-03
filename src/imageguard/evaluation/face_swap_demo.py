@@ -21,6 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from imageguard.core.paths import data_root, model_root
+from imageguard.evaluation.face_occlusion import apply_glasses_overlay
 from imageguard.forensics.ml.face_detect import (
     detect_primary_face_details,
     yunet_integrity_error,
@@ -231,6 +232,7 @@ def synthesize_face_swap_prepared(
     smooth_skin: bool = False,
     detect_max_side: int = 640,
     enhance_realism: bool = False,
+    preserve_glasses: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Ghép khuôn mặt từ ``prepared`` vào ``target_bgr`` mà không phải dò lại ảnh nguồn.
 
@@ -403,13 +405,24 @@ def synthesize_face_swap_prepared(
         alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (21, 21), 7.0)
         swapped = laplacian_pyramid_blend(target_bgr, warped_matched, alpha, levels=4)
 
+    overlay_meta: dict[str, object] = {}
+    if preserve_glasses:
+        # The geometric mask stops at the cheek; glasses temples stick out.
+        # Restore only the target frame (BiSeNet class 6 + dark pixels) so the
+        # result keeps a complete pair of glasses instead of a cut frame.
+        swapped, overlay_meta = apply_glasses_overlay(
+            swapped, target_bgr, source_bgr=source_bgr
+        )
+
     metadata: dict[str, Any] = {
         "target_bbox": [int(v) for v in target_bbox],
         "source_bbox": [int(v) for v in source_bbox],
         "blend_mode": blend_mode,
         "smooth_skin": bool(smooth_skin),
         "enhance_realism": bool(enhance_realism),
+        "preserve_glasses_requested": bool(preserve_glasses),
         "mask_area_frac": round(float(ys.size) / float(h * w), 6),
+        **overlay_meta,
     }
     return swapped, metadata
 
@@ -421,6 +434,7 @@ def synthesize_face_swap(
     blend_mode: BlendMode = "poisson",
     smooth_skin: bool = False,
     detect_max_side: int = 1280,
+    preserve_glasses: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Ghép khuôn mặt từ ``source_bgr`` vào vùng mặt trên ``target_bgr``.
 
@@ -436,6 +450,7 @@ def synthesize_face_swap(
         blend_mode=blend_mode,
         smooth_skin=smooth_skin,
         detect_max_side=detect_max_side,
+        preserve_glasses=preserve_glasses,
     )
 
 
@@ -446,6 +461,7 @@ def synthesize_face_swap_file(
     *,
     blend_mode: BlendMode = "poisson",
     smooth_skin: bool = False,
+    preserve_glasses: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Đọc ảnh đích/nguồn từ đĩa, ghép khuôn mặt và lưu thành PNG không nén."""
     target_bgr = _read_bgr_image(Path(target_path), "ảnh đích")
@@ -455,6 +471,7 @@ def synthesize_face_swap_file(
         source_bgr,
         blend_mode=blend_mode,
         smooth_skin=smooth_skin,
+        preserve_glasses=preserve_glasses,
     )
     ok, buf = cv2.imencode(".png", swapped)
     if not ok:

@@ -51,6 +51,15 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
   `tests/test_fullface_zones.py` khóa ngưỡng (mọi vùng >25%, nền <10%).
 - **Tài liệu đối chứng ca trực:** `docs/deepfake-facefit-validation-2026-12-02.md`
   (toàn bộ số liệu ở trên tái hiện được bằng lệnh ghi trong file).
+- **Classical Face-Swap giữ gọng kính:** `src/imageguard/evaluation/face_occlusion.py`
+  dùng BiSeNet class 6 (`eye_g`) + dark-pixel mask để đặt lại khung kính của
+  ảnh đích lên mặt đã ghép; GUI F5 bật `preserve_glasses=True`, lens vẫn trong
+  suốt. Thiếu BiSeNet/vòng video tắt overlay thì temple vẫn có thể lộ — ghi rõ
+  trong limitations; test `tests/test_face_occlusion.py`.
+- **Hiệu chuẩn `aigen_cues`:** `scripts/calibrate_aigen_cues.py` +
+  `docs/aigen-calibration.md` đo ROC-AUC/Youden/operating point trên hai thư
+  mục ảnh thật/sinh do người dùng cung cấp, xuất JSON nhưng **không tự sửa**
+  `configs/thresholds.yaml`; test offline `tests/test_aigen_calibration.py`.
 
 ### Package B + Hardening (`DeepfakeEnsemble` Domain-Gated, `DIP v2`, Multi-Face YuNet, Fast Chunked Keypoint & Dual-Camera Isolation) — 2026-11-30
 
