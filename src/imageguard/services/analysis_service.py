@@ -230,6 +230,7 @@ class AnalysisService:
         if (
             phys_r is not None
             and phys_r.verdict in {Verdict.NO_INDICATION, Verdict.INCONCLUSIVE}
+            and not bool(phys_r.evidence.get("chroma_420_detected"))
             and not other_conclusive_susp
         ):
             updated: list[AlgorithmResult] = []

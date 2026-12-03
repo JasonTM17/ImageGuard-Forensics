@@ -118,3 +118,38 @@ def test_real_captures_vs_neural_swap_separation() -> None:
             assert r_gfp.verdict is Verdict.SUSPICIOUS_INDICATION
             assert r_gfp.score is not None and r_gfp.score >= 0.60
             assert r_gfp.heatmap is not None and r_gfp.heatmap.shape == fake_gfp.shape[:2]
+
+
+def test_420_resampling_wavelet_cues_zero_fpr_on_real_jpegs(tmp_path: Path) -> None:
+    if yunet_integrity_error() is not None:
+        pytest.skip("Thiếu YuNet ONNX")
+    captures = sorted(Path("data/captures").glob("*.png"))
+    if not captures:
+        pytest.skip("Thiếu ảnh mẫu thật trong data/captures")
+
+    cfg = load_thresholds()
+    detector = DeepfakePhysics()
+    for idx, p in enumerate(captures[:3]):
+        img = cv2.imread(str(p))
+        assert img is not None
+        ok, jpg_bytes = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+        assert ok
+        jpg_img = cv2.imdecode(jpg_bytes, cv2.IMREAD_COLOR)
+        res_jpg = detector.analyze(_doc(jpg_img), cfg)
+        assert res_jpg.verdict is not Verdict.SUSPICIOUS_INDICATION
+        assert "dwt_hh_deficit" in res_jpg.evidence
+        assert "dct8_zero_deficit" in res_jpg.evidence
+        assert {"s_dwt", "s_dct"} <= set(res_jpg.evidence["components"])
+
+        # Khẳng định nhánh subsampling 4:2:0 tường minh giữ 0% FPR trên ảnh thật.
+        ycc = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+        h2, w2 = max(2, img.shape[0] // 2), max(2, img.shape[1] // 2)
+        for ch in (1, 2):
+            sub = cv2.resize(ycc[:, :, ch], (w2, h2), interpolation=cv2.INTER_AREA)
+            ycc[:, :, ch] = cv2.resize(
+                sub, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST
+            )
+        img_420 = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
+        res_420 = detector.analyze(_doc(img_420), cfg)
+        assert res_420.evidence.get("chroma_420_detected") is True
+        assert res_420.verdict is not Verdict.SUSPICIOUS_INDICATION, f"FP on capture #{idx}"

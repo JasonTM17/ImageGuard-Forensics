@@ -45,7 +45,10 @@ from imageguard.core.enums import Verdict
 from imageguard.core.errors import ErrorCode, ErrorResult
 from imageguard.core.models import AlgorithmResult, ImageDocument
 from imageguard.forensics.base import cancelled
-from imageguard.forensics.ml.face_detect import detect_faces_details
+from imageguard.forensics.ml.face_detect import (
+    detect_faces_details,
+    detect_primary_face_details,
+)
 from imageguard.forensics.registry import METHOD_SPECS, load_method
 
 DEFAULT_VIDEO_METHODS: tuple[str, ...] = (
@@ -354,6 +357,10 @@ def _apply_physics_corroboration(
     }:
         return frame_verdict, [], False
 
+    # Media nén 4:2:0 làm mất vi nhiễu CFA nguyên bản → không được dùng deepfake_physics phủ quyết classifier 4:2:0.
+    if bool(phys.evidence_summary.get("chroma_420_detected")):
+        return frame_verdict, [], False
+
     if (
         phys.verdict is Verdict.NO_INDICATION
         and bool(phys.evidence_summary.get("sensor_intact"))
@@ -382,6 +389,146 @@ def _apply_physics_corroboration(
     if not susp or not all(o.spec in _CLASSIFIER_SPECS for o in susp):
         return frame_verdict, [], False
     return Verdict.INCONCLUSIVE, [(o.spec, o.score) for o in susp], False
+
+
+def _compute_video_pulse_jitter(video_path: Path, max_consec: int = 45) -> float | None:
+    """Đo tỷ lệ dao động nhịp màu Lab bậc 2 giữa má và nền tĩnh (FakeCatcher TPAMI 2020)."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    frames: list[np.ndarray] = []
+    try:
+        while len(frames) < max_consec:
+            ok, f = cap.read()
+            if not ok or f is None or f.size == 0:
+                break
+            frames.append(f)
+    finally:
+        cap.release()
+    if len(frames) < 6:
+        return None
+    det = detect_primary_face_details(frames[len(frames) // 2], detect_max_side=640)
+    if det is None:
+        return None
+    bx, by, bw, bh = det[0]
+    fh, fw = frames[0].shape[:2]
+    cy0, cy1 = max(0, by + int(0.45 * bh)), min(fh, by + int(0.72 * bh))
+    cx0, cx1 = max(0, bx + int(0.22 * bw)), min(fw, bx + int(0.78 * bw))
+    by0, by1 = 10, min(120, max(18, fh // 3))
+    bx0, bx1 = 10, min(160, max(18, fw // 4))
+    if cy1 - cy0 < 8 or cx1 - cx0 < 8 or by1 - by0 < 8 or bx1 - bx0 < 8:
+        return None
+
+    cheek_ts: list[np.ndarray] = []
+    bg_ts: list[np.ndarray] = []
+    for f in frames:
+        if f.shape[:2] != (fh, fw):
+            continue
+        ch = f[cy0:cy1, cx0:cx1]
+        bg = f[by0:by1, bx0:bx1]
+        cheek_ts.append(cv2.cvtColor(ch, cv2.COLOR_BGR2LAB).astype(np.float32).mean(axis=(0, 1)))
+        bg_ts.append(cv2.cvtColor(bg, cv2.COLOR_BGR2LAB).astype(np.float32).mean(axis=(0, 1)))
+    if len(cheek_ts) < 6:
+        return None
+    c_arr = np.asarray(cheek_ts, dtype=np.float32)
+    b_arr = np.asarray(bg_ts, dtype=np.float32)
+    sb = np.std(b_arr[2:] - 2.0 * b_arr[1:-1] + b_arr[:-2], axis=0)
+    if float(np.mean(sb)) < 0.03:
+        return None
+    sc = np.std(c_arr[2:] - 2.0 * c_arr[1:-1] + c_arr[:-2], axis=0)
+    return float(np.mean(sc / (sb + 0.02)))
+
+
+def _triplet_shimmer_420(
+    f_m1: np.ndarray,
+    f_0: np.ndarray,
+    f_p1: np.ndarray,
+    *,
+    detect_max_side: int = 640,
+) -> tuple[float, float] | None:
+    """Đo dao động vi cấu trúc bậc 2 ổn định theo tọa độ đầu giữa 3 khung liên tiếp ``(t-1, t, t+1)``."""
+    if f_m1.shape != f_0.shape or f_p1.shape != f_0.shape:
+        return None
+    det = detect_primary_face_details(f_0, detect_max_side=detect_max_side)
+    if det is None:
+        return None
+    from imageguard.evaluation.neural_swap import (
+        _IMAGENET_MEAN,
+        _IMAGENET_STD,
+        ARC128_DST,
+        _bisenet_session,
+        bisenet_available,
+    )
+
+    pts5 = np.asarray(det[2], dtype=np.float32).reshape(5, 2)
+    mat, _ = cv2.estimateAffinePartial2D(pts5, ARC128_DST * 2.0, method=cv2.RANSAC)
+    if mat is None:
+        return None
+    c_m1 = cv2.warpAffine(f_m1, mat, (256, 256), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    c_0 = cv2.warpAffine(f_0, mat, (256, 256), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    c_p1 = cv2.warpAffine(f_p1, mat, (256, 256), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+
+    inner: np.ndarray | None = None
+    outer_head: np.ndarray | None = None
+    if bisenet_available():
+        try:
+            c512 = cv2.resize(c_0, (512, 512), interpolation=cv2.INTER_LINEAR)[:, :, ::-1].astype(np.float32) / 255.0
+            inp = np.ascontiguousarray(((c512 - _IMAGENET_MEAN) / _IMAGENET_STD).transpose(2, 0, 1)[None])
+            sess = _bisenet_session()
+            cls512 = np.asarray(sess.run(["output"], {sess.get_inputs()[0].name: inp})[0])[0].argmax(axis=0).astype(np.uint8)
+            cls256 = cv2.resize(cls512, (256, 256), interpolation=cv2.INTER_NEAREST)
+            in_cand = cls256 == 1
+            out_cand = np.isin(cls256, (7, 8, 9, 14, 15, 17))
+            if int(np.count_nonzero(in_cand)) >= 200 and int(np.count_nonzero(out_cand)) >= 100:
+                inner, outer_head = in_cand, out_cand
+        except Exception:  # noqa: BLE001
+            inner = outer_head = None
+    if inner is None or outer_head is None:
+        u8 = np.zeros((256, 256), dtype=np.uint8)
+        cv2.ellipse(u8, (128, 132), (68, 86), 0, 0, 360, 255, -1)
+        inner = u8 > 0
+        outer_head = ~inner
+
+    l_m1 = cv2.cvtColor(c_m1, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+    l_0 = cv2.cvtColor(c_0, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+    l_p1 = cv2.cvtColor(c_p1, cv2.COLOR_BGR2LAB)[:, :, 0].astype(np.float32)
+
+    hp_m1 = l_m1 - cv2.GaussianBlur(l_m1, (0, 0), 2.5)
+    hp_0 = l_0 - cv2.GaussianBlur(l_0, (0, 0), 2.5)
+    hp_p1 = l_p1 - cv2.GaussianBlur(l_p1, (0, 0), 2.5)
+    d2_hp = np.abs(hp_p1 - 2.0 * hp_0 + hp_m1)
+    out_hp = float(d2_hp[outer_head].mean())
+    d2_y = np.abs(l_p1 - 2.0 * l_0 + l_m1)
+    out_y = float(d2_y[outer_head].mean())
+    if out_hp < 0.15 or out_y < 0.20:
+        return None
+    hp_ratio = float(d2_hp[inner].mean()) / (out_hp + 0.05)
+    aly_ratio = float(d2_y[inner].mean()) / (out_y + 0.05)
+    return hp_ratio, aly_ratio
+
+
+def _advance_triplet_capture(
+    cap_adj: Any,
+    buf: dict[int, np.ndarray],
+    adj_cur: int,
+    target_idx: int,
+) -> tuple[int, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Đọc tuần tự tới ``target_idx + 1`` trên ``cap_adj`` (không seek), giữ buffer 3 khung kề."""
+    need_start = max(0, target_idx - 1)
+    while adj_cur < need_start:
+        if not cap_adj.grab():
+            return adj_cur, None, None, None
+        adj_cur += 1
+    while adj_cur <= target_idx + 1:
+        ok, fr = cap_adj.read()
+        if not ok or fr is None or fr.size == 0:
+            break
+        buf[adj_cur] = fr
+        for k in list(buf):
+            if k < need_start - 1:
+                del buf[k]
+        adj_cur += 1
+    return adj_cur, buf.get(target_idx - 1), buf.get(target_idx), buf.get(target_idx + 1)
 
 
 class VideoDeepfakeScanner:
@@ -459,6 +606,7 @@ class VideoDeepfakeScanner:
             )
 
         cap = cv2.VideoCapture(str(p))
+        cap_adj: Any = None
         try:
             if not cap.isOpened():
                 return _err(
@@ -522,6 +670,15 @@ class VideoDeepfakeScanner:
             prev_box: tuple[int, int, int, int] | None = None
             flicker_ratios: list[float] = []
             phys_scores: list[float] = []
+            real_physics_active = (
+                "deepfake_physics" in specs
+                and type(dict(method_instances).get("deepfake_physics")).__name__
+                == "DeepfakePhysics"
+            )
+            adj_cur = 0
+            adj_buf: dict[int, np.ndarray] = {}
+            c420_triplets: dict[int, tuple[float, float]] = {}
+            any_c420 = False
 
             for i, target in enumerate(indices):
                 if cancelled(cancel):
@@ -719,8 +876,141 @@ class VideoDeepfakeScanner:
                 )
                 report.frame_results.append(fr)
                 report.sampled_frames = len(report.frame_results)
+
+                if (
+                    real_physics_active
+                    and phys_o is not None
+                    and bool(phys_o.evidence_summary.get("chroma_420_detected"))
+                ):
+                    any_c420 = True
+                    if 1 <= picked_index < total - 1:
+                        if cap_adj is None:
+                            cap_adj = cv2.VideoCapture(str(p))
+                        if cap_adj.isOpened():
+                            adj_cur, f_m1, f_0, f_p1 = _advance_triplet_capture(
+                                cap_adj, adj_buf, adj_cur, picked_index
+                            )
+                            if f_m1 is not None and f_0 is not None and f_p1 is not None:
+                                trip = _triplet_shimmer_420(
+                                    f_m1,
+                                    f_0,
+                                    f_p1,
+                                    detect_max_side=self._detect_max_side(),
+                                )
+                                if trip is not None:
+                                    c420_triplets[len(report.frame_results) - 1] = trip
+
                 if frame_cb is not None:
                     frame_cb(fr, frame)
+
+            if cap_adj is not None:
+                cap_adj.release()
+                cap_adj = None
+
+            c420_temporal_meta: dict[str, Any] = {}
+            if any_c420 and real_physics_active and not was_cancelled:
+                vs_raw = self.cfg.raw.get("video_scan", {})
+                hp_lo = float(self.cfg.value("video_scan", "temporal_hp_shimmer_low")) if "temporal_hp_shimmer_low" in vs_raw else 1.45
+                hp_hi = max(hp_lo + 1e-4, float(self.cfg.value("video_scan", "temporal_hp_shimmer_high")) if "temporal_hp_shimmer_high" in vs_raw else 1.90)
+                aly_lo = float(self.cfg.value("video_scan", "temporal_aly_shimmer_low")) if "temporal_aly_shimmer_low" in vs_raw else 1.62
+                aly_hi = max(aly_lo + 1e-4, float(self.cfg.value("video_scan", "temporal_aly_shimmer_high")) if "temporal_aly_shimmer_high" in vs_raw else 2.15)
+                pulse_lo = float(self.cfg.value("video_scan", "temporal_pulse_jitter_low")) if "temporal_pulse_jitter_low" in vs_raw else 1.54
+                pulse_hi = max(pulse_lo + 1e-4, float(self.cfg.value("video_scan", "temporal_pulse_jitter_high")) if "temporal_pulse_jitter_high" in vs_raw else 1.86)
+                t_prom = float(self.cfg.value("video_scan", "temporal_promote_thresh")) if "temporal_promote_thresh" in vs_raw else 0.60
+                real_t = float(self.cfg.value("deepfake_physics", "real_thresh"))
+
+                pulse_jit = _compute_video_pulse_jitter(p)
+                hp_vals = [v[0] for v in c420_triplets.values()]
+                aly_vals = [v[1] for v in c420_triplets.values()]
+                mean_hp = float(np.mean(hp_vals)) if hp_vals else None
+                mean_aly = float(np.mean(aly_vals)) if aly_vals else None
+                s_pulse = (
+                    float(np.clip((pulse_jit - pulse_lo) / (pulse_hi - pulse_lo), 0.0, 1.0))
+                    if pulse_jit is not None
+                    else 0.0
+                )
+                c420_temporal_meta = {
+                    "c420_temporal_active": True,
+                    "hp_shimmer_mean": round(mean_hp, 4) if mean_hp is not None else None,
+                    "aly_shimmer_mean": round(mean_aly, 4) if mean_aly is not None else None,
+                    "pulse_jitter": round(pulse_jit, 4) if pulse_jit is not None else None,
+                }
+
+                strong_hp = mean_hp is not None and mean_hp >= hp_lo + 0.12
+                strong_pulse = pulse_jit is not None and pulse_jit >= pulse_lo + 0.10
+                if strong_hp or strong_pulse:
+                    promoted_420 = False
+                    for pos, fr_item in enumerate(report.frame_results):
+                        po = next((o for o in fr_item.outcomes if o.spec == "deepfake_physics"), None)
+                        if po is None or po.score is None:
+                            continue
+                        trip = c420_triplets.get(pos)
+                        s_hp_i = (
+                            float(np.clip((trip[0] - hp_lo) / (hp_hi - hp_lo), 0.0, 1.0))
+                            if trip is not None
+                            else (float(np.clip((mean_hp - hp_lo) / (hp_hi - hp_lo), 0.0, 1.0)) if mean_hp is not None else 0.0)
+                        )
+                        s_aly_i = (
+                            float(np.clip((trip[1] - aly_lo) / (aly_hi - aly_lo), 0.0, 1.0))
+                            if trip is not None
+                            else (float(np.clip((mean_aly - aly_lo) / (aly_hi - aly_lo), 0.0, 1.0)) if mean_aly is not None else 0.0)
+                        )
+                        t_comb = max(
+                            float(po.score),
+                            float(np.clip(0.55 * s_hp_i + 0.25 * s_aly_i + 0.20 * s_pulse, 0.0, 1.0)),
+                            0.85 * s_pulse if (mean_hp is None or mean_hp < hp_lo) else 0.0,
+                        )
+                        po.score = round(t_comb, 4)
+                        po.evidence_summary["c420_temporal_score"] = po.score
+                        if trip is not None:
+                            po.evidence_summary["hp_shimmer"] = round(trip[0], 4)
+                            po.evidence_summary["aly_shimmer"] = round(trip[1], 4)
+                        if t_comb >= t_prom:
+                            po.verdict = Verdict.SUSPICIOUS_INDICATION
+                            fr_item.verdict = Verdict.SUSPICIOUS_INDICATION
+                            fr_item.warnings.append(
+                                f"deepfake_physics (temporal 4:2:0): điểm {t_comb:.2f} — "
+                                f"rung vi cấu trúc/nhịp màu liên khung trên video nén 4:2:0 (khung {fr_item.frame_index})"
+                            )
+                            promoted_420 = True
+                    if promoted_420:
+                        report.limitations.append(
+                            "trên video nén 4:2:0 đã phát hiện bất thường rung vi cấu trúc ổn định đầu "
+                            "và/hoặc nhịp màu liên khung (temporal 4:2:0 physics)"
+                        )
+                elif (
+                    len(c420_triplets) >= 4
+                    and mean_hp is not None
+                    and mean_hp <= hp_lo - 0.12
+                    and pulse_jit is not None
+                    and pulse_jit <= pulse_lo - 0.06
+                    and all(
+                        (po.score is not None and po.score <= real_t)
+                        for fr_item in report.frame_results
+                        for po in fr_item.outcomes
+                        if po.spec == "deepfake_physics"
+                    )
+                ):
+                    cleared_420 = False
+                    for fr_item in report.frame_results:
+                        unres = [
+                            o
+                            for o in fr_item.outcomes
+                            if o.verdict not in {Verdict.NO_INDICATION, Verdict.NOT_APPLICABLE}
+                        ]
+                        if unres and all(
+                            o.spec == "deepfake_ml"
+                            and o.verdict is Verdict.INCONCLUSIVE
+                            and (o.score is None or o.score < 0.70)
+                            for o in unres
+                        ):
+                            fr_item.verdict = Verdict.NO_INDICATION
+                            cleared_420 = True
+                    if cleared_420:
+                        report.limitations.append(
+                            "tính liên tục quang-thời gian liên khung ổn định trên video 4:2:0 "
+                            "phủ quyết vùng xám nhẹ của deepfake_ml"
+                        )
 
             if was_cancelled:
                 report.cancelled = True
@@ -756,6 +1046,7 @@ class VideoDeepfakeScanner:
                     if len(phys_scores) >= 2
                     else None
                 ),
+                **c420_temporal_meta,
             }
 
             sampled = max(len(report.frame_results), 1)
@@ -768,6 +1059,8 @@ class VideoDeepfakeScanner:
                 progress_cb(1.0, "done")
             return report
         finally:
+            if cap_adj is not None:
+                cap_adj.release()
             cap.release()
 
     # ---------------------------------------------------------------- helpers

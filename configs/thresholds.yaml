@@ -131,6 +131,13 @@ video_scan:
   # dùng trong detect_exposure_warning của camera; 0 = tắt lọc.
   min_sharpness: { value: 35.0, unit: laplacian-var, source: "default — đồng bộ ngưỡng mờ camera (detect_exposure_warning); chưa hiệu chuẩn trên video có nhãn", range: [0.0, 2000.0] }
   sharpness_retries: { value: 4, unit: frames, source: "default — số khung đọc thêm để né khung mờ", range: [0, 12] }
+  temporal_hp_shimmer_low: { value: 1.45, source: "calibrated:mp4v-420-triplet-20261203 — real mp4v mean 1.221, neural swap mean 1.819", range: [1.0, 3.0] }
+  temporal_hp_shimmer_high: { value: 1.90, source: "calibrated:mp4v-420-triplet-20261203 — bão hòa rung vi cấu trúc bậc 2 theo khung đầu ổn định", range: [1.2, 4.0] }
+  temporal_aly_shimmer_low: { value: 1.62, source: "calibrated:mp4v-420-triplet-20261203 — real mp4v mean 1.359, neural swap mean 2.137", range: [1.0, 3.5] }
+  temporal_aly_shimmer_high: { value: 2.15, source: "calibrated:mp4v-420-triplet-20261203 — bão hòa dao động độ chói bậc 2 nội vùng mặt", range: [1.2, 4.5] }
+  temporal_pulse_jitter_low: { value: 1.54, source: "calibrated:mp4v-420-pulse-20261203 — real mp4v 1.411, neural 1.691, Poisson 1.848", range: [1.0, 3.0] }
+  temporal_pulse_jitter_high: { value: 1.86, source: "calibrated:mp4v-420-pulse-20261203 — bão hòa lệch nhịp màu Lab má vs nền (FakeCatcher)", range: [1.2, 4.0] }
+  temporal_promote_thresh: { value: 0.60, source: "calibrated:mp4v-420-20261203 — ngưỡng đẩy SUSPICIOUS trên khung 4:2:0 có xác nhận chuỗi thời gian", range: [0.3, 1.0] }
 
 deepfake_physics:
   fake_thresh: { value: 0.60, source: "calibrated:native-cfa-srm-20261202 — 0% FPR trên burst/video camera thật, 100% TPR trên HyperSwap/GFPGAN/InSwapper lossless", range: [0.3, 1.0] }
@@ -147,6 +154,10 @@ deepfake_physics:
   bag_gap_high: { value: 0.18, source: "calibrated:mjpg-bag8-20261202 — bão hòa đứt gãy lưới khối 8x8 MJPG/JPEG", range: [0.05, 0.8] }
   xray_gap_low: { value: 0.090, source: "calibrated:facexray-seam-20261202 — Face X-ray 15px BiSeNet border CFA jump: real <= 0.078, swap up to 0.286", range: [0.02, 0.5] }
   xray_gap_high: { value: 0.22, source: "calibrated:facexray-seam-20261202 — bão hòa bước nhảy CFA qua ranh giới giải phẫu", range: [0.05, 0.8] }
+  dwt_def_low: { value: 0.065, source: "calibrated:jpg72-haar-dwt-20261203 — real JPEG 4:2:0 max 0.056, neural warp attenuation up to 0.263", range: [0.01, 0.5] }
+  dwt_def_high: { value: 0.18, source: "calibrated:jpg72-haar-dwt-20261203 — bão hòa suy hao sóng con chéo HH1/HH2 do warpAffine", range: [0.05, 0.6] }
+  dct_def_low: { value: 0.005, source: "calibrated:jpg72-dct8-20261203 — lệch tỷ lệ hệ số AC DCT 8x8 triệt tiêu", range: [-0.05, 0.2] }
+  dct_def_high: { value: 0.035, source: "calibrated:jpg72-dct8-20261203 — bão hòa lệch độ thưa lượng tử DCT 8x8", range: [0.01, 0.4] }
   chroma_420_ratio_thresh: { value: 0.55, source: "calibrated:mp4v-vs-mjpg-20261202 — true 4:2:0 / mp4v <= 0.45, webcam MJPG FFV1 >= 0.67", range: [0.3, 0.95] }
   detect_max_side: { value: 1280, unit: px, source: "default — cap cạnh YuNet detection; đo CFA/SRM trên pixel gốc chưa warp" }
   max_faces: { value: 4, unit: faces, source: "default — số khuôn mặt tối đa phân tích", range: [1, 16] }

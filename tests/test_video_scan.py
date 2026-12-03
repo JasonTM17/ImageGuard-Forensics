@@ -490,3 +490,120 @@ def test_intact_sensor_clears_ood_ml_gray_zone_and_service_demotes(
     ml_res = next(r for r in rep.methods if r.method is MethodName.DEEPFAKE_ML)
     assert ml_res.verdict is Verdict.INCONCLUSIVE
     assert ml_res.evidence.get("corroboration_demoted") is True
+
+
+def test_420_blind_physics_does_not_veto_ml_suspicious(
+    monkeypatch: pytest.MonkeyPatch,
+    face_video: Path,
+    tmp_path: Path,
+) -> None:
+    """Khi chroma_420_detected=True, deepfake_physics không được phủ quyết SUSPICIOUS của deepfake_ml."""
+    import imageguard.forensics.video.scan as scanmod
+    import imageguard.services.analysis_service as svcmod
+    from imageguard.core.enums import MethodName
+    from imageguard.core.models import AlgorithmResult
+    from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
+
+    class _FakeMlSus:
+        def analyze(self, _doc, _cfg, _cancel=None):
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_ML,
+                verdict=Verdict.SUSPICIOUS_INDICATION,
+                score=0.82,
+                score_definition="fake-ml-sus",
+            )
+
+    class _FakePhys420:
+        def analyze(self, _doc, _cfg, _cancel=None):
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_PHYSICS,
+                verdict=Verdict.NO_INDICATION,
+                score=0.05,
+                score_definition="fake-phys-420",
+                evidence={"sensor_intact": False, "chroma_420_detected": True},
+            )
+
+    monkeypatch.setattr(scanmod, "_spec_availability", lambda _s: (True, "ok"))
+    monkeypatch.setattr(
+        scanmod,
+        "load_method",
+        lambda spec: _FakePhys420() if spec == "deepfake_physics" else _FakeMlSus(),
+    )
+    vid_rep = VideoDeepfakeScanner(load_thresholds()).scan(
+        face_video,
+        methods=["deepfake_physics", "deepfake_ml"],
+        max_frames=3,
+    )
+    assert not isinstance(vid_rep, ErrorResult)
+    assert vid_rep.overall_screening is Verdict.SUSPICIOUS_INDICATION
+
+    img_p = tmp_path / "jpg420.png"
+    cv2.imwrite(str(img_p), np.zeros((64, 64, 3), dtype=np.uint8))
+    monkeypatch.setattr(
+        svcmod,
+        "load_method",
+        lambda spec: _FakePhys420() if spec == "deepfake_physics" else _FakeMlSus(),
+    )
+    img_rep = AnalysisService().analyze(
+        AnalysisRequest(
+            img_p,
+            methods=["deepfake_physics", "deepfake_ml"],
+            include_exif=False,
+        )
+    )
+    assert img_rep.overall_verdict is Verdict.SUSPICIOUS_INDICATION
+    ml_res = next(r for r in img_rep.methods if r.method is MethodName.DEEPFAKE_ML)
+    assert ml_res.verdict is Verdict.SUSPICIOUS_INDICATION
+
+
+def test_mp4_420_spatiotemporal_control_catches_fake_and_clears_real(tmp_path: Path) -> None:
+    """Trên video MP4 4:2:0 thật có chuyển động, bộ lọc thời gian tách sạch thật vs Poisson swap."""
+    src_mkv = Path("data/camera_demo/dev0_recorded.mkv")
+    donor_p = Path("data/deepfake-coc-pilot/case-03.png")
+    if not src_mkv.is_file() or not donor_p.is_file():
+        pytest.skip("Thiếu clip camera dev0_recorded.mkv hoặc mặt nguồn CoC")
+    from imageguard.evaluation.video_deepfake_demo import synthesize_face_swap_video
+    from imageguard.forensics.ml.face_detect import yunet_integrity_error
+
+    if yunet_integrity_error() is not None:
+        pytest.skip("Thiếu YuNet ONNX")
+
+    cap = cv2.VideoCapture(str(src_mkv))
+    if not cap.isOpened():
+        pytest.skip("Không mở được dev0_recorded.mkv")
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    mp4_real = tmp_path / "real_36.mp4"
+    wr = cv2.VideoWriter(str(mp4_real), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (w, h))
+    if not wr.isOpened():
+        cap.release()
+        pytest.skip("codec mp4v không khả dụng")
+    for _ in range(36):
+        ok, fr = cap.read()
+        if not ok:
+            break
+        wr.write(fr)
+    wr.release()
+    cap.release()
+
+    donor = cv2.imread(str(donor_p))
+    assert donor is not None
+    mp4_fake = tmp_path / "fake_poisson_36.mp4"
+    synthesize_face_swap_video(
+        mp4_real, mp4_fake, donor, engine="poisson", smooth_skin=True, lossless=False
+    )
+
+    scanner = VideoDeepfakeScanner(load_thresholds())
+    real_rep = scanner.scan(
+        mp4_real, methods=["deepfake_physics", "deepfake", "deepfake_screen"], max_frames=8
+    )
+    fake_rep = scanner.scan(
+        mp4_fake, methods=["deepfake_physics", "deepfake", "deepfake_screen"], max_frames=8
+    )
+    assert not isinstance(real_rep, ErrorResult)
+    assert not isinstance(fake_rep, ErrorResult)
+    assert real_rep.overall_screening is not Verdict.SUSPICIOUS_INDICATION
+    assert len(real_rep.suspicious_frame_indices) == 0
+    assert real_rep.temporal_summary.get("c420_temporal_active") is True
+    assert fake_rep.overall_screening is Verdict.SUSPICIOUS_INDICATION
+    assert fake_rep.temporal_summary.get("c420_temporal_active") is True
