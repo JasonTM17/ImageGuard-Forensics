@@ -106,7 +106,7 @@ def test_real_captures_vs_neural_swap_separation() -> None:
         assert r_fake.mask is not None and np.any(r_fake.mask > 0)
         assert r_fake.heatmap is not None and r_fake.heatmap.shape == fake_img.shape[:2]
         assert r_fake.heatmap.dtype == np.float32
-        assert 0.0 <= float(r_fake.heatmap.min()) and float(r_fake.heatmap.max()) <= 1.0
+        assert float(r_fake.heatmap.min()) >= 0.0 and float(r_fake.heatmap.max()) <= 1.0
         assert "bag8_gap" in r_fake.evidence and "xray_seam_gap" in r_fake.evidence
         assert {"s_cfa", "s_cd", "s_fft", "s_grid", "s_bag", "s_xray"} <= set(
             r_fake.evidence["components"]
@@ -117,10 +117,12 @@ def test_real_captures_vs_neural_swap_separation() -> None:
             r_gfp = detector.analyze(_doc(fake_gfp), cfg)
             assert r_gfp.verdict is Verdict.SUSPICIOUS_INDICATION
             assert r_gfp.score is not None and r_gfp.score >= 0.60
-            assert r_gfp.heatmap is not None and r_gfp.heatmap.shape == fake_gfp.shape[:2]
+            assert (
+                r_gfp.heatmap is not None and r_gfp.heatmap.shape == fake_gfp.shape[:2]
+            )
 
 
-def test_420_resampling_wavelet_cues_zero_fpr_on_real_jpegs(tmp_path: Path) -> None:
+def test_420_resampling_wavelet_cues_zero_fpr_on_real_jpegs() -> None:
     if yunet_integrity_error() is not None:
         pytest.skip("Thiếu YuNet ONNX")
     captures = sorted(Path("data/captures").glob("*.png"))
@@ -152,4 +154,6 @@ def test_420_resampling_wavelet_cues_zero_fpr_on_real_jpegs(tmp_path: Path) -> N
         img_420 = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2BGR)
         res_420 = detector.analyze(_doc(img_420), cfg)
         assert res_420.evidence.get("chroma_420_detected") is True
-        assert res_420.verdict is not Verdict.SUSPICIOUS_INDICATION, f"FP on capture #{idx}"
+        assert res_420.verdict is not Verdict.SUSPICIOUS_INDICATION, (
+            f"FP on capture #{idx}"
+        )

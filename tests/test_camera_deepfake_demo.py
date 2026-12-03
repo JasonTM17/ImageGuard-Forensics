@@ -68,7 +68,7 @@ def test_method_enum_mapping_is_complete() -> None:
 def test_camera_control_full_run_offline(tmp_path: Path, monkeypatch) -> None:
     frames, source_bgr = _need_assets()
 
-    def _fake_burst(device_index, warmup, count, interval):
+    def _fake_burst(device_index, _warmup, count, _interval):
         assert device_index == 0 and count == len(frames)
         return list(frames), [0.0] * len(frames)
 
@@ -197,7 +197,7 @@ def test_multi_camera_control_runs_each_device_offline(
     """Đa camera: mỗi device một vòng đối chứng, evidence subdir riêng."""
     frames, source_bgr = _need_assets()
 
-    def _fake_burst(device_index, warmup, count, interval):
+    def _fake_burst(_device_index, _warmup, _count, _interval):
         # hai thiết bị trả cùng burst: test chỉ cần tách evidence/subdir
         # theo device (đổi màu da kiểu đảo kênh làm cues đi nhánh chậm bất thường)
         return list(frames), [0.0] * len(frames)
@@ -243,7 +243,7 @@ def test_multi_camera_one_failure_does_not_stop_others(
     """Camera USB bận: ghi failures, camera 0 vẫn chạy trọn vòng."""
     frames, source_bgr = _need_assets()
 
-    def _fake_burst(device_index, warmup, count, interval):
+    def _fake_burst(device_index, _warmup, _count, _interval):
         if device_index == 1:
             raise RuntimeError("camera bị chiếm dụng")
         return list(frames), [0.0] * len(frames)

@@ -39,8 +39,68 @@ from imageguard.evaluation.face_swap_demo import (
 )
 from imageguard.forensics.ml.face_detect import yunet_integrity_error
 from imageguard.forensics.video import VideoDeepfakeScanner, VideoScanReport
+from imageguard.ui.strings import VERDICT_LABEL
 
 ProgressCB = Any  # Callable[[float, str], None] | None
+
+
+def probe_video_metadata(video_path: str | Path) -> dict[str, Any]:
+    """Đọc nhanh siêu dữ liệu video (số khung, FPS, độ phân giải, thời lượng)."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return {
+            "opened": False,
+            "frame_count": 0,
+            "fps": 0.0,
+            "width": 0,
+            "height": 0,
+            "duration_s": 0.0,
+        }
+    try:
+        frame_count = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        width = max(0, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0))
+        height = max(0, int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0))
+        duration_s = frame_count / fps if (frame_count > 0 and fps > 0) else 0.0
+        return {
+            "opened": True,
+            "frame_count": frame_count,
+            "fps": round(fps, 2),
+            "width": width,
+            "height": height,
+            "duration_s": round(duration_s, 2),
+        }
+    finally:
+        cap.release()
+
+
+def estimate_video_control_seconds(
+    frame_count: int,
+    *,
+    engine: str,
+    max_synth_frames: int | None = None,
+    max_scan_frames: int = 48,
+) -> tuple[int, float]:
+    """Ước lượng số khung sẽ tổng hợp và thời gian chạy CPU thô (giây)."""
+    cap_n = (
+        int(max_synth_frames)
+        if (max_synth_frames is not None and max_synth_frames > 0)
+        else None
+    )
+    if frame_count > 0:
+        eff_synth = min(frame_count, cap_n) if cap_n is not None else frame_count
+    else:
+        eff_synth = cap_n or 0
+    sec_per_frame = 1.5 if engine == "neural" else 0.35
+    scan_frames = (
+        min(frame_count, max_scan_frames) if frame_count > 0 else max_scan_frames
+    )
+    fake_scan_frames = (
+        min(eff_synth, max_scan_frames) if eff_synth > 0 else max_scan_frames
+    )
+    est_s = eff_synth * sec_per_frame + (scan_frames + fake_scan_frames) * 0.25
+    return eff_synth, round(est_s, 1)
+
 
 CONTROL_DISCLAIMER = (
     "Đối chứng khép kín trên chính video đầu vào: bản gốc vs bản gắn mặt "
@@ -123,6 +183,179 @@ def _open_video_writer(
     )
 
 
+def _init_video_swap_engine(
+    source_bgr: np.ndarray,
+    engine: str,
+    fps: float | None = None,
+    *,
+    swap_goal: str = "identity",
+) -> tuple[Any, Any, Any, Any, int]:
+    """Khởi tạo swapper/source theo engine ``neural`` hoặc ``poisson``."""
+    if engine == "neural":
+        from imageguard.evaluation.neural_swap import OneEuroLandmarkFilter
+        from imageguard.evaluation.swap_goals import build_swapper
+
+        swapper, default_boost = build_swapper(swap_goal)
+        neural_src = swapper.prepare_source(source_bgr)
+        euro = OneEuroLandmarkFilter(fps=fps) if fps is not None else None
+        return swapper, neural_src, euro, None, default_boost
+    return (
+        None,
+        None,
+        None,
+        prepare_source_face(source_bgr, label="video-demo-source"),
+        1,
+    )
+
+
+def _swap_single_video_frame(
+    frame: np.ndarray,
+    neural_swapper: Any,
+    neural_source: Any,
+    euro_filter: Any,
+    prepared: Any,
+    *,
+    blend_mode: str,
+    smooth_skin: bool,
+    detect_max_side: int,
+    enhance_realism: bool,
+    boost: int,
+    enhance: bool,
+) -> tuple[np.ndarray, dict[str, Any] | None]:
+    """Ghép mặt cho 1 khung video; trả ``(khung gốc, None)`` nếu không bám được mặt."""
+    try:
+        if neural_swapper is not None:
+            return neural_swapper.swap(
+                frame,
+                neural_source,
+                boost=boost,
+                landmark_filter=euro_filter,
+                enhance=enhance,
+            )
+        return synthesize_face_swap_prepared(
+            frame,
+            prepared,
+            blend_mode=blend_mode,
+            smooth_skin=smooth_skin,
+            detect_max_side=detect_max_side,
+            enhance_realism=enhance_realism,
+            preserve_glasses=True,
+            glasses_mode="full",
+        )
+    except ValueError:
+        return frame, None
+
+
+def _emit_stream_progress(
+    progress_cb: ProgressCB, total: int, target_est: int, prog_step: int
+) -> None:
+    if progress_cb is None:
+        return
+    should_tick = total == 1 or total % prog_step == 0 or total == target_est
+    if not should_tick:
+        return
+    if target_est > 0:
+        progress_cb(
+            min(0.95, total / target_est),
+            f"ghép mặt khung {total}/{target_est}",
+        )
+    else:
+        progress_cb(0.5, f"ghép mặt khung {total}")
+
+
+def _swap_video_stream(
+    cap: Any,
+    writer: Any,
+    neural_swapper: Any,
+    neural_source: Any,
+    euro_filter: Any,
+    prepared: Any,
+    *,
+    blend_mode: str,
+    smooth_skin: bool,
+    detect_max_side: int,
+    enhance_realism: bool,
+    boost: int,
+    enhance: bool,
+    max_synth_frames: int | None,
+    progress_cb: ProgressCB,
+    cancel: threading.Event | None,
+) -> dict[str, Any]:
+    """Chạy vòng lặp gắn mặt từng khung từ ``cap`` và ghi ra ``writer``."""
+    total = with_face = swapped_count = 0
+    sample_orig = sample_swapped = None
+    sample_meta: dict[str, Any] | None = None
+    cancelled_flag = False
+    hit_cap = False
+    total_est = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+    cap_limit = (
+        int(max_synth_frames)
+        if (max_synth_frames is not None and max_synth_frames > 0)
+        else None
+    )
+    target_est = (
+        min(total_est, cap_limit)
+        if (cap_limit is not None and total_est > 0)
+        else (cap_limit or total_est)
+    )
+    prog_step = 2 if neural_swapper is not None else 10
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                cancelled_flag = True
+                break
+            if cap_limit is not None and total >= cap_limit:
+                has_more = (
+                    bool(cap.grab())
+                    if hasattr(cap, "grab")
+                    else (total_est > cap_limit)
+                )
+                hit_cap = has_more
+                break
+            ok, frame = cap.read()
+            if not ok:
+                break
+            total += 1
+            out_frame, fmeta = _swap_single_video_frame(
+                frame,
+                neural_swapper,
+                neural_source,
+                euro_filter,
+                prepared,
+                blend_mode=blend_mode,
+                smooth_skin=smooth_skin,
+                detect_max_side=detect_max_side,
+                enhance_realism=enhance_realism,
+                boost=boost,
+                enhance=enhance,
+            )
+            if fmeta is not None:
+                with_face += 1
+                swapped_count += 1
+                if sample_orig is None:
+                    sample_orig = frame
+                    sample_swapped = out_frame
+                    sample_meta = fmeta
+            writer.write(out_frame)
+            _emit_stream_progress(progress_cb, total, target_est, prog_step)
+    finally:
+        cap.release()
+        writer.release()
+
+    return {
+        "frames_total": total,
+        "frames_with_face": with_face,
+        "frames_swapped": swapped_count,
+        "source_frames_est": total_est,
+        "max_synth_frames": cap_limit,
+        "truncated": hit_cap,
+        "sample_orig": sample_orig,
+        "sample_swapped": sample_swapped,
+        "sample_meta": sample_meta,
+        "cancelled": cancelled_flag,
+    }
+
+
 def synthesize_face_swap_video(
     video_in: str | Path,
     video_out: str | Path,
@@ -133,37 +366,20 @@ def synthesize_face_swap_video(
     detect_max_side: int = 640,
     enhance_realism: bool = False,
     engine: str = "poisson",
-    boost: int = 1,
+    swap_goal: str = "identity",
+    boost: int | None = None,
     enhance: bool = False,
     lossless: bool = False,
+    max_synth_frames: int | None = None,
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Ghép mặt nguồn vào MỌI khung có mặt của video; không mặt → giữ nguyên.
-
-    ``boost`` = pixel-boost neural (2 = nét gấp 2, 4 = tối đa). ``enhance`` = GFPGAN 1.4
-    512px trên từng khung đã swap (nếu đã tải model). ``lossless=True`` ghi FFV1 (.mkv)
-    không nén mất mát để bảo toàn chi tiết pixel và tín hiệu CFA/SRM.
-    """
+    """Ghép mặt nguồn vào từng khung có mặt của video; hỗ trợ giới hạn số khung."""
     err = yunet_integrity_error()
     if err is not None:
         raise ValueError(f"Mô hình YuNet chưa sẵn sàng ({err}).")
     if engine not in {"poisson", "neural"}:
         raise ValueError(f"engine không hỗ trợ: {engine!r} (poisson|neural)")
-    neural_swapper = None
-    neural_source = None
-    euro_filter = None
-    if engine == "neural":
-        from imageguard.evaluation.neural_swap import (
-            NeuralFaceSwapper,
-            OneEuroLandmarkFilter,
-        )
-
-        neural_swapper = NeuralFaceSwapper()
-        neural_source = neural_swapper.prepare_source(source_bgr)
-        prepared = None
-    else:
-        prepared = prepare_source_face(source_bgr, label="video-demo-source")
 
     cap = cv2.VideoCapture(str(video_in))
     if not cap.isOpened():
@@ -175,9 +391,10 @@ def synthesize_face_swap_video(
         cap.release()
         raise ValueError("Không đọc được kích thước khung video.")
 
-    if neural_swapper is not None:
-        euro_filter = OneEuroLandmarkFilter(fps=fps)
-
+    neural_swapper, neural_source, euro_filter, prepared, def_boost = (
+        _init_video_swap_engine(source_bgr, engine, fps=fps, swap_goal=swap_goal)
+    )
+    eff_boost = def_boost if boost is None else int(boost)
     out_req = Path(video_out)
     try:
         writer, codec_used, actual_out = _open_video_writer(
@@ -190,65 +407,31 @@ def synthesize_face_swap_video(
         cap.release()
         raise
 
-    total = with_face = swapped_count = 0
-    sample_orig = sample_swapped = None
-    cancelled_flag = False
-    total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    try:
-        while True:
-            if cancel is not None and cancel.is_set():
-                cancelled_flag = True
-                break
-            ok, frame = cap.read()
-            if not ok:
-                break
-            total += 1
-            try:
-                if neural_swapper is not None:
-                    out_frame, _meta = neural_swapper.swap(
-                        frame,
-                        neural_source,
-                        boost=boost,
-                        landmark_filter=euro_filter,
-                        enhance=enhance,
-                    )
-                else:
-                    out_frame, _meta = synthesize_face_swap_prepared(
-                        frame,
-                        prepared,
-                        blend_mode=blend_mode,
-                        smooth_skin=smooth_skin,
-                        detect_max_side=detect_max_side,
-                        enhance_realism=enhance_realism,
-                    )
-            except ValueError:
-                # khung không có mặt (hoặc affine hỏng) → giữ nguyên khung
-                out_frame = frame
-            else:
-                with_face += 1
-                swapped_count += 1
-                if sample_orig is None:
-                    sample_orig = frame
-                    sample_swapped = out_frame
-            writer.write(out_frame)
-            if progress_cb is not None and total_est > 0 and total % 10 == 0:
-                progress_cb(min(0.95, total / total_est), f"ghép mặt khung {total}")
-    finally:
-        cap.release()
-        writer.release()
-
+    stream_res = _swap_video_stream(
+        cap,
+        writer,
+        neural_swapper,
+        neural_source,
+        euro_filter,
+        prepared,
+        blend_mode=blend_mode,
+        smooth_skin=smooth_skin,
+        detect_max_side=detect_max_side,
+        enhance_realism=enhance_realism,
+        boost=eff_boost,
+        enhance=enhance,
+        max_synth_frames=max_synth_frames,
+        progress_cb=progress_cb,
+        cancel=cancel,
+    )
     return {
-        "frames_total": total,
-        "frames_with_face": with_face,
-        "frames_swapped": swapped_count,
+        **stream_res,
         "fps": fps,
         "width": width,
         "height": height,
         "codec": codec_used,
+        "boost": eff_boost,
         "video_out": str(actual_out),
-        "sample_orig": sample_orig,
-        "sample_swapped": sample_swapped,
-        "cancelled": cancelled_flag,
     }
 
 
@@ -312,15 +495,32 @@ def _markdown_report(
     if payload.get("engine") == "neural":
         boost_n = payload.get("boost", 1)
         gfp_state = "on" if payload.get("enhance") else "off"
-        swap_desc = f"neural HyperSwap/InSwapper, boost={boost_n}, GFPGAN={gfp_state}"
+        goal_txt = payload.get("swap_goal", "identity")
+        swap_desc = f"neural ({goal_txt}), boost={boost_n}, GFPGAN={gfp_state}"
     else:
         swap_desc = f"{payload['blend_mode']}, smooth={payload['smooth_skin']}"
+    cap_note = ""
+    if synth.get("truncated"):
+        src_n = synth.get("source_frames_est") or "?"
+        cap_note = f" (giới hạn demo {synth['frames_total']}/{src_n} khung đầu)"
     lines.append(
         f"- Ghép mặt: {synth['frames_swapped']}/{synth['frames_total']} khung có mặt "
-        f"đã swap ({swap_desc})"
+        f"đã swap ({swap_desc}){cap_note}"
     )
+    fit = payload.get("face_fit")
+    if isinstance(fit, dict) and any(
+        fit.get(k) is not None for k in ("cos_src", "drift_px", "ssim")
+    ):
+        cs_s = _fmt_score(fit.get("cos_src"))
+        ct_s = _fmt_score(fit.get("cos_tgt"))
+        lines.append(
+            f"- Định lượng khớp mặt: ArcFace cos_src={cs_s} / cos_tgt={ct_s} · "
+            f"trôi mốc={_fmt_score(fit.get('drift_px'))} px · "
+            f"SSIM nền={_fmt_score(fit.get('ssim'))}"
+        )
     lines.append(
-        f"- Bộ dò: {', '.join(payload['methods'])} · {payload['max_frames']} khung lấy mẫu"
+        f"- Bộ dò: {', '.join(payload['methods'])} · "
+        f"{payload['max_frames']} khung lấy mẫu"
     )
     lines.append("")
     lines.append("## Kết quả hai chân")
@@ -339,9 +539,9 @@ def _markdown_report(
     spec_list = payload["methods"]
     lines.append(
         "| Bộ dò | "
-        + " | ".join(f"TB {l.label}" for l in legs)
+        + " | ".join(f"TB {leg.label}" for leg in legs)
         + " | "
-        + " | ".join(f"Max {l.label}" for l in legs)
+        + " | ".join(f"Max {leg.label}" for leg in legs)
         + " |"
     )
     lines.append("| --- " * (1 + 2 * len(legs)) + "|")
@@ -364,8 +564,14 @@ def _markdown_report(
         "không quét toàn bộ khung."
     )
     if payload.get("engine") == "neural":
+        goal_desc = (
+            "InSwapper-128 (Identity-First)"
+            if payload.get("swap_goal", "identity") == "identity"
+            else "HyperSwap-256"
+        )
+        gfp_desc = " + GFPGAN" if payload.get("enhance") else ""
         lines.append(
-            "- Ghép mặt neural (HyperSwap 256 + GFPGAN) là kịch bản hiện đại tự tạo; "
+            f"- Ghép mặt neural ({goal_desc}{gfp_desc}) là kịch bản hiện đại tự tạo; "
             "kết quả không thay cho đánh giá dataset độc lập."
         )
     else:
@@ -377,158 +583,89 @@ def _markdown_report(
     return "\n".join(lines)
 
 
-def run_video_deepfake_control(
-    video_path: str | Path,
-    out_dir: str | Path,
-    *,
-    source_bgr: np.ndarray,
-    methods: list[str] | None = None,
-    max_frames: int = 48,
-    cfg: ThresholdSet | None = None,
-    blend_mode: str = "poisson",
-    smooth_skin: bool = True,
-    enhance_realism: bool = False,
-    engine: str = "poisson",
-    boost: int = 1,
-    enhance: bool = False,
-    lossless: bool = False,
-    progress_cb: ProgressCB = None,
-    cancel: threading.Event | None = None,
-) -> dict[str, Any]:
-    """Chạy trọn vòng đối chứng và xuất evidence pack (JSON + MD + plate).
-
-    Trả payload tổng hợp (cùng cấu trúc file JSON). Raise ``ValueError``
-    cho lỗi hạ tầng (YuNet/codec/video hỏng) — caller (CLI/GUI) quyết định
-    cách hiển thị. ``enhance_realism=True`` bật chế độ khó: gắn mặt có
-    khôi phục vi kết cấu + khớp hạt nhiễu (xem face_swap_demo).
-    """
-    video = Path(video_path)
-    if engine not in {"poisson", "neural"}:
-        raise ValueError(f"engine không hỗ trợ: {engine!r} (poisson|neural)")
-    if not video.is_file():
-        raise ValueError(f"Không phải file tồn tại: {video.name}")
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    cfg = cfg or load_thresholds()
-    scanner = VideoDeepfakeScanner(cfg)
-    methods = methods or [
-        "deepfake_physics",
-        "deepfake",
-        "deepfake_ml",
-        "deepfake_screen",
-    ]
-
-    def _p(frac: float, stage: str) -> None:
-        if progress_cb is not None:
-            progress_cb(frac, stage)
-
-    # --- chân 1: quét bản gốc ---
-    _p(0.02, "quét video gốc")
-    clean_scan = scanner.scan(
-        video, methods=methods, max_frames=max_frames, cancel=cancel
+def _scan_control_leg(
+    scanner: VideoDeepfakeScanner,
+    label: str,
+    target_path: Path,
+    methods: list[str],
+    max_frames: int,
+    cancel: threading.Event | None,
+) -> tuple[VideoScanReport, ControlLeg]:
+    """Quét một nhánh video (gốc hoặc deepfake) và chuyển đổi thành ``ControlLeg``."""
+    report = scanner.scan(
+        target_path, methods=methods, max_frames=max_frames, cancel=cancel
     )
-    if isinstance(clean_scan, ErrorResult):
+    if isinstance(report, ErrorResult):
         # union-result handling (scan trả ErrorResult | Report), không phải
         # type-check tham số — ValueError đúng ngữ nghĩa lỗi runtime có mã.
         raise ValueError(  # noqa: TRY004
-            f"Quét bản gốc thất bại: {clean_scan.code.value} — {clean_scan.message}"
+            f"Quét bản {label} thất bại: {report.code.value} — {report.message}"
         )
-    clean_leg = _leg_from_scan("goc", video, clean_scan)
+    return report, _leg_from_scan(label, target_path, report)
 
-    # --- tổng hợp bản deepfake ---
-    fake_ext = ".mkv" if lossless else ".mp4"
-    fake_path = out / f"{video.stem}_deepfake{fake_ext}"
-    _p(0.35, "tổng hợp ghép mặt từng khung")
-    synth = synthesize_face_swap_video(
-        video,
-        fake_path,
-        source_bgr,
-        blend_mode=blend_mode,
-        smooth_skin=smooth_skin,
-        enhance_realism=enhance_realism,
-        engine=engine,
-        boost=boost,
-        enhance=enhance,
-        lossless=lossless,
-        progress_cb=lambda f, s: _p(0.35 + 0.3 * f, s),
-        cancel=cancel,
-    )
-    fake_path = Path(synth.get("video_out", fake_path))
-    if synth["frames_swapped"] == 0:
-        raise ValueError(
-            "Không khung nào có mặt để ghép — chọn video có khuôn mặt rõ ràng."
-        )
 
-    # --- chân 2: quét bản deepfake ---
-    _p(0.7, "quét video deepfake")
-    fake_scan = scanner.scan(
-        fake_path, methods=methods, max_frames=max_frames, cancel=cancel
-    )
-    if isinstance(fake_scan, ErrorResult):
-        # union-result handling, xem chú thích ở chân gốc phía trên.
-        raise ValueError(  # noqa: TRY004
-            f"Quét bản deepfake thất bại: {fake_scan.code.value} — {fake_scan.message}"
-        )
-    fake_leg = _leg_from_scan("deepfake", fake_path, fake_scan)
-
-    legs = [clean_leg, fake_leg]
-    payload: dict[str, Any] = {
-        "kind": "video_deepfake_control",
-        "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "tool_version": __version__,
-        "video_name": video.name,
-        "video_bytes": video.stat().st_size,
-        "methods": list(clean_scan.methods),
-        "max_frames": max_frames,
-        "blend_mode": blend_mode,
-        "smooth_skin": smooth_skin,
-        "enhance_realism": enhance_realism,
-        "engine": engine,
-        "boost": boost,
-        "enhance": enhance,
-        "lossless": lossless,
-        "synth": {
-            "frames_total": synth["frames_total"],
-            "frames_with_face": synth["frames_with_face"],
-            "frames_swapped": synth["frames_swapped"],
-            "fake_video": fake_path.name,
-            "fake_video_sha256": fake_leg.video_sha256,
-        },
-        "legs": [_leg_to_dict(leg) for leg in legs],
-        "disclaimer": CONTROL_DISCLAIMER,
-    }
-
-    # --- evidence pack: JSON + Markdown + plate ---
+def _write_video_control_artifacts(
+    out: Path,
+    video: Path,
+    fake_path: Path,
+    clean_scan: VideoScanReport,
+    legs: list[ControlLeg],
+    synth: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    donor_bgr: np.ndarray | None = None,
+    sample_mask: np.ndarray | None = None,
+    sample_heatmap: np.ndarray | None = None,
+) -> None:
+    """Xuất JSON, Markdown và bảng đối chứng PNG cho vòng kiểm chứng video."""
+    clean_leg, fake_leg = legs[0], legs[1]
     json_path = out / f"{video.stem}_control.json"
-    json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=1),
-        encoding="utf-8",
-    )
     md_path = out / f"{video.stem}_control.md"
     md_path.write_text(_markdown_report(legs, synth, payload), encoding="utf-8")
 
     plate_path = None
     if synth["sample_orig"] is not None and synth["sample_swapped"] is not None:
+        clean_vi = VERDICT_LABEL.get(clean_leg.overall, clean_leg.overall)
+        fake_vi = VERDICT_LABEL.get(fake_leg.overall, fake_leg.overall)
         orig_lines = [
-            f"Verdict: {clean_leg.overall}",
+            f"Dấu hiệu: {clean_vi}",
             f"Khung nghi vấn: {clean_leg.suspicious_frames}/{clean_leg.sampled_frames}",
         ]
         fake_lines = [
-            f"Verdict: {fake_leg.overall}",
+            f"Dấu hiệu: {fake_vi}",
             f"Khung nghi vấn: {fake_leg.suspicious_frames}/{fake_leg.sampled_frames}",
         ]
+        bar_labels = {
+            "deepfake_physics": "Physics CFA/SRM",
+            "deepfake_ml": "GenConViT-ED",
+            "deepfake_screen": "CoC Xception",
+            "deepfake": "6 trụ cột DIP",
+            "deepfake_ensemble": "Ensemble",
+        }
+        metric_bars: list[tuple[str, float | None, float | None]] = []
         for spec in (clean_scan.methods or [])[:4]:
+            lbl = bar_labels.get(spec, spec)
             orig_lines.append(
-                f"{spec} TB: {_fmt_score(clean_leg.mean_scores.get(spec))}"
+                f"{lbl} TB: {_fmt_score(clean_leg.mean_scores.get(spec))}"
             )
-            fake_lines.append(
-                f"{spec} TB: {_fmt_score(fake_leg.mean_scores.get(spec))}"
+            fake_lines.append(f"{lbl} TB: {_fmt_score(fake_leg.mean_scores.get(spec))}")
+            metric_bars.append(
+                (
+                    lbl,
+                    clean_leg.mean_scores.get(spec),
+                    fake_leg.mean_scores.get(spec),
+                )
             )
         plate = render_before_after_comparison_plate(
             synth["sample_orig"],
             synth["sample_swapped"],
             orig_lines,
             fake_lines,
+            swapped_mask=sample_mask,
+            donor_bgr=donor_bgr,
+            heatmap=sample_heatmap,
+            fit_metrics=payload.get("face_fit"),
+            metric_bars=metric_bars or None,
             title="ImageGuard — Đối chứng Video: bản gốc vs gắn mặt Deepfake",
         )
         plate_path = out / f"{video.stem}_control_plate.png"
@@ -546,6 +683,182 @@ def run_video_deepfake_control(
     json_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=1),
         encoding="utf-8",
+    )
+
+
+def _abort_if_cancelled(
+    cancel: threading.Event | None,
+    flag: bool,
+    stage: str,
+    cleanup_path: Path | None = None,
+) -> None:
+    if flag or (cancel is not None and cancel.is_set()):
+        if cleanup_path is not None:
+            cleanup_path.unlink(missing_ok=True)
+        raise ValueError(f"Đã huỷ đối chứng video trong lúc {stage}.")
+
+
+def _sample_fit_and_heatmap(
+    synth: dict[str, Any],
+    source_bgr: np.ndarray,
+    methods: list[str],
+    eff_cfg: ThresholdSet,
+) -> tuple[dict[str, Any] | None, np.ndarray | None, np.ndarray | None]:
+    if synth["sample_orig"] is None or synth["sample_swapped"] is None:
+        return None, None, None
+    from imageguard.evaluation.swap_goals import compute_facefit_metrics
+
+    face_fit = compute_facefit_metrics(
+        synth["sample_swapped"],
+        source_bgr,
+        synth["sample_orig"],
+        swap_meta=synth.get("sample_meta"),
+    )
+    if "deepfake_physics" not in methods:
+        return face_fit, None, None
+    try:
+        from imageguard.evaluation.camera_deepfake_demo import _sample_physics_heatmap
+
+        mask, heatmap = _sample_physics_heatmap(
+            synth["sample_swapped"], list(methods), eff_cfg
+        )
+        return face_fit, mask, heatmap
+    except Exception:  # noqa: BLE001 - heatmap minh họa bổ sung
+        return face_fit, None, None
+
+
+def run_video_deepfake_control(
+    video_path: str | Path,
+    out_dir: str | Path,
+    *,
+    source_bgr: np.ndarray,
+    methods: list[str] | None = None,
+    max_frames: int = 48,
+    cfg: ThresholdSet | None = None,
+    blend_mode: str = "poisson",
+    smooth_skin: bool = True,
+    enhance_realism: bool = False,
+    engine: str = "poisson",
+    swap_goal: str = "identity",
+    boost: int | None = None,
+    enhance: bool = False,
+    lossless: bool = False,
+    max_synth_frames: int | None = None,
+    progress_cb: ProgressCB = None,
+    cancel: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Chạy trọn vòng đối chứng và xuất evidence pack (JSON + MD + plate)."""
+    video = Path(video_path)
+    if engine not in {"poisson", "neural"}:
+        raise ValueError(f"engine không hỗ trợ: {engine!r} (poisson|neural)")
+    if not video.is_file():
+        raise ValueError(f"Không phải file tồn tại: {video.name}")
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    eff_cfg = cfg or load_thresholds()
+    scanner = VideoDeepfakeScanner(eff_cfg)
+    chosen_methods = methods or [
+        "deepfake_physics",
+        "deepfake",
+        "deepfake_ml",
+        "deepfake_screen",
+    ]
+
+    def _p(frac: float, stage: str) -> None:
+        if progress_cb is not None:
+            progress_cb(frac, stage)
+
+    _p(0.02, "quét video gốc")
+    clean_scan, clean_leg = _scan_control_leg(
+        scanner, "goc", video, chosen_methods, max_frames, cancel
+    )
+    _abort_if_cancelled(
+        cancel, bool(getattr(clean_scan, "cancelled", False)), "quét gốc"
+    )
+
+    fake_ext = ".mkv" if lossless else ".mp4"
+    fake_path = out / f"{video.stem}_deepfake{fake_ext}"
+    _p(0.35, "tổng hợp ghép mặt từng khung")
+    synth = synthesize_face_swap_video(
+        video,
+        fake_path,
+        source_bgr,
+        blend_mode=blend_mode,
+        smooth_skin=smooth_skin,
+        enhance_realism=enhance_realism,
+        engine=engine,
+        swap_goal=swap_goal,
+        boost=boost,
+        enhance=enhance,
+        lossless=lossless,
+        max_synth_frames=max_synth_frames,
+        progress_cb=lambda f, s: _p(0.35 + 0.3 * f, s),
+        cancel=cancel,
+    )
+    fake_path = Path(synth.get("video_out", fake_path))
+    _abort_if_cancelled(
+        cancel, bool(synth.get("cancelled")), "tổng hợp gắn mặt", fake_path
+    )
+    if synth["frames_swapped"] == 0:
+        fake_path.unlink(missing_ok=True)
+        raise ValueError(
+            "Không khung nào có mặt để ghép — chọn video có khuôn mặt rõ ràng."
+        )
+
+    face_fit, sample_mask, sample_heatmap = _sample_fit_and_heatmap(
+        synth, source_bgr, list(clean_scan.methods), eff_cfg
+    )
+
+    _p(0.7, "quét video deepfake")
+    fake_scan, fake_leg = _scan_control_leg(
+        scanner, "deepfake", fake_path, chosen_methods, max_frames, cancel
+    )
+    _abort_if_cancelled(
+        cancel, bool(getattr(fake_scan, "cancelled", False)), "quét deepfake", fake_path
+    )
+
+    legs = [clean_leg, fake_leg]
+    payload: dict[str, Any] = {
+        "kind": "video_deepfake_control",
+        "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "tool_version": __version__,
+        "video_name": video.name,
+        "video_bytes": video.stat().st_size,
+        "methods": list(clean_scan.methods),
+        "max_frames": max_frames,
+        "blend_mode": blend_mode,
+        "smooth_skin": smooth_skin,
+        "enhance_realism": enhance_realism,
+        "engine": engine,
+        "swap_goal": swap_goal,
+        "boost": synth.get("boost", 1 if boost is None else boost),
+        "enhance": enhance,
+        "lossless": lossless,
+        "face_fit": face_fit,
+        "synth": {
+            "frames_total": synth["frames_total"],
+            "frames_with_face": synth["frames_with_face"],
+            "frames_swapped": synth["frames_swapped"],
+            "source_frames_est": synth.get("source_frames_est"),
+            "max_synth_frames": synth.get("max_synth_frames"),
+            "truncated": bool(synth.get("truncated")),
+            "fake_video": fake_path.name,
+            "fake_video_sha256": fake_leg.video_sha256,
+        },
+        "legs": [_leg_to_dict(leg) for leg in legs],
+        "disclaimer": CONTROL_DISCLAIMER,
+    }
+    _write_video_control_artifacts(
+        out,
+        video,
+        fake_path,
+        clean_scan,
+        legs,
+        synth,
+        payload,
+        donor_bgr=source_bgr,
+        sample_mask=sample_mask,
+        sample_heatmap=sample_heatmap,
     )
     _p(1.0, "done")
     return payload

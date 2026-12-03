@@ -44,7 +44,8 @@ def short_face_video(tmp_path: Path) -> Path:
 
 
 def test_synthesize_face_swap_video_swaps_every_face_frame(
-    short_face_video: Path, tmp_path: Path,
+    short_face_video: Path,
+    tmp_path: Path,
 ) -> None:
     from imageguard.evaluation.video_deepfake_demo import synthesize_face_swap_video
 
@@ -54,7 +55,10 @@ def test_synthesize_face_swap_video_swaps_every_face_frame(
     out = tmp_path / "swapped.mp4"
 
     stats = synthesize_face_swap_video(
-        short_face_video, out, source_bgr, smooth_skin=True,
+        short_face_video,
+        out,
+        source_bgr,
+        smooth_skin=True,
     )
     assert stats["frames_total"] == 8
     assert stats["frames_swapped"] == 8
@@ -74,7 +78,8 @@ def test_synthesize_face_swap_video_swaps_every_face_frame(
 
 
 def test_run_control_produces_evidence_pack(
-    short_face_video: Path, tmp_path: Path,
+    short_face_video: Path,
+    tmp_path: Path,
 ) -> None:
     from imageguard.evaluation.video_deepfake_demo import run_video_deepfake_control
 
@@ -83,7 +88,8 @@ def test_run_control_produces_evidence_pack(
     out_dir = tmp_path / "evidence"
 
     payload = run_video_deepfake_control(
-        short_face_video, out_dir,
+        short_face_video,
+        out_dir,
         source_bgr=source_bgr,
         methods=["deepfake", "deepfake_ml"],
         max_frames=4,
@@ -120,20 +126,26 @@ def test_run_control_rejects_missing_video(tmp_path: Path) -> None:
     blank = np.zeros((64, 64, 3), np.uint8)
     with pytest.raises(ValueError, match="tồn tại"):
         run_video_deepfake_control(
-            tmp_path / "nope.mp4", tmp_path / "out", source_bgr=blank,
+            tmp_path / "nope.mp4",
+            tmp_path / "out",
+            source_bgr=blank,
         )
 
 
 def test_markdown_report_has_both_legs_and_limits(
-    short_face_video: Path, tmp_path: Path,
+    short_face_video: Path,
+    tmp_path: Path,
 ) -> None:
     from imageguard.evaluation.video_deepfake_demo import run_video_deepfake_control
 
     _target, source = _need_demo_assets()
     source_bgr = cv2.imread(str(source))
     payload = run_video_deepfake_control(
-        short_face_video, tmp_path / "ev2",
-        source_bgr=source_bgr, methods=["deepfake"], max_frames=3,
+        short_face_video,
+        tmp_path / "ev2",
+        source_bgr=source_bgr,
+        methods=["deepfake"],
+        max_frames=3,
     )
     md_text = (tmp_path / "ev2" / "short_face_control.md").read_text(encoding="utf-8")
     assert "| goc |" in md_text and "| deepfake |" in md_text

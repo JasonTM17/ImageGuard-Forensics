@@ -68,7 +68,7 @@ def test_demo_deepfake_sample_recommends_screening_methods() -> None:
     from imageguard.ui.widgets.sample_dialog import _DEMO_SPECS
 
     methods = set(_DEMO_SPECS["deepfake"][1])
-    assert _SCREENING <= methods
+    assert methods >= _SCREENING
     assert "deepfake" in methods
     assert "block" not in methods
 
@@ -95,7 +95,9 @@ def test_method_card_shows_screen_score_and_verdict(qtbot) -> None:
     assert strings.VERDICT_LABEL["suspicious_indication"] in shown
 
 
-def test_face_auto_selection_explains_failure_and_does_not_leak(qtbot, monkeypatch, tmp_path) -> None:
+def test_face_auto_selection_explains_failure_and_does_not_leak(
+    qtbot, monkeypatch, tmp_path
+) -> None:
     import cv2
     import numpy as np
 
@@ -113,13 +115,15 @@ def test_face_auto_selection_explains_failure_and_does_not_leak(qtbot, monkeypat
     assert not _SCREENING.intersection(screen._methods())
 
     monkeypatch.setattr(face_detect, "yunet_integrity_error", lambda: None)
-    monkeypatch.setattr(face_detect, "detect_primary_face", lambda *args: ((0, 0, 96, 96), 0.9))
+    monkeypatch.setattr(
+        face_detect, "detect_primary_face", lambda *_args: ((0, 0, 96, 96), 0.9)
+    )
     screen.load_path(path)
-    assert _SCREENING <= set(screen._methods())
+    assert set(screen._methods()) >= _SCREENING
     assert screen.lbl_status.text() == strings.DEEPFAKE_AUTO_ENABLED
     screen.chk_dfml.click()
     screen.chk_dfml.click()  # A deliberate choice must survive the next image.
-    monkeypatch.setattr(face_detect, "detect_primary_face", lambda *args: None)
+    monkeypatch.setattr(face_detect, "detect_primary_face", lambda *_args: None)
     screen.load_path(path)
     assert _SCREENING.intersection(screen._methods()) == {"deepfake_ml"}
     assert "khuôn mặt" in screen.lbl_status.text()
@@ -138,7 +142,9 @@ def test_no_deepfake_method_is_visible_in_report_and_banner(qtbot, tmp_path) -> 
     screen = AnalyzeScreen(service)
     qtbot.addWidget(screen)
     screen.load_path(path)
-    report = service.analyze(AnalysisRequest(path=path, methods=["ela"], include_exif=False))
+    report = service.analyze(
+        AnalysisRequest(path=path, methods=["ela"], include_exif=False)
+    )
     assert "Phân tích vùng mặt: chưa phân tích." in report.limitations
     screen._on_result(report)
     assert "Deepfake: chưa phân tích." in screen.banner._sub.text()
@@ -161,7 +167,8 @@ def test_analysis_service_flags_local_fake_and_clears_real() -> None:
     fake_hits = [
         r
         for r in fake_report.methods
-        if r.method.value in {
+        if r.method.value
+        in {
             MethodName.DEEPFAKE_ML.value,
             MethodName.DEEPFAKE_SCREEN_COC.value,
             MethodName.DEEPFAKE_ENSEMBLE.value,
@@ -170,20 +177,19 @@ def test_analysis_service_flags_local_fake_and_clears_real() -> None:
         and r.score is not None
         and r.score == r.score
     ]
+    summary = [(r.method.value, r.verdict.value, r.score) for r in fake_report.methods]
     assert fake_hits, (
         "screening path must emit SUSPICIOUS_INDICATION with a finite score "
-        f"on labeled fake; got {[ (r.method.value, r.verdict.value, r.score) for r in fake_report.methods ]}"
+        f"on labeled fake; got {summary}"
     )
     assert fake_report.overall_verdict is Verdict.SUSPICIOUS_INDICATION
 
     real_hits = [
-        r
-        for r in real_report.methods
-        if r.verdict is Verdict.SUSPICIOUS_INDICATION
+        r for r in real_report.methods if r.verdict is Verdict.SUSPICIOUS_INDICATION
     ]
     assert not real_hits, (
         "screening path must not flag labeled real; got "
-        f"{[ (r.method.value, r.verdict.value, r.score) for r in real_report.methods ]}"
+        f"{[(r.method.value, r.verdict.value, r.score) for r in real_report.methods]}"
     )
     assert real_report.overall_verdict is not Verdict.SUSPICIOUS_INDICATION
 
@@ -204,7 +210,7 @@ def test_default_copy_move_methods_do_not_flag_labeled_deepfake() -> None:
 
 @needs_screening
 def test_gui_face_open_method_set_flags_fake_and_clears_real(qtbot) -> None:
-    """GUI load_path on a face enables screening; that exact set is what Analyze sends."""
+    """GUI load_path trên ảnh mặt bật screening và gửi đúng tập method đó."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PySide6")
     from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
@@ -225,7 +231,8 @@ def test_gui_face_open_method_set_flags_fake_and_clears_real(qtbot) -> None:
     ml_hits = [
         r
         for r in fake.methods
-        if r.method.value in {
+        if r.method.value
+        in {
             MethodName.DEEPFAKE_ML.value,
             MethodName.DEEPFAKE_SCREEN_COC.value,
             MethodName.DEEPFAKE_ENSEMBLE.value,
@@ -248,7 +255,8 @@ def test_gui_face_open_method_set_flags_fake_and_clears_real(qtbot) -> None:
     assert not [
         r
         for r in real.methods
-        if r.method.value in {
+        if r.method.value
+        in {
             MethodName.DEEPFAKE_ML.value,
             MethodName.DEEPFAKE_SCREEN_COC.value,
             MethodName.DEEPFAKE_ENSEMBLE.value,

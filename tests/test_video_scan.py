@@ -352,7 +352,7 @@ def test_physics_corroboration_gate_on_classifier_alerts(
     phys_verdict: Verdict,
     expected_overall: Verdict,
 ) -> None:
-    """Classifier SUSPICIOUS đơn lẻ bị hạ INCONCLUSIVE nếu deepfake_physics không xác nhận."""
+    """Classifier SUSPICIOUS đơn lẻ hạ INCONCLUSIVE nếu physics không xác nhận."""
     import imageguard.forensics.video.scan as scanmod
     from imageguard.core.enums import MethodName
     from imageguard.core.models import AlgorithmResult
@@ -403,7 +403,7 @@ def test_intact_sensor_clears_ood_ml_gray_zone_and_service_demotes(
     face_video: Path,
     tmp_path: Path,
 ) -> None:
-    """sensor_intact=True phủ quyết nhiễu OOD của deepfake_ml (<0.90), 4:2:0 giữ INCONCLUSIVE."""
+    """sensor_intact=True phủ quyết nhiễu OOD của deepfake_ml, 4:2:0 giữ lại."""
     import imageguard.forensics.video.scan as scanmod
     import imageguard.services.analysis_service as svcmod
     from imageguard.core.enums import MethodName
@@ -439,7 +439,9 @@ def test_intact_sensor_clears_ood_ml_gray_zone_and_service_demotes(
     monkeypatch.setattr(
         scanmod,
         "load_method",
-        lambda spec: _FakePhysIntact(True) if spec == "deepfake_physics" else _FakeMlGray(),
+        lambda spec: (
+            _FakePhysIntact(True) if spec == "deepfake_physics" else _FakeMlGray()
+        ),
     )
     cleared = VideoDeepfakeScanner(load_thresholds()).scan(
         face_video,
@@ -453,7 +455,9 @@ def test_intact_sensor_clears_ood_ml_gray_zone_and_service_demotes(
     monkeypatch.setattr(
         scanmod,
         "load_method",
-        lambda spec: _FakePhysIntact(False) if spec == "deepfake_physics" else _FakeMlGray(),
+        lambda spec: (
+            _FakePhysIntact(False) if spec == "deepfake_physics" else _FakeMlGray()
+        ),
     )
     kept_inc = VideoDeepfakeScanner(load_thresholds()).scan(
         face_video,
@@ -477,7 +481,9 @@ def test_intact_sensor_clears_ood_ml_gray_zone_and_service_demotes(
     monkeypatch.setattr(
         svcmod,
         "load_method",
-        lambda spec: _FakePhysIntact(True) if spec == "deepfake_physics" else _FakeMlSus82(),
+        lambda spec: (
+            _FakePhysIntact(True) if spec == "deepfake_physics" else _FakeMlSus82()
+        ),
     )
     rep = AnalysisService().analyze(
         AnalysisRequest(
@@ -497,7 +503,7 @@ def test_420_blind_physics_does_not_veto_ml_suspicious(
     face_video: Path,
     tmp_path: Path,
 ) -> None:
-    """Khi chroma_420_detected=True, deepfake_physics không được phủ quyết SUSPICIOUS của deepfake_ml."""
+    """Khi chroma_420_detected=True, physics không phủ quyết SUSPICIOUS của ML."""
     import imageguard.forensics.video.scan as scanmod
     import imageguard.services.analysis_service as svcmod
     from imageguard.core.enums import MethodName
@@ -556,8 +562,10 @@ def test_420_blind_physics_does_not_veto_ml_suspicious(
     assert ml_res.verdict is Verdict.SUSPICIOUS_INDICATION
 
 
-def test_mp4_420_spatiotemporal_control_catches_fake_and_clears_real(tmp_path: Path) -> None:
-    """Trên video MP4 4:2:0 thật có chuyển động, bộ lọc thời gian tách sạch thật vs Poisson swap."""
+def test_mp4_420_spatiotemporal_control_catches_fake_and_clears_real(
+    tmp_path: Path,
+) -> None:
+    """Trên MP4 4:2:0 thật có chuyển động, bộ lọc thời gian tách sạch thật vs swap."""
     src_mkv = Path("data/camera_demo/dev0_recorded.mkv")
     donor_p = Path("data/deepfake-coc-pilot/case-03.png")
     if not src_mkv.is_file() or not donor_p.is_file():
@@ -595,10 +603,14 @@ def test_mp4_420_spatiotemporal_control_catches_fake_and_clears_real(tmp_path: P
 
     scanner = VideoDeepfakeScanner(load_thresholds())
     real_rep = scanner.scan(
-        mp4_real, methods=["deepfake_physics", "deepfake", "deepfake_screen"], max_frames=8
+        mp4_real,
+        methods=["deepfake_physics", "deepfake", "deepfake_screen"],
+        max_frames=8,
     )
     fake_rep = scanner.scan(
-        mp4_fake, methods=["deepfake_physics", "deepfake", "deepfake_screen"], max_frames=8
+        mp4_fake,
+        methods=["deepfake_physics", "deepfake", "deepfake_screen"],
+        max_frames=8,
     )
     assert not isinstance(real_rep, ErrorResult)
     assert not isinstance(fake_rep, ErrorResult)

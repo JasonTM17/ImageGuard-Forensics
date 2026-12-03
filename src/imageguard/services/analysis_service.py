@@ -39,7 +39,7 @@ from imageguard.storage.repository import AnalysisRepository, ImageRepository
 
 DEFAULT_METHODS = ["keypoint", "block", "ela"]
 ProgressCB = Callable[[float, str], None] | None
-_ONNX_DEEPFAKE_SPECS = {"deepfake_ml", "deepfake_screen"}
+_ONNX_DEEPFAKE_SPECS = {"deepfake_ml", "deepfake_screen", "deepfake_physics"}
 _CUES_CACHE_SPECS = {"deepfake", "deepfake_cues", "learned_dip"}
 
 
@@ -84,6 +84,54 @@ class _PersistRecoveryError(Exception):
         )
 
 
+def _corroborate_deepfake_ml(results: list[AlgorithmResult]) -> list[AlgorithmResult]:
+    """Hậu kiểm GenConViT-ED (< 0,90) trên ảnh đơn bằng ``deepfake_physics``."""
+    phys_r = next((r for r in results if r.method is MethodName.DEEPFAKE_PHYSICS), None)
+    if (
+        phys_r is None
+        or phys_r.verdict not in {Verdict.NO_INDICATION, Verdict.INCONCLUSIVE}
+        or bool(phys_r.evidence.get("chroma_420_detected"))
+    ):
+        return results
+    other_conclusive_susp = any(
+        r.method
+        in {
+            MethodName.DEEPFAKE_SCREEN_COC,
+            MethodName.DEEPFAKE_ENSEMBLE,
+            MethodName.DEEPFAKE_MULTICAM,
+            MethodName.COPY_MOVE_KEYPOINT,
+            MethodName.COPY_MOVE_BLOCK,
+        }
+        and r.verdict is Verdict.SUSPICIOUS_INDICATION
+        for r in results
+    )
+    if other_conclusive_susp:
+        return results
+
+    updated: list[AlgorithmResult] = []
+    for r in results:
+        if (
+            r.method is MethodName.DEEPFAKE_ML
+            and r.verdict is Verdict.SUSPICIOUS_INDICATION
+            and (r.score is None or float(r.score) < 0.90)
+        ):
+            r = replace(
+                r,
+                verdict=Verdict.INCONCLUSIVE,
+                evidence={**r.evidence, "corroboration_demoted": True},
+                limitations=[
+                    (
+                        "cảnh báo đơn lẻ của GenConViT-ED (< 0,90) chưa được "
+                        "deepfake_physics xác nhận — hạ xuống inconclusive để giảm "
+                        "báo nhầm ngoài phân phối"
+                    ),
+                    *r.limitations,
+                ],
+            )
+        updated.append(r)
+    return updated
+
+
 class AnalysisService:
     def __init__(
         self,
@@ -96,6 +144,128 @@ class AnalysisService:
         self.images = images
         self.analyses = analyses
         self.store = store or ArtifactStore()
+
+    def _load_configured_method(self, spec: str, req: AnalysisRequest) -> Method:
+        method = load_method(spec)
+        if (
+            spec not in {"deepfake", "deepfake_cues", "deepfake_ensemble"}
+            or req.deepfake_model_path is None
+        ):
+            return method
+
+        from imageguard.forensics.auxiliary.deepfake_model import (
+            config_digest,
+            load_model,
+        )
+
+        model = load_model(
+            req.deepfake_model_path,
+            expected_config_sha256=config_digest(self.cfg.raw),
+        )
+        if (
+            req.deepfake_model_sha256 is not None
+            and model["model_sha256"] != req.deepfake_model_sha256
+        ):
+            raise ValueError("deepfake model changed since selection; select it again")
+        if spec == "deepfake_ensemble":
+            from imageguard.forensics.ml.deepfake_ensemble import DeepfakeEnsemble
+
+            return DeepfakeEnsemble(model)
+
+        from imageguard.forensics.auxiliary.learned_deepfake import LearnedDeepfakeCues
+
+        return LearnedDeepfakeCues(model)
+
+    def _persist_report_safe(
+        self,
+        report: ForensicReport,
+        doc: ImageDocument,
+        results: list[AlgorithmResult],
+        wall_ms: int,
+    ) -> None:
+        if self.images is None or self.analyses is None:
+            return
+        try:
+            self._persist(report, doc, results, wall_ms)
+        except _PersistRecoveryError as e:
+            # str() của recovery error chỉ chứa UUID + stage + loại exception.
+            report.limitations.append(
+                "lưu lịch sử/artifact thất bại — kết quả phân tích vẫn "
+                f"hợp lệ ({type(e).__name__}: {e})"
+            )
+        except Exception as e:  # noqa: BLE001 - không làm mất kết quả nếu DB/artifact lỗi
+            # Không ghi str(e) để tránh rò rỉ đường dẫn tuyệt đối trên host.
+            report.limitations.append(
+                "lưu lịch sử/artifact thất bại — kết quả phân tích vẫn "
+                f"hợp lệ ({type(e).__name__})"
+            )
+
+    def _run_spec_on_doc(
+        self,
+        spec: str,
+        req: AnalysisRequest,
+        doc: ImageDocument,
+        member_cache: dict[str, AlgorithmResult],
+        run_member: Callable[[str, Method], AlgorithmResult],
+    ) -> AlgorithmResult:
+        ck = _member_cache_key(spec)
+        if ck is not None and ck in member_cache:
+            previous = member_cache[ck]
+            return replace(
+                previous,
+                duration_ms=0,
+                evidence={**previous.evidence, "reused_inference": True},
+            )
+        try:
+            method = self._load_configured_method(spec, req)
+            if spec == "deepfake_ensemble":
+                from imageguard.forensics.ml.deepfake_ensemble import DeepfakeEnsemble
+
+                if isinstance(method, DeepfakeEnsemble):
+                    return method.analyze(
+                        replace(doc), self.cfg, req.cancel, run_member=run_member
+                    )
+            return run_member(spec, method)
+        except Exception as e:  # noqa: BLE001 - method isolation
+            return _error_result(spec, e)
+
+    @staticmethod
+    def _enrich_cues_result(
+        res: AlgorithmResult,
+        req: AnalysisRequest,
+        doc: ImageDocument,
+        cfg: ThresholdSet,
+    ) -> AlgorithmResult:
+        if res.method is not MethodName.DEEPFAKE_CUES or res.verdict is Verdict.ERROR:
+            return res
+        if req.reference_path is not None:
+            res = _with_reference_cue(res, doc, req.reference_path, cfg)
+        manifest = req.path.with_name(f"{req.path.stem}.burst.json")
+        if manifest.is_file():
+            res = _with_temporal_cue(res, manifest, doc.sha256)
+        return res
+
+    def _build_member_runner(
+        self,
+        doc: ImageDocument,
+        req: AnalysisRequest,
+        member_cache: dict[str, AlgorithmResult],
+    ) -> Callable[[str, Method], AlgorithmResult]:
+        def run_member(spec: str, method: Method) -> AlgorithmResult:
+            ck = _member_cache_key(spec)
+            if ck is None:
+                return method.analyze(replace(doc), self.cfg, req.cancel)
+            if ck not in member_cache:
+                try:
+                    res = method.analyze(replace(doc), self.cfg, req.cancel)
+                except Exception as exc:  # noqa: BLE001 - cache cả lỗi trong request
+                    res = _error_result(spec, exc)
+                else:
+                    res = self._enrich_cues_result(res, req, doc, self.cfg)
+                member_cache[ck] = res
+            return member_cache[ck]
+
+        return run_member
 
     def analyze(self, req: AnalysisRequest) -> ForensicReport | ErrorResult:
         t0 = time.perf_counter()
@@ -116,171 +286,28 @@ class AnalysisService:
         report_id = str(uuid.uuid4())
         results: list[AlgorithmResult] = []
         member_cache: dict[str, AlgorithmResult] = {}
-
-        def _enrich_cues(res: AlgorithmResult) -> AlgorithmResult:
-            if (
-                res.method is MethodName.DEEPFAKE_CUES
-                and res.verdict is not Verdict.ERROR
-            ):
-                if req.reference_path is not None:
-                    res = _with_reference_cue(res, doc, req.reference_path, self.cfg)
-                manifest = req.path.with_name(f"{req.path.stem}.burst.json")
-                if manifest.is_file():
-                    res = _with_temporal_cue(res, manifest, doc.sha256)
-            return res
-
-        def run_member(spec: str, method: Method) -> AlgorithmResult:
-            ck = _member_cache_key(spec)
-            if ck is None:
-                return method.analyze(replace(doc), self.cfg, req.cancel)
-            if ck not in member_cache:
-                try:
-                    res = method.analyze(replace(doc), self.cfg, req.cancel)
-                except Exception as exc:  # noqa: BLE001 - cache failures within this request too
-                    res = _error_result(spec, exc)
-                else:
-                    res = _enrich_cues(res)
-                member_cache[ck] = res
-            return member_cache[ck]
+        run_member = self._build_member_runner(doc, req, member_cache)
 
         specs = list(req.methods)
         for i, spec in enumerate(specs):
-            if req.cancel is None or not req.cancel.is_set():
-                _progress(req.progress_cb, 0.1 + 0.7 * i / len(specs), spec)
             if req.cancel is not None and req.cancel.is_set():
                 results.extend(_cancelled_result(skipped) for skipped in specs[i:])
                 break
-            ck = _member_cache_key(spec)
-            if ck is not None and ck in member_cache:
-                previous = member_cache[ck]
-                results.append(
-                    replace(
-                        previous,
-                        duration_ms=0,
-                        evidence={
-                            **previous.evidence,
-                            "reused_inference": True,
-                        },
-                    )
-                )
-                continue
-            try:
-                if spec == "deepfake_ensemble":
-                    from imageguard.forensics.ml.deepfake_ensemble import (
-                        DeepfakeEnsemble,
-                    )
-
-                method = load_method(spec)
-                if (
-                    spec in {"deepfake", "deepfake_cues", "deepfake_ensemble"}
-                    and req.deepfake_model_path is not None
-                ):
-                    from imageguard.forensics.auxiliary.deepfake_model import (
-                        config_digest,
-                        load_model,
-                    )
-
-                    model = load_model(
-                        req.deepfake_model_path,
-                        expected_config_sha256=config_digest(self.cfg.raw),
-                    )
-                    if (
-                        req.deepfake_model_sha256 is not None
-                        and model["model_sha256"] != req.deepfake_model_sha256
-                    ):
-                        raise ValueError(
-                            "deepfake model changed since selection; select it again"
-                        )
-                    if spec == "deepfake_ensemble":
-                        method = DeepfakeEnsemble(model)
-                    else:
-                        from imageguard.forensics.auxiliary.learned_deepfake import (
-                            LearnedDeepfakeCues,
-                        )
-
-                        method = LearnedDeepfakeCues(model)
-                if spec == "deepfake_ensemble" and isinstance(method, DeepfakeEnsemble):
-                    r = method.analyze(
-                        replace(doc), self.cfg, req.cancel, run_member=run_member
-                    )
-                else:
-                    r = run_member(spec, method)
-            except Exception as e:  # noqa: BLE001 - method isolation: method crash/cancel không được huỷ pipeline
-                r = _error_result(spec, e)
-            results.append(r)
+            _progress(req.progress_cb, 0.1 + 0.7 * i / len(specs), spec)
+            results.append(
+                self._run_spec_on_doc(spec, req, doc, member_cache, run_member)
+            )
         if req.include_exif:
             results.append(audit_exif(doc, self.cfg))
 
-        # Hậu kiểm GenConViT-ED (< 0.90) trên ảnh đơn bằng deepfake_physics nếu cùng chạy.
-        phys_r = next(
-            (r for r in results if r.method is MethodName.DEEPFAKE_PHYSICS), None
-        )
-        other_conclusive_susp = any(
-            r.method
-            in {
-                MethodName.DEEPFAKE_SCREEN_COC,
-                MethodName.DEEPFAKE_ENSEMBLE,
-                MethodName.DEEPFAKE_MULTICAM,
-                MethodName.COPY_MOVE_KEYPOINT,
-                MethodName.COPY_MOVE_BLOCK,
-            }
-            and r.verdict is Verdict.SUSPICIOUS_INDICATION
-            for r in results
-        )
-        if (
-            phys_r is not None
-            and phys_r.verdict in {Verdict.NO_INDICATION, Verdict.INCONCLUSIVE}
-            and not bool(phys_r.evidence.get("chroma_420_detected"))
-            and not other_conclusive_susp
-        ):
-            updated: list[AlgorithmResult] = []
-            for r in results:
-                if (
-                    r.method is MethodName.DEEPFAKE_ML
-                    and r.verdict is Verdict.SUSPICIOUS_INDICATION
-                    and (r.score is None or float(r.score) < 0.90)
-                ):
-                    r = replace(
-                        r,
-                        verdict=Verdict.INCONCLUSIVE,
-                        evidence={**r.evidence, "corroboration_demoted": True},
-                        limitations=[
-                            (
-                                "cảnh báo đơn lẻ của GenConViT-ED (< 0,90) chưa được deepfake_physics "
-                                "xác nhận — hạ xuống inconclusive để giảm báo nhầm ngoài phân phối"
-                            ),
-                            *r.limitations,
-                        ],
-                    )
-                updated.append(r)
-            results = updated
-
+        results = _corroborate_deepfake_ml(results)
         _progress(req.progress_cb, 0.85, "fusion")
-        overall, signals, warnings = combine(results)
+        overall, _signals, warnings = combine(results)
         wall_ms = int((time.perf_counter() - t0) * 1000)
-        report = _build_report(
-            report_id, doc, results, overall, signals, warnings, self.cfg, wall_ms
-        )
+        report = _build_report(report_id, doc, results, overall, warnings, self.cfg)
 
         _progress(req.progress_cb, 0.9, "persist")
-        if self.images is not None and self.analyses is not None:
-            try:
-                self._persist(report, doc, results, wall_ms)
-            except _PersistRecoveryError as e:
-                # str() của recovery error được thiết kế an toàn: chỉ UUID +
-                # stage + loại exception — không đường dẫn, không raw message.
-                report.limitations.append(
-                    "lưu lịch sử/artifact thất bại — kết quả phân tích vẫn "
-                    f"hợp lệ ({type(e).__name__}: {e})"
-                )
-            except Exception as e:  # noqa: BLE001 - ranh giới persistence: lỗi DB/artifact không được huỷ kết quả phân tích
-                # Exception generic có thể chứa đường dẫn tuyệt đối/host path
-                # trong str() — chỉ giữ tên loại, đúng floor không lộ host path.
-                report.limitations.append(
-                    "lưu lịch sử/artifact thất bại — kết quả phân tích vẫn "
-                    f"hợp lệ ({type(e).__name__})"
-                )
-
+        self._persist_report_safe(report, doc, results, wall_ms)
         _progress(req.progress_cb, 1.0, "done")
         return report
 
@@ -472,10 +499,8 @@ def _build_report(
     doc: ImageDocument,
     results: list[AlgorithmResult],
     overall: Verdict,
-    signals: list[str],
     warnings: list[str],
     cfg: ThresholdSet,
-    dur_ms: int,
 ) -> ForensicReport:
     limitations = list(dict.fromkeys(lim for r in results for lim in r.limitations))
     limitations.extend(warnings)

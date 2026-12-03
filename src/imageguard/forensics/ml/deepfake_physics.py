@@ -6,21 +6,21 @@ pixel grid) dẫn hướng bởi mặt nạ ngữ nghĩa BiSeNet 19-lớp (Yu et
 1. **Bayer CFA Cross-Channel KV SRM Correlation Gap** (Popescu & Farid, IEEE TSP 2005;
    Fridrich & Kodovský, IEEE TIFS 2012):
    Bất biến cực kỳ quan trọng: tuyệt đối KHÔNG xoay/warp pixel ảnh trước khi lọc SRM,
-   vì nội suy bilinear ``warpAffine`` sẽ phá hủy tương quan nội suy Bayer giữa R–G và B–G.
-   Thay vào đó, toàn bộ nhân ``5×5 KV SRM`` chạy trực tiếp trên pixel BGR gốc quanh hộp mặt,
-   chỉ warp ngược bản đồ nhãn ngữ nghĩa BiSeNet về hệ tọa độ gốc bằng ``INTER_NEAREST``
-   để tách vùng da mặt bên trong (``class == 1``, eroded) và vòng ngoài quanh mặt
-   (cổ/tai/tóc, loại trừ nền/quần áo). Chênh lệch ``cfa_kv_gap = cfa_out - cfa_in`` đo sự
+   vì nội suy bilinear ``warpAffine`` sẽ phá hủy tương quan nội suy Bayer R–G và B–G.
+   Thay vào đó, toàn bộ nhân ``5×5 KV SRM`` chạy trên pixel BGR gốc quanh hộp mặt,
+   chỉ warp ngược bản đồ nhãn ngữ nghĩa BiSeNet về tọa độ gốc bằng ``INTER_NEAREST``
+   để tách vùng da mặt trong (``class == 1``, eroded) và vòng ngoài quanh mặt
+   (cổ/tai/tóc, loại trừ nền/áo). Chênh lệch ``cfa_kv_gap = cfa_out - cfa_in`` đo sự
    đứt gãy dấu vết Bayer CFA bên trong mặt ghép neural.
 2. **Self-Normalized Color-Difference SRM Ratio** (Li et al., IEEE TIFS 2018):
    Tỷ lệ năng lượng dư ``KV(R−G), KV(B−G)`` chuẩn hóa theo ``KV(Y)`` giữa vùng da mặt
    và vòng ngoài (``cd_srm_ratio = cd_in / cd_out``).
 3. **Azimuthal Radial 2D-FFT Log-Power Slope Delta** (Durall et al., CVPR 2020):
-   Độ lệch độ dốc phổ log hướng tâm cao tần giữa lõi mặt căn chỉnh và toàn khung quanh mặt.
+   Độ lệch độ dốc phổ log hướng tâm cao tần giữa lõi mặt căn chỉnh và khung ngoài.
 4. **Tự động nhận diện subsampling 4:2:0**:
-   Đo tỷ lệ sai phân chẵn/lẻ trên kênh sắc độ ``Cr/Cb``. Khi video/ảnh đã bị nén 4:2:0
-   (mp4v/JPEG gắt), module tự động ghi nhận giới hạn trong ``evidence`` và hạ trần verdict
-   xuống tối đa ``INCONCLUSIVE`` nếu thiếu corroboration vật lý nguyên bản — không báo nhầm.
+   Đo tỷ lệ sai phân chẵn/lẻ trên kênh sắc độ ``Cr/Cb``. Khi video/ảnh nén 4:2:0
+   (mp4v/JPEG gắt), module tự động ghi giới hạn trong ``evidence`` và hạ trần verdict
+   xuống tối đa ``INCONCLUSIVE`` nếu thiếu corroboration vật lý nguyên bản.
 
 Thuần NumPy + OpenCV (+ BiSeNet ONNX nếu có, fallback mask giải phẫu YuNet khi thiếu
 BiSeNet). Mọi ngưỡng đọc từ ``configs/thresholds.yaml`` (section ``deepfake_physics``).
@@ -63,7 +63,7 @@ _K_KV = (
     / 12.0
 )
 
-# Template 5 điểm chuẩn ArcFace (phóng cho 384/512) dùng riêng để định hướng BiSeNet + FFT.
+# Template 5 điểm chuẩn ArcFace (phóng cho 384/512) định hướng BiSeNet + FFT.
 _ARC_REF_512 = np.array(
     [
         [0.36167656, 0.40387734],
@@ -115,7 +115,7 @@ def _radial_fft_slope(patch_y: np.ndarray) -> float:
 def detect_chroma_420(
     bgr: np.ndarray, *, ratio_thresh: float = 0.72
 ) -> tuple[bool, float]:
-    """Kiểm tra subsampling sắc độ 4:2:0 thật sự (cả trục ngang LẪN dọc đều suy giảm)."""
+    """Kiểm tra subsampling sắc độ 4:2:0 (cả trục ngang LẪN dọc đều suy giảm)."""
     if bgr.shape[0] < 16 or bgr.shape[1] < 16:
         return False, 1.0
     ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb).astype(np.float32)
@@ -137,7 +137,7 @@ def detect_chroma_420(
 
 
 def _chroma_grid_ratio_masked(ycc: np.ndarray, mask: np.ndarray) -> tuple[float, float]:
-    """Đo tỷ lệ sai phân chẵn/lẻ Cr/Cb riêng bên trong ``mask`` (gốc ROI đã căn chẵn)."""
+    """Đo tỷ lệ sai phân chẵn/lẻ Cr/Cb trong ``mask`` (gốc ROI đã căn chẵn)."""
     h, w = mask.shape
     h2, w2 = (h // 2) * 2, (w // 2) * 2
     if h2 < 6 or w2 < 6:
@@ -296,10 +296,8 @@ def _semantic_skin_and_ring(
     bisenet_used = False
     try:
         from imageguard.evaluation.neural_swap import (
-            _IMAGENET_MEAN,
-            _IMAGENET_STD,
-            _bisenet_session,
             bisenet_available,
+            predict_bisenet_classes,
         )
 
         if bisenet_available():
@@ -313,17 +311,7 @@ def _semantic_skin_and_ring(
                     flags=cv2.INTER_LINEAR,
                     borderMode=cv2.BORDER_REFLECT_101,
                 )
-                rgb = crop512[:, :, ::-1].astype(np.float32) / 255.0
-                inp = np.ascontiguousarray(
-                    ((rgb - _IMAGENET_MEAN) / _IMAGENET_STD).transpose(2, 0, 1)[None]
-                )
-                sess = _bisenet_session()
-                in_name = sess.get_inputs()[0].name
-                cls512 = (
-                    np.asarray(sess.run(["output"], {in_name: inp})[0])[0]
-                    .argmax(axis=0)
-                    .astype(np.uint8)
-                )
+                cls512 = predict_bisenet_classes(crop512)
                 inv = cv2.invertAffineTransform(mat)
                 cls_full = cv2.warpAffine(
                     cls512, inv, (w_img, h_img), flags=cv2.INTER_NEAREST, borderValue=0
@@ -380,69 +368,38 @@ def _semantic_skin_and_ring(
     return skin_core & valid, outer & valid, face_all, bisenet_used
 
 
-def analyze_face_physics_native(
-    bgr: np.ndarray,
-    bbox: tuple[int, int, int, int],
-    pts5: np.ndarray,
+def _scale_band(
     cfg: ThresholdSet,
-) -> dict[str, Any] | None:
-    """Đo các tín hiệu vật lý cảm biến & phổ trên MỘT khuôn mặt trong khung gốc."""
-    h_img, w_img = bgr.shape[:2]
-    bx, by, bw, bh = bbox
-    pad = max(32, int(max(bw, bh) * 0.45))
-    # Căn gốc ROI chia hết cho 8 (đồng thời chia hết cho 2) để bảo toàn cả pha 8×8 DCT lẫn pha 2×2 Cr/Cb.
-    x0, y0 = max(0, bx - pad) & ~7, max(0, by - pad) & ~7
-    x1, y1 = min(w_img, bx + bw + pad), min(h_img, by + bh + pad)
-    if x1 - x0 < 32 or y1 - y0 < 32:
-        return None
-
-    skin_core, outer, face_all, bisenet_used = _semantic_skin_and_ring(
-        bgr, bbox, pts5, (x0, y0, x1, y1)
+    phys_raw: dict[str, Any],
+    value: float,
+    lo_key: str,
+    hi_key: str,
+    default_lo: float | None = None,
+    default_hi: float | None = None,
+) -> tuple[float, float, float]:
+    """Chuẩn hóa tuyến tính ``value`` về ``[0, 1]`` theo dải ngưỡng [lo, hi]."""
+    lo = (
+        float(cfg.value("deepfake_physics", lo_key))
+        if default_lo is None or lo_key in phys_raw
+        else default_lo
     )
-    if int(np.count_nonzero(skin_core)) < 150 or int(np.count_nonzero(outer)) < 150:
-        return None
-
-    roi_bgr = bgr[y0:y1, x0:x1]
-    B = roi_bgr[:, :, 0].astype(np.float32)
-    G = roi_bgr[:, :, 1].astype(np.float32)
-    R = roi_bgr[:, :, 2].astype(np.float32)
-    Y = 0.114 * B + 0.587 * G + 0.299 * R
-
-    # Loại trừ biên cạnh sắc (tóc/nền/kính) khỏi phép đo nhiễu Bayer CFA & Color-Difference.
-    gx = cv2.Sobel(Y, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(Y, cv2.CV_32F, 0, 1, ksize=3)
-    gmag = np.hypot(gx, gy)
-    flat = gmag <= max(18.0, float(np.percentile(gmag, 75)))
-    sc_flat = skin_core & flat if int(np.count_nonzero(skin_core & flat)) >= 120 else skin_core
-    ou_flat = outer & flat if int(np.count_nonzero(outer & flat)) >= 120 else outer
-
-    rB = cv2.filter2D(B, -1, _K_KV)
-    rG = cv2.filter2D(G, -1, _K_KV)
-    rR = cv2.filter2D(R, -1, _K_KV)
-    cfa_kv_in = 0.5 * (
-        _corr(rR[sc_flat], rG[sc_flat]) + _corr(rB[sc_flat], rG[sc_flat])
+    raw_hi = (
+        float(cfg.value("deepfake_physics", hi_key))
+        if default_hi is None or hi_key in phys_raw
+        else default_hi
     )
-    cfa_kv_out = 0.5 * (_corr(rR[ou_flat], rG[ou_flat]) + _corr(rB[ou_flat], rG[ou_flat]))
-    cfa_kv_gap = cfa_kv_out - cfa_kv_in
+    hi = max(lo + 1e-4, raw_hi)
+    return float(np.clip((value - lo) / (hi - lo), 0.0, 1.0)), lo, hi
 
-    r_rg = np.abs(cv2.filter2D(R - G, -1, _K_KV))
-    r_bg = np.abs(cv2.filter2D(B - G, -1, _K_KV))
-    r_y = np.abs(cv2.filter2D(Y, -1, _K_KV))
-    cd_in = float(
-        (np.mean(r_rg[sc_flat]) + np.mean(r_bg[sc_flat]))
-        / (2.0 * float(np.mean(r_y[sc_flat])) + 1e-4)
-    )
-    cd_out = float(
-        (np.mean(r_rg[ou_flat]) + np.mean(r_bg[ou_flat]))
-        / (2.0 * float(np.mean(r_y[ou_flat])) + 1e-4)
-    )
-    cd_srm_ratio = cd_in / (cd_out + 1e-4)
 
-    # 8×8 DCT / MJPG Block-Artifact Grid discontinuity (outer - inner).
-    bag8_gap = float(_block8_grid_ratio(Y, ou_flat) - _block8_grid_ratio(Y, sc_flat))
-    dwt_hh_deficit, dct8_zero_deficit = _analyze_420_resampling_cues(Y, sc_flat, ou_flat)
-
-    # Face X-ray Boundary CFA Jump (biên 15px giải phẫu trong vs ngoài mặt).
+def _compute_xray_seam_gap(
+    r_red: np.ndarray,
+    r_green: np.ndarray,
+    r_blue: np.ndarray,
+    face_all: np.ndarray,
+    flat: np.ndarray,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Face X-ray Boundary CFA Jump (biên 15px giải phẫu trong vs ngoài mặt)."""
     k15 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
     face_u8 = face_all.astype(np.uint8)
     valid_edge = flat.copy()
@@ -455,112 +412,84 @@ def analyze_face_physics_native(
     b_out = (cv2.dilate(face_u8, k15) > 0) & (~(face_u8 > 0)) & valid_edge
     xray_seam_gap = 0.0
     if int(np.count_nonzero(b_in)) >= 60 and int(np.count_nonzero(b_out)) >= 60:
-        c_bi = 0.5 * (_corr(rR[b_in], rG[b_in]) + _corr(rB[b_in], rG[b_in]))
-        c_bo = 0.5 * (_corr(rR[b_out], rG[b_out]) + _corr(rB[b_out], rG[b_out]))
+        c_bi = 0.5 * (
+            _corr(r_red[b_in], r_green[b_in]) + _corr(r_blue[b_in], r_green[b_in])
+        )
+        c_bo = 0.5 * (
+            _corr(r_red[b_out], r_green[b_out]) + _corr(r_blue[b_out], r_green[b_out])
+        )
         xray_seam_gap = float(c_bo - c_bi)
+    return xray_seam_gap, b_in, b_out
 
-    # Radial FFT slope trên vùng mặt căn chỉnh chuẩn hóa.
-    fft_slope_delta = 0.0
+
+def _compute_fft_slope_delta(bgr: np.ndarray, pts5: np.ndarray) -> float:
+    """Chênh lệch độ dốc phổ radial FFT giữa vùng mặt chuẩn hóa và khung nền."""
     mat_al, _ = cv2.estimateAffinePartial2D(
         np.asarray(pts5, dtype=np.float32).reshape(5, 2),
         _ARC_REF_512 * (256.0 / 512.0),
         method=cv2.RANSAC,
     )
-    if mat_al is not None:
-        al_y = cv2.warpAffine(
-            cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY),
-            mat_al,
-            (256, 256),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REFLECT_101,
-        )
-        fft_slope_delta = _radial_fft_slope(al_y[64:192, 64:192]) - _radial_fft_slope(
-            al_y
-        )
-
-    c420_thresh = float(cfg.value("deepfake_physics", "chroma_420_ratio_thresh"))
-    chroma_420_sub, chroma_420_ratio = detect_chroma_420(
-        roi_bgr, ratio_thresh=c420_thresh
+    if mat_al is None:
+        return 0.0
+    al_y = cv2.warpAffine(
+        cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY),
+        mat_al,
+        (256, 256),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101,
     )
+    return _radial_fft_slope(al_y[64:192, 64:192]) - _radial_fft_slope(al_y)
 
-    ycc_roi = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2YCrCb).astype(np.float32)
-    in_h, in_v = _chroma_grid_ratio_masked(ycc_roi, skin_core)
-    out_h, out_v = _chroma_grid_ratio_masked(ycc_roi, outer)
-    chroma_grid_gap = float(max(in_h - out_h, in_v - out_v))
 
-    cfa_lo = float(cfg.value("deepfake_physics", "cfa_gap_low"))
-    cfa_hi = max(cfa_lo + 1e-4, float(cfg.value("deepfake_physics", "cfa_gap_high")))
-    cd_lo = float(cfg.value("deepfake_physics", "cd_ratio_low"))
-    cd_hi = max(cd_lo + 1e-4, float(cfg.value("deepfake_physics", "cd_ratio_high")))
-    fft_lo = float(cfg.value("deepfake_physics", "fft_delta_low"))
-    fft_hi = max(fft_lo + 1e-4, float(cfg.value("deepfake_physics", "fft_delta_high")))
+def _score_physics_components(
+    cfg: ThresholdSet,
+    raw: dict[str, float],
+    chroma_420_sub: bool,
+) -> tuple[dict[str, float], float, Verdict, float]:
+    """Hợp nhất điểm thành phần & quyết định Verdict cho một khuôn mặt."""
     phys_raw = cfg.raw.get("deepfake_physics", {})
-    grid_lo = (
-        float(cfg.value("deepfake_physics", "grid_gap_low"))
-        if "grid_gap_low" in phys_raw
-        else 0.22
+    s_cfa, _, _ = _scale_band(
+        cfg, phys_raw, raw["cfa_kv_gap"], "cfa_gap_low", "cfa_gap_high"
     )
-    grid_hi = max(
-        grid_lo + 1e-4,
-        float(cfg.value("deepfake_physics", "grid_gap_high"))
-        if "grid_gap_high" in phys_raw
-        else 0.58,
+    s_cd, _, cd_hi = _scale_band(
+        cfg, phys_raw, raw["cd_srm_ratio"], "cd_ratio_low", "cd_ratio_high"
     )
-    bag_lo = (
-        float(cfg.value("deepfake_physics", "bag_gap_low"))
-        if "bag_gap_low" in phys_raw
-        else 0.085
+    s_fft, _, _ = _scale_band(
+        cfg, phys_raw, abs(raw["fft_slope_delta"]), "fft_delta_low", "fft_delta_high"
     )
-    bag_hi = max(
-        bag_lo + 1e-4,
-        float(cfg.value("deepfake_physics", "bag_gap_high"))
-        if "bag_gap_high" in phys_raw
-        else 0.18,
+    s_grid, _, _ = _scale_band(
+        cfg,
+        phys_raw,
+        raw["chroma_grid_gap"],
+        "grid_gap_low",
+        "grid_gap_high",
+        0.22,
+        0.58,
     )
-    xray_lo = (
-        float(cfg.value("deepfake_physics", "xray_gap_low"))
-        if "xray_gap_low" in phys_raw
-        else 0.090
+    s_bag, _, _ = _scale_band(
+        cfg, phys_raw, raw["bag8_gap"], "bag_gap_low", "bag_gap_high", 0.085, 0.18
     )
-    xray_hi = max(
-        xray_lo + 1e-4,
-        float(cfg.value("deepfake_physics", "xray_gap_high"))
-        if "xray_gap_high" in phys_raw
-        else 0.22,
+    s_xray, _, _ = _scale_band(
+        cfg,
+        phys_raw,
+        raw["xray_seam_gap"],
+        "xray_gap_low",
+        "xray_gap_high",
+        0.090,
+        0.22,
     )
-    dwt_lo = (
-        float(cfg.value("deepfake_physics", "dwt_def_low"))
-        if "dwt_def_low" in phys_raw
-        else 0.065
+    s_dwt, _, _ = _scale_band(
+        cfg, phys_raw, raw["dwt_hh_deficit"], "dwt_def_low", "dwt_def_high", 0.065, 0.18
     )
-    dwt_hi = max(
-        dwt_lo + 1e-4,
-        float(cfg.value("deepfake_physics", "dwt_def_high"))
-        if "dwt_def_high" in phys_raw
-        else 0.18,
+    s_dct, _, _ = _scale_band(
+        cfg,
+        phys_raw,
+        raw["dct8_zero_deficit"],
+        "dct_def_low",
+        "dct_def_high",
+        0.005,
+        0.035,
     )
-    dct_lo = (
-        float(cfg.value("deepfake_physics", "dct_def_low"))
-        if "dct_def_low" in phys_raw
-        else 0.005
-    )
-    dct_hi = max(
-        dct_lo + 1e-4,
-        float(cfg.value("deepfake_physics", "dct_def_high"))
-        if "dct_def_high" in phys_raw
-        else 0.035,
-    )
-
-    s_cfa = float(np.clip((cfa_kv_gap - cfa_lo) / (cfa_hi - cfa_lo), 0.0, 1.0))
-    s_cd = float(np.clip((cd_srm_ratio - cd_lo) / (cd_hi - cd_lo), 0.0, 1.0))
-    s_fft = float(
-        np.clip((abs(fft_slope_delta) - fft_lo) / (fft_hi - fft_lo), 0.0, 1.0)
-    )
-    s_grid = float(np.clip((chroma_grid_gap - grid_lo) / (grid_hi - grid_lo), 0.0, 1.0))
-    s_bag = float(np.clip((bag8_gap - bag_lo) / (bag_hi - bag_lo), 0.0, 1.0))
-    s_xray = float(np.clip((xray_seam_gap - xray_lo) / (xray_hi - xray_lo), 0.0, 1.0))
-    s_dwt = float(np.clip((dwt_hh_deficit - dwt_lo) / (dwt_hi - dwt_lo), 0.0, 1.0))
-    s_dct = float(np.clip((dct8_zero_deficit - dct_lo) / (dct_hi - dct_lo), 0.0, 1.0))
 
     fake_thresh = float(cfg.value("deepfake_physics", "fake_thresh"))
     real_thresh = float(cfg.value("deepfake_physics", "real_thresh"))
@@ -569,47 +498,187 @@ def analyze_face_physics_native(
     cfa_cd_seam = 0.45 * s_cfa + 0.30 * s_cd + 0.25 * max(s_bag, s_xray)
     lattice = 0.76 * s_grid + 0.12 * max(s_cfa, s_bag) + 0.12 * max(s_cd, s_xray)
     sensor_physics = max(cfa_cd_core, cfa_cd_seam, lattice)
+
     if not chroma_420_sub or sensor_physics >= fake_thresh:
         score = float(np.clip(sensor_physics + 0.10 * s_fft, 0.0, 1.0))
-        if score >= fake_thresh and (
-            s_cfa >= 0.45 or s_cd >= 0.45 or s_grid >= 0.65 or s_bag >= 0.60
-        ):
-            verdict = Verdict.SUSPICIOUS_INDICATION
-        elif score <= real_thresh:
-            verdict = Verdict.NO_INDICATION
-        else:
-            verdict = Verdict.INCONCLUSIVE
+        strong_cue = s_cfa >= 0.45 or s_cd >= 0.45 or s_grid >= 0.65 or s_bag >= 0.60
+        verdict = (
+            Verdict.SUSPICIOUS_INDICATION
+            if score >= fake_thresh and strong_cue
+            else (
+                Verdict.NO_INDICATION if score <= real_thresh else Verdict.INCONCLUSIVE
+            )
+        )
     else:
-        # Trên media nén 4:2:0: kết hợp suy hao sóng con Haar 2 bậc & độ thưa DCT 8×8 trên luma 4:4:4.
+        # Trên media 4:2:0: suy hao sóng con Haar 2 bậc & độ thưa DCT 8×8 kênh luma.
         resamp_420 = max(
             0.76 * s_dwt + 0.24 * max(s_dct, s_fft),
             0.25 * s_cfa + 0.25 * s_cd + 0.50 * s_fft,
         )
         score = float(np.clip(resamp_420, 0.0, 1.0))
-        if score >= fake_thresh and s_dwt >= 0.65 and (s_dct >= 0.35 or s_fft >= 0.35):
-            verdict = Verdict.SUSPICIOUS_INDICATION
-        elif score <= real_thresh:
-            verdict = Verdict.NO_INDICATION
-        else:
-            verdict = Verdict.INCONCLUSIVE
+        strong_420 = s_dwt >= 0.65 and (s_dct >= 0.35 or s_fft >= 0.35)
+        verdict = (
+            Verdict.SUSPICIOUS_INDICATION
+            if score >= fake_thresh and strong_420
+            else (
+                Verdict.NO_INDICATION if score <= real_thresh else Verdict.INCONCLUSIVE
+            )
+        )
 
-    # Heatmap không gian cho ROI: kết hợp vượt ngưỡng Color-Difference SRM nội khối + vòng biên X-ray (+ 4:2:0 DWT).
+    scores = {
+        "s_cfa": s_cfa,
+        "s_cd": s_cd,
+        "s_fft": s_fft,
+        "s_grid": s_grid,
+        "s_bag": s_bag,
+        "s_xray": s_xray,
+        "s_dwt": s_dwt,
+        "s_dct": s_dct,
+    }
+    return scores, score, verdict, cd_hi
+
+
+def _build_local_physics_heatmap(
+    r_rg: np.ndarray,
+    r_bg: np.ndarray,
+    r_y: np.ndarray,
+    cd_out: float,
+    cd_hi: float,
+    face_all: np.ndarray,
+    chroma_420_sub: bool,
+    scores: dict[str, float],
+    b_in: np.ndarray,
+    b_out: np.ndarray,
+    score: float,
+) -> np.ndarray:
+    """Tổng hợp heatmap ROI từ Color-Difference SRM, biên X-ray và Haar DWT 4:2:0."""
     box_rg_bg = cv2.boxFilter(r_rg + r_bg, -1, (15, 15), normalize=True)
     box_y = cv2.boxFilter(r_y, -1, (15, 15), normalize=True)
     local_cd = (box_rg_bg / (2.0 * box_y + 0.20)) / max(cd_out, 0.25) - 1.0
     cd_excess = np.clip(local_cd / max(cd_hi - 1.0, 0.35), 0.0, 1.0) * face_all.astype(
         np.float32
     )
-    if chroma_420_sub and s_dwt > 0.0:
-        cd_excess = np.maximum(cd_excess, face_all.astype(np.float32) * (0.45 * s_dwt))
-    seam_ring = ((b_in | b_out).astype(np.float32)) * (0.35 * s_xray + 0.25 * s_cfa)
+    if chroma_420_sub and scores["s_dwt"] > 0.0:
+        cd_excess = np.maximum(
+            cd_excess, face_all.astype(np.float32) * (0.45 * scores["s_dwt"])
+        )
+    seam_ring = ((b_in | b_out).astype(np.float32)) * (
+        0.35 * scores["s_xray"] + 0.25 * scores["s_cfa"]
+    )
     hm_raw = np.clip(
         (0.65 * cd_excess + seam_ring) * float(max(score, 0.15)), 0.0, 1.0
     ).astype(np.float32)
-    heatmap_local = np.clip(cv2.GaussianBlur(hm_raw, (0, 0), 5.0), 0.0, 1.0).astype(
-        np.float32
-    )
+    return np.clip(cv2.GaussianBlur(hm_raw, (0, 0), 5.0), 0.0, 1.0).astype(np.float32)
 
+
+def analyze_face_physics_native(
+    bgr: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    pts5: np.ndarray,
+    cfg: ThresholdSet,
+) -> dict[str, Any] | None:
+    """Đo các tín hiệu vật lý cảm biến & phổ trên MỘT khuôn mặt trong khung gốc."""
+    h_img, w_img = bgr.shape[:2]
+    bx, by, bw, bh = bbox
+    pad = max(32, int(max(bw, bh) * 0.45))
+    # Căn gốc ROI chia hết cho 8 (đồng thời chia hết cho 2) giữ pha 8×8 DCT & 2×2 Cr/Cb.
+    x0, y0 = max(0, bx - pad) & ~7, max(0, by - pad) & ~7
+    x1, y1 = min(w_img, bx + bw + pad), min(h_img, by + bh + pad)
+    if x1 - x0 < 32 or y1 - y0 < 32:
+        return None
+
+    skin_core, outer, face_all, bisenet_used = _semantic_skin_and_ring(
+        bgr, bbox, pts5, (x0, y0, x1, y1)
+    )
+    if int(np.count_nonzero(skin_core)) < 150 or int(np.count_nonzero(outer)) < 150:
+        return None
+
+    roi_bgr = bgr[y0:y1, x0:x1]
+    b_ch = roi_bgr[:, :, 0].astype(np.float32)
+    g_ch = roi_bgr[:, :, 1].astype(np.float32)
+    r_ch = roi_bgr[:, :, 2].astype(np.float32)
+    y_luma = 0.114 * b_ch + 0.587 * g_ch + 0.299 * r_ch
+
+    # Loại trừ biên cạnh sắc (tóc/nền/kính) khỏi phép đo Bayer CFA & Color-Difference.
+    gx = cv2.Sobel(y_luma, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(y_luma, cv2.CV_32F, 0, 1, ksize=3)
+    gmag = np.hypot(gx, gy)
+    flat = gmag <= max(18.0, float(np.percentile(gmag, 75)))
+    sc_flat = (
+        skin_core & flat
+        if int(np.count_nonzero(skin_core & flat)) >= 120
+        else skin_core
+    )
+    ou_flat = outer & flat if int(np.count_nonzero(outer & flat)) >= 120 else outer
+
+    r_b = cv2.filter2D(b_ch, -1, _K_KV)
+    r_g = cv2.filter2D(g_ch, -1, _K_KV)
+    r_r = cv2.filter2D(r_ch, -1, _K_KV)
+    cfa_kv_in = 0.5 * (
+        _corr(r_r[sc_flat], r_g[sc_flat]) + _corr(r_b[sc_flat], r_g[sc_flat])
+    )
+    cfa_kv_out = 0.5 * (
+        _corr(r_r[ou_flat], r_g[ou_flat]) + _corr(r_b[ou_flat], r_g[ou_flat])
+    )
+    cfa_kv_gap = cfa_kv_out - cfa_kv_in
+
+    r_rg = np.abs(cv2.filter2D(r_ch - g_ch, -1, _K_KV))
+    r_bg = np.abs(cv2.filter2D(b_ch - g_ch, -1, _K_KV))
+    r_y = np.abs(cv2.filter2D(y_luma, -1, _K_KV))
+    cd_in = float(
+        (np.mean(r_rg[sc_flat]) + np.mean(r_bg[sc_flat]))
+        / (2.0 * float(np.mean(r_y[sc_flat])) + 1e-4)
+    )
+    cd_out = float(
+        (np.mean(r_rg[ou_flat]) + np.mean(r_bg[ou_flat]))
+        / (2.0 * float(np.mean(r_y[ou_flat])) + 1e-4)
+    )
+    cd_srm_ratio = cd_in / (cd_out + 1e-4)
+
+    bag8_gap = float(
+        _block8_grid_ratio(y_luma, ou_flat) - _block8_grid_ratio(y_luma, sc_flat)
+    )
+    dwt_hh_deficit, dct8_zero_deficit = _analyze_420_resampling_cues(
+        y_luma, sc_flat, ou_flat
+    )
+    xray_seam_gap, b_in, b_out = _compute_xray_seam_gap(r_r, r_g, r_b, face_all, flat)
+    fft_slope_delta = _compute_fft_slope_delta(bgr, pts5)
+
+    c420_thresh = float(cfg.value("deepfake_physics", "chroma_420_ratio_thresh"))
+    chroma_420_sub, chroma_420_ratio = detect_chroma_420(
+        roi_bgr, ratio_thresh=c420_thresh
+    )
+    ycc_roi = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+    in_h, in_v = _chroma_grid_ratio_masked(ycc_roi, skin_core)
+    out_h, out_v = _chroma_grid_ratio_masked(ycc_roi, outer)
+    chroma_grid_gap = float(max(in_h - out_h, in_v - out_v))
+
+    raw_metrics = {
+        "cfa_kv_gap": cfa_kv_gap,
+        "cd_srm_ratio": cd_srm_ratio,
+        "fft_slope_delta": fft_slope_delta,
+        "chroma_grid_gap": chroma_grid_gap,
+        "bag8_gap": bag8_gap,
+        "xray_seam_gap": xray_seam_gap,
+        "dwt_hh_deficit": dwt_hh_deficit,
+        "dct8_zero_deficit": dct8_zero_deficit,
+    }
+    scores, score, verdict, cd_hi = _score_physics_components(
+        cfg, raw_metrics, chroma_420_sub
+    )
+    heatmap_local = _build_local_physics_heatmap(
+        r_rg,
+        r_bg,
+        r_y,
+        cd_out,
+        cd_hi,
+        face_all,
+        chroma_420_sub,
+        scores,
+        b_in,
+        b_out,
+        score,
+    )
     sensor_intact = bool(not chroma_420_sub and score <= 0.10)
 
     return {
@@ -631,14 +700,7 @@ def analyze_face_physics_native(
         "chroma_420_ratio": chroma_420_ratio,
         "bisenet_used": bisenet_used,
         "sensor_intact": sensor_intact,
-        "s_cfa": round(s_cfa, 4),
-        "s_cd": round(s_cd, 4),
-        "s_fft": round(s_fft, 4),
-        "s_grid": round(s_grid, 4),
-        "s_bag": round(s_bag, 4),
-        "s_xray": round(s_xray, 4),
-        "s_dwt": round(s_dwt, 4),
-        "s_dct": round(s_dct, 4),
+        **{k: round(v, 4) for k, v in scores.items()},
         "roi_bounds": (x0, y0, x1, y1),
         "face_mask_local": face_all,
         "heatmap_local": heatmap_local,
@@ -646,33 +708,69 @@ def analyze_face_physics_native(
     }
 
 
+def _merge_face_overlays(
+    shape_hw: tuple[int, int],
+    evaluated: list[dict[str, Any]],
+    verdict: Verdict,
+    score: float,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Ghép mask & heatmap cục bộ từ các khuôn mặt nghi vấn lên tọa độ ảnh gốc."""
+    if verdict not in {Verdict.SUSPICIOUS_INDICATION, Verdict.INCONCLUSIVE}:
+        return None, None
+    mask = np.zeros(shape_hw, dtype=np.uint8)
+    heatmap = np.zeros(shape_hw, dtype=np.float32)
+    for item in evaluated:
+        if item["verdict"] is verdict or item["score"] >= score * 0.9:
+            ix0, iy0, ix1, iy1 = item["roi_bounds"]
+            mask[iy0:iy1, ix0:ix1][item["face_mask_local"]] = 255
+            hm_loc = item.get("heatmap_local")
+            if hm_loc is not None:
+                heatmap[iy0:iy1, ix0:ix1] = np.maximum(
+                    heatmap[iy0:iy1, ix0:ix1], hm_loc
+                )
+    return mask, heatmap
+
+
 class DeepfakePhysics:
     """Method registry entry — spec ``deepfake_physics``."""
 
     name = "deepfake_physics"
 
-    def analyze(
+    _BASE_LIMITATIONS = (
+        (
+            "phân tích vật lý cảm biến Bayer CFA + Color-Difference KV SRM + 2D FFT "
+            "trên pixel gốc chưa warp"
+        ),
+        (
+            "nén mất dữ liệu 4:2:0 (MP4/JPEG gắt) làm suy giảm dấu vết CFA; "
+            "ưu tiên ảnh lossless/FFV1"
+        ),
+        (
+            "SUSPICIOUS_INDICATION là dấu hiệu bất liên tục vật lý cần đối chiếu — "
+            "không phải kết luận tuyệt đối"
+        ),
+    )
+
+    def _preflight_failure(
         self,
         doc: ImageDocument,
-        cfg: ThresholdSet,
-        cancel: threading.Event | None = None,
-    ) -> AlgorithmResult:
-        t0 = time.perf_counter()
-        lim = [
-            "phân tích vật lý cảm biến Bayer CFA + Color-Difference KV SRM + 2D FFT trên pixel gốc chưa warp",
-            "nén mất dữ liệu 4:2:0 (MP4/JPEG gắt) làm suy giảm dấu vết CFA; ưu tiên ảnh lossless/FFV1",
-            "SUSPICIOUS_INDICATION là dấu hiệu bất liên tục vật lý cần đối chiếu — không phải kết luận tuyệt đối",
-        ]
-        evidence: dict[str, Any] = {"variant": "native_bisenet_cfa_srm_fft_v2"}
+        cancel: threading.Event | None,
+        t0: float,
+        lim: list[str],
+        evidence: dict[str, Any],
+    ) -> AlgorithmResult | None:
         if doc.capture_layout != "single":
             return self._done(
                 Verdict.NOT_APPLICABLE,
                 None,
                 t0,
                 [
-                    "deepfake_physics chỉ chạy trực tiếp trên ảnh đơn; dùng deepfake_multicam cho ảnh 2 camera"
-                ]
-                + lim,
+                    (
+                        "deepfake_physics chỉ chạy trực tiếp trên ảnh đơn; "
+                        "dùng deepfake_multicam cho ảnh 2 camera"
+                    ),
+                    *lim,
+                ],
                 {**evidence, "unavailable_reason": "unsupported_capture_layout"},
             )
         if doc.array.ndim != 3 or doc.array.shape[2] < 3:
@@ -681,9 +779,12 @@ class DeepfakePhysics:
                 None,
                 t0,
                 [
-                    "cần ảnh màu RGB/BGR 3 kênh để phân tích tương quan chéo kênh Bayer CFA"
-                ]
-                + lim,
+                    (
+                        "cần ảnh màu RGB/BGR 3 kênh để phân tích tương quan chéo kênh "
+                        "Bayer CFA"
+                    ),
+                    *lim,
+                ],
                 {**evidence, "unavailable_reason": "grayscale_unsupported"},
             )
         if cancelled(cancel):
@@ -691,10 +792,9 @@ class DeepfakePhysics:
                 Verdict.INCONCLUSIVE,
                 None,
                 t0,
-                ["cancelled"] + lim,
+                ["cancelled", *lim],
                 {**evidence, "unavailable_reason": "cancelled"},
             )
-
         yunet_err = yunet_integrity_error()
         if yunet_err is not None:
             verdict = (
@@ -704,9 +804,23 @@ class DeepfakePhysics:
                 verdict,
                 None,
                 t0,
-                [f"YuNet chưa sẵn sàng ({yunet_err})"] + lim,
+                [f"YuNet chưa sẵn sàng ({yunet_err})", *lim],
                 {**evidence, "unavailable_reason": f"yunet_{yunet_err}"},
             )
+        return None
+
+    def analyze(
+        self,
+        doc: ImageDocument,
+        cfg: ThresholdSet,
+        cancel: threading.Event | None = None,
+    ) -> AlgorithmResult:
+        t0 = time.perf_counter()
+        lim = list(self._BASE_LIMITATIONS)
+        evidence: dict[str, Any] = {"variant": "native_bisenet_cfa_srm_fft_v2"}
+        early = self._preflight_failure(doc, cancel, t0, lim, evidence)
+        if early is not None:
+            return early
 
         detect_max = int(cfg.value("deepfake_physics", "detect_max_side"))
         max_faces = int(cfg.value("deepfake_physics", "max_faces"))
@@ -719,9 +833,12 @@ class DeepfakePhysics:
                 None,
                 t0,
                 [
-                    "không phát hiện khuôn mặt đủ lớn — detector vật lý chỉ áp dụng khi có mặt người"
-                ]
-                + lim,
+                    (
+                        "không phát hiện khuôn mặt đủ lớn — detector vật lý chỉ áp "
+                        "dụng khi có mặt người"
+                    ),
+                    *lim,
+                ],
                 {**evidence, "face_detected": False},
             )
 
@@ -732,7 +849,7 @@ class DeepfakePhysics:
                     Verdict.INCONCLUSIVE,
                     None,
                     t0,
-                    ["cancelled"] + lim,
+                    ["cancelled", *lim],
                     {**evidence, "unavailable_reason": "cancelled"},
                 )
             res = analyze_face_physics_native(doc.array, bbox, pts5, cfg)
@@ -744,8 +861,10 @@ class DeepfakePhysics:
                 Verdict.INCONCLUSIVE,
                 None,
                 t0,
-                ["vùng mặt hoặc vòng da tham chiếu quá nhỏ để đo CFA/SRM đáng tin cậy"]
-                + lim,
+                [
+                    "vùng mặt hoặc vòng da tham chiếu quá nhỏ để đo CFA/SRM tin cậy",
+                    *lim,
+                ],
                 {
                     **evidence,
                     "face_detected": True,
@@ -757,33 +876,23 @@ class DeepfakePhysics:
         verdict = best["verdict"]
         score = float(best["score"])
         rx0, ry0, rx1, ry1 = best["roi_bounds"]
-
-        mask = None
-        heatmap = None
-        if verdict in {Verdict.SUSPICIOUS_INDICATION, Verdict.INCONCLUSIVE}:
-            mask = np.zeros(doc.array.shape[:2], dtype=np.uint8)
-            heatmap = np.zeros(doc.array.shape[:2], dtype=np.float32)
-            for item in evaluated:
-                if item["verdict"] is verdict or item["score"] >= score * 0.9:
-                    ix0, iy0, ix1, iy1 = item["roi_bounds"]
-                    mask[iy0:iy1, ix0:ix1][item["face_mask_local"]] = 255
-                    hm_loc = item.get("heatmap_local")
-                    if hm_loc is not None:
-                        heatmap[iy0:iy1, ix0:ix1] = np.maximum(
-                            heatmap[iy0:iy1, ix0:ix1], hm_loc
-                        )
+        mask, heatmap = _merge_face_overlays(
+            doc.array.shape[:2], evaluated, verdict, score
+        )
 
         if best["chroma_420_detected"]:
             lim.insert(
                 0,
-                f"phát hiện nén subsampling 4:2:0 (tỷ lệ chẵn/lẻ CrCb={best['chroma_420_ratio']:.2f}) "
-                "— dấu vết CFA bị suy giảm, giữ verdict thận trọng",
+                f"phát hiện nén subsampling 4:2:0 (tỷ lệ chẵn/lẻ "
+                f"CrCb={best['chroma_420_ratio']:.2f}) — dấu vết CFA bị suy giảm, "
+                "giữ verdict thận trọng",
             )
         elif verdict is Verdict.SUSPICIOUS_INDICATION:
             lim.insert(
                 0,
                 f"đứt gãy tương quan Bayer CFA (gap={best['cfa_kv_gap']:.3f}) & "
-                f"Color-Difference SRM ({best['cd_srm_ratio']:.2f}×) bên trong vùng mặt ghép",
+                f"Color-Difference SRM ({best['cd_srm_ratio']:.2f}×) bên trong vùng "
+                "mặt ghép",
             )
 
         evidence.update(
@@ -808,14 +917,17 @@ class DeepfakePhysics:
                 "chroma_420_ratio": best["chroma_420_ratio"],
                 "sensor_intact": best["sensor_intact"],
                 "components": {
-                    "s_cfa": best["s_cfa"],
-                    "s_cd": best["s_cd"],
-                    "s_fft": best["s_fft"],
-                    "s_grid": best["s_grid"],
-                    "s_bag": best["s_bag"],
-                    "s_xray": best["s_xray"],
-                    "s_dwt": best["s_dwt"],
-                    "s_dct": best["s_dct"],
+                    k: best[k]
+                    for k in (
+                        "s_cfa",
+                        "s_cd",
+                        "s_fft",
+                        "s_grid",
+                        "s_bag",
+                        "s_xray",
+                        "s_dwt",
+                        "s_dct",
+                    )
                 },
                 "roi_window": [rx0, ry0, rx1, ry1],
             }

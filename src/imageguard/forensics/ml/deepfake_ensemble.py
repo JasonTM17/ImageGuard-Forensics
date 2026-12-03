@@ -71,7 +71,7 @@ def combine_members(
     fake_thresh: float,
     real_thresh: float,
 ) -> dict[str, Any]:
-    """Gộp điểm các member khả dụng — trung bình có trọng số, mọi trọng số đều ghi rõ trong evidence.
+    """Gộp điểm các member khả dụng — trung bình có trọng số, ghi rõ trong evidence.
 
     Trả dict với ``combined`` (None nếu không có member), ``verdict``,
     ``agreement_fake_frac`` (tỉ lệ member có điểm ≥ 0.5) và ``weights_used``.
@@ -208,6 +208,8 @@ class DeepfakeEnsemble:
         doc: ImageDocument,
         cfg: ThresholdSet,
         cancel: threading.Event | None,
+        *,
+        run_member: Callable[[str, Method], AlgorithmResult] | None = None,
     ) -> dict[str, Any] | None:
         """Chạy ``deepfake_physics`` chỉ để XÁC NHẬN, không trộn điểm.
 
@@ -224,7 +226,12 @@ class DeepfakeEnsemble:
         if cancelled(cancel):
             return None
         try:
-            r = DeepfakePhysics().analyze(doc, cfg, cancel)
+            phys = DeepfakePhysics()
+            r = (
+                phys.analyze(doc, cfg, cancel)
+                if run_member is None
+                else run_member("deepfake_physics", phys)
+            )
         except Exception as exc:  # noqa: BLE001 - một detector lỗi không giết ensemble
             return {"available": False, "reason": f"error:{type(exc).__name__}"}
         if r.verdict in {Verdict.ERROR, Verdict.NOT_APPLICABLE}:
@@ -237,6 +244,8 @@ class DeepfakeEnsemble:
             "verdict": r.verdict.value,
             "score": None if r.score is None else round(float(r.score), 4),
             "chroma_420_detected": bool(r.evidence.get("chroma_420_detected")),
+            "_mask": r.mask,
+            "_heatmap": r.heatmap,
         }
         # Crop ALIGNED của GenConViT (5 landmark, không phải tight bbox): đo
         # 03/12 cho worst fake_frac trên ảnh thật 0,40 (tight: 0,85) nên là
@@ -260,25 +269,8 @@ class DeepfakeEnsemble:
                 detail["aligned_error"] = type(exc).__name__
         return detail
 
-    def analyze(
-        self,
-        doc: ImageDocument,
-        cfg: ThresholdSet,
-        cancel: threading.Event | None = None,
-        *,
-        run_member: Callable[[str, Method], AlgorithmResult] | None = None,
-    ) -> AlgorithmResult:
-        t0 = time.perf_counter()
-        lim = [
-            "điểm tổng hợp là trung bình có trọng số các chỉ số heuristic — không phải xác suất đã hiệu chuẩn",
-            "mỗi detector có domain riêng (GenConViT đa miền, CoC chỉ screen-recapture); ensemble không cover generator mới",
-            "SUSPICIOUS_INDICATION là dấu hiệu nghi vấn cần đối chiếu — không phải bằng chứng giả mạo",
-        ]
-        evidence: dict[str, Any] = {
-            "variant": "deepfake_ensemble_v1",
-            "learned_model": self.model is not None,
-        }
-
+    @staticmethod
+    def _load_config(cfg: ThresholdSet) -> dict[str, Any]:
         weights = {
             wkey: float(cfg.value("deepfake_ensemble", wkey))
             for _, wkey, _ in MEMBER_SPECS
@@ -286,30 +278,65 @@ class DeepfakeEnsemble:
         weights["weight_learned_dip"] = float(
             cfg.value("deepfake_ensemble", "weight_learned_dip")
         )
-        min_members = int(cfg.value("deepfake_ensemble", "min_members"))
-        fake_thresh = float(cfg.value("deepfake_ensemble", "fake_thresh"))
-        real_thresh = float(cfg.value("deepfake_ensemble", "real_thresh"))
         ens_raw = cfg.raw.get("deepfake_ensemble", {})
-        promotion_ml_thresh = (
-            float(cfg.value("deepfake_ensemble", "promotion_ml_thresh"))
-            if "promotion_ml_thresh" in ens_raw
-            else 0.90
-        )
-        screen_clear_veto = (
-            float(cfg.value("deepfake_ensemble", "screen_clear_veto"))
-            if "screen_clear_veto" in ens_raw
-            else 0.50
-        )
-        # Ngưỡng GenConViT cho nhánh "physics sạch + GenConViT cao" (ảnh nén):
-        # 0,70 = ngưỡng fake của chính deepfake_ml; chỉ kích hoạt khi physics
-        # khả dụng và không thấy vết gì. Mặc định tắt (= 1.01) nếu cấu hình
-        # không khai báo, để giữ đúng hành vi C6 đã hiệu chuẩn.
-        physics_corroborated_ml_thresh = (
-            float(cfg.value("deepfake_ensemble", "physics_corroborated_ml_thresh"))
-            if "physics_corroborated_ml_thresh" in ens_raw
-            else 1.01
-        )
+        return {
+            "weights": weights,
+            "min_members": int(cfg.value("deepfake_ensemble", "min_members")),
+            "fake_thresh": float(cfg.value("deepfake_ensemble", "fake_thresh")),
+            "real_thresh": float(cfg.value("deepfake_ensemble", "real_thresh")),
+            "promotion_ml_thresh": (
+                float(cfg.value("deepfake_ensemble", "promotion_ml_thresh"))
+                if "promotion_ml_thresh" in ens_raw
+                else 0.90
+            ),
+            "screen_clear_veto": (
+                float(cfg.value("deepfake_ensemble", "screen_clear_veto"))
+                if "screen_clear_veto" in ens_raw
+                else 0.50
+            ),
+            # Ngưỡng GenConViT cho nhánh "physics sạch + GenConViT cao" (ảnh nén):
+            # mặc định tắt (= 1.01) để giữ đúng hành vi C6 đã hiệu chuẩn.
+            "physics_corroborated_ml_thresh": (
+                float(cfg.value("deepfake_ensemble", "physics_corroborated_ml_thresh"))
+                if "physics_corroborated_ml_thresh" in ens_raw
+                else 1.01
+            ),
+        }
 
+    @staticmethod
+    def _build_member_entry(
+        r: AlgorithmResult, weight: float
+    ) -> tuple[dict[str, Any], float | None, np.ndarray | None]:
+        score = member_score(r)
+        entry: dict[str, Any] = {
+            "available": score is not None,
+            "verdict": r.verdict.value,
+            "score": score,
+            "weight": weight,
+        }
+        if score is None:
+            entry["reason"] = (
+                r.verdict.value
+                if r.verdict in {Verdict.ERROR, Verdict.NOT_APPLICABLE}
+                else "invalid_score"
+            )
+            if r.evidence.get("unavailable_reason"):
+                entry["unavailable_reason"] = r.evidence["unavailable_reason"]
+            elif r.evidence.get("face_detected") is False:
+                entry["unavailable_reason"] = "no_face"
+            return entry, None, None
+        return entry, score, r.mask
+
+    def _evaluate_members(
+        self,
+        doc: ImageDocument,
+        cfg: ThresholdSet,
+        cancel: threading.Event | None,
+        weights: dict[str, float],
+        run_member: Callable[[str, Method], AlgorithmResult] | None,
+    ) -> tuple[
+        dict[str, Any], dict[str, float], dict[str, np.ndarray], dict[str, float]
+    ]:
         members_detail: dict[str, Any] = {}
         scores: dict[str, float] = {}
         masks: dict[str, np.ndarray] = {}
@@ -332,143 +359,291 @@ class DeepfakeEnsemble:
                     if run_member is None
                     else run_member(key, instance)
                 )
-            except Exception as exc:  # noqa: BLE001 - một member crash không được huỷ cả ensemble
+            except Exception as exc:  # noqa: BLE001 - một member lỗi không huỷ cả ensemble
                 members_detail[key] = {
                     "available": False,
                     "reason": f"error:{type(exc).__name__}",
                 }
                 continue
-            score = member_score(r)
-            entry: dict[str, Any] = {
-                "available": score is not None,
-                "verdict": r.verdict.value,
-                "score": score,
-                "weight": weights[wkey],
-            }
-            if score is None:
-                entry["reason"] = (
-                    r.verdict.value
-                    if r.verdict in {Verdict.ERROR, Verdict.NOT_APPLICABLE}
-                    else "invalid_score"
-                )
-                if r.evidence.get("unavailable_reason"):
-                    entry["unavailable_reason"] = r.evidence["unavailable_reason"]
-                elif r.evidence.get("face_detected") is False:
-                    entry["unavailable_reason"] = "no_face"
-            else:
-                scores[key] = score
-                if r.mask is not None:
-                    masks[key] = r.mask
+            entry, sc, msk = self._build_member_entry(r, weights[wkey])
             members_detail[key] = entry
+            if sc is not None:
+                scores[key] = sc
+                if msk is not None:
+                    masks[key] = msk
+        return members_detail, scores, masks, weight_by_member
 
+    @staticmethod
+    def _inspect_blocked_promotion(
+        members_detail: dict[str, Any],
+        *,
+        promotion_ml_thresh: float,
+        screen_clear_veto: float,
+    ) -> tuple[bool, str | None, float | None, float | None]:
+        ml_entry = members_detail.get("deepfake_ml")
+        screen_entry = members_detail.get("deepfake_screen")
+        ml_susp = (
+            isinstance(ml_entry, dict)
+            and ml_entry.get("available")
+            and ml_entry.get("verdict") == Verdict.SUSPICIOUS_INDICATION.value
+        )
+        if not ml_susp or ml_entry.get("score") is None:
+            return False, None, None, None
+        ml_val = float(ml_entry["score"])
+        screen_val = (
+            float(screen_entry["score"])
+            if isinstance(screen_entry, dict)
+            and screen_entry.get("available")
+            and screen_entry.get("score") is not None
+            else None
+        )
+        if ml_val < promotion_ml_thresh:
+            return False, "below_promotion_ml_thresh", ml_val, screen_val
+        if screen_val is not None and screen_val <= screen_clear_veto:
+            return True, "screen_clear_veto", ml_val, screen_val
+        return False, None, ml_val, screen_val
+
+    @classmethod
+    def _resolve_promotion(
+        cls,
+        verdict: Verdict,
+        members_detail: dict[str, Any],
+        physics_detail: dict[str, Any] | None,
+        cfg_vals: dict[str, Any],
+    ) -> tuple[Verdict, str | None, bool, str | None, float | None, float | None]:
+        promoted_from = ml_member_suspicious(
+            members_detail,
+            promotion_ml_thresh=cfg_vals["promotion_ml_thresh"],
+            screen_clear_veto=cfg_vals["screen_clear_veto"],
+        )
+        if promoted_from is not None:
+            return Verdict.SUSPICIOUS_INDICATION, promoted_from, False, None, None, None
+        if (
+            physics_detail is not None
+            and physics_detail.get("verdict") == Verdict.SUSPICIOUS_INDICATION.value
+        ):
+            # Physics bắt được vết ghép trên pixel gốc → promote bất kể gate CoC.
+            return (
+                Verdict.SUSPICIOUS_INDICATION,
+                "deepfake_physics",
+                False,
+                None,
+                None,
+                None,
+            )
+        if (
+            physics_detail is not None
+            and physics_detail.get("available")
+            and physics_detail.get("verdict") == Verdict.NO_INDICATION.value
+            and _corroborated_ml_hit(
+                physics_detail,
+                members_detail,
+                cfg_vals["physics_corroborated_ml_thresh"],
+            )
+        ):
+            return (
+                Verdict.SUSPICIOUS_INDICATION,
+                "deepfake_ml+physics_clean",
+                False,
+                None,
+                None,
+                None,
+            )
+        blocked, reason, ml_val, screen_val = cls._inspect_blocked_promotion(
+            members_detail,
+            promotion_ml_thresh=cfg_vals["promotion_ml_thresh"],
+            screen_clear_veto=cfg_vals["screen_clear_veto"],
+        )
+        return verdict, None, blocked, reason, ml_val, screen_val
+
+    @staticmethod
+    def _select_overlay(
+        verdict: Verdict,
+        promoted_from: str | None,
+        masks: dict[str, np.ndarray],
+        phys_heatmap: np.ndarray | None,
+    ) -> tuple[str | None, np.ndarray | None, np.ndarray | None]:
+        if verdict is Verdict.NO_INDICATION:
+            return None, None, None
+        if promoted_from == "deepfake_physics":
+            mask_from = (
+                "deepfake_physics"
+                if "deepfake_physics" in masks
+                else next(
+                    (k for k in ("deepfake_ml", "deepfake_screen") if k in masks),
+                    None,
+                )
+            )
+            return mask_from, masks.get(mask_from) if mask_from else None, phys_heatmap
+        if promoted_from == "deepfake_ml+physics_clean":
+            mask_from = "deepfake_ml" if "deepfake_ml" in masks else None
+            return mask_from, masks.get(mask_from) if mask_from else None, None
+        if promoted_from is not None:
+            return promoted_from, masks.get(promoted_from), None
+        mask_from = next(
+            (k for k in ("deepfake_ml", "deepfake_screen") if k in masks),
+            next(iter(masks), None),
+        )
+        return mask_from, masks.get(mask_from) if mask_from else None, None
+
+    @staticmethod
+    def _prepend_verdict_limitation(
+        lim: list[str],
+        verdict: Verdict,
+        score: float | None,
+        combined: dict[str, Any],
+        *,
+        promoted_from: str | None,
+        physics_detail: dict[str, Any] | None,
+        promotion_blocked: bool,
+        ml_val: float | None,
+        screen_val: float | None,
+        cfg_vals: dict[str, Any],
+    ) -> None:
+        min_members = cfg_vals["min_members"]
+        if verdict is Verdict.NOT_APPLICABLE:
+            lim.insert(
+                0,
+                "không detector deepfake nào chạy được trên ảnh này — "
+                "ensemble không áp dụng",
+            )
+            return
+        if (
+            verdict is Verdict.INCONCLUSIVE
+            and combined["members_available"] < min_members
+        ):
+            lim.insert(
+                0,
+                f"chỉ {combined['members_available']}/{min_members} detector "
+                "khả dụng — không đủ cơ sở kết luận",
+            )
+            return
+        if verdict is Verdict.SUSPICIOUS_INDICATION:
+            if promoted_from == "deepfake_physics":
+                ph = physics_detail or {}
+                lim.insert(
+                    0,
+                    "deepfake_physics xác nhận vết ghép trên pixel cảm biến gốc "
+                    f"(score={ph.get('score')}) — dấu hiệu nghi vấn cần đối chiếu "
+                    "chuyên gia; physics chỉ bổ sung bằng chứng, không thay đối chiếu",
+                )
+            elif promoted_from is not None:
+                lim.insert(
+                    0,
+                    f"ensemble theo {promoted_from} (verdict suspicious_indication; "
+                    f"combined={score:.2f}) — cần đối chiếu chuyên gia",
+                )
+            else:
+                agr = combined["agreement_fake_frac"]
+                lim.insert(
+                    0,
+                    "ensemble ghi nhận dấu hiệu deepfake tổng hợp mạnh "
+                    f"(combined={score:.2f} ≥ {cfg_vals['fake_thresh']:.2f}, "
+                    f"agreement={agr:.2f}) — cần đối chiếu chuyên gia",
+                )
+            return
+        if promotion_blocked and ml_val is not None and screen_val is not None:
+            lim.insert(
+                0,
+                f"GenConViT-ED nghi vấn cao "
+                f"({ml_val:.2f} ≥ {cfg_vals['promotion_ml_thresh']:.2f}) nhưng "
+                f"CoC Xception thấp "
+                f"({screen_val:.2f} ≤ {cfg_vals['screen_clear_veto']:.2f}) nên chặn "
+                "promote tự động (giảm báo nhầm quay màn hình); nếu ảnh không phải "
+                "quay lại màn hình, xem kết quả deepfake_ml",
+            )
+        elif verdict is Verdict.INCONCLUSIVE:
+            lim.insert(
+                0,
+                f"điểm tổng hợp vùng xám (combined={score:.2f} trong "
+                f"({cfg_vals['real_thresh']:.2f}, {cfg_vals['fake_thresh']:.2f})) "
+                "— không đủ cơ sở kết luận",
+            )
+
+    def analyze(
+        self,
+        doc: ImageDocument,
+        cfg: ThresholdSet,
+        cancel: threading.Event | None = None,
+        *,
+        run_member: Callable[[str, Method], AlgorithmResult] | None = None,
+    ) -> AlgorithmResult:
+        t0 = time.perf_counter()
+        lim = [
+            (
+                "điểm tổng hợp là trung bình có trọng số các chỉ số heuristic — "
+                "không phải xác suất đã hiệu chuẩn"
+            ),
+            (
+                "mỗi detector có domain riêng (GenConViT đa miền, CoC chỉ "
+                "screen-recapture); ensemble không cover generator mới"
+            ),
+            (
+                "SUSPICIOUS_INDICATION là dấu hiệu nghi vấn cần đối chiếu — "
+                "không phải bằng chứng giả mạo"
+            ),
+        ]
+        evidence: dict[str, Any] = {
+            "variant": "deepfake_ensemble_v1",
+            "learned_model": self.model is not None,
+        }
+        cfg_vals = self._load_config(cfg)
+        members_detail, scores, masks, weight_by_member = self._evaluate_members(
+            doc, cfg, cancel, cfg_vals["weights"], run_member
+        )
         combined = combine_members(
             scores,
             weight_by_member,
-            min_members=min_members,
-            fake_thresh=fake_thresh,
-            real_thresh=real_thresh,
+            min_members=cfg_vals["min_members"],
+            fake_thresh=cfg_vals["fake_thresh"],
+            real_thresh=cfg_vals["real_thresh"],
         )
         verdict = combined["verdict"]
         score = combined["combined"]
-        promoted_from = None
+        promoted_from: str | None = None
         promotion_blocked = False
         promotion_blocked_reason: str | None = None
         ml_val: float | None = None
         screen_val: float | None = None
-
-        # Physics corroborator — đọc RIÊNG, không vào trung bình có trọng số
-        # (giữ nguyên contract 3 member đã hiệu chuẩn C6 trên dev/test). Mục
-        # đích: `deepfake_physics` đo vết cảm biến trên pixel gốc nên không bị
-        # gate domain CoC (CoC ~0 trên ảnh số) chặn như GenConViT. Khi physics
-        # SUSPICIOUS, nó XÁC NHẬN một GenConViT SUSPICIOUS bị gate, hoặc tự
-        # đứng ra khi GenConViT trượt (đo 03/12: swap lossless dev1 gen 0,38 /
-        # physics 0,975). Physics chỉ có thể NÂNG verdict, không bao giờ hạ.
         physics_detail: dict[str, Any] | None = None
-        if (
+        phys_heatmap: np.ndarray | None = None
+
+        can_promote = (
             score is not None
             and verdict is not Verdict.SUSPICIOUS_INDICATION
-            and combined["members_available"] >= min_members
-        ):
-            # Chạy bất kể run_member (service truyền run_member để cache 3
-            # member); physics là detector RIÊNG, không nằm trong cache đó.
-            physics_detail = self._physics_corroborator(doc, cfg, cancel)
-
-        if (
-            score is not None
-            and verdict is not Verdict.SUSPICIOUS_INDICATION
-            and combined["members_available"] >= min_members
-        ):
-            promoted_from = ml_member_suspicious(
-                members_detail,
-                promotion_ml_thresh=promotion_ml_thresh,
-                screen_clear_veto=screen_clear_veto,
+            and combined["members_available"] >= cfg_vals["min_members"]
+        )
+        if can_promote:
+            raw_phys = self._physics_corroborator(
+                doc, cfg, cancel, run_member=run_member
             )
-            if promoted_from is not None:
-                verdict = Verdict.SUSPICIOUS_INDICATION
-            elif (
-                physics_detail is not None
-                and physics_detail.get("verdict") == Verdict.SUSPICIOUS_INDICATION.value
-            ):
-                # Physics bắt được vết ghép trên pixel gốc → promote bất kể
-                # gate CoC (CoC ~0 là hành vi đúng trên ảnh số, không phải "sạch").
-                verdict = Verdict.SUSPICIOUS_INDICATION
-                promoted_from = "deepfake_physics"
-            elif (
-                physics_detail is not None
-                and physics_detail.get("available")
-                and physics_detail.get("verdict") == Verdict.NO_INDICATION.value
-                and _corroborated_ml_hit(
-                    physics_detail, members_detail, physics_corroborated_ml_thresh
-                )
-            ):
-                # Ảnh nén (mọi JPEG đều 4:2:0) làm cue CFA tắt → physics im,
-                # nhưng GenConViT (đọc nội dung, không đọc nhiễu) vẫn cao. Vì
-                # physics không thấy vết gì trên ảnh THẬT (score ~0) trong khi
-                # GenConViT thật đo tối đa 0,52, ngưỡng 0,70 của nhánh này giữ
-                # biên an toàn. Điều kiện 4:2:0 KHÔNG dùng vì JPEG luôn 4:2:0.
-                # Có 2 lượt xem: tight (member deepfake_ml) rồi crop ALIGNED
-                # (worst thật 0,40) — bắt swap nén q60 mà tight bỏ (0,19).
-                verdict = Verdict.SUSPICIOUS_INDICATION
-                promoted_from = "deepfake_ml+physics_clean"
-            else:
-                ml_entry = members_detail.get("deepfake_ml")
-                screen_entry = members_detail.get("deepfake_screen")
-                ml_susp = (
-                    isinstance(ml_entry, dict)
-                    and ml_entry.get("available")
-                    and ml_entry.get("verdict") == Verdict.SUSPICIOUS_INDICATION.value
-                )
-                if ml_susp and ml_entry.get("score") is not None:
-                    ml_val = float(ml_entry["score"])
-                    if (
-                        isinstance(screen_entry, dict)
-                        and screen_entry.get("available")
-                        and screen_entry.get("score") is not None
-                    ):
-                        screen_val = float(screen_entry["score"])
-                    if ml_val < promotion_ml_thresh:
-                        promotion_blocked_reason = "below_promotion_ml_thresh"
-                    elif screen_val is not None and screen_val <= screen_clear_veto:
-                        promotion_blocked = True
-                        promotion_blocked_reason = "screen_clear_veto"
-
-        # An overriding detector owns the overlay; otherwise prefer ML face masks
-        # over coarse texture-cue masks so UI overlays highlight the face box.
-        if promoted_from is not None:
-            mask_from = promoted_from
-        else:
-            mask_from = next(
-                (k for k in ("deepfake_ml", "deepfake_screen") if k in masks),
-                next(iter(masks), None),
+            if isinstance(raw_phys, dict):
+                physics_detail = dict(raw_phys)
+                phys_mask = physics_detail.pop("_mask", None)
+                phys_heatmap = physics_detail.pop("_heatmap", None)
+                if phys_mask is not None:
+                    masks["deepfake_physics"] = phys_mask
+            (
+                verdict,
+                promoted_from,
+                promotion_blocked,
+                promotion_blocked_reason,
+                ml_val,
+                screen_val,
+            ) = self._resolve_promotion(
+                verdict, members_detail, physics_detail, cfg_vals
             )
-        mask = masks.get(mask_from) if mask_from is not None else None
+
+        mask_from, mask, heatmap = self._select_overlay(
+            verdict, promoted_from, masks, phys_heatmap
+        )
         evidence.update(
             members=members_detail,
-            weights=weights,
+            weights=cfg_vals["weights"],
             weights_used=combined["weights_used"],
-            min_members=min_members,
-            fake_thresh=fake_thresh,
-            real_thresh=real_thresh,
+            min_members=cfg_vals["min_members"],
+            fake_thresh=cfg_vals["fake_thresh"],
+            real_thresh=cfg_vals["real_thresh"],
             members_available=combined["members_available"],
             agreement_fake_frac=(
                 round(combined["agreement_fake_frac"], 4)
@@ -479,8 +654,8 @@ class DeepfakeEnsemble:
             promoted_from_member=promoted_from,
             promotion_blocked_by_screen_veto=promotion_blocked,
             promotion_blocked_reason=promotion_blocked_reason,
-            promotion_ml_thresh=promotion_ml_thresh,
-            screen_clear_veto=screen_clear_veto,
+            promotion_ml_thresh=cfg_vals["promotion_ml_thresh"],
+            screen_clear_veto=cfg_vals["screen_clear_veto"],
             physics_corroborator=physics_detail,
         )
         enabled = [
@@ -495,62 +670,25 @@ class DeepfakeEnsemble:
         if self.model is not None:
             evidence["model_sha256"] = self.model.get("model_sha256")
 
-        if verdict is Verdict.NOT_APPLICABLE:
-            lim.insert(
-                0,
-                "không detector deepfake nào chạy được trên ảnh này — ensemble không áp dụng",
-            )
-        elif (
-            verdict is Verdict.INCONCLUSIVE
-            and combined["members_available"] < min_members
-        ):
-            lim.insert(
-                0,
-                f"chỉ {combined['members_available']}/{min_members} detector khả dụng — "
-                "không đủ cơ sở kết luận",
-            )
-        elif verdict is Verdict.SUSPICIOUS_INDICATION:
-            if promoted_from == "deepfake_physics":
-                ph = physics_detail or {}
-                lim.insert(
-                    0,
-                    "deepfake_physics xác nhận vết ghép trên pixel cảm biến gốc "
-                    f"(score={ph.get('score')}) — dấu hiệu nghi vấn cần đối chiếu chuyên gia; "
-                    "physics chỉ bổ sung bằng chứng, không thay thế đối chiếu",
-                )
-            elif promoted_from is not None:
-                lim.insert(
-                    0,
-                    f"ensemble theo {promoted_from} (verdict suspicious_indication; "
-                    f"combined={score:.2f}) — cần đối chiếu chuyên gia",
-                )
-            else:
-                lim.insert(
-                    0,
-                    f"ensemble ghi nhận dấu hiệu deepfake tổng hợp mạnh "
-                    f"(combined={score:.2f} ≥ {fake_thresh:.2f}, agreement={combined['agreement_fake_frac']:.2f}) "
-                    "— cần đối chiếu chuyên gia",
-                )
-        elif promotion_blocked and ml_val is not None and screen_val is not None:
-            lim.insert(
-                0,
-                f"GenConViT-ED nghi vấn cao ({ml_val:.2f} ≥ {promotion_ml_thresh:.2f}) nhưng "
-                f"CoC Xception thấp ({screen_val:.2f} ≤ {screen_clear_veto:.2f}) nên chặn promote tự động "
-                "(giảm báo nhầm quay màn hình); nếu ảnh không phải quay lại màn hình, xem kết quả deepfake_ml",
-            )
-        elif verdict is Verdict.INCONCLUSIVE:
-            lim.insert(
-                0,
-                f"điểm tổng hợp vùng xám (combined={score:.2f} trong "
-                f"({real_thresh:.2f}, {fake_thresh:.2f})) — không đủ cơ sở kết luận",
-            )
-
+        self._prepend_verdict_limitation(
+            lim,
+            verdict,
+            score,
+            combined,
+            promoted_from=promoted_from,
+            physics_detail=physics_detail,
+            promotion_blocked=promotion_blocked,
+            ml_val=ml_val,
+            screen_val=screen_val,
+            cfg_vals=cfg_vals,
+        )
         return AlgorithmResult(
             method=MethodName.DEEPFAKE_ENSEMBLE,
             verdict=verdict,
             score=score,
             score_definition=SCORE_DEF,
             mask=mask,
+            heatmap=heatmap,
             evidence=evidence,
             limitations=lim,
             params_hash=cfg.snapshot_hash(),

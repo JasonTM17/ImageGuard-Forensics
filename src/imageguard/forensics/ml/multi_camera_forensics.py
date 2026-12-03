@@ -1,14 +1,14 @@
 """Multi-Camera Cross-Sensor Forensics (``deepfake_multicam``) — CPU, offline.
 
 Phát hiện Deepfake dựa trên **đối chiếu đồng bộ đa cảm biến độc lập**:
-1. Tách 2 khung hình đồng bộ từ ảnh ``dual_side_by_side`` (hoặc cặp khung Camera 0 / Camera 1).
+1. Tách 2 khung hình đồng bộ từ ảnh ``dual_side_by_side`` (hoặc Camera 0 / Camera 1).
 2. Sàng lọc ĐỘC LẬP từng camera bằng ``DeepfakePhysics`` (Bayer CFA + SRM + 2D-FFT)
    và ``DeepfakeGenConViT`` (ML classifier).
-3. Đo **Cross-Camera ArcFace Identity Cosine** (``w600k_r50.onnx``, Deng et al. CVPR 2019):
-   một bộ tráo mặt neural không thể đồng thời bảo toàn danh tính thật trên hai luồng cảm
-   biến khác góc nhìn trừ khi attacker đồng bộ thời gian thực mọi camera (``cos_id = 0.677``
-   khi cả hai camera thật vs ``0.125`` khi 1 camera bị tráo mặt, **bất biến với nén MP4/JPEG**).
-4. Đo **đồng bộ biểu cảm & góc quay 68 điểm** (2DFAN-4, Bulat & Tzimiropoulos ICCV 2017):
+3. Đo **Cross-Camera ArcFace Identity Cosine** (``w600k_r50``, Deng et al. CVPR 2019):
+   bộ tráo mặt neural không thể đồng thời giữ nguyên danh tính thật trên hai luồng
+   cảm biến khác góc nhìn trừ khi attacker đồng bộ thời gian thực mọi camera
+   (``cos_id = 0.677`` khi 2 camera thật vs ``0.125`` khi tráo 1 camera).
+4. Đo **đồng bộ biểu cảm & góc quay 68 điểm** (2DFAN-4, Bulat & Tzimiropoulos 2017):
    so sánh Eye Aspect Ratio (EAR), Mouth Aspect Ratio (MAR) và độ lệch yaw.
 
 Module thuần NumPy/OpenCV (Qt-free), chạy được trong CLI, Video/Camera control và GUI.
@@ -206,13 +206,16 @@ def analyze_dual_camera_pair(
     right_label: str = "Camera 1",
     _screen_fn: Any = None,
 ) -> dict[str, Any]:
-    """Đối chiếu chéo 2 khung camera đồng bộ: danh tính ArcFace + biểu cảm + vật lý/ML từng luồng."""
+    """Đối chiếu chéo 2 khung camera đồng bộ: danh tính ArcFace + biểu cảm + ML."""
     screen = _screen_fn or _run_per_camera_screen
     left_res = screen(left_bgr, left_label, cfg, cancel)
     right_res = screen(right_bgr, right_label, cfg, cancel)
 
     lim: list[str] = [
-        "đối chiếu đa cảm biến độc lập: ArcFace w600k_r50 + sàng lọc từng camera (CFA/SRM & GenConViT)",
+        (
+            "đối chiếu đa cảm biến độc lập: ArcFace w600k_r50 + "
+            "sàng lọc từng camera (CFA/SRM & GenConViT)"
+        ),
     ]
 
     if not left_res["face_detected"] or not right_res["face_detected"]:
@@ -223,7 +226,8 @@ def analyze_dual_camera_pair(
         )
         lim.insert(
             0,
-            f"chưa thấy mặt rõ trên {missing_side} — không thể đối chiếu danh tính chéo",
+            f"chưa thấy mặt rõ trên {missing_side} — "
+            "không thể đối chiếu danh tính chéo",
         )
         return {
             "verdict": Verdict.NOT_APPLICABLE,
@@ -278,22 +282,35 @@ def analyze_dual_camera_pair(
             float(np.clip(1.0 - max(0.0, cos_id) / max(0.65, match_t), 0.0, 1.0)), 4
         )
         suspect_camera = _attribute_suspect()
+        suspect_vi = format_suspect_camera_vi(
+            suspect_camera, left_label=left_label, right_label=right_label
+        )
+        suspect_clause = (
+            "chưa phân tách rõ luồng nghi vấn"
+            if suspect_camera == "undetermined"
+            else f"nghi vấn luồng {suspect_vi}"
+        )
         lim.insert(
             0,
-            f"danh tính 2 camera KHÔNG KHỚP (ArcFace cos={cos_id:.3f} < {mismatch_t:.2f}) — "
-            f"nghi vấn luồng {suspect_camera}",
+            f"danh tính 2 camera KHÔNG KHỚP (ArcFace cos={cos_id:.3f} < "
+            f"{mismatch_t:.2f}) — {suspect_clause}",
         )
     elif left_res["suspicious"] or right_res["suspicious"]:
         verdict = Verdict.SUSPICIOUS_INDICATION
         score = round(max(float(left_res["risk"]), float(right_res["risk"])), 4)
         suspect_camera = _attribute_suspect()
+        suspect_vi = format_suspect_camera_vi(
+            suspect_camera, left_label=left_label, right_label=right_label
+        )
         identity_status = (
             "single_sensor_flag" if cos_id is None else "matched_identity_sensor_flag"
         )
-        lim.insert(
-            0,
-            f"cảm biến {suspect_camera} có dấu hiệu giả mạo đơn luồng (score={score:.3f})",
+        sensor_clause = (
+            "có dấu hiệu bất thường đơn luồng (chưa phân tách rõ cảm biến)"
+            if suspect_camera == "undetermined"
+            else f"cảm biến {suspect_vi} có dấu hiệu bất thường đơn luồng"
         )
+        lim.insert(0, f"{sensor_clause} (score={score:.3f})")
     elif cos_id is not None and cos_id >= match_t:
         identity_status = "identity_matched"
         both_clean = (
@@ -320,6 +337,134 @@ def analyze_dual_camera_pair(
     }
 
 
+IDENTITY_STATUS_VI: dict[str, str] = {
+    "identity_matched": "Khớp danh tính 2 cảm biến",
+    "identity_mismatch": "Lệch danh tính giữa 2 cảm biến",
+    "single_sensor_flag": "Cảnh báo đơn cảm biến",
+    "matched_identity_sensor_flag": "Khớp danh tính nhưng bất thường cảm biến",
+    "gray_zone": "Vùng xám cần đối chiếu",
+    "missing_face": "Chưa phát hiện đủ khuôn mặt",
+    "no_arcface": "Chưa có ArcFace đối chiếu",
+}
+
+
+def format_suspect_camera_vi(
+    suspect: str | None,
+    *,
+    left_label: str | None = None,
+    right_label: str | None = None,
+) -> str:
+    """Quy đổi mã ``suspect_camera`` (left/right/none/undetermined) sang tiếng Việt."""
+    key = (suspect or "none").strip()
+    if key == "left":
+        lbl = (left_label or "").strip()
+        return lbl or "Camera trái"
+    if key == "right":
+        lbl = (right_label or "").strip()
+        return lbl or "Camera phải"
+    if key == "none":
+        return "Không có"
+    if key == "undetermined":
+        return "Chưa phân tách rõ"
+    return key
+
+
+def _multicam_verdict_vi(val: str) -> str:
+    return {
+        "suspicious_indication": "Có dấu hiệu nghi vấn",
+        "no_indication": "Không thấy dấu hiệu",
+        "inconclusive": "Không đủ bằng chứng",
+        "not_applicable": "Không áp dụng",
+        "error": "Lỗi",
+    }.get(val, val)
+
+
+def _truncate_text_width(draw: Any, text: str, font: Any, max_w: int) -> str:
+    if max_w <= 24 or draw.textlength(text, font=font) <= max_w:
+        return text
+    ell = "…"
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + ell, font=font) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + ell
+
+
+def _fit_multicam_panel(
+    img: np.ndarray, bbox: list[int] | None, accent: tuple[int, int, int], th: int
+) -> np.ndarray:
+    canvas = img.copy()
+    if bbox is not None and len(bbox) == 4:
+        x, y, w, h = (int(v) for v in bbox)
+        cv2.rectangle(canvas, (x, y), (x + w, y + h), accent, 3, cv2.LINE_AA)
+    tw = max(1, round(canvas.shape[1] * th / max(1, canvas.shape[0])))
+    return cv2.resize(canvas, (tw, th), interpolation=cv2.INTER_AREA)
+
+
+def _paste_panel_centered(
+    plate: np.ndarray, panel: np.ndarray, x0: int, y0: int, slot_w: int, slot_h: int
+) -> None:
+    if panel.shape[1] < slot_w:
+        plate[y0 : y0 + slot_h, x0 : x0 + slot_w] = (42, 23, 15)  # BGR slate
+    ox = x0 + max(0, (slot_w - panel.shape[1]) // 2)
+    plate[y0 : y0 + panel.shape[0], ox : ox + panel.shape[1]] = panel
+
+
+def _draw_multicam_column(
+    draw: Any,
+    info: dict[str, Any],
+    *,
+    x0: int,
+    y_base: int,
+    col_w: int,
+    is_sus: bool,
+    font_sub: Any,
+    font_body: Any,
+) -> None:
+    tag = " [NGHI VẤN]" if is_sus else " [ĐỐI CHỨNG]"
+    hdr = _truncate_text_width(draw, f"{info['label']}{tag}", font_sub, col_w)
+    clr = (185, 28, 28) if is_sus else (21, 128, 61)
+    draw.text((x0, y_base + 10), hdr, fill=clr, font=font_sub)
+    ps, ms = info.get("physics_score"), info.get("ml_score")
+    p_txt = "—" if ps is None else f"{ps:.3f}".replace(".", ",")
+    m_txt = "—" if ms is None else f"{ms:.3f}".replace(".", ",")
+    p_ver = _multicam_verdict_vi(str(info["physics_verdict"]))
+    m_ver = _multicam_verdict_vi(str(info["ml_verdict"]))
+    l1 = _truncate_text_width(
+        draw, f"Physics CFA/SRM: {p_txt} ({p_ver})", font_body, col_w
+    )
+    l2 = _truncate_text_width(
+        draw, f"GenConViT-ED ML: {m_txt} ({m_ver})", font_body, col_w
+    )
+    draw.text((x0, y_base + 36), l1, fill=(30, 41, 59), font=font_body)
+    draw.text((x0, y_base + 60), l2, fill=(30, 41, 59), font=font_body)
+
+
+def _load_multicam_font(size: int, *, bold: bool = False):
+    from pathlib import Path
+
+    from PIL import ImageFont
+
+    names = (
+        ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf")
+        if bold
+        else ("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf")
+    )
+    dirs = (Path("C:/Windows/Fonts"), Path("/usr/share/fonts/truetype/dejavu"))
+    for d in dirs:
+        for name in names:
+            fp = d / name
+            if fp.is_file():
+                try:
+                    return ImageFont.truetype(str(fp), size=size)
+                except OSError:
+                    continue
+    return ImageFont.load_default()
+
+
 def render_multicam_verification_plate(
     left_bgr: np.ndarray,
     right_bgr: np.ndarray,
@@ -327,83 +472,127 @@ def render_multicam_verification_plate(
     *,
     title: str = "ImageGuard — Đối chiếu Đa Camera (Cross-Sensor Identity & Physics)",
 ) -> np.ndarray:
-    """Dựng ảnh đối chứng 2 camera cạnh nhau kèm cos_id, điểm từng cảm biến & cảnh báo."""
-    from PIL import Image, ImageDraw, ImageFont
+    """Dựng ảnh đối chứng 2 camera cạnh nhau kèm cos_id, 68 điểm và từng luồng."""
+    from PIL import Image, ImageDraw
 
     th = 360
-
-    def _fit(
-        img: np.ndarray, bbox: list[int] | None, accent: tuple[int, int, int]
-    ) -> np.ndarray:
-        canvas = img.copy()
-        if bbox is not None and len(bbox) == 4:
-            x, y, w, h = (int(v) for v in bbox)
-            cv2.rectangle(canvas, (x, y), (x + w, y + h), accent, 3)
-        tw = max(1, round(canvas.shape[1] * th / max(1, canvas.shape[0])))
-        return cv2.resize(canvas, (tw, th), interpolation=cv2.INTER_AREA)
-
-    suspect = analysis.get("suspect_camera", "none")
+    suspect = str(analysis.get("suspect_camera", "none"))
+    left_info = analysis["left"]
+    right_info = analysis["right"]
+    suspect_vi = format_suspect_camera_vi(
+        suspect,
+        left_label=str(left_info.get("label") or ""),
+        right_label=str(right_info.get("label") or ""),
+    )
     verdict = analysis["verdict"]
     verdict_val = verdict.value if isinstance(verdict, Verdict) else str(verdict)
+    verdict_vi = _multicam_verdict_vi(verdict_val)
     col_l = (30, 80, 220) if suspect == "left" else (50, 175, 65)
     col_r = (30, 80, 220) if suspect == "right" else (50, 175, 65)
-    l_vis = _fit(left_bgr, analysis["left"].get("bbox"), col_l)
-    r_vis = _fit(right_bgr, analysis["right"].get("bbox"), col_r)
+    l_vis = _fit_multicam_panel(left_bgr, left_info.get("bbox"), col_l, th)
+    r_vis = _fit_multicam_panel(right_bgr, right_info.get("bbox"), col_r, th)
 
-    pad, gap, head_h, foot_h = 20, 18, 56, 130
-    w_tot = pad * 2 + l_vis.shape[1] + gap + r_vis.shape[1]
+    pad, gap, head_h, foot_h = 20, 18, 68, 152
+    col_l_w = max(440, l_vis.shape[1])
+    col_r_w = max(440, r_vis.shape[1])
+    w_tot = pad * 2 + col_l_w + gap + col_r_w
     h_tot = head_h + th + foot_h
     plate = np.full((h_tot, w_tot, 3), 248, dtype=np.uint8)
-    plate[head_h : head_h + th, pad : pad + l_vis.shape[1]] = l_vis
-    rx = pad + l_vis.shape[1] + gap
-    plate[head_h : head_h + th, rx : rx + r_vis.shape[1]] = r_vis
+    _paste_panel_centered(plate, l_vis, pad, head_h, col_l_w, th)
+    rx = pad + col_l_w + gap
+    _paste_panel_centered(plate, r_vis, rx, head_h, col_r_w, th)
 
     pil = Image.fromarray(cv2.cvtColor(plate, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(pil)
-    try:
-        font_title = ImageFont.truetype("arialbd.ttf", 19)
-        font_body = ImageFont.truetype("arial.ttf", 15)
-    except OSError:
-        font_title = font_body = ImageFont.load_default()
+    font_title = _load_multicam_font(18, bold=True)
+    font_sub = _load_multicam_font(15, bold=True)
+    font_body = _load_multicam_font(14, bold=False)
+    font_small = _load_multicam_font(12, bold=False)
 
+    draw.rectangle([0, 0, w_tot, head_h], fill=(15, 23, 42))
     cos_val = analysis.get("cos_id")
     cos_txt = "—" if cos_val is None else f"{cos_val:.3f}".replace(".", ",")
+    badge_clr = (
+        (248, 113, 113)
+        if verdict_val == "suspicious_indication"
+        else ((74, 222, 128) if verdict_val == "no_indication" else (251, 191, 36))
+    )
+    full_w = w_tot - pad * 2
     draw.text(
-        (pad, 14),
-        f"{title}   |   ArcFace cos={cos_txt}   |   {verdict_val}",
-        fill=(20, 24, 34),
+        (pad, 12),
+        _truncate_text_width(draw, title, font_title, full_w),
+        fill=(248, 250, 252),
         font=font_title,
     )
+    summary_hdr = (
+        f"ArcFace Cosine = {cos_txt}   ·   Dấu hiệu: {verdict_vi}"
+        f"   ·   Luồng nghi vấn: {suspect_vi}"
+    )
+    draw.text(
+        (pad, 40),
+        _truncate_text_width(draw, summary_hdr, font_sub, full_w),
+        fill=badge_clr,
+        font=font_sub,
+    )
 
-    def _cam_lines(side: str, info: dict[str, Any], x0: int, is_sus: bool) -> None:
-        tag = " [NGHI VẤN]" if is_sus else ""
-        hdr = f"{info['label']}{tag}"
-        clr = (195, 45, 35) if is_sus else (25, 115, 55)
-        draw.text((x0, head_h + th + 10), hdr, fill=clr, font=font_title)
-        ps = info.get("physics_score")
-        ms = info.get("ml_score")
-        p_txt = "—" if ps is None else f"{ps:.3f}".replace(".", ",")
-        m_txt = "—" if ms is None else f"{ms:.3f}".replace(".", ",")
-        draw.text(
-            (x0, head_h + th + 40),
-            f"Physics CFA/SRM: {p_txt} ({info['physics_verdict']})",
-            fill=(45, 52, 66),
-            font=font_body,
-        )
-        draw.text(
-            (x0, head_h + th + 68),
-            f"GenConViT ML: {m_txt} ({info['ml_verdict']})",
-            fill=(45, 52, 66),
-            font=font_body,
-        )
+    y_foot = head_h + th
+    _draw_multicam_column(
+        draw,
+        left_info,
+        x0=pad,
+        y_base=y_foot,
+        col_w=col_l_w,
+        is_sus=suspect == "left",
+        font_sub=font_sub,
+        font_body=font_body,
+    )
+    _draw_multicam_column(
+        draw,
+        right_info,
+        x0=rx,
+        y_base=y_foot,
+        col_w=col_r_w,
+        is_sus=suspect == "right",
+        font_sub=font_sub,
+        font_body=font_body,
+    )
 
-    _cam_lines("left", analysis["left"], pad, suspect == "left")
-    _cam_lines("right", analysis["right"], rx, suspect == "right")
+    pose = analysis.get("pose_sync")
+    if isinstance(pose, dict):
+        ear_s = f"{float(pose.get('ear_diff', 0.0)):.3f}".replace(".", ",")
+        mar_s = f"{float(pose.get('mar_diff', 0.0)):.3f}".replace(".", ",")
+        pose_txt = _truncate_text_width(
+            draw,
+            f"Đồng bộ biểu cảm 68 điểm (2DFAN-4): ΔEAR = {ear_s} · ΔMAR = {mar_s}",
+            font_small,
+            full_w,
+        )
+        draw.text((pad, y_foot + 92), pose_txt, fill=(51, 65, 85), font=font_small)
+    disclaimer = _truncate_text_width(
+        draw,
+        "Lưu ý khoa học: Đối chiếu đa cảm biến phục vụ sàng lọc dấu hiệu kỹ thuật "
+        "— không thay thế giám định chuyên gia.",
+        font_small,
+        full_w,
+    )
+    draw.text((pad, y_foot + 118), disclaimer, fill=(100, 116, 139), font=font_small)
     return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
 
 
+def _paint_clamped_bbox(
+    mask: np.ndarray, bbox: list[int] | None, *, x_offset: int, x_max: int
+) -> None:
+    if not bbox or len(bbox) != 4:
+        return
+    x, y, w, h = (int(v) for v in bbox)
+    y0, y1 = max(0, y), min(mask.shape[0], y + h)
+    x0, x1 = max(x_offset, x_offset + x), min(x_max, x_offset + x + w)
+    if y1 > y0 and x1 > x0:
+        mask[y0:y1, x0:x1] = 255
+
+
 class DeepfakeMultiCam:
-    """Method registry entry — spec ``deepfake_multicam`` cho ảnh ``dual_side_by_side``."""
+    """Method registry entry — ``deepfake_multicam`` cho ảnh 2 camera cạnh nhau."""
 
     name = "deepfake_multicam"
 
@@ -462,12 +651,17 @@ class DeepfakeMultiCam:
         if out["verdict"] in {Verdict.SUSPICIOUS_INDICATION, Verdict.INCONCLUSIVE}:
             mask = np.zeros(doc.array.shape[:2], dtype=np.uint8)
             suspect = out["suspect_camera"]
-            if suspect in {"left", "undetermined"} and out["left"].get("bbox"):
-                x, y, w, h = (int(v) for v in out["left"]["bbox"])
-                mask[y : y + h, x : x + w] = 255
-            if suspect in {"right", "undetermined"} and out["right"].get("bbox"):
-                x, y, w, h = (int(v) for v in out["right"]["bbox"])
-                mask[y : y + h, split_x + x : split_x + x + w] = 255
+            if suspect in {"left", "undetermined"}:
+                _paint_clamped_bbox(
+                    mask, out["left"].get("bbox"), x_offset=0, x_max=split_x
+                )
+            if suspect in {"right", "undetermined"}:
+                _paint_clamped_bbox(
+                    mask,
+                    out["right"].get("bbox"),
+                    x_offset=split_x,
+                    x_max=doc.array.shape[1],
+                )
 
         return AlgorithmResult(
             method=MethodName.DEEPFAKE_MULTICAM,

@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -59,7 +60,7 @@ def _configure_hd_capture(cap: object, width: int = 1280, height: int = 720) -> 
 
 
 def _open_capture(device_index: int, *, hd: bool = True):
-    """Mở VideoCapture; ưu tiên CAP_DSHOW trên Windows và fallback mượt cho mock/OS khác."""
+    """Mở VideoCapture; ưu tiên CAP_DSHOW trên Windows và fallback cho mock/OS khác."""
     if sys.platform == "win32" and hasattr(cv2, "CAP_DSHOW"):
         try:
             cap = cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
@@ -87,7 +88,7 @@ def _is_valid_bgr_frame(candidate: object) -> bool:
 
 
 def _read_frame_from_device(device_index: int, warmup_frames: int) -> np.ndarray:
-    """Mở thiết bị, đọc ``warmup_frames`` để ổn định phơi sáng rồi trả về frame BGR uint8."""
+    """Đọc ``warmup_frames`` để ổn định phơi sáng rồi trả frame BGR uint8."""
     idx = _validate_non_negative_int(device_index, "device_index", minimum=0)
     warmup = _validate_non_negative_int(warmup_frames, "warmup_frames", minimum=1)
 
@@ -248,7 +249,7 @@ def capture_dual_device_frames(
     *,
     warmup_frames: int = 3,
 ) -> Path:
-    """Chụp đồng bộ 2 camera (2 luồng song song, fallback tuần tự nếu bus USB bận) và ghép cạnh nhau."""
+    """Chụp đồng bộ 2 camera (2 luồng, fallback tuần tự nếu bus bận) rồi ghép cạnh."""
     idx_a = _validate_non_negative_int(primary_index, "primary_index", minimum=0)
     idx_b = _validate_non_negative_int(secondary_index, "secondary_index", minimum=0)
     if idx_a == idx_b:
@@ -349,7 +350,7 @@ def _open_forensic_video_writer(
     *,
     lossless: bool = False,
 ) -> tuple[cv2.VideoWriter, str, Path]:
-    """Mở VideoWriter; ưu tiên FFV1 lossless nếu ``lossless=True``, fallback MJPG/mp4v."""
+    """Mở VideoWriter; ưu tiên FFV1 khi ``lossless=True``, fallback MJPG/mp4v."""
     suffix = out_path.suffix.lower()
     use_lossless = lossless or suffix in {".mkv", ".avi"}
     candidates = (
@@ -383,26 +384,13 @@ def _open_forensic_video_writer(
     raise RuntimeError("không mở được codec video (FFV1/MJPG/mp4v) để ghi.")
 
 
-def record_device_video(
-    device_index: int = 0,
-    out_path: Path | None = None,
-    *,
-    duration_s: float = 5.0,
-    fps: float = 15.0,
-    warmup_frames: int = 3,
-    max_side: int = 1280,
-    lossless: bool = False,
-) -> Path:
-    """Quay một đoạn video ngắn từ webcam/camera USB (hỗ trợ lossless FFV1 .mkv hoặc .mp4).
-
-    Đọc khung theo đồng hồ thực (``time.monotonic``) trong ``duration_s``
-    giây, ghi ``fps`` khung/giây; trả đường dẫn file. Dùng cho demo "quay
-    đoạn có gắn Deepfake rồi cho model quét lại toàn video".
-
-    Validate: ``duration_s`` trong (0, 60], ``fps`` trong (1, 60], khung
-    thu được ≥ 1 giây dữ liệu mới coi là hợp lệ. Camera bận/không mở được
-    raise ``RuntimeError`` — caller quyết định hiển thị.
-    """
+def _validate_record_params(
+    device_index: int,
+    duration_s: float,
+    fps: float,
+    max_side: int,
+    warmup_frames: int,
+) -> tuple[int, float, float, int]:
     idx = _validate_non_negative_int(device_index, "device_index", minimum=0)
     if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
         raise TypeError("duration_s must be a number")
@@ -417,27 +405,96 @@ def record_device_video(
     if isinstance(max_side, bool) or not isinstance(max_side, int) or max_side < 64:
         raise ValueError("max_side phải là số nguyên >= 64")
     warmup = _validate_non_negative_int(warmup_frames, "warmup_frames", minimum=1)
+    return idx, duration, rate, warmup
 
+
+def _configure_preferred_resolution(cap: Any, warmup: int) -> None:
+    """Ưu tiên độ phân giải cao nhất (1080p/720p) nếu thiết bị camera hỗ trợ."""
+    for want_w, want_h in ((1920, 1080), (1280, 720)):
+        try:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, want_w)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, want_h)
+        except cv2.error:
+            break
+        for _ in range(warmup):
+            cap.read()
+        probe_ok, probe = cap.read()
+        if probe_ok and probe is not None and probe.shape[1] >= want_w * 0.9:
+            break
+
+
+def _resolve_record_output_path(
+    out_path: Path | None, idx: int, *, lossless: bool
+) -> Path:
+    if out_path is None:
+        target_dir = data_root() / "captures"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        utc_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        ext = ".mkv" if lossless else ".mp4"
+        return target_dir / f"camera_dev{idx}_clip_{utc_stamp}{ext}"
+    resolved = Path(out_path)
+    if lossless and resolved.suffix.lower() not in {".mkv", ".avi"}:
+        resolved = resolved.with_suffix(".mkv")
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    return resolved
+
+
+def _capture_timed_frames(
+    cap: Any,
+    writer: Any,
+    first: np.ndarray,
+    w: int,
+    h: int,
+    duration: float,
+    rate: float,
+) -> tuple[int, int, float]:
+    written = supplied = 0
+    try:
+        frame = first
+        started = time.monotonic()
+        next_at = started
+        while True:
+            now = time.monotonic()
+            if now - started >= duration:
+                break
+            if now >= next_at:
+                if frame.shape[0] != h or frame.shape[1] != w:
+                    frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
+                writer.write(frame)
+                written += 1
+                next_at += 1.0 / rate
+            ok, candidate = cap.read()
+            if not ok or not _is_valid_bgr_frame(candidate):
+                continue
+            supplied += 1
+            frame = candidate
+        elapsed = max(1e-3, time.monotonic() - started)
+    finally:
+        writer.release()
+    return written, supplied, elapsed
+
+
+def record_device_video(
+    device_index: int = 0,
+    out_path: Path | None = None,
+    *,
+    duration_s: float = 5.0,
+    fps: float = 15.0,
+    warmup_frames: int = 3,
+    max_side: int = 1280,
+    lossless: bool = False,
+) -> Path:
+    """Quay video ngắn từ webcam/camera USB (hỗ trợ lossless FFV1 .mkv hoặc .mp4)."""
+    idx, duration, rate, warmup = _validate_record_params(
+        device_index, duration_s, fps, max_side, warmup_frames
+    )
     cap = _open_capture(idx)
     try:
         if not cap.isOpened():
             raise RuntimeError(
                 f"Không mở được thiết bị camera (index={idx}) để quay video."
             )
-        # Chọn độ phân giải CAO NHẤT khả dụng (đo thực: webcam 0 hỗ trợ
-        # 1280×720, camera USB 1 hỗ trợ 1920×1080) — mặt to hơn ⇒ swap nét
-        # hơn rất nhiều so với 640×480 mặc định (mặt ~150px bị vỡ).
-        for want_w, want_h in ((1920, 1080), (1280, 720)):
-            try:
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, want_w)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, want_h)
-            except cv2.error:
-                break
-            for _ in range(warmup):
-                cap.read()
-            probe_ok, probe = cap.read()
-            if probe_ok and probe is not None and probe.shape[1] >= want_w * 0.9:
-                break  # camera thực sự trả độ phân giải này
+        _configure_preferred_resolution(cap, warmup)
         for _ in range(warmup):
             cap.read()
         ok, first = cap.read()
@@ -452,53 +509,16 @@ def record_device_video(
             w, h = max(1, round(w * factor)), max(1, round(h * factor))
             first = cv2.resize(first, (w, h), interpolation=cv2.INTER_AREA)
 
-        if out_path is None:
-            target_dir = data_root() / "captures"
-            target_dir.mkdir(parents=True, exist_ok=True)
-            utc_stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-            ext = ".mkv" if lossless else ".mp4"
-            out_path = target_dir / f"camera_dev{idx}_clip_{utc_stamp}{ext}"
-        else:
-            out_path = Path(out_path)
-            if lossless and out_path.suffix.lower() not in {".mkv", ".avi"}:
-                out_path = out_path.with_suffix(".mkv")
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-
-        writer, _codec, out_path = _open_forensic_video_writer(
-            out_path,
+        target_path = _resolve_record_output_path(out_path, idx, lossless=lossless)
+        writer, _codec, final_path = _open_forensic_video_writer(
+            target_path,
             rate,
             (w, h),
             lossless=lossless,
         )
-
-        written = 0
-        supplied = 0
-        try:
-            frame = first
-            started = time.monotonic()
-            next_at = started
-            while True:
-                now = time.monotonic()
-                if now - started >= duration:
-                    break
-                if now >= next_at:
-                    if frame.shape[0] != h or frame.shape[1] != w:
-                        frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
-                    writer.write(frame)
-                    written += 1
-                    next_at += 1.0 / rate
-                ok, candidate = cap.read()
-                if not ok or not _is_valid_bgr_frame(candidate):
-                    continue
-                supplied += 1
-                frame = candidate
-            elapsed = max(1e-3, time.monotonic() - started)
-        finally:
-            writer.release()
-        # Kỳ vọng tối thiểu theo TỐC ĐỘ THIẾT BỊ THỰC SỰ cấp khung, không theo
-        # fps danh nghĩa: webcam 720p thiếu sáng / USB bus bận chỉ trả ~3–5 fps
-        # (đo thực 2026-12-02), trong khi cap.read() chặn nên `written` bám theo
-        # tốc độ cung cấp — sàn 50% tính trên min(rate, supplied/elapsed).
+        written, supplied, elapsed = _capture_timed_frames(
+            cap, writer, first, w, h, duration, rate
+        )
         supplied_fps = supplied / max(elapsed, 1e-3)
         expected = max(2, int(min(rate, max(supplied_fps, 1.0)) * duration * 0.5))
         if written < expected:
@@ -506,7 +526,7 @@ def record_device_video(
                 f"Video quá ngắn ({written}/{expected} khung tối thiểu, "
                 f"thiết bị cấp ~{supplied_fps:.1f} fps) — kiểm tra camera rồi quay lại."
             )
-        return out_path
+        return final_path
     finally:
         cap.release()
 
@@ -537,10 +557,64 @@ def detect_exposure_warning(bgr: np.ndarray) -> str | None:
     if mean_luma < 12.0:
         return "Khung hình quá tối — kiểm tra nắp che hoặc ánh sáng camera."
     if clip_high_pct >= 5.0 or mean_luma > 205.0:
-        return "Vùng sáng bị bão hòa (≥5%) — nên giảm đèn chiếu trực tiếp hoặc chỉnh góc Camera USB."
+        return (
+            "Vùng sáng bị bão hòa (≥5%) — "
+            "nên giảm đèn chiếu trực tiếp hoặc chỉnh góc Camera USB."
+        )
     if sharpness < 35.0:
         return "Khung hình bị mờ tiêu cự — giữ ổn định camera trước khi chụp."
     return None
+
+
+class _MutedProcessStderr:
+    """Tắt fd 2 trong lúc mở cổng. Plugin FFmpeg bỏ qua log level của OpenCV."""
+
+    def __enter__(self) -> "_MutedProcessStderr":
+        import os
+
+        self._null = os.open(os.devnull, os.O_WRONLY)
+        self._saved = os.dup(2)
+        os.dup2(self._null, 2)
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        import os
+
+        os.dup2(self._saved, 2)
+        os.close(self._saved)
+        os.close(self._null)
+        return False
+
+
+def silence_opencv_probe_logs() -> None:
+    """Chặn WARN/ERROR ``Camera index out of range`` khi dò cổng trống.
+
+    OpenCV 4.14 không có ``cv2.setLogLevel``. Logger đúng là
+    ``cv2.utils.logging`` với ``LOG_LEVEL_SILENT`` (giá trị 0). Biến môi
+    trường phải được đặt trước khi nạp ``cv2`` thì mới kịp tiến trình mới;
+    lần gọi này vẫn hạ mức logger đã khởi tạo.
+    """
+    import os
+
+    os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
+    os.environ["OPENCV_VIDEOIO_DEBUG"] = "0"
+    utils = getattr(cv2, "utils", None)
+    logger = getattr(utils, "logging", None)
+    set_level = getattr(logger, "setLogLevel", None)
+    silent = getattr(logger, "LOG_LEVEL_SILENT", 0)
+    if callable(set_level):
+        try:
+            set_level(silent)
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "cv2.utils.logging.setLogLevel bỏ qua", exc_info=True
+            )
+    legacy = getattr(cv2, "setLogLevel", None)
+    if callable(legacy):
+        try:
+            legacy(int(silent))
+        except Exception:
+            logging.getLogger(__name__).debug("cv2.setLogLevel bỏ qua", exc_info=True)
 
 
 def probe_camera_details(
@@ -548,11 +622,13 @@ def probe_camera_details(
     warmup_frames: int = 4,
 ) -> list[CameraProbeInfo]:
     """Dò tuần tự các camera ``0..max_index-1`` và đo tín hiệu quang học từng cổng."""
+    silence_opencv_probe_logs()
     limit = max(0, int(max_index))
     warmup = max(1, int(warmup_frames))
     results: list[CameraProbeInfo] = []
     for idx in range(limit):
-        cap = _open_capture(idx)
+        with _MutedProcessStderr():
+            cap = _open_capture(idx)
         try:
             if not cap.isOpened():
                 results.append(

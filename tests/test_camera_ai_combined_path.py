@@ -62,7 +62,7 @@ def test_camera_ai_method_set_includes_copy_move_and_deepfake_detectors() -> Non
     assert set(DEEPFAKE_SCREENING_METHODS) <= specs
 
 
-def test_demo_recommended_methods_keep_deepfake_off_block_and_splicing_on_copy_move() -> None:
+def test_demo_methods_keep_deepfake_off_block_and_splicing_on_copy_move() -> None:
     deepfake = set(_DEMO_SPECS["deepfake"][1])
     splicing = set(_DEMO_SPECS["splicing"][1])
     assert set(DEEPFAKE_SCREENING_METHODS) <= deepfake
@@ -85,8 +85,12 @@ def _finite_suspicious(results, names: set[str]):
 def test_camera_ai_methods_flag_copy_move_fake_and_clear_original() -> None:
     svc = AnalysisService()
     methods = list(CAMERA_AI_METHODS)
-    fake = svc.analyze(AnalysisRequest(path=CM_FAKE, methods=methods, include_exif=False))
-    orig = svc.analyze(AnalysisRequest(path=CM_ORIG, methods=methods, include_exif=False))
+    fake = svc.analyze(
+        AnalysisRequest(path=CM_FAKE, methods=methods, include_exif=False)
+    )
+    orig = svc.analyze(
+        AnalysisRequest(path=CM_ORIG, methods=methods, include_exif=False)
+    )
     assert _finite_suspicious(fake.methods, _COPYMOVE), (
         "Camera/AI set must flag labeled copy-move; got "
         f"{[(r.method.value, r.verdict.value, r.score) for r in fake.methods]}"
@@ -99,8 +103,12 @@ def test_camera_ai_methods_flag_copy_move_fake_and_clear_original() -> None:
 def test_camera_ai_methods_flag_deepfake_face_and_clear_real() -> None:
     svc = AnalysisService()
     methods = list(CAMERA_AI_METHODS)
-    fake = svc.analyze(AnalysisRequest(path=DF_FAKE, methods=methods, include_exif=False))
-    real = svc.analyze(AnalysisRequest(path=DF_REAL, methods=methods, include_exif=False))
+    fake = svc.analyze(
+        AnalysisRequest(path=DF_FAKE, methods=methods, include_exif=False)
+    )
+    real = svc.analyze(
+        AnalysisRequest(path=DF_REAL, methods=methods, include_exif=False)
+    )
     assert _finite_suspicious(fake.methods, _DEEPFAKE_ML), (
         "Camera/AI set must flag labeled deepfake; got "
         f"{[(r.method.value, r.verdict.value, r.score) for r in fake.methods]}"
@@ -108,5 +116,7 @@ def test_camera_ai_methods_flag_deepfake_face_and_clear_real() -> None:
     assert fake.overall_verdict is Verdict.SUSPICIOUS_INDICATION
     assert real.overall_verdict is not Verdict.SUSPICIOUS_INDICATION
     assert not [
-        r for r in real.methods if r.method.value in _DEEPFAKE_ML and r.verdict is Verdict.SUSPICIOUS_INDICATION
+        r
+        for r in real.methods
+        if r.method.value in _DEEPFAKE_ML and r.verdict is Verdict.SUSPICIOUS_INDICATION
     ]
