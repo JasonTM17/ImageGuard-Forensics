@@ -89,6 +89,34 @@ hơn ở **6/6 ca** (3 mặt nguồn × 2 camera):
 `identity`); mặc định `NeuralFaceSwapper` giữ nguyên để không đụng file của
 phiên khác. Regression: `tests/test_swap_goals.py`.
 
+## 1d. "Giống 96%" — trần thực tế và cách hiểu cos_src (2026-12-03)
+
+`cos_src` là **cosine trong không gian ArcFace** (thước đo danh tính chuẩn),
+không phải "% giống" mà mắt thường thấy. Định vị thang đo bằng các mốc đo thật:
+
+| Mốc | cos ArcFace |
+| --- | --- |
+| Hai người **khác nhau** (Unsplash p1↔p2, p2↔p3, p3↔p4) | **−0,02 … +0,02** |
+| **Cùng người**, hai khung camera khác nhau (dev0 f00 ↔ f05) | **0,923** |
+| **Trần self-swap** — ghép chính mình vào chính mình (HyperSwap) | **0,976** |
+| Cross-swap tốt nhất hiện có (InSwapper identity, 8 ca) | **TB 0,750** (max 0,816) |
+
+**Kết luận trung thực về mục tiêu 0,96:**
+
+- Mặt ghép hiện tại ở **0,75–0,82** — cách rất xa "khác người" (≈0) và gần
+  "cùng người chụp lại" (0,92), tức danh tính nguồn **đã chuyển giao rõ ràng**.
+- **0,96 cross-swap không đạt được với model hiện có**, vì ngay cả ghép chính
+  mình (dữ liệu hoàn hảo) cũng chỉ đạt **0,976**; khoảng cách 0,75 → 0,96 là
+  83% của khoảng cách còn lại, vượt năng lực tái tạo của generator 256 px.
+- Các kỹ thuật trong literature đã thử và **không** tăng cos_src (ghi ở mục
+  1c và commit `6b5c6d1`): cân bằng embedding theo FaceFusion (giảm), compositing
+  giữ sáng kiểu Naruniec (giảm mạnh), khớp chiếu sáng σ lớn (không đổi),
+  phóng embedding, GFPGAN. ReSwapper-256 (kiến trúc inswapper, 4× pixel) chỉ
+  có bản PyTorch cần GPU để export — chưa dùng được trên CPU.
+- Muốn vượt 0,82 cần **generator mới train có kiểm soát độ tương đồng nguồn**
+  (DiffFace, DreamID, DynamicFace — đều cần GPU). Việc này nằm ngoài phạm vi
+  CPU của đồ án; nên trình bày 0,75–0,82 kèm ba mốc trên thay vì hứa 96%.
+
 ## 2. Detector chuyên sâu — `deepfake_physics` đo độc lập
 
 Kiểm chứng bằng chứng độc lập (không dùng script nội bộ của người sửa) trên:
