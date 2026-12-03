@@ -78,6 +78,15 @@ deepfake_ensemble:
   weight_deepfake_screen: { value: 1.5, source: "default — trọng số CoC Xception (chỉ đúng domain screen-recapture); chưa hiệu chuẩn", range: [0.0, 10.0] }
   promotion_ml_thresh: { value: 0.90, source: "calibrated:fusion-dev-v2 — ngưỡng tối thiểu để GenConViT tự promote khi CoC không xác nhận; giữ FPR <= 5% trên dev", range: [0.5, 1.01] }
   screen_clear_veto: { value: 0.50, source: "calibrated:fusion-dev-v2 — khi CoC Xception khả dụng và <= ngưỡng này, chặn promote đơn lẻ từ GenConViT do nhiễu quay màn hình", range: [0.0, 0.7] }
+  # Nhánh xác nhận chéo physics↔GenConViT cho ảnh ĐƠN nén 4:2:0 (cue CFA bị nén
+  # san phẳng nên physics im, nhưng GenConViT đọc nội dung vẫn phản ứng).
+  # Chỉ kích hoạt khi deepfake_physics KHẢ DỤNG, verdict no_indication,
+  # score <= 0.10 và không phát hiện 4:2:0 on-chip (tức pixel gốc sạch).
+  # Mặc định 1.01 = TẮT để giữ đúng hành vi C6 đã hiệu chuẩn trên dev/test;
+  # đo 03/12 trên 20 khung thật (GenConViT thật tối đa 0,52) ↔ swap neural
+  # q80/q92 (GenConViT 0,75-0,82): bật 0.70 bắt được swap nén mà không đổi
+  # verdict ảnh thật; chưa hiệu chuẩn trên cohort CoC lớn — bật có chủ đích.
+  physics_corroborated_ml_thresh: { value: 1.01, unit: score, source: "default 1.01 = TẮT (giữ hành vi C6 đã hiệu chuẩn); bật 0.70 để cho phép 'physics sạch + GenConViT >= 0.70' promote trên ảnh đơn nén — đo 03/12: thật tối đa 0,52 ↔ swap nén 0,75+", range: [0.5, 1.01] }
 
 splicing:
   overlap_frac: { value: 0.15, unit: frac, source: "default — (noise_outlier ∩ ELA_hot)/ELA_hot ≥ ngưỡng → corroboration" }

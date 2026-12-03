@@ -80,6 +80,33 @@ kịch bản yếu trước đây: GenConViT chỉ đạt 0,05–0,53 trên swap
 trong vùng ghép không thể bị xoá bởi blending chất lượng cao trên pixel gốc
 chưa warp.
 
+## 2b. Sửa ensemble bỏ lỡ swap + xử lý ảnh đơn nén JPEG (2026-12-03)
+
+**Phát hiện bằng phép đo** (JPEG sweep: swap lossless → JPEG q100→q30, 2 camera):
+physics bắt swap lossless `0,97` nhưng rơi về `no_indication` ngay từ q≤92 vì nén
+san phẳng CFA; GenConViT (đọc nội dung) vẫn phản ứng `0,75–0,82` ở dev0 — nhưng
+`deepfake_ensemble` ra `inconclusive` với `promotion_blocked_reason =
+below_promotion_ml_thresh` (gate `0,90` hiệu chỉnh cho CoC). Tức ensemble đang
+vứt tín hiệu thật của chính thành viên.
+
+**Hai probe cho kết quả âm tính (ghi để không lặp):** cue "màu mặt ≠ cổ" và
+"da mặt mượt hơn cổ" đều KHÔNG tách thật/ghép (tỷ lệ giao nhau 0,87–1,02) —
+engine tự xoá bằng `_match_local_shading` + `_match_lab_color`. Không dùng.
+
+**Sửa:** `deepfake_physics` làm **bên xác nhận** của ensemble (không vào trung
+bình có trọng số, không đổi contract 3 member đã hiệu chuẩn C6):
+
+| Trường hợp | Trước | Sau |
+| --- | --- | --- |
+| swap lossless dev0 (gen 0,88 / physics 0,97) | inconclusive | **suspicious** ← physics |
+| swap lossless dev1 (gen 0,38 / physics 0,975) | no_indication | **suspicious** ← physics |
+| swap JPEG q92, q80 dev0 (gen 0,75 / 0,82) | inconclusive | **suspicious** ← `physics_clean + gen` (bật `0,70`) |
+| 20 khung thật × q92/q80 | 0 cờ | **0/40 cờ** |
+
+Vẫn miss (không nới, vì ảnh thật có case GenConViT `0,52`): swap nén q≤70; swap
+USB nén (gen chỉ `0,15–0,19`). Regression: `tests/test_ensemble_physics_corroborator.py`
+(11 test, fail trên code cũ).
+
 ## 3. Đối chứng khép kín trên CAMERA SỐNG (yêu cầu: webcam + USB)
 
 ### dev0 — webcam laptop, burst 6 khung, engine NEURAL

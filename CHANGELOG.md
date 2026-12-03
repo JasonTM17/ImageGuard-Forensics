@@ -5,6 +5,25 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
 
 ## [Unreleased]
 
+### Ensemble xác nhận chéo Physics — sửa bỏ lỡ swap & ảnh đơn nén JPEG — 2026-12-03
+
+- **`deepfake_ensemble` đọc `deepfake_physics` làm bên xác nhận** (không vào
+  trung bình có trọng số, không đổi `members_available`/`weights_used` nên giữ
+  nguyên contract C6 đã hiệu chuẩn FPR ≤ 5%): physics `SUSPICIOUS` → promote
+  `deepfake_physics` bất kể gate CoC. Sửa lỗi ensemble ra `INCONCLUSIVE` trong
+  khi GenConViT nói FAKE `0,88` và physics bắt cùng ảnh `0,97`. Đo trên swap
+  neural lossless: dev0 `inconclusive → suspicious`, dev1 `no_indication →
+  suspicious`; **0/40** ảnh thật nén đổi verdict. Physics chỉ nâng, không hạ.
+- **Nhánh `physics_corroborated_ml_thresh`** cho ảnh đơn nén JPEG (mọi JPEG
+  đều 4:2:0 nên cue CFA tắt): "physics im + GenConViT ≥ ngưỡng" promote. Mặc
+  định `1.01` = TẮT; bật `0.70` bắt swap q80/q92 (GenConViT `0,75–0,82`) với
+  `0/40` ảnh thật bị gắn cờ (ảnh thật đo tối đa GenConViT `0,52`). Vẫn miss
+  swap q≤70 và swap USB nén — ghi trong `docs/limitations.md`.
+- Hai probe cue mới ("mặt ≠ cổ", "da quá mượt") cho kết quả âm tính — engine
+  tự xoá bằng shading/lab matching; ghi lại để không lặp.
+- Regression `tests/test_ensemble_physics_corroborator.py` (11 test; 11 failed
+  trên code cũ, 11 passed sau sửa); 62 test ensemble/screening liên quan pass.
+
 ### Deepface Full-Face & Chuyên sâu Nhận diện — đối chứng camera trực tiếp 2026-12-02
 
 - **Engine ghép mặt NEURAL full-face** (`hyperswap_1a_256` + ArcFace w600k,

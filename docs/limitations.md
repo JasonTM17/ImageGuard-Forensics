@@ -186,3 +186,17 @@ Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest 
   Haar DWT + DCT 8×8 cùng dao động vi cấu trúc/nhịp màu liên khung (`temporal 4:2:0`).
   Tuy nhiên trên **ảnh đơn tĩnh nén `4:2:0` mạnh** không có thông tin thời gian,
   vi nhiễu CFA bị san phẳng nên `NO_INDICATION` vẫn không chứng minh ảnh sạch.
+- **Ensemble từng bỏ lỡ swap lossless (sửa 03/12):** GenConViT nói FAKE `0,88` nhưng
+  bị gate CoC chặn (`CoC ~0` trên ảnh số là đúng, không phải "sạch") → ensemble ra
+  `INCONCLUSIVE` dù `deepfake_physics` bắt cùng ảnh ở `0,97`. Giờ `deepfake_ensemble`
+  đọc `deepfake_physics` làm **bên xác nhận** (không vào trung bình có trọng số,
+  không đổi `members_available`/`weights_used`): physics `SUSPICIOUS` → promote
+  (`promoted_from_member = "deepfake_physics"`). Đo 03/12 trên swap neural
+  lossless: dev0 `INCONCLUSIVE → SUSPICIOUS`, dev1 `NO_INDICATION → SUSPICIOUS`;
+  40/40 ảnh thật nén không đổi verdict. Với ảnh **đơn nén JPEG**, nhánh
+  `physics_corroborated_ml_thresh` (mặc định `1.01` = TẮT để giữ FPR C6 ≤5%) cho
+  phép "physics im + GenConViT ≥ ngưỡng" promote; bật `0.70` bắt swap q80/q92
+  (`dev0` GenConViT `0,75–0,82`) mà **0/40** ảnh thật nén bị gắn cờ. Vẫn còn miss
+  (không nới thêm vì ảnh thật đã có case GenConViT `0,52`): swap nén `q ≤ 70` và
+  swap trên camera USB nén `q ≤ 92` (GenConViT chỉ `0,15–0,19`). Chi tiết:
+  [`deepfake-facefit-validation-2026-12-02.md`](deepfake-facefit-validation-2026-12-02.md).
