@@ -180,11 +180,13 @@ Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest 
   thì temple vẫn có thể lộ — dùng neural cho demo có kính. Mask neural có thể
   giữ gọng kính/tóc của đích — đây là chủ ý (occlusion), không phải lỗi.
   **Đo 03/12 (`preserve_glasses`)** trên 2 camera có kính: mặc định `False`
-  làm hỏng **85,8% / 90,2%** pixel vùng gọng (BiSeNet class 6); bật `True` giảm
-  còn **57,8% / 59,9%** — cải thiện thật nhưng vẫn hỏng hơn nửa vì overlay chỉ
-  giữ pixel *tối* trong class 6, phần gọng sáng/tròng vẫn bị thay. Kết luận
-  thực nghiệm: **demo có kính → dùng engine neural** (mask XSeg giữ occlusion
-  đúng theo thiết kế); classical chỉ là fallback.
+  làm hỏng **85,8% / 90,2%** pixel vùng gọng (BiSeNet class 6); chế độ cũ
+  `"dark"` chỉ giữ pixel *tối* nên vẫn hỏng **57,8% / 59,9%** (gọng sáng + tròng
+  bị thay). **Đã sửa (`glasses_mode="full"`, module `face_occlusion_full`):**
+  giữ TOÀN BỘ class 6 trừ hai ellipse mắt → hỏng giảm còn **16,4% / 18,6%**
+  (~3,3×), xác nhận qua đúng hàm shipped `synthesize_face_swap_prepared`;
+  regression `tests/test_face_occlusion_full.py` khóa ngưỡng < 25% (fail trên
+  chế độ cũ). Chế độ `"dark"` vẫn là mặc định để không đổi hành vi hiện có.
 - BiSeNet/XSeg/GFPGAN/HyperSwap có điều khoản nghiên cứu phi thương mại;
   thiếu model thì pipeline tự hạ về fallback, không được coi là đã đo chất
   lượng neural.
