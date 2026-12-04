@@ -101,12 +101,17 @@ class GpuRealtimeSwapper:
         *,
         model: str = "inswapper",
         mask_every: int = 6,
+        boost: int = 2,
     ) -> None:
         """``mask_every=6``: mask ngữ nghĩa (BiSeNet 512px cố định, ~46 ms) đổi rất
         chậm giữa các khung; đo 04/12 trên chuỗi 12 khung có dịch/chuyển động nhẹ:
         3 → 6 tăng 8,8 → 10,6 fps mà cos_src không đổi (0,859 → 0,858).
         ``model='inswapper'`` mặc định: cos_src 0,84–0,87 và viền mượt hơn
-        HyperSwap 0,79–0,80 (đo cùng lúc, cần emap — xem neural_swap_error)."""
+        HyperSwap 0,79–0,80 (đo cùng lúc, cần emap — xem neural_swap_error).
+        ``boost=2``: sinh mặt bằng strided sub-pixel tiling (chuẩn FaceFusion
+        pixel-boost) ở ``base*boost`` px — inswapper 128→256, hyperswap 256→512.
+        Lý do: mặt 128px phóng ~2,9 lần vào khung 720p trong khi nền giữ nguyên
+        độ nét → mặt ghép trông "mềm/nhựa" rõ rệt (người dùng báo 04/12)."""
         if model not in {"hyperswap", "inswapper"}:
             raise ValueError(f"model không hỗ trợ: {model!r}")
         if model == "inswapper":
@@ -118,8 +123,12 @@ class GpuRealtimeSwapper:
                     f"inswapper không sẵn sàng ({issue}) — dùng model='hyperswap'"
                 )
         self.model = model
-        self._size = 256 if model == "hyperswap" else 128
-        self._dst_tpl = ARC128_DST * (2.0 if model == "hyperswap" else 1.0)
+        self._boost = max(1, min(int(boost), 4))
+        base = 256 if model == "hyperswap" else 128
+        self._size = base * self._boost
+        self._dst_tpl = (
+            ARC128_DST * (2.0 if model == "hyperswap" else 1.0) * self._boost
+        )
         swap_path = HYPER_PATH if model == "hyperswap" else inswapper_path()
         self._swap = _gpu_session(swap_path)
         self._arc = _gpu_session(REPO / "models" / "w600k_r50.onnx")
@@ -130,6 +139,7 @@ class GpuRealtimeSwapper:
             else None
         )
         self._mask_every = max(1, int(mask_every))
+        self.grain_strength = 0.45
         self._mask_cache: (
             tuple[
                 np.ndarray,
@@ -265,6 +275,30 @@ class GpuRealtimeSwapper:
             rim_mask,
         )
 
+    def _generate(self, aligned: np.ndarray) -> np.ndarray:
+        """Sinh mặt ở ``self._size`` px. ``boost>1``: strided sub-pixel tiling —
+        mỗi tile ``aligned[ty::b, tx::b]`` đúng bằng kích thước gốc của generator
+        (128 inswapper / 256 hyperswap) nhưng phủ vị trí sub-pixel khác nhau, ghép
+        lại thành mặt ``base*boost`` px sắc nét hơn (chuẩn FaceFusion pixel-boost,
+        cùng cơ chế ``NeuralFaceSwapper._run_generator``)."""
+        b = self._boost
+        is_hyper = self.model == "hyperswap"
+
+        def _infer(tile: np.ndarray) -> np.ndarray:
+            if is_hyper:
+                out, _mask = _run_hyperswap(self._swap, self._embedding, tile)
+                return out
+            return _run_inswapper(self._swap, self._embedding, tile)
+
+        if b == 1:
+            return _infer(aligned)
+        size = self._size
+        face = np.zeros((size, size, 3), np.uint8)
+        for ty in range(b):
+            for tx in range(b):
+                face[ty::b, tx::b] = _infer(aligned[ty::b, tx::b])
+        return face
+
     def swap(self, frame_bgr: np.ndarray) -> tuple[np.ndarray | None, dict[str, Any]]:
         """Trả ``(frame đã gắn tự nhiên, meta)``; ``(None, meta)`` nếu mất mặt."""
         t0 = time.perf_counter()
@@ -282,10 +316,7 @@ class GpuRealtimeSwapper:
         aligned, mat = _align_face(frame_bgr, pts_arr, self._dst_tpl, size)
 
         t1 = time.perf_counter()
-        if self.model == "hyperswap":
-            face, _model_mask = _run_hyperswap(self._swap, self._embedding, aligned)
-        else:
-            face = _run_inswapper(self._swap, self._embedding, aligned)
+        face = self._generate(aligned)
         self.stats["ms_swap"].append((time.perf_counter() - t1) * 1000.0)
 
         need_mask = (
@@ -343,7 +374,9 @@ class GpuRealtimeSwapper:
             np.clip(mf, 0.0, 1.0), (0, 0), max(1.5, 0.012 * min(bw, bh))
         )
         blended_roi = laplacian_pyramid_blend(roi, warped, mf, levels=3)
-        blended_roi = _transfer_sensor_micrograin(blended_roi, roi, mf, strength=0.45)
+        blended_roi = _transfer_sensor_micrograin(
+            blended_roi, roi, mf, strength=self.grain_strength
+        )
 
         res = frame_bgr.copy()
         res[y0:y1, x0:x1] = blended_roi
@@ -463,6 +496,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Generator trên CUDA: inswapper (mặc định khi có emap) hoặc hyperswap",
     )
     parser.add_argument(
+        "--boost",
+        type=int,
+        default=2,
+        choices=(1, 2, 3, 4),
+        help="Strided sub-pixel tiling: 1 = gốc generator (nhanh, mặt mềm), "
+        "2 = inswapper 256px / hyperswap 512px (mặc định, nét hơn)",
+    )
+    parser.add_argument(
         "--static",
         action="store_true",
         help="Chạy trên ảnh camera tĩnh dev0/dev1 và xuất data/demo_output/gpu_static_*.png",
@@ -472,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     if donor is None:
         print("thiếu ảnh nguồn", args.source)
         return 2
-    sw = GpuRealtimeSwapper(donor, model=args.model)
+    sw = GpuRealtimeSwapper(donor, model=args.model, boost=args.boost)
     if args.static:
         return _run_static(sw)
     return _run_live(sw)

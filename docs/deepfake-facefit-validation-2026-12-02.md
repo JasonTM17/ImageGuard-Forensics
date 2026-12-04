@@ -117,6 +117,50 @@ không phải "% giống" mà mắt thường thấy. Định vị thang đo b�
   (DiffFace, DreamID, DynamicFace — đều cần GPU). Việc này nằm ngoài phạm vi
   CPU của đồ án; nên trình bày 0,75–0,82 kèm ba mốc trên thay vì hứa 96%.
 
+## 1e. GPU pixel-boost — sửa mặt "mềm/nhựa" trên khung nét (2026-12-04)
+
+**Vấn đề (người dùng báo kèm ảnh plate):** mặt ghép trông "giả" vì InSwapper
+sinh mặt 128 px rồi phóng ~2,9 lần vào khung 720p, trong khi nền (kệ, chai lọ)
+giữ nguyên độ nét — mặt bị tô mịn tương phản với nền sắc.
+
+**Sửa:** thêm `boost` (strided sub-pixel tiling, chuẩn FaceFusion pixel-boost,
+cùng cơ chế `NeuralFaceSwapper._run_generator`) vào `GpuRealtimeSwapper`
+(`scripts/live_gpu_swap.py`): mỗi tile `aligned[ty::b, tx::b]` đúng kích thước
+gốc generator nhưng phủ vị trí sub-pixel khác nhau → mặt inswapper 256 px
+(boost=2), hyperswap 512 px. Mặc định mới: `boost=2`, CLI `--boost 1..4`.
+
+**Đo (ảnh tĩnh camera f00, donor portrait_02, ArcFace + BiSeNet; "texture ratio"
+= std cao-tần da mặt / da cổ cùng khung — ảnh thật dev0 1,560, dev1 1,802):**
+
+| Cấu hình | dev0 texture | dev1 texture | cos_src dev0/dev1 |
+| --- | --- | --- | --- |
+| boost=1 (cũ, 128 px) | 1,622 | 1,432 | 0,866 / 0,840 |
+| **boost=2 (mới, 256 px)** | 1,848 | **1,544** | 0,856 / 0,840 |
+| boost=3 (384 px) | 1,825 | 1,513 | 0,854 / 0,846 |
+
+- boost=2 cải thiện rõ ở dev1 (camera USB, nơi mặt "mềm" nhất: −21% → −14%
+  lệch so với ảnh thật); dev0 vượt nhẹ (+18%) — mặt hơi nét hơn thật, ít gây
+  "giả" hơn là mềm hơn thật.
+- boost=3 **không** tốt hơn boost=2 mà chậm hơn ~2,3 lần → dừng ở boost=2.
+- Quét `grain_strength` 0,30/0,45/0,60 (micrograin cảm biến): texture ratio đổi
+  ≤ ±0,03 — **không phải đòn bẩy** của khoảng cách còn lại; giữ 0,45.
+- cos_src giảm không đáng kể (dev0 −0,010; dev1 không đổi).
+
+**Thời gian/khung — phụ thuộc nguồn điện (đo 04/12):** máy chạy pin + Balanced
+thì boost=1 ≈ 350–430 ms, boost=2 ≈ 930–1420 ms; **tỉ lệ boost=2/boost=1 ổn
+định ≈ 2,5–3,5×** trong mọi điều kiện đo. Với mốc AC lịch sử của boost=1
+(86–117 ms), boost=2 khi cắm sạc dự kiến **~250–400 ms/khung (2,5–4 fps live)**.
+Đây là đánh đổi có chủ đích: chất lượng mặt ưu tiên hơn fps; `--boost 1` giữ
+nhịp ~10 fps cũ khi cần.
+
+**Chưa sửa được (trung thực):** dev1 vẫn còn −14% texture so với ảnh thật —
+giới hạn của generator 128 px kể cả khi tiling; cần ReSwapper-256/GFPGAN-class
+refiner hoặc generator train lại (ngoài phạm vi lượt này).
+
+Plate đối chứng: `data/demo_output/plate_boost_cmp.png` (GỐC | boost=1 | boost=2,
+cả hai camera) và `plate_final.png` (kết quả boost=2).
+
+
 ## 2. Detector chuyên sâu — `deepfake_physics` đo độc lập
 
 Kiểm chứng bằng chứng độc lập (không dùng script nội bộ của người sửa) trên:
