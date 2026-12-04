@@ -1,6 +1,6 @@
 # Bộ Câu hỏi Phản biện & Trả lời Chuẩn Xác — Đồ án ImageGuard Forensics
 
-Tổng hợp **12 câu hỏi chuyên sâu** thường gặp trong buổi bảo vệ tiểu luận môn **Xử lý ảnh (PGS.TS. Hoàng Văn Dũng)** kèm câu trả lời ngắn gọn, bám sát công thức toán học và số liệu thực nghiệm đã đo đạc trong báo cáo.
+Tổng hợp **18 câu hỏi chuyên sâu** thường gặp trong buổi bảo vệ tiểu luận môn **Xử lý ảnh (PGS.TS. Hoàng Văn Dũng)** kèm câu trả lời ngắn gọn, bám sát công thức toán học và số liệu thực nghiệm đã đo đạc trong báo cáo.
 
 ---
 
@@ -114,6 +114,21 @@ Tổng hợp **12 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 **Trả lời:**
 - Mini-benchmark `docs/report/mini_benchmark.json` chấm `deepfake_physics` trên **16 ảnh** `data/deepfake-coc-pilot/case-01.png` … `case-16.png` (người khác; không dùng webcam tác giả). Metadata `cases.json` gắn bốn điều kiện thật: `normal`, `dark`, `angle` (cấu hình `h30-v30`, góc ngang 30° và dọc 30° trong `configurations.csv`) và `moire`. Tập này không có nhãn kính, nên bảng không ghi kính. Mỗi ảnh được nén lại ở JPEG q95 và q70 (48 lượt, 0 ảnh mất mặt).
 - PNG: điểm trung bình **`0,0110`**, min `0`, max `0,1000`, **`0/16` nghi vấn**.
-- JPEG q95: trung bình **`0,1191`**, max `0,7600`, **`0/16` nghi vấn** (có ca `inconclusive`).
-- JPEG q70: trung bình **`0,1486`**, max `0,6470`, **`1/16` nghi vấn**.
-- Đọc cho hội đồng: trên người khác, ảnh chưa nén lại gần như không bị physics gắn cờ; nén JPEG làm điểm tăng và có thể sinh 1 cờ ở q70. Khớp giới hạn 4:2:0 đã ghi, không phải ngưỡng bị nới. Biểu đồ là Hình 4.10.
+- JPEG q95: trung bình **`0,1149`**, min `0`, max `0,7600`, **`0/16` nghi vấn** (có ca `inconclusive`).
+- JPEG q70: trung bình **`0,1168`**, min `0`, max `0,2510`, **`0/16` nghi vấn** (điểm nền tăng và có ca `inconclusive`, không phát sinh cờ nghi vấn sai trên ngưỡng chuẩn sau hiệu chuẩn `322baa7`).
+- Đọc cho hội đồng: trên người khác, ảnh chưa nén gần như bằng 0; nén JPEG 4:2:0 làm tăng điểm nền do suy giảm vi cấu trúc CFA, vẫn giữ `0/16` báo nhầm nghi vấn. Biểu đồ là Hình 4.10.
+
+---
+
+### Câu 18. Vì sao không đặt mục tiêu `cos_src = 0,96` cho Face-Swap trên CPU, và kết quả thực nghiệm trên 16 danh tính độc lập cho thấy giới hạn gì?
+**Trả lời:**
+- **Thang đo ArcFace `w600k_r50`:** Trên thang cosine thực đo, hai người khác nhau đạt **`−0,02 … +0,02`**, cùng một người qua hai khung camera khác nhau đạt **`0,923`**, còn tự ghép chính mình vào chính mình (*self-swap* HyperSwap) cũng chỉ đạt **`0,976`**. Cấu hình cross-swap tốt nhất hiện có (`InSwapper-128` preset `identity`, 8 ca) đạt **TB `0,750` (tối đa `0,816`)** — đã chuyển giao danh tính rất rõ ràng so với mốc `0,00`. Đạt `0,96` cross-swap vượt quá khả năng tái tạo của generator 128–256 px chạy CPU; các kỹ thuật hậu xử lý như cân bằng embedding (FaceFusion) hay giữ sáng Naruniec đều làm giảm hoặc không tăng `cos_src`.
+- **Mượt khung hình & GPU CUDA:** `FaceTrackerCompositor` tách nhịp bám 5 mốc affine (`~2 ms`) khỏi luồng suy luận neural, nâng tốc độ xem trực tiếp trên CPU từ **`~2 fps` lên `16,2–18,4 fps`**, đồng thời script thử nghiệm `scripts/live_gpu_swap.py` chạy `HyperSwap-256` + `BiSeNet-19` giữ gọng kính + khớp màu `CIELab` + hòa trộn Laplacian 3 tầng trên GPU RTX 3060.
+- **Giới hạn miền cảm biến trên 16 danh tính độc lập & nhánh nghiên cứu GPU `SBI + NPR`:** Khả năng tách sạch **`8/8`** của `deepfake_physics` chỉ đúng trên ảnh chụp trực tiếp từ cảm biến camera còn vết **Bayer CFA**. Khi ảnh đã qua nén hoặc tái mã hóa từ web, dấu CFA bị xóa mất (`ensemble 0/9`, bộ phân loại logistic 15 đặc trưng đạt `AUC = 0,465`, model `swap_cnn.pt` cũ sụp ở `AUC = 0,5819`). Khi nâng cấp script nghiên cứu GPU `scripts/train_cnn_gpu.py` theo hướng **`SBI` (CVPR 2022) + `NPR` (CVPR 2024) + `EfficientNet-B0` 6 kênh** với chia tách 3 tập độc lập hoàn toàn theo danh tính (`10 train / 3 val / 3 test`, chọn ngưỡng trên `val = 0,7411`), **`AUC` trên ảnh số danh tính chưa từng thấy (`HyperSwap-256`, 72 ảnh) tăng lên `0,8500`** (`gốc = 0,8667`, `JPEG q92 = 0,8667`, `nhòe = 0,8222`, `xoay 4° = 0,8889`) và tổng quát sang generator chưa từng học (`InSwapper-128`, 24 ảnh) đạt **`AUC = 0,7037`**.
+
+---
+
+### Câu 19. Mô hình CNN GPU (`SBI + NPR`) đã cải thiện thế nào và vì sao chưa gộp trực tiếp vào hệ thống chính?
+**Trả lời:**
+- **Cải thiện vượt bậc trên miền ảnh số nén mất mát:** Bản cũ (`swap_cnn.pt`) bị mất cân bằng lớp 5:1, sai kênh BGR/RGB khi augment JPEG và rò rỉ chọn epoch trên test nên sụp ở `AUC = 0,5819` (logit phẳng `1,93` vs `1,94`). Bản nâng cấp kết hợp giả lập ranh giới tự hòa trộn **`SBI` (Shiohara & Yamasaki, CVPR 2022)** và dấu vết nội suy điểm ảnh lân cận **`NPR` (Tan et al., CVPR 2024)** vào `EfficientNet-B0` 6 kênh (`[RGB, NPR]`), huấn luyện cân bằng 50/50 theo từng batch trên RTX 3060 với 10 danh tính `train`, 3 danh tính `val` (tách biệt hẳn, `best epoch = 9`, `val AUC = 0,7667`) và 3 danh tính `test` (`HyperSwap-256` 72 ảnh & `InSwapper-128` 24 ảnh). Kết quả tăng từ `0,465–0,582` lên **`AUC = 0,8500`** (bền qua `JPEG q92`, `nhòe`, `xoay 4°`) và **`0,7037`** trên generator chưa từng học `InSwapper-128`.
+- **Lý do giữ ở nhánh nghiên cứu GPU (`scripts/train_cnn_gpu.py`), chưa gộp vào `fusion.combine()` production:** Khi thử cross-domain sang ảnh webcam mờ `dev0/dev1` (`AUC = 0,5324`, `FP = 6/6`) và ảnh chụp màn hình CoC có moiré (`AUC = 0,5625`, `FP = 7/8`), model bị lệch phân bố (*domain shift*) vì tập huấn luyện hiện mới có 10 danh tính chân dung studio Unsplash. Do hệ thống production đã có `deepfake_physics` (bắt `8/8` cảm biến trực tiếp, `0/16` FP CoC) và `CoC Xception` (quay màn hình `AUC = 0,9847`), giữ tách biệt nhánh nghiên cứu là quyết định an toàn, không đánh đổi tỷ lệ báo nhầm khi bảo vệ.

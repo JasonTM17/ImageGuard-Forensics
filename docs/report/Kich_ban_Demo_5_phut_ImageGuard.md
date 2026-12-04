@@ -6,7 +6,7 @@ Tài liệu tóm tắt thao tác thực hành tại buổi báo cáo trước gi
 
 ## 0. Kiểm tra trước giờ lên trình bày (30 giây)
 
-Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuard_Forensics` để tự động kiểm tra nhanh phần cứng/ONNX rồi mở GUI, hoặc mở PowerShell chạy:
+Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuard Forensics` để tự động kiểm tra nhanh phần cứng/ONNX rồi mở GUI, hoặc mở PowerShell chạy:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\demo_preflight.py --smoke-live --camera 0
@@ -19,7 +19,7 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
 
 **Kiểm tra nhanh trên bảng preflight:**
 - Màn hình mở đầu chỉ in các dòng `[PASS]` / `[WARN]`. Bước dò cổng `0..3` tắt log OpenCV (`OPENCV_LOG_LEVEL=SILENT` và `cv2.setLogLevel(0)`), nên không còn `[WARN]` / `[ERROR] Camera index out of range`.
-- Cả 4 mô hình ONNX (`YuNet`, `GenConViT-ED`, `CoC Xception`, `NAFNet`) đều báo `[PASS]`.
+- Đủ **11 mô hình ONNX**: 4 mô hình phân tích/tăng cường (`YuNet`, `GenConViT-ED`, `CoC Xception`, `NAFNet`) và 7 mô hình Neural Face-Swap (`ArcFace w600k_r50`, `InSwapper-128`, `HyperSwap-256`, `BiSeNet-19`, `XSeg`, `2DFAN-4`, `GFPGAN 1.4`) đều báo `[PASS]`.
 - Hai thiết bị `[0] Integrated Webcam` và `[1] USB Camera` báo `[PASS]` (nếu `[WARN] bão hòa >= 5%`, xoay nhẹ Camera USB tránh đèn trần rọi thẳng vào trán).
 - **Lưu ý kỹ thuật:** Hệ thống luôn đọc camera tuần tự qua `CAP_DSHOW` để tránh treo `CAP_MSMF` và tránh nghẽn băng thông USB 2.0. Khi chuyển từ Webcam `0` sang Camera USB `1`, ứng dụng tự nhả thiết bị trước đó.
 
@@ -38,8 +38,8 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
 2. Chọn **`[1] USB Camera`** (hoặc **`[0] Integrated Webcam`**), nhấn **Bật Camera trực tiếp**:
    - Đưa khuôn mặt vào chính diện vùng xanh lá (`5 điểm mốc YuNet` màu vàng bám theo mắt–mũi–miệng).
    - Chỉ cho thầy xem thanh thông số thời gian thực phía dưới: `FPS`, độ sáng `Luma`, tỷ lệ bão hòa `Clip%` và độ nét `Laplacian` (đây là các toán tử Xử lý ảnh Chương 2–5 chạy trực tiếp qua `ipkit`).
-   - Có thể bật nhanh hộp kiểm **Gắn Deepfake trực tiếp lên khung Camera** vài giây để minh họa ghép mặt theo thời gian thực.
-3. Chọn engine **`Neural AI — Khớp mặt tối đa (InSwapper-128)`** (preset `identity`, boost=2). Trên 6/6 cặp đã đo (3 mặt nguồn × 2 camera) preset này có `cos_src` cao hơn HyperSwap-256 từ `+0,039` đến `+0,212` (ví dụ case-04/dev0: `0,760` so với `0,721`). HyperSwap-256 giữ ở preset `reconstruction` khi muốn nói về tái tạo. Nếu người trình bày đeo kính: gọng được giữ bằng BiSeNet lớp kính, loại trừ hai elip mắt; fallback cổ điển dùng `glasses_mode="full"` (hỏng pixel gọng đo được còn `16,4%` / `18,6%`, so với `85,8%` / `90,2%` khi tắt).
+   - Có thể bật nhanh hộp kiểm **Gắn Deepfake trực tiếp lên khung Camera** vài giây để minh họa ghép mặt mượt **`16–18 fps`** trên CPU nhờ `FaceTrackerCompositor` (tách nhịp bám 5 mốc khỏi nhịp suy luận neural).
+3. Chọn engine **`Neural AI — Khớp mặt tối đa (InSwapper-128)`** (preset `identity`, boost=2). Trên 6/6 cặp đã đo (3 mặt nguồn × 2 camera) preset này có `cos_src` cao hơn HyperSwap-256 từ `+0,039` đến `+0,212` (ví dụ case-04/dev0: `0,760` so với `0,721`). HyperSwap-256 giữ ở preset `reconstruction` khi muốn nói về tái tạo. Khi chọn ảnh mẫu ghép mặt, ưu tiên chân dung nam chính diện, sắc nét (ví dụ `case-03.png` hoặc `portrait_p15_real_goc.png` đạt `cos_src = 0,753–0,791`, lệch mốc `~3–3,8 px`) để đạt độ tự nhiên cao nhất trên sân khấu. Nếu người trình bày đeo kính: gọng được giữ bằng BiSeNet lớp kính, loại trừ hai elip mắt; fallback cổ điển dùng `glasses_mode="full"` (hỏng pixel gọng đo được còn `16,4%` / `18,6%`, so với `85,8%` / `90,2%` khi tắt).
 4. Bấm **F5**. Chờ xong, chỉ vào **hai thẻ so sánh song song**. Trên burst neural đã đo ở webcam `dev0` (6 khung, cùng cảm biến):
    - **Ảnh gốc:** `0/6` khung nghi vấn, `deepfake_physics` trung bình `0,091`.
    - **Ảnh sau gắn InSwapper:** `6/6` khung nghi vấn, `deepfake_physics` trung bình **`0,827`**. GenConViT trên swap full-face này chỉ còn khoảng `0,054` vì blending đã xóa dấu miền số; `deepfake_physics` là bên xác nhận để `deepfake_ensemble` vẫn promote (`physics` không vào trung bình có trọng số). Bản đồ nhiệt CFA/SRM nằm trên mặt, gọng kính / tóc / nền tối sạch.
@@ -77,7 +77,7 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
    - **Tab Lịch sử:** Phiên vừa phân tích được lưu trong `SQLite WAL` cùng mã băm `SHA-256`.
    - **Tab Thống kê:** Thống kê tổng hợp số lượng ca và phân bố kết luận.
    - **Tab Cài đặt:** Cây tham số tập trung `configs/thresholds.yaml` dạng chỉ đọc có nguồn trích dẫn khoa học từng ngưỡng.
-2. **Câu chốt khi thầy hỏi về giới hạn:** *"Hệ thống xuất kết luận sàng lọc dấu hiệu kỹ thuật theo hợp đồng 5 trạng thái (`NOT_APPLICABLE / ERROR / NO_INDICATION / INCONCLUSIVE / SUSPICIOUS_INDICATION`) để hỗ trợ chuyên gia kiểm chứng, tuyệt đối không khẳng định xác suất thật/giả tuyệt đối. `deepfake_physics` đọc pixel gốc; JPEG/MP4 nén 4:2:0 mạnh làm mất vết CFA nên trần verdict bị hạ — swap nén q≤70 vẫn có thể lọt, và đó là giới hạn đã đo, không nới ngưỡng."*
+2. **Câu chốt khi thầy hỏi về giới hạn:** *"Hệ thống xuất kết luận sàng lọc dấu hiệu kỹ thuật theo hợp đồng 5 trạng thái (`NOT_APPLICABLE / ERROR / NO_INDICATION / INCONCLUSIVE / SUSPICIOUS_INDICATION`) để hỗ trợ chuyên gia kiểm chứng, tuyệt đối không khẳng định xác suất thật/giả tuyệt đối. `deepfake_physics` đọc pixel gốc; JPEG/MP4 nén 4:2:0 mạnh làm mất vết CFA nên trần verdict bị hạ — swap nén q≤70 vẫn có thể lọt, và đó là giới hạn đã đo, không nới ngưỡng. Song song ở nhánh nghiên cứu GPU ngoại tuyến, mô hình `SBI + NPR` (`EfficientNet-B0` 6 kênh) đã nâng AUC nhận diện trên ảnh số nén/mờ/xoay đa danh tính từ `0,465–0,582` lên **`0,8500`** (`0,7037` cross-generator `InSwapper-128`), nhưng chưa gộp vào production vì còn lệch miền trên webcam mờ (`0,5324`) và ảnh màn hình CoC (`0,5625`)."*
 
 ---
 

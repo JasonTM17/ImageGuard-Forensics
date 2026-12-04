@@ -31,6 +31,7 @@ class _Patched:
     face_rgb: np.ndarray  # crop mặt đã swap (BGR), hệ ảnh gốc
     box: tuple[int, int, int, int]  # (x, y, w, h) của crop trong ảnh gốc
     pts: np.ndarray  # (5, 2) mốc lúc swap
+    mask: np.ndarray | None = None  # mask ngữ nghĩa đã chuẩn hóa [0,1] của crop
 
 
 class FaceTrackerCompositor:
@@ -46,7 +47,12 @@ class FaceTrackerCompositor:
         self._patched = None
         self.stats = {"frames": 0, "pasted": 0, "held_back": 0}
 
-    def update(self, swapped_bgr: np.ndarray, landmarks: np.ndarray) -> None:
+    def update(
+        self,
+        swapped_bgr: np.ndarray,
+        landmarks: np.ndarray,
+        mask: np.ndarray | None = None,
+    ) -> None:
         """Ghi nhận kết quả swap mới: cắt vùng mặt quanh mốc để dùng lại."""
         pts = np.asarray(landmarks, dtype=np.float32).reshape(5, 2)
         cx, cy = float(pts[:, 0].mean()), float(pts[:, 1].mean())
@@ -57,10 +63,16 @@ class FaceTrackerCompositor:
         x1, y1 = int(min(w, cx + r)), int(min(h, cy + r))
         if x1 - x0 < 8 or y1 - y0 < 8:
             return
+        mask_crop: np.ndarray | None = None
+        if mask is not None and mask.shape[:2] == swapped_bgr.shape[:2]:
+            mask_crop = np.clip(
+                np.asarray(mask[y0:y1, x0:x1], dtype=np.float32), 0.0, 1.0
+            ).copy()
         self._patched = _Patched(
             face_rgb=swapped_bgr[y0:y1, x0:x1].copy(),
             box=(x0, y0, x1 - x0, y1 - y0),
             pts=pts - np.array([x0, y0], dtype=np.float32),
+            mask=mask_crop,
         )
 
     def composite(
@@ -90,20 +102,28 @@ class FaceTrackerCompositor:
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_REFLECT_101,
         )
-        # mask ellipse mềm quanh crop (tránh dán cả viền chữ nhật)
-        m = np.zeros(p.face_rgb.shape[:2], np.uint8)
-        cv2.ellipse(
-            m,
-            (p.face_rgb.shape[1] // 2, p.face_rgb.shape[0] // 2),
-            (int(p.face_rgb.shape[1] * 0.48), int(p.face_rgb.shape[0] * 0.48)),
-            0,
-            0,
-            360,
-            255,
-            -1,
+        if p.mask is not None and p.mask.shape[:2] == p.face_rgb.shape[:2]:
+            m_src = p.mask
+        else:
+            # Fallback mask ellipse mềm khi caller không truyền mask ngữ nghĩa.
+            m_u8 = np.zeros(p.face_rgb.shape[:2], np.uint8)
+            cv2.ellipse(
+                m_u8,
+                (p.face_rgb.shape[1] // 2, p.face_rgb.shape[0] // 2),
+                (int(p.face_rgb.shape[1] * 0.48), int(p.face_rgb.shape[0] * 0.48)),
+                0,
+                0,
+                360,
+                255,
+                -1,
+            )
+            m_src = m_u8.astype(np.float32) / 255.0
+        m = np.clip(
+            cv2.warpAffine(m_src, mat, (w, h), flags=cv2.INTER_LINEAR),
+            0.0,
+            1.0,
         )
-        m = cv2.warpAffine(m, mat, (w, h)).astype(np.float32) / 255.0
-        m = cv2.GaussianBlur(m, (0, 0), max(1.5, eye * 0.05))[:, :, None]
+        m = cv2.GaussianBlur(m, (0, 0), max(1.5, eye * 0.04))[:, :, None]
         out = frame_bgr.astype(np.float32) * (1 - m) + warped.astype(np.float32) * m
         self.stats["pasted"] += 1
         return np.clip(np.rint(out), 0, 255).astype(np.uint8), "pasted"

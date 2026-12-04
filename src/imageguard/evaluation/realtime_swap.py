@@ -38,6 +38,9 @@ from imageguard.evaluation.neural_swap import (
     OneEuroLandmarkFilter,
     _align_face,
     _hyper_session,
+    _match_local_shading,
+    _match_pure_skin_lab,
+    _restore_eyeglass_glare,
     _run_hyperswap,
     hyperswap_available,
 )
@@ -126,10 +129,31 @@ class RealtimeFaceSwapper:
                 _hyper_session(), self._embedding, aligned
             )
 
-            maskf = self._blend_mask(aligned, model_mask, size, jumped)
-            swapped, _maskf_full = self._composite(
-                frame_bgr, face_bgr, mat, bbox, maskf
+            ones = np.ones((2, 1), dtype=np.float32)
+            pts2_crop = np.hstack([pts_f[:2], ones]) @ mat.T
+            scale_512 = 512.0 / float(size)
+            eye_centers_512 = (pts2_crop[0] * scale_512, pts2_crop[1] * scale_512)
+            maskf, pure_skin, lens, rim = self._blend_mask(
+                aligned,
+                model_mask,
+                size,
+                jumped,
+                eye_centers_512=eye_centers_512,
             )
+            face_bgr = _match_pure_skin_lab(
+                face_bgr,
+                aligned,
+                pure_skin,
+                (maskf > 0.2).astype(np.uint8) * 255,
+                alpha=0.80,
+            )
+            face_bgr = _match_local_shading(face_bgr, aligned, maskf, strength=0.60)
+            face_bgr = _restore_eyeglass_glare(face_bgr, aligned, lens)
+            has_rim = bool(rim is not None and float(np.max(rim)) > 0.05)
+            if has_rim and rim is not None:
+                maskf = np.clip(maskf - 0.95 * rim, 0.0, 1.0).astype(np.float32)
+
+            swapped, maskf_full = self._composite(frame_bgr, face_bgr, mat, bbox, maskf)
             ms = (time.perf_counter() - t0) * 1000.0
             self.stats.record(ms)
             self._prev_pts = pts_f
@@ -140,6 +164,8 @@ class RealtimeFaceSwapper:
                 "fps": round(self.stats.fps, 2),
                 "bbox": [int(v) for v in bbox],
                 "landmarks": np.asarray(pts_f, dtype=np.float32).tolist(),
+                "maskf": maskf_full,
+                "glasses_rim": has_rim,
                 "mask_cached": self._mask_cache is not None,
             }
 
@@ -174,7 +200,8 @@ class RealtimeFaceSwapper:
         model_mask: np.ndarray | None,
         size: int,
         jumped: bool,
-    ):
+        eye_centers_512: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """Mask ngữ nghĩa (BiSeNet) cache; fallback mask model/ellipse."""
         need = (
             self._mask_cache is None
@@ -185,21 +212,36 @@ class RealtimeFaceSwapper:
             try:
                 from imageguard.evaluation.neural_swap import _parse_crop_semantics
 
-                sem, _skin, _lens, _rim = _parse_crop_semantics(
-                    aligned, pts68_crop=None
+                sem, pure_skin, lens, rim = _parse_crop_semantics(
+                    aligned, pts68_crop=None, eye_centers_512=eye_centers_512
                 )
                 if sem is not None:
-                    self._mask_cache = {"mask": sem}
+                    self._mask_cache = {
+                        "mask": sem,
+                        "pure_skin": pure_skin,
+                        "lens": lens,
+                        "rim": rim,
+                    }
                     self.stats.mask_refreshes += 1
             except Exception:  # noqa: BLE001 - mask ngữ nghĩa là tuỳ chọn
                 self._mask_cache = None
             self._frames_since_mask = 0
         self._frames_since_mask += 1
         if self._mask_cache is not None:
-            return self._mask_cache["mask"]
+            return (
+                self._mask_cache["mask"],
+                self._mask_cache["pure_skin"],
+                self._mask_cache["lens"],
+                self._mask_cache["rim"],
+            )
         if model_mask is not None:
             k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-            return np.maximum(model_mask, cv2.dilate(model_mask, k) * 0.85)
+            return (
+                np.maximum(model_mask, cv2.dilate(model_mask, k) * 0.85),
+                None,
+                None,
+                None,
+            )
         m = np.zeros((size, size), np.uint8)
         cv2.ellipse(
             m,
@@ -211,7 +253,7 @@ class RealtimeFaceSwapper:
             255,
             -1,
         )
-        return m.astype(np.float32) / 255.0
+        return m.astype(np.float32) / 255.0, None, None, None
 
     @staticmethod
     def _composite(frame_bgr, face_bgr, mat, bbox, maskf_crop):

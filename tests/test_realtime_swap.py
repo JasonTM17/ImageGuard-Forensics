@@ -102,3 +102,22 @@ def test_realtime_is_fast_and_keeps_identity() -> None:
     d = np.abs(orig.astype(np.int16) - out.astype(np.int16)).mean(axis=2)
     # chỉ vùng mặt đổi: < 25% khung hình thay đổi
     assert float((d > 4).mean()) < 0.25
+
+
+@pytest.mark.skipif(
+    not (_MODELS and _ASSETS)
+    or not (REPO / "data/captures/camera_dev0_20261124T133733Z_bd08a084.png").is_file(),
+    reason="models / dev0 capture not installed",
+)
+def test_realtime_returns_maskf_and_preserves_glasses_rim() -> None:
+    """RealtimeFaceSwapper phải trả maskf đúng cỡ khung + giữ vành kính trên dev0."""
+    donor = cv2.imread(str(REPO / "data/deepfake-coc-pilot/case-04.png"))
+    dev0 = cv2.imread(
+        str(REPO / "data/captures/camera_dev0_20261124T133733Z_bd08a084.png")
+    )
+    rt = RealtimeFaceSwapper(donor)
+    out, meta = rt.swap(dev0)
+    assert out is not None and meta["face"] is True
+    assert isinstance(meta.get("maskf"), np.ndarray)
+    assert meta["maskf"].shape == dev0.shape[:2]
+    assert meta.get("glasses_rim") is True

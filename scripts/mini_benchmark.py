@@ -87,50 +87,125 @@ def run(limit: int = 18) -> dict:
         "rows": rows,
     }
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    OUT_JSON.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    OUT_JSON.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     _draw_chart(summary["groups"], OUT_CHART)
     return payload
 
 
 def _draw_chart(groups: list[dict], path: Path) -> None:
+    from imageguard.evaluation.face_swap_demo import _load_plate_font
+
     path.parent.mkdir(parents=True, exist_ok=True)
     width, height = 960, 480
     image = Image.new("RGB", (width, height), (248, 250, 252))
     draw = ImageDraw.Draw(image)
-    draw.rectangle([0, 0, width, 56], fill=(15, 23, 42))
+
+    title_font = _load_plate_font(20, bold=True)
+    sub_font = _load_plate_font(13)
+    label_font = _load_plate_font(15, bold=True)
+    val_font = _load_plate_font(15, bold=True)
+    small_font = _load_plate_font(13)
+
+    draw.rectangle([0, 0, width, 68], fill=(15, 23, 42))
     draw.text(
-        (24, 16),
-        "deepfake_physics trên ảnh CoC (người khác) — PNG / JPEG q95 / JPEG q70",
+        (28, 12),
+        "Mini-benchmark deepfake_physics trên 16 ảnh Caught on Camera (người khác)",
         fill=(248, 250, 252),
+        font=title_font,
+    )
+    draw.text(
+        (28, 40),
+        "So sánh điểm trung bình và tỉ lệ nghi vấn theo mức nén: PNG gốc → JPEG q95 → JPEG q70",
+        fill=(148, 163, 184),
+        font=sub_font,
     )
     if not groups:
-        draw.text((24, 100), "Không có mặt để chấm.", fill=(15, 23, 42))
+        draw.text(
+            (28, 110), "Không có khuôn mặt để chấm.", fill=(15, 23, 42), font=label_font
+        )
         image.save(path)
         return
-    top = 90
-    base = 400
+
+    order = ("png", "jpeg_q95", "jpeg_q70")
+    by_enc = {str(item["encode"]): item for item in groups}
+    ordered = [by_enc[k] for k in order if k in by_enc] + [
+        item for item in groups if str(item["encode"]) not in order
+    ]
+    labels_vi = {
+        "png": "PNG gốc",
+        "jpeg_q95": "JPEG q95",
+        "jpeg_q70": "JPEG q70",
+    }
+    colors = {
+        "png": (21, 128, 61),
+        "jpeg_q95": (29, 78, 216),
+        "jpeg_q70": (217, 119, 6),
+    }
+
+    plot_left, plot_right = 110, width - 70
+    top, base = 115, 375
     span = base - top
-    peak = max(item["mean_score"] for item in groups) or 1.0
-    peak = max(peak, 0.05)
-    gap = 40
-    bar_w = 120
-    origin_x = 80
-    for index, item in enumerate(groups):
+    y_max = 0.20
+    peak = max([item["mean_score"] for item in ordered] + [0.05])
+    while peak > y_max - 0.02:
+        y_max = round(y_max + 0.05, 2)
+
+    for step_idx in range(5):
+        tick_val = y_max * step_idx / 4.0
+        ty = base - round(span * (tick_val / y_max))
+        line_c = (148, 163, 184) if step_idx == 0 else (226, 232, 240)
+        draw.line([(plot_left, ty), (plot_right, ty)], fill=line_c, width=1)
+        tick_txt = f"{tick_val:.2f}".replace(".", ",")
+        draw.text((48, ty - 8), tick_txt, fill=(71, 85, 105), font=small_font)
+
+    bar_w = 150
+    gap = 120
+    n_bars = len(ordered)
+    total_w = n_bars * bar_w + max(0, n_bars - 1) * gap
+    origin_x = plot_left + max(20, (plot_right - plot_left - total_w) // 2)
+
+    for index, item in enumerate(ordered):
+        enc = str(item["encode"])
         x0 = origin_x + index * (bar_w + gap)
-        bar_h = int(span * (item["mean_score"] / peak))
+        x1 = x0 + bar_w
+        cx = (x0 + x1) // 2
+        val = float(item["mean_score"])
+        bar_h = max(4, round(span * (val / y_max)))
         y0 = base - bar_h
-        draw.rectangle([x0, y0, x0 + bar_w, base], fill=(30, 64, 175))
-        draw.text((x0, base + 12), item["encode"], fill=(15, 23, 42))
+        bar_col = colors.get(enc, (30, 64, 175))
+        draw.rectangle([x0, y0, x1, base], fill=bar_col)
+
+        val_txt = f"{val:.3f}".replace(".", ",")
         draw.text(
-            (x0, y0 - 22),
-            f"{item['mean_score']:.3f}".replace(".", ","),
+            (cx, y0 - 24),
+            val_txt,
             fill=(15, 23, 42),
+            font=val_font,
+            anchor="ma",
         )
         draw.text(
-            (x0, base + 32),
-            f"nghi vấn {item['suspicious']}/{item['n']}",
-            fill=(71, 85, 105),
+            (cx, base + 12),
+            labels_vi.get(enc, enc),
+            fill=(15, 23, 42),
+            font=label_font,
+            anchor="ma",
         )
+        draw.text(
+            (cx, base + 36),
+            f"Nghi vấn: {item['suspicious']}/{item['n']}",
+            fill=(71, 85, 105),
+            font=small_font,
+            anchor="ma",
+        )
+
+    draw.text(
+        (28, height - 28),
+        "Nguồn: 16 ảnh người khác trong data/deepfake-coc-pilot (nén 4:2:0 làm tăng điểm nền JPEG và suy giảm CFA).",
+        fill=(100, 116, 139),
+        font=small_font,
+    )
     image.save(path)
 
 

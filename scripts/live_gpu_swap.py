@@ -1,20 +1,26 @@
-"""GPU realtime face swap (RTX 3060, 04/12) — HyperSwap-256 qua onnxruntime CUDA.
+"""GPU realtime face swap (RTX 3060) — HyperSwap-256 / InSwapper-128 + BiSeNet CUDA.
 
-Đo trên RTX 3060 Laptop (6 GB): HyperSwap-256 **22,8 ms/lần (44 fps)** trên GPU
-so với **403,8 ms (2 fps)** trên CPU — nhanh hơn 17,7×.
+Nâng cấp độ tự nhiên theo pipeline ghép mặt chuẩn của đồ án trên GPU CUDA:
+- BiSeNet-19 chạy trên CUDA (``cache`` mỗi ``mask_every`` khung hoặc khi mặt
+  nhảy >8% khoảng cách hai mắt) để cắt khít vùng mặt, trừ tóc mái/tai/cổ.
+- Loại trừ hình học hai mắt khỏi mặt nạ gọng kính (``_eye_exclusion_mask_512``
+  + ``_extract_glasses_rim_512``) giúp giữ nguyên gọng kính thật không lem màu.
+- Khớp phân bố màu/sương mờ CIELab chỉ trên vùng da thuần (``_match_pure_skin_lab``),
+  chiếu sáng tần số thấp (``_match_local_shading``), phản chiếu tròng kính
+  (``_restore_eyeglass_glare``), hòa trộn Laplacian Pyramid 3 tầng trong ROI và
+  chuyển vi hạt cảm biến từ khung camera thật (``_transfer_sensor_micrograin``).
 
-Yêu cầu môi trường GPU riêng (PyTorch cu126 + onnxruntime-gpu 1.26, Python 3.13):
-    C:\\ImageGuard_GPU\\venv\\Scripts\\python.exe scripts\\live_gpu_swap.py
-`onnxruntime.preload_dlls()` nạp CUDA/cuDNN DLL từ thư mục lib của PyTorch.
-
-Module Qt-free; dùng lại YuNet (CPU, ~8 ms ở 640 px) để tìm mặt.
+Yêu cầu môi trường GPU riêng (PyTorch cu126 + onnxruntime-gpu, Python 3.13):
+    C:\\ImageGuard_GPU\\venv\\Scripts\\python.exe scripts\\live_gpu_swap.py --static
 """
 
 from __future__ import annotations
 
+import argparse
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -22,14 +28,47 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
+from imageguard.evaluation.face_swap_demo import (
+    laplacian_pyramid_blend,
+)
+from imageguard.evaluation.neural_swap import (
+    ARC128_DST,
+    ARC_DST,
+    BISENET_MIN_BYTES,
+    BISENET_PATH,
+    HYPER_PATH,
+    _align_face,
+    _extract_glasses_rim_512,
+    _eye_exclusion_mask_512,
+    _load_emap,
+    _match_local_shading,
+    _match_pure_skin_lab,
+    _restore_eyeglass_glare,
+    _run_hyperswap,
+    _run_inswapper,
+    _transfer_sensor_micrograin,
+    inswapper_path,
+)
+from imageguard.forensics.ml.face_detect import (
+    detect_primary_face_details,
+)
+
+_BISENET_FACE_CLASSES = (1, 2, 3, 4, 5, 6, 10, 11, 12, 13)
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
 
 def _gpu_session(model_path: Path):
     """Tạo session ONNX chạy CUDA; raise nếu CUDA không khả dụng."""
     import onnxruntime as ort
 
     ort.preload_dlls()
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     sess = ort.InferenceSession(
-        str(model_path), providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
+        str(model_path),
+        sess_options=opts,
+        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
     )
     if sess.get_providers()[0] != "CUDAExecutionProvider":
         raise RuntimeError(
@@ -38,87 +77,244 @@ def _gpu_session(model_path: Path):
     return sess
 
 
+def _read_bgr(path: Path) -> np.ndarray | None:
+    if not path.is_file():
+        return None
+    raw = np.fromfile(str(path), dtype=np.uint8)
+    return cv2.imdecode(raw, cv2.IMREAD_COLOR)
+
+
+def _write_png(path: Path, bgr: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode(".png", bgr)
+    if not ok:
+        raise RuntimeError(f"Không mã hóa được PNG: {path}")
+    path.write_bytes(buf.tobytes())
+
+
 class GpuRealtimeSwapper:
-    """Gắn mặt nguồn với HyperSwap-256 chạy trên GPU, bám từng khung camera."""
+    """Gắn mặt nguồn tự nhiên trên GPU CUDA (HyperSwap-256 / InSwapper-128 + BiSeNet)."""
 
-    def __init__(self, source_bgr: np.ndarray) -> None:
-        from imageguard.evaluation.neural_swap import _align_face
-        from imageguard.forensics.ml.face_detect import detect_primary_face_details
-
-        self._align = staticmethod(_align_face)
-        self._detect = staticmethod(detect_primary_face_details)
-        self._swap = _gpu_session(REPO / "models" / "hyperswap_1a_256.onnx")
+    def __init__(
+        self,
+        source_bgr: np.ndarray,
+        *,
+        model: str = "hyperswap",
+        mask_every: int = 3,
+    ) -> None:
+        if model not in {"hyperswap", "inswapper"}:
+            raise ValueError(f"model không hỗ trợ: {model!r}")
+        self.model = model
+        self._size = 256 if model == "hyperswap" else 128
+        self._dst_tpl = ARC128_DST * (2.0 if model == "hyperswap" else 1.0)
+        swap_path = HYPER_PATH if model == "hyperswap" else inswapper_path()
+        self._swap = _gpu_session(swap_path)
         self._arc = _gpu_session(REPO / "models" / "w600k_r50.onnx")
+        self._bisenet = (
+            _gpu_session(BISENET_PATH)
+            if BISENET_PATH.is_file()
+            and BISENET_PATH.stat().st_size >= BISENET_MIN_BYTES
+            else None
+        )
+        self._mask_every = max(1, int(mask_every))
+        self._mask_cache: (
+            tuple[
+                np.ndarray,
+                np.ndarray | None,
+                np.ndarray | None,
+                np.ndarray | None,
+            ]
+            | None
+        ) = None
+        self._frames_since_mask = 0
+        self._prev_pts: np.ndarray | None = None
         self._embedding = self._embed(source_bgr)
-        self.stats = {"frames": 0, "swapped": 0, "ms_swap": [], "ms_total": []}
+        self.stats: dict[str, Any] = {
+            "frames": 0,
+            "swapped": 0,
+            "ms_swap": [],
+            "ms_total": [],
+        }
+
+    def reset_cache(self) -> None:
+        self._mask_cache = None
+        self._frames_since_mask = 0
+        self._prev_pts = None
 
     def _embed(self, bgr: np.ndarray) -> np.ndarray:
-        det = self._detect(bgr, 640)
+        det = detect_primary_face_details(bgr, 640)
         if det is None:
             raise ValueError("Không phát hiện mặt trên ảnh nguồn.")
-        arc_dst = np.array(
-            [
-                [38.2946, 51.6963],
-                [73.5318, 51.5014],
-                [56.0252, 71.7366],
-                [41.5493, 92.3655],
-                [70.7299, 92.2041],
-            ],
-            dtype=np.float32,
-        )
-        aligned, _ = self._align(bgr, det[2], arc_dst, 112)
+        aligned, _ = _align_face(bgr, det[2], ARC_DST, 112)
         blob = cv2.dnn.blobFromImage(
             aligned, 1.0 / 127.5, (112, 112), (127.5, 127.5), swapRB=True, crop=False
         )
         name = self._arc.get_inputs()[0].name
-        e = np.asarray(self._arc.run(None, {name: blob})[0], dtype=np.float32).reshape(
-            1, -1
-        )
-        return e / (np.linalg.norm(e) + 1e-9)
+        emb = np.asarray(
+            self._arc.run(None, {name: blob})[0], dtype=np.float32
+        ).reshape(1, -1)
+        if self.model == "inswapper":
+            emap = _load_emap()
+            if emap is not None:
+                norm = float(np.linalg.norm(emb)) + 1e-9
+                return (emb.reshape(-1) @ emap).reshape(1, -1) / norm
+        return emb / (np.linalg.norm(emb) + 1e-9)
 
-    def swap(self, frame_bgr: np.ndarray) -> tuple[np.ndarray | None, dict]:
-        """Trả ``(frame đã gắn, meta)``; ``(None, meta)`` nếu không có mặt."""
+    def _jumped(self, pts: np.ndarray) -> bool:
+        if self._prev_pts is None or self._prev_pts.shape != pts.shape:
+            return True
+        drift = float(np.mean(np.linalg.norm(pts - self._prev_pts, axis=1)))
+        eye_dist = max(12.0, float(np.linalg.norm(pts[1] - pts[0])))
+        return drift > 0.08 * eye_dist
+
+    def _parse_semantics_gpu(
+        self,
+        aligned_bgr: np.ndarray,
+        eye_centers_512: tuple[np.ndarray, np.ndarray] | None,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+        np.ndarray | None,
+    ]:
+        """Chạy BiSeNet-19 CUDA -> (face_mask, pure_skin, lens_mask, rim_mask)."""
+        size = self._size
+        if self._bisenet is None:
+            m = np.zeros((size, size), np.uint8)
+            cv2.ellipse(
+                m,
+                (size // 2, round(size * 0.51)),
+                (round(size * 0.44), round(size * 0.50)),
+                0,
+                0,
+                360,
+                255,
+                -1,
+            )
+            mf = cv2.GaussianBlur(
+                m.astype(np.float32) / 255.0, (0, 0), max(1.5, size * 0.015)
+            )
+            return mf, None, None, None
+
+        c512 = cv2.resize(aligned_bgr, (512, 512), interpolation=cv2.INTER_LINEAR)[
+            :, :, ::-1
+        ]
+        inp = np.ascontiguousarray(
+            (
+                (c512.astype(np.float32) / 255.0 - _IMAGENET_MEAN) / _IMAGENET_STD
+            ).transpose(2, 0, 1)[None]
+        )
+        in_name = self._bisenet.get_inputs()[0].name
+        try:
+            logits = np.asarray(self._bisenet.run(["output"], {in_name: inp})[0])[0]
+        except Exception:  # noqa: BLE001 - một số bản export dùng tên output dạng số
+            logits = np.asarray(self._bisenet.run(None, {in_name: inp})[0])[0]
+        cls = logits.argmax(axis=0).astype(np.uint8)
+
+        face_bi = np.isin(cls, _BISENET_FACE_CLASSES).astype(np.float32)
+        skin_bi = (cls == 1).astype(np.float32)
+        eye_excl = _eye_exclusion_mask_512(cls, size, eye_centers_512=eye_centers_512)
+        lens_bi = ((cls == 6).astype(np.uint8) & (~eye_excl)).astype(np.float32)
+        rim_mask = _extract_glasses_rim_512(cls, aligned_bgr, size, eye_excl=eye_excl)
+
+        if size != 512:
+            face_bi = cv2.resize(face_bi, (size, size), interpolation=cv2.INTER_LINEAR)
+            skin_bi = cv2.resize(skin_bi, (size, size), interpolation=cv2.INTER_NEAREST)
+            lens_bi = cv2.resize(lens_bi, (size, size), interpolation=cv2.INTER_LINEAR)
+
+        face_bi = cv2.GaussianBlur(
+            np.clip(face_bi, 0.0, 1.0), (0, 0), max(1.5, size * 0.014)
+        )
+        face_bi[:2, :] = 0.0
+        face_bi[-2:, :] = 0.0
+        face_bi[:, :2] = 0.0
+        face_bi[:, -2:] = 0.0
+
+        skin_ero = (
+            cv2.erode(
+                (skin_bi > 0.5).astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            )
+            > 0
+        )
+        pure_skin = skin_ero if int(np.count_nonzero(skin_ero)) >= 128 else None
+        lens_mask = (
+            cv2.GaussianBlur(
+                np.clip(lens_bi, 0.0, 1.0), (0, 0), max(1.0, size * 0.008)
+            ).astype(np.float32)
+            if float(np.max(lens_bi)) > 0.02
+            else None
+        )
+        return (
+            np.clip(face_bi, 0.0, 1.0).astype(np.float32),
+            pure_skin,
+            lens_mask,
+            rim_mask,
+        )
+
+    def swap(self, frame_bgr: np.ndarray) -> tuple[np.ndarray | None, dict[str, Any]]:
+        """Trả ``(frame đã gắn tự nhiên, meta)``; ``(None, meta)`` nếu mất mặt."""
         t0 = time.perf_counter()
         self.stats["frames"] += 1
-        det = self._detect(frame_bgr, 640)
+        det = detect_primary_face_details(frame_bgr, 640)
         if det is None:
+            self.reset_cache()
             return None, {"face": False}
         bbox, conf, pts = det
-        arc128 = (
-            np.array(
-                [
-                    [0.36167656, 0.40387734],
-                    [0.63696719, 0.40235469],
-                    [0.50019687, 0.56044219],
-                    [0.38710391, 0.72160547],
-                    [0.61507734, 0.73734470],
-                ],
-                dtype=np.float32,
-            )
-            * 256.0
-        )
+        pts_arr = np.asarray(pts, dtype=np.float32)
+        jumped = self._jumped(pts_arr)
+        self._prev_pts = pts_arr
 
-        aligned, mat = self._align(frame_bgr, np.asarray(pts, np.float32), arc128, 256)
-        rgb = aligned[:, :, ::-1].astype(np.float32) / 255.0
-        inp = np.ascontiguousarray(((rgb - 0.5) / 0.5).transpose(2, 0, 1)[None])
+        size = self._size
+        aligned, mat = _align_face(frame_bgr, pts_arr, self._dst_tpl, size)
+
         t1 = time.perf_counter()
-        out = np.asarray(
-            self._swap.run(None, {"target": inp, "source": self._embedding})[0]
-        )[0]
-        self.stats["ms_swap"].append((time.perf_counter() - t1) * 1000)
-        face = (np.clip(out.transpose(1, 2, 0) * 0.5 + 0.5, 0, 1) * 255).astype(
-            np.uint8
-        )[:, :, ::-1]
+        if self.model == "hyperswap":
+            face, _model_mask = _run_hyperswap(self._swap, self._embedding, aligned)
+        else:
+            face = _run_inswapper(self._swap, self._embedding, aligned)
+        self.stats["ms_swap"].append((time.perf_counter() - t1) * 1000.0)
 
-        # ---- composite: chỉ trong bbox mặt (+lề feather), không toàn khung ----
+        need_mask = (
+            self._mask_cache is None
+            or jumped
+            or self._frames_since_mask >= self._mask_every
+        )
+        if need_mask:
+            ones = np.ones((2, 1), dtype=np.float32)
+            pts2_crop = np.hstack([pts_arr[:2], ones]) @ mat.T
+            scale_512 = 512.0 / float(size)
+            eye_centers_512 = (pts2_crop[0] * scale_512, pts2_crop[1] * scale_512)
+            self._mask_cache = self._parse_semantics_gpu(aligned, eye_centers_512)
+            self._frames_since_mask = 0
+        self._frames_since_mask += 1
+
+        face_mask, pure_skin, lens_mask, rim_mask = self._mask_cache
+        face_mask = face_mask.copy()
+
+        # Đồng bộ tông da, độ mờ sương webcam, ánh sáng cục bộ và phản quang kính.
+        face = _match_pure_skin_lab(
+            face,
+            aligned,
+            pure_skin,
+            (face_mask > 0.2).astype(np.uint8) * 255,
+            alpha=0.80,
+        )
+        face = _match_local_shading(face, aligned, face_mask, strength=0.65)
+        face = _restore_eyeglass_glare(face, aligned, lens_mask)
+        if rim_mask is not None and float(np.max(rim_mask)) > 0.05:
+            face_mask = np.clip(face_mask - 0.95 * rim_mask, 0.0, 1.0).astype(
+                np.float32
+            )
+
         fh, fw = frame_bgr.shape[:2]
         x, y, bw, bh = (int(v) for v in bbox)
-        pad = int(0.35 * max(bw, bh)) + 8
+        pad = int(0.40 * max(bw, bh)) + 16
         x0, y0 = max(0, x - pad), max(0, y - pad)
         x1, y1 = min(fw, x + bw + pad), min(fh, y + bh + pad)
         roi_w, roi_h = x1 - x0, y1 - y0
         roi = frame_bgr[y0:y1, x0:x1]
-        # affine về hệ ROI: trừ (x0, y0) ở cột translation
+
         inv = cv2.invertAffineTransform(mat)
         inv[0, 2] -= x0
         inv[1, 2] -= y0
@@ -129,30 +325,73 @@ class GpuRealtimeSwapper:
             flags=cv2.INTER_CUBIC,
             borderMode=cv2.BORDER_REFLECT_101,
         )
-        m = np.zeros((256, 256), np.uint8)
-        cv2.ellipse(m, (128, 131), (120, 141), 0, 0, 360, 255, -1)
-        mf = cv2.warpAffine(m.astype(np.float32) / 255.0, inv, (roi_w, roi_h))
-        mf = cv2.GaussianBlur(mf, (0, 0), max(2.0, 0.02 * min(bw, bh)))[:, :, None]
-        blended = roi.astype(np.float32) * (1 - mf) + warped.astype(np.float32) * mf
+        mf = cv2.warpAffine(face_mask, inv, (roi_w, roi_h), flags=cv2.INTER_LINEAR)
+        mf = cv2.GaussianBlur(
+            np.clip(mf, 0.0, 1.0), (0, 0), max(1.5, 0.012 * min(bw, bh))
+        )
+        blended_roi = laplacian_pyramid_blend(roi, warped, mf, levels=3)
+        blended_roi = _transfer_sensor_micrograin(blended_roi, roi, mf, strength=0.45)
+
         res = frame_bgr.copy()
-        res[y0:y1, x0:x1] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+        res[y0:y1, x0:x1] = blended_roi
         self.stats["swapped"] += 1
-        self.stats["ms_total"].append((time.perf_counter() - t0) * 1000)
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        self.stats["ms_total"].append(total_ms)
         return res, {
             "face": True,
+            "model": self.model,
             "conf": round(float(conf), 3),
-            "ms": round(self.stats["ms_total"][-1], 1),
+            "glasses_rim": bool(
+                rim_mask is not None and float(np.max(rim_mask)) > 0.05
+            ),
+            "ms": round(total_ms, 1),
         }
 
 
-def main() -> int:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    donor_path = REPO / "data/demo_output/sources/portrait_02.jpg"
-    donor = cv2.imread(str(donor_path))
-    if donor is None:
-        print("thiếu ảnh nguồn", donor_path)
-        return 2
-    sw = GpuRealtimeSwapper(donor)
+def _default_source_path() -> Path:
+    preferred = REPO / "data" / "deepfake-coc-pilot" / "case-03.png"
+    if preferred.is_file():
+        return preferred
+    return REPO / "data" / "demo_output" / "sources" / "portrait_02.jpg"
+
+
+def _run_static(sw: GpuRealtimeSwapper) -> int:
+    samples = (
+        (
+            "dev0",
+            REPO / "data" / "captures" / "camera_dev0_20261124T133733Z_bd08a084.png",
+        ),
+        ("dev1", REPO / "data" / "camera_demo" / "dev1" / "camera_orig_f00.png"),
+    )
+    out_dir = REPO / "data" / "demo_output"
+    for tag, src_path in samples:
+        frame = _read_bgr(src_path)
+        if frame is None:
+            print(f"[SKIP] thiếu ảnh mẫu: {src_path}")
+            continue
+        # Warmup 1 lần rồi đo ổn định lần 2 để phản ánh nhịp thực sau nạp CUDA.
+        out, meta = sw.swap(frame)
+        sw.reset_cache()
+        out, meta = sw.swap(frame)
+        if out is None:
+            print(f"[WARN] không thấy mặt trong {src_path.name}")
+            continue
+        dest = out_dir / f"gpu_static_{tag}.png"
+        _write_png(dest, out)
+        print(
+            f"static {tag:4s}: saved={dest.relative_to(REPO)} | "
+            f"model={meta['model']} | total={meta['ms']:.1f} ms | "
+            f"rim={meta['glasses_rim']}"
+        )
+    if sw.stats["ms_total"]:
+        print(
+            f"median_swap={np.median(sw.stats['ms_swap']):.1f} ms | "
+            f"median_total={np.median(sw.stats['ms_total']):.1f} ms"
+        )
+    return 0
+
+
+def _run_live(sw: GpuRealtimeSwapper) -> int:
     for idx, name in ((0, "laptop"), (1, "usb")):
         cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
         if not cap.isOpened():
@@ -160,26 +399,61 @@ def main() -> int:
             continue
         for _ in range(5):
             cap.read()
+        sw.reset_cache()
         sw.stats = {"frames": 0, "swapped": 0, "ms_swap": [], "ms_total": []}
-        t_end = time.time() + 8
+        t_end = time.time() + 8.0
         last = None
         while time.time() < t_end:
-            ok, f = cap.read()
+            ok, frame = cap.read()
             if not ok:
                 continue
-            out, _m = sw.swap(f)
+            out, _meta = sw.swap(frame)
             if out is not None:
                 last = out
         cap.release()
         st = sw.stats
+        med_swap = np.median(st["ms_swap"]) if st["ms_swap"] else 0.0
+        med_tot = np.median(st["ms_total"]) if st["ms_total"] else 0.0
         print(
-            f"{name:6s}: {st['frames']} khung / 8 s = {st['frames'] / 8:.1f} fps hiển thị | "
-            f"gắn {st['swapped']}/{st['frames']} | GPU swap {np.median(st['ms_swap']) if st['ms_swap'] else 0:.1f} ms | "
-            f"tổng {np.median(st['ms_total']) if st['ms_total'] else 0:.1f} ms"
+            f"{name:6s}: {st['frames']} khung / 8 s = {st['frames'] / 8:.1f} fps | "
+            f"gắn {st['swapped']}/{st['frames']} | GPU swap {med_swap:.1f} ms | "
+            f"tổng {med_tot:.1f} ms"
         )
         if last is not None:
-            cv2.imwrite(str(REPO / f"data/demo_output/gpu_live_{name}.png"), last)
+            _write_png(REPO / f"data/demo_output/gpu_live_{name}.png", last)
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description="GPU realtime face-swap (CUDA).")
+    parser.add_argument(
+        "--source",
+        type=Path,
+        default=_default_source_path(),
+        help="Đường dẫn ảnh khuôn mặt nguồn",
+    )
+    parser.add_argument(
+        "--model",
+        choices=("hyperswap", "inswapper"),
+        default="hyperswap",
+        help="Generator trên CUDA: hyperswap (256px) hoặc inswapper (128px)",
+    )
+    parser.add_argument(
+        "--static",
+        action="store_true",
+        help="Chạy trên ảnh camera tĩnh dev0/dev1 và xuất data/demo_output/gpu_static_*.png",
+    )
+    args = parser.parse_args(argv)
+    donor = _read_bgr(args.source)
+    if donor is None:
+        print("thiếu ảnh nguồn", args.source)
+        return 2
+    sw = GpuRealtimeSwapper(donor, model=args.model)
+    if args.static:
+        return _run_static(sw)
+    return _run_live(sw)
 
 
 if __name__ == "__main__":

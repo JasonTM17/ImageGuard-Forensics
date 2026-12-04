@@ -7,15 +7,15 @@
       {
         "encode": "jpeg_q70",
         "n": 16,
-        "mean_score": 0.1486,
+        "mean_score": 0.1168,
         "min_score": 0.0,
-        "max_score": 0.647,
-        "suspicious": 1
+        "max_score": 0.251,
+        "suspicious": 0
       },
       {
         "encode": "jpeg_q95",
         "n": 16,
-        "mean_score": 0.1191,
+        "mean_score": 0.1149,
         "min_score": 0.0,
         "max_score": 0.76,
         "suspicious": 0
@@ -78,7 +78,7 @@
       "vertical_angle_deg": 0,
       "file": "case-01.png",
       "encode": "jpeg_q70",
-      "score": 0.2653,
+      "score": 0.251,
       "verdict": "inconclusive",
       "face_confidence": 0.9336,
       "cfa_kv_gap": -0.1091,
@@ -112,7 +112,7 @@
       "vertical_angle_deg": 0,
       "file": "case-02.png",
       "encode": "jpeg_q95",
-      "score": 0.3185,
+      "score": 0.251,
       "verdict": "inconclusive",
       "face_confidence": 0.9359,
       "cfa_kv_gap": 0.1974,
@@ -129,8 +129,8 @@
       "vertical_angle_deg": 0,
       "file": "case-02.png",
       "encode": "jpeg_q70",
-      "score": 0.647,
-      "verdict": "suspicious_indication",
+      "score": 0.251,
+      "verdict": "inconclusive",
       "face_confidence": 0.9342,
       "cfa_kv_gap": 0.2407,
       "cd_srm_ratio": 1.1394
@@ -819,7 +819,7 @@
       "source_video_id": "id17_id31_0000",
       "file": "case-16.png",
       "encode": "jpeg_q70",
-      "score": 0.3493,
+      "score": 0.251,
       "verdict": "inconclusive",
       "face_confidence": 0.9342,
       "cfa_kv_gap": -0.0004,

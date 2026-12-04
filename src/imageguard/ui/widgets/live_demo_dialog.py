@@ -278,6 +278,7 @@ class LiveDemoStudioDialog(QDialog):
         self._live_neural_lock = threading.Lock()
         self._live_neural_busy = False
         self._live_neural_result: np.ndarray | None = None
+        self._live_neural_mask: np.ndarray | None = None
         self._live_neural_prev_pts: np.ndarray | None = None
         self._live_euro_filter: Any = None
         self._live_neural_error = ""
@@ -721,6 +722,7 @@ class LiveDemoStudioDialog(QDialog):
         self._refresh_donor_thumb()
         with self._live_neural_lock:
             self._live_neural_result = None
+            self._live_neural_mask = None
             self._live_neural_prev_pts = None
             self._live_euro_filter = None
             self._live_neural_error = ""
@@ -858,6 +860,7 @@ class LiveDemoStudioDialog(QDialog):
         self._live_face = None
         with self._live_neural_lock:
             self._live_neural_result = None
+            self._live_neural_mask = None
             self._live_neural_prev_pts = None
             self._live_euro_filter = None
             self._live_neural_error = ""
@@ -888,6 +891,7 @@ class LiveDemoStudioDialog(QDialog):
             err_msg = ""
             swapped_out: np.ndarray | None = None
             new_pts: np.ndarray | None = None
+            new_mask: np.ndarray | None = None
             try:
                 if self._closed:
                     return
@@ -905,6 +909,9 @@ class LiveDemoStudioDialog(QDialog):
                     )
                 if swapped_out is not None and meta.get("landmarks"):
                     new_pts = np.asarray(meta["landmarks"], dtype=np.float32)
+                raw_m = meta.get("maskf") if swapped_out is not None else None
+                if isinstance(raw_m, np.ndarray) and raw_m.shape[:2] == snap.shape[:2]:
+                    new_mask = raw_m
             except Exception as exc:  # noqa: BLE001 - không làm đơ luồng live
                 err_msg = str(exc)
             finally:
@@ -912,6 +919,7 @@ class LiveDemoStudioDialog(QDialog):
                     if not self._closed and self._live_timer.isActive():
                         if swapped_out is not None:
                             self._live_neural_result = swapped_out
+                            self._live_neural_mask = new_mask
                             self._live_neural_prev_pts = new_pts
                             self._live_swap_fresh = True
                         self._live_neural_error = err_msg
@@ -965,11 +973,12 @@ class LiveDemoStudioDialog(QDialog):
             with self._live_neural_lock:
                 fresh = self._live_swap_fresh
                 pts_new = self._live_neural_prev_pts
+                mask_new = self._live_neural_mask
                 swapped = self._live_neural_result
                 self._live_swap_fresh = False
                 err = self._live_neural_error
             if fresh and swapped is not None and pts_new is not None:
-                comp.update(swapped, pts_new)
+                comp.update(swapped, pts_new, mask=mask_new)
             try:
                 from imageguard.forensics.ml.face_detect import (
                     detect_primary_face_details,

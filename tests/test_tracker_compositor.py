@@ -92,3 +92,25 @@ def test_reset_clears_state() -> None:
     assert comp.stats == {"frames": 0, "pasted": 0, "held_back": 0}
     _out, state = comp.composite(swapped, pts)
     assert state == "none"
+
+
+def test_semantic_mask_blocks_hair_and_glasses_ghosting() -> None:
+    """Khi truyền mask ngữ nghĩa, pixel ngoài mask (tóc/gọng kính) không bị kéo theo."""
+    comp = FaceTrackerCompositor()
+    swapped, pts = _frame_with_face()
+    swapped = swapped.copy()
+    # Vùng trong mặt [82:105, 82:105] được phép dán, vùng tóc/gọng kính [68:76, 82:105] ngoài mask.
+    swapped[82:105, 82:105] = (0, 0, 255)
+    swapped[66:74, 82:105] = (255, 0, 0)
+    sem_mask = np.zeros(swapped.shape[:2], dtype=np.float32)
+    sem_mask[80:108, 80:108] = 1.0
+    comp.update(swapped, pts, mask=sem_mask)
+
+    fresh, pts_moved = _frame_with_face(shift=5)
+    out, state = comp.composite(fresh, pts_moved)
+    assert state == "pasted"
+    # Tâm mặt (95, 95) nhận màu đỏ đã swap.
+    assert int(out[94, 96, 2]) > 180
+    # Vùng ngoài mask (70, 95) giữ nguyên màu gốc (180, 120, 90), không bị dán màu xanh dương (255, 0, 0).
+    assert int(out[70, 95, 0]) < 200
+    assert int(out[70, 95, 1]) > 90
