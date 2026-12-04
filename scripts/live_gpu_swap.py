@@ -99,11 +99,24 @@ class GpuRealtimeSwapper:
         self,
         source_bgr: np.ndarray,
         *,
-        model: str = "hyperswap",
-        mask_every: int = 3,
+        model: str = "inswapper",
+        mask_every: int = 6,
     ) -> None:
+        """``mask_every=6``: mask ngữ nghĩa (BiSeNet 512px cố định, ~46 ms) đổi rất
+        chậm giữa các khung; đo 04/12 trên chuỗi 12 khung có dịch/chuyển động nhẹ:
+        3 → 6 tăng 8,8 → 10,6 fps mà cos_src không đổi (0,859 → 0,858).
+        ``model='inswapper'`` mặc định: cos_src 0,84–0,87 và viền mượt hơn
+        HyperSwap 0,79–0,80 (đo cùng lúc, cần emap — xem neural_swap_error)."""
         if model not in {"hyperswap", "inswapper"}:
             raise ValueError(f"model không hỗ trợ: {model!r}")
+        if model == "inswapper":
+            from imageguard.evaluation.neural_swap import neural_swap_error
+
+            issue = neural_swap_error("inswapper")
+            if issue is not None:
+                raise ValueError(
+                    f"inswapper không sẵn sàng ({issue}) — dùng model='hyperswap'"
+                )
         self.model = model
         self._size = 256 if model == "hyperswap" else 128
         self._dst_tpl = ARC128_DST * (2.0 if model == "hyperswap" else 1.0)
@@ -355,6 +368,15 @@ def _default_source_path() -> Path:
     return REPO / "data" / "demo_output" / "sources" / "portrait_02.jpg"
 
 
+def _default_model() -> str:
+    """InSwapper-128 nếu có emap (cos_src 0,84–0,87, nhanh hơn, viền mượt hơn
+    HyperSwap 0,79–0,80 — đo 04/12 trên GPU); thiếu emap thì dùng HyperSwap."""
+
+    from imageguard.evaluation.neural_swap import neural_swap_error
+
+    return "inswapper" if neural_swap_error("inswapper") is None else "hyperswap"
+
+
 def _run_static(sw: GpuRealtimeSwapper) -> int:
     samples = (
         (
@@ -437,8 +459,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--model",
         choices=("hyperswap", "inswapper"),
-        default="hyperswap",
-        help="Generator trên CUDA: hyperswap (256px) hoặc inswapper (128px)",
+        default=_default_model(),
+        help="Generator trên CUDA: inswapper (mặc định khi có emap) hoặc hyperswap",
     )
     parser.add_argument(
         "--static",

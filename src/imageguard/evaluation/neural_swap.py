@@ -191,6 +191,11 @@ def neural_swap_error(model: str | None = None) -> str | None:
             return "missing inswapper_128.onnx"
         if path.stat().st_size < 100 * 1024 * 1024:
             return "inswapper_128.onnx quá nhỏ (tải lỗi?)"
+        # inswapper BẮT BUỘC nhận latent qua emap; thiếu emap (thiếu gói onnx)
+        # thì `_prepare` lặng lẽ dùng L2 và cho mặt rác (cos_src ≈ 0, đo 04/12
+        # trên môi trường GPU). Báo lỗi rõ thay vì chạy ra kết quả sai.
+        if _load_emap() is None:
+            return "inswapper thiếu emap (cần gói onnx để đọc initializer)"
         return None
     if hyperswap_available() or inswapper_path().is_file():
         return None
