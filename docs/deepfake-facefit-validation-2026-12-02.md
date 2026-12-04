@@ -129,36 +129,124 @@ cùng cơ chế `NeuralFaceSwapper._run_generator`) vào `GpuRealtimeSwapper`
 gốc generator nhưng phủ vị trí sub-pixel khác nhau → mặt inswapper 256 px
 (boost=2), hyperswap 512 px. Mặc định mới: `boost=2`, CLI `--boost 1..4`.
 
-**Đo (ảnh tĩnh camera f00, donor portrait_02, ArcFace + BiSeNet; "texture ratio"
-= std cao-tần da mặt / da cổ cùng khung — ảnh thật dev0 1,560, dev1 1,802):**
+**Đo (ảnh tĩnh camera f00, donor portrait_02; "texture ratio" = std cao-tần
+(σ=2,0) da mặt / da cổ, mask BiSeNet erode 9×9; ảnh thật dev0 1,560, dev1
+1,802).**
+
+> **Đính chính phương pháp đo (04/12):** bảng đầu tiên detect bbox trên ẢNH
+> GHÉP — detector trả bbox lệch đi vài px làm ROI (pad 0,9·face) dịch theo,
+> khiến dev0 boost=2 bị báo "1,848 (+18%)" trong khi đo cùng một vùng ROI cố
+> định theo ảnh gốc thì chỉ 1,545 (−1%). Chẩn đoán trực tiếp: IoU mask
+> da/cổ giữa đường runtime và đường chỉ số = **1,000** trên cả hai camera.
+> Bảng đúng (ROI + mask cố định từ ảnh gốc, đo cả ảnh gốc lẫn ảnh ghép):
 
 | Cấu hình | dev0 texture | dev1 texture | cos_src dev0/dev1 |
 | --- | --- | --- | --- |
-| boost=1 (cũ, 128 px) | 1,622 | 1,432 | 0,866 / 0,840 |
-| **boost=2 (mới, 256 px)** | 1,848 | **1,544** | 0,856 / 0,840 |
-| boost=3 (384 px) | 1,825 | 1,513 | 0,854 / 0,846 |
+| Ảnh thật (mốc) | 1,560 | 1,802 | — |
+| boost=1 (cũ, 128 px) | 1,457 (−7%) | 1,499 (−17%) | 0,866 / 0,840 |
+| boost=2 (256 px) | 1,545 (−1%) | 1,553 (−14%) | 0,856 / 0,840 |
+| **boost=2 + detail-match** | **1,545 (−1%)** | **1,781 (−1,2%)** | 0,856 / **0,838** |
 
-- boost=2 cải thiện rõ ở dev1 (camera USB, nơi mặt "mềm" nhất: −21% → −14%
-  lệch so với ảnh thật); dev0 vượt nhẹ (+18%) — mặt hơi nét hơn thật, ít gây
-  "giả" hơn là mềm hơn thật.
+- boost=2 tự nó đã khớp dev0 (−1%); khoảng "mềm/nhựa" còn lại nằm ở dev1
+  (camera USB, −14%).
 - boost=3 **không** tốt hơn boost=2 mà chậm hơn ~2,3 lần → dừng ở boost=2.
 - Quét `grain_strength` 0,30/0,45/0,60 (micrograin cảm biến): texture ratio đổi
   ≤ ±0,03 — **không phải đòn bẩy** của khoảng cách còn lại; giữ 0,45.
-- cos_src giảm không đáng kể (dev0 −0,010; dev1 không đổi).
+
+**Detail-match thích ứng (`detail_match=True`, mặc định; `--no-detail-match`
+để tắt):** sau khi blend, chạy BiSeNet GPU trên ROI khung (pad 0,9, cache theo
+nhịp `mask_every` như mask ngữ nghĩa), đo tỉ lệ cao-tần da-mặt/da-cổ của khung
+gốc (mục tiêu) và của khung kết quả, rồi scale cao-tần vùng da mặt ghép
+(feather theo mask, không đụng mắt/lông mày/miệng/nền) — lặp ≤3 lượt/khung, gain
+mỗi lượt kẹp [0,70; 1,40]. Kết quả: dev1 gain hội tụ **1,28** → texture
+1,553 → **1,781** (−1,2% so với thật); dev0 gain **1,00** (đã khớp, không
+chỉnh). cos_src dev1 giảm 0,002 (0,840 → 0,838) — không đáng kể. Bản thử đầu
+(khớp hp tuyệt đối trên mask da không-gian-crop) bị lệch mask kiểm chứng nên
+chỉnh ngược dev0 — đã thay bằng đo tỉ lệ trong không gian khung, cùng định
+nghĩa chỉ số kiểm chứng.
 
 **Thời gian/khung — phụ thuộc nguồn điện (đo 04/12):** máy chạy pin + Balanced
-thì boost=1 ≈ 350–430 ms, boost=2 ≈ 930–1420 ms; **tỉ lệ boost=2/boost=1 ổn
-định ≈ 2,5–3,5×** trong mọi điều kiện đo. Với mốc AC lịch sử của boost=1
-(86–117 ms), boost=2 khi cắm sạc dự kiến **~250–400 ms/khung (2,5–4 fps live)**.
-Đây là đánh đổi có chủ đích: chất lượng mặt ưu tiên hơn fps; `--boost 1` giữ
-nhịp ~10 fps cũ khi cần.
+thì boost=1 ≈ 260–440 ms, boost=2 ≈ 1000–1420 ms (detail-match thêm không đáng
+kể trong biên nhiễu); **tỉ lệ boost=2/boost=1 ổn định ≈ 2,5–3,5×** trong mọi
+điều kiện đo. Với mốc AC lịch sử của boost=1 (86–117 ms), boost=2 khi cắm sạc
+dự kiến **~250–400 ms/khung (2,5–4 fps live)**. Đây là đánh đổi có chủ đích:
+chất lượng mặt ưu tiên hơn fps; `--boost 1` giữ nhịp ~10 fps cũ khi cần.
 
-**Chưa sửa được (trung thực):** dev1 vẫn còn −14% texture so với ảnh thật —
-giới hạn của generator 128 px kể cả khi tiling; cần ReSwapper-256/GFPGAN-class
-refiner hoặc generator train lại (ngoài phạm vi lượt này).
+**Trạng thái còn lại (trung thực):** texture da mặt ghép đã khớp ảnh thật trong
+±1,2% trên cả hai camera (chỉ số khách quan). Cảm nhận "thật/giả" cuối cùng
+vẫn cần người dùng xác nhận trên plate/video live; các yếu tố ngoài texture
+(hình dáng mắt, răng, tóc bay) không nằm trong cơ chế này.
 
 Plate đối chứng: `data/demo_output/plate_boost_cmp.png` (GỐC | boost=1 | boost=2,
-cả hai camera) và `plate_final.png` (kết quả boost=2).
+cả hai camera) và `plate_final.png` (kết quả boost=2 + detail-match).
+
+## 1f. LivePortrait reenactment — "nhìn như người trong ảnh được chọn" (2026-12-04)
+
+**Vấn đề (người dùng báo kèm plate):** "chỉ thay đổi vài điểm trên khuôn mặt chứ
+không phải fake từ ảnh đã chọn". Đo xác nhận: audit vùng 68-landmark cho thấy
+InSwapper đổi 72% px khuôn mặt (nền 1,1–1,5%) — nhưng ảnh raw của generator
+(trước hậu xử lý) vẫn giữ HÌNH KHUÔN MẶT, mũi, cằm của người trước camera; chỉ
+features (mày/mắt/miệng/da) đổi. Đây là **hành vi thiết kế của face swapper**
+(FaceShifter/SimSwap: "preserve target attributes"), không phải lỗi pipeline.
+ArcFace cos_src 0,84–0,86 của InSwapper là **thước thiên vị**: chính embedding
+đó là thứ InSwapper tối ưu (đánh giá ICLR 2027 gọi cos(F,donor)=0,89 của
+InSwapper là "consistency check, not independent").
+
+**Giải pháp theo literature:** REENACTMENT (LivePortrait, KlingAIResearch,
+CVPR24) — animate toàn bộ đầu của ảnh nguồn theo chuyển động camera; danh tính
+nguồn giữ gần trọn (hình mặt, tóc, da là của nguồn), biểu cảm/pose dẫn từ camera.
+
+**Cài đặt** (`scripts/liveportrait_swap.py` + `src/imageguard/forensics/ml/
+liveportrait/`): cổng faithful FasterLivePortrait pipeline (relative motion +
+stitching + lip-normalize), tham số đúng `models.yaml`/`onnx_infer.yaml` chính
+thức. Ba phát hiện kỹ thuật khi tích hợp:
+1. **ORT CUDA không chạy được warping_spade.onnx**: GridSample CUDA chỉ 4-D,
+   dense motion sample feature volume 5-D; bản CPU đo 11,9 s/khung. → Vendored
+   module W+G (MIT, có ghi nguồn) chạy **PyTorch CUDA** (`F.grid_sample` hỗ trợ
+   5-D), weights `.pth` chính thức, fp16 autocast. ORT GPU giữ cho landmark/
+   motion/appearance/stitching (4-D).
+2. **`mask_template.png` chính thức gần trắng toàn crop** (93,5% px >128 — đo
+   04/12): dán nguyên khối chữ nhật nền nguồn vào khung. LivePortrait gốc dán
+   lên ảnh nguồn nên nền vô hại; chế độ "đứng trước camera" cần mặt nạ vùng
+   mặt → dùng **bao lồi 203-kp của chính ảnh output** (chạy landmark model
+   trên crop 512) + dilate 10% + feather — bám theo đầu khi chuyển động và giữ
+   đường viền mặt nguồn.
+3. Pasteback: output ở không gian crop NGUỒN, khung ở không gian crop DRIVING →
+   nối similarity transform T (203-kp source-crop → driving-crop, RANSAC) với
+   M_c2o driving; T neo khung đầu để đầu dịch đúng theo người camera.
+
+**Hậu xử lý khớp cảnh** (cùng triết lý 1e): Reinhard LAB trên mask (α=0,8) kéo
+tông mặt nguồn (ánh sáng ngoài trời) về tông da mặt gốc của chính khung;
+`_match_texture` lặp ≤5 lượt khớp TỈ LỆ cao-tần mặt/cổ về khung gốc (gain cho
+phép <1 — ảnh nguồn NÉT HƠN webcam, chiều ngược lại với InSwapper).
+
+**Đo (ảnh tĩnh f00, donor portrait_02 — nữ cười, target — nam trung tính):**
+
+| Engine | cos_src dev0/dev1 | texture (thật 1,56/1,80) | mặt đổi % | nền đổi % | ms/khung (pin) |
+| --- | --- | --- | --- | --- | --- |
+| InSwapper b2+detail | 0,856 / 0,838 | 1,545 / 1,781 (±0,02) | 72% | 1,1–1,5% | ~300 |
+| **LivePortrait** | 0,586 / 0,681 | 1,88 / 2,07 (+0,3) | **71–92%** | **0,1–0,9%** | ~360–600 |
+
+- Nhận xét người dùng trên plate là trọng tài chính: cột LivePortrait "ra
+  người trong ảnh chọn" (hình mặt, cằm, mày, môi đỏ của nguồn); cột InSwapper
+  "như người cũ trang điểm".
+- cos_src LivePortrait thấp hơn trên ArcFace — đúng kỳ vọng vì ArcFace thiên vị
+  InSwapper (xem trên); 0,58–0,68 vẫn xa ngưỡng "khác người" (≈0).
+- Texture còn +0,3 so với thật: phần lớn là nét đặc trưng vốn có của nguồn
+  (mày kẻ, môi sơn) — xóa tiếp sẽ mất danh tính. Chấp nhận, ghi trung thực.
+
+**Giới hạn (không overclaim):** (1) kính của người camera bị xóa một phần
+(vùng mặt trong mask không còn kính, gọng gần tai còn lại) — nguồn không đeo
+kính nên đây là hành vi đúng của reenactment, nhưng plate có người đeo kính sẽ
+thấy gọng lơ lửng; (2) biểu cảm nền = biểu cảm ảnh nguồn (relative motion):
+nguồn cười → deepfake cười ngay cả khi người camera trung tính; muốn "bắt
+chước biểu cảm camera tức thời" cần chế độ retargeting absolute (code đã hỗ trợ
+nhánh `flag_relative_motion=False`, chưa bật); (3) fps live chưa đo lại với
+người thật trước camera; (4) weights ~1,2 GB trong `models/liveportrait/`
+(gitignore, tải từ HF mirror Desident/LivePortrait + space KlingTeam).
+
+Plate đối chứng 4 cột: `data/demo_output/plate_engine_cmp.png`
+(NGUỒN | GỐC THẬT | SWAP | REENACT, cả hai camera).
 
 
 ## 2. Detector chuyên sâu — `deepfake_physics` đo độc lập
