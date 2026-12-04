@@ -102,6 +102,7 @@ class GpuRealtimeSwapper:
         model: str = "inswapper",
         mask_every: int = 6,
         boost: int = 2,
+        detail_match: bool = True,
     ) -> None:
         """``mask_every=6``: mask ngữ nghĩa (BiSeNet 512px cố định, ~46 ms) đổi rất
         chậm giữa các khung; đo 04/12 trên chuỗi 12 khung có dịch/chuyển động nhẹ:
@@ -111,7 +112,10 @@ class GpuRealtimeSwapper:
         ``boost=2``: sinh mặt bằng strided sub-pixel tiling (chuẩn FaceFusion
         pixel-boost) ở ``base*boost`` px — inswapper 128→256, hyperswap 256→512.
         Lý do: mặt 128px phóng ~2,9 lần vào khung 720p trong khi nền giữ nguyên
-        độ nét → mặt ghép trông "mềm/nhựa" rõ rệt (người dùng báo 04/12)."""
+        độ nét → mặt ghép trông "mềm/nhựa" rõ rệt (người dùng báo 04/12).
+        ``detail_match=True``: sau khi blend, scale cao-tần da mặt ghép về đúng
+        mức cao-tần da mặt THẬT của chính khung đó (đo trên ROI gốc, cùng không
+        gian khung) — tự thích ứng theo camera/ánh sáng từng khung."""
         if model not in {"hyperswap", "inswapper"}:
             raise ValueError(f"model không hỗ trợ: {model!r}")
         if model == "inswapper":
@@ -140,6 +144,9 @@ class GpuRealtimeSwapper:
         )
         self._mask_every = max(1, int(mask_every))
         self.grain_strength = 0.45
+        self.detail_match = bool(detail_match)
+        self._detail_gain: float = 1.0
+        self._detail_cache: tuple[int, int, np.ndarray, np.ndarray] | None = None
         self._mask_cache: (
             tuple[
                 np.ndarray,
@@ -163,6 +170,8 @@ class GpuRealtimeSwapper:
         self._mask_cache = None
         self._frames_since_mask = 0
         self._prev_pts = None
+        self._detail_gain = 1.0
+        self._detail_cache = None
 
     def _embed(self, bgr: np.ndarray) -> np.ndarray:
         det = detect_primary_face_details(bgr, 640)
@@ -299,6 +308,87 @@ class GpuRealtimeSwapper:
                 face[ty::b, tx::b] = _infer(aligned[ty::b, tx::b])
         return face
 
+    def _detail_semantics(
+        self, frame_bgr: np.ndarray, bbox: tuple[int, int, int, int]
+    ) -> tuple[int, int, np.ndarray, np.ndarray] | None:
+        """Mask da mặt (cls 1) + da cổ (cls 14/15) trong ROI khung quanh mặt,
+        sinh bởi BiSeNet GPU — CÙNG định nghĩa với chỉ số texture ratio dùng khi
+        kiểm chứng (pad 0,9·max(bw,bh), erode 9×9). Cache theo nhịp mask_every
+        như mask ngữ nghĩa; ROI dịch khi mặt nhảy (jumped → cache bị huỷ ở swap)."""
+        if self._detail_cache is not None:
+            return self._detail_cache
+        if self._bisenet is None:
+            return None
+        fh, fw = frame_bgr.shape[:2]
+        x, y, bw, bh = (int(v) for v in bbox)
+        pad = int(0.9 * max(bw, bh))
+        mx0, my0 = max(0, x - pad), max(0, y - pad)
+        mx1, my1 = min(fw, x + bw + pad), min(fh, y + bh + pad)
+        roi_m = frame_bgr[my0:my1, mx0:mx1]
+        if roi_m.size == 0:
+            return None
+        c512 = cv2.resize(roi_m, (512, 512), interpolation=cv2.INTER_LINEAR)[:, :, ::-1]
+        inp = np.ascontiguousarray(
+            (
+                (c512.astype(np.float32) / 255.0 - _IMAGENET_MEAN) / _IMAGENET_STD
+            ).transpose(2, 0, 1)[None]
+        )
+        in_name = self._bisenet.get_inputs()[0].name
+        try:
+            logits = np.asarray(self._bisenet.run(["output"], {in_name: inp})[0])[0]
+        except Exception:  # noqa: BLE001 - một số bản export dùng tên output dạng số
+            logits = np.asarray(self._bisenet.run(None, {in_name: inp})[0])[0]
+        cls = logits.argmax(axis=0).astype(np.uint8)
+        rh, rw = roi_m.shape[:2]
+        if cls.shape[:2] != (rh, rw):
+            cls = cv2.resize(
+                cls.astype(np.float32), (rw, rh), interpolation=cv2.INTER_NEAREST
+            ).astype(np.uint8)
+        k = np.ones((9, 9), np.uint8)
+        skin = cv2.erode((cls == 1).astype(np.uint8), k) > 0
+        neck = cv2.erode(((cls == 14) | (cls == 15)).astype(np.uint8), k) > 0
+        if int(skin.sum()) < 200 or int(neck.sum()) < 100:
+            return None
+        self._detail_cache = (mx0, my0, skin, neck)
+        return self._detail_cache
+
+    def _match_face_detail_frame(
+        self, res: np.ndarray, frame_bgr: np.ndarray, bbox: tuple[int, int, int, int]
+    ) -> np.ndarray:
+        """Khớp TỈ LỆ cao-tần da-mặt/da-cổ của khung kết quả về đúng khung gốc,
+        đo trong không gian khung với mask BiSeNet y hệt chỉ số kiểm chứng
+        (texture ratio; chẩn đoán 04/12: IoU mask runtime↔chỉ số = 1,000).
+        Lặp tối đa 3 lượt trong cùng khung để gain hội tụ (bù suy hao do feather
+        mask + lượng tử hoá uint8); mỗi lượt kẹp [0,70; 1,40] để ổn định."""
+        sem = self._detail_semantics(frame_bgr, bbox)
+        if sem is None:
+            return res
+        mx0, my0, skin, neck = sem
+        rh, rw = skin.shape
+        roi_o = frame_bgr[my0 : my0 + rh, mx0 : mx0 + rw]
+        go = cv2.cvtColor(roi_o, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        hp_o = go - cv2.GaussianBlur(go, (0, 0), 2.0)
+        tgt = float(hp_o[skin].std()) / (float(hp_o[neck].std()) + 1e-6)
+        if tgt < 1e-4:
+            return res
+        w = cv2.GaussianBlur(skin.astype(np.float32), (0, 0), 3.0)[..., None]
+        roi_r = res[my0 : my0 + rh, mx0 : mx0 + rw].astype(np.float32)
+        total_gain = 1.0
+        for _ in range(3):
+            gr = cv2.cvtColor(roi_r, cv2.COLOR_BGR2GRAY)
+            hp_r = gr - cv2.GaussianBlur(gr, (0, 0), 2.0)
+            cur = float(hp_r[skin].std()) / (float(hp_r[neck].std()) + 1e-6)
+            if cur < 1e-4:
+                break
+            g = float(np.clip(tgt / cur, 0.70, 1.40))
+            if abs(g - 1.0) < 0.01:
+                break
+            roi_r = np.clip(roi_r + (g - 1.0) * hp_r[..., None] * w, 0.0, 255.0)
+            total_gain *= g
+        res[my0 : my0 + rh, mx0 : mx0 + rw] = roi_r.astype(np.uint8)
+        self._detail_gain = total_gain
+        return res
+
     def swap(self, frame_bgr: np.ndarray) -> tuple[np.ndarray | None, dict[str, Any]]:
         """Trả ``(frame đã gắn tự nhiên, meta)``; ``(None, meta)`` nếu mất mặt."""
         t0 = time.perf_counter()
@@ -331,6 +421,9 @@ class GpuRealtimeSwapper:
             eye_centers_512 = (pts2_crop[0] * scale_512, pts2_crop[1] * scale_512)
             self._mask_cache = self._parse_semantics_gpu(aligned, eye_centers_512)
             self._frames_since_mask = 0
+            self._detail_cache = (
+                None  # mặt đã dịch/đến nhịp → mask ROI khung cũ hết hiệu lực
+            )
         self._frames_since_mask += 1
 
         face_mask, pure_skin, lens_mask, rim_mask = self._mask_cache
@@ -380,6 +473,8 @@ class GpuRealtimeSwapper:
 
         res = frame_bgr.copy()
         res[y0:y1, x0:x1] = blended_roi
+        if self.detail_match:
+            res = self._match_face_detail_frame(res, frame_bgr, bbox)
         self.stats["swapped"] += 1
         total_ms = (time.perf_counter() - t0) * 1000.0
         self.stats["ms_total"].append(total_ms)
@@ -504,6 +599,12 @@ def main(argv: list[str] | None = None) -> int:
         "2 = inswapper 256px / hyperswap 512px (mặc định, nét hơn)",
     )
     parser.add_argument(
+        "--no-detail-match",
+        action="store_true",
+        help="Tắt bước khớp cao-tần da mặt ghép theo da mặt thật của khung "
+        "(mặc định: bật)",
+    )
+    parser.add_argument(
         "--static",
         action="store_true",
         help="Chạy trên ảnh camera tĩnh dev0/dev1 và xuất data/demo_output/gpu_static_*.png",
@@ -513,7 +614,12 @@ def main(argv: list[str] | None = None) -> int:
     if donor is None:
         print("thiếu ảnh nguồn", args.source)
         return 2
-    sw = GpuRealtimeSwapper(donor, model=args.model, boost=args.boost)
+    sw = GpuRealtimeSwapper(
+        donor,
+        model=args.model,
+        boost=args.boost,
+        detail_match=not args.no_detail_match,
+    )
     if args.static:
         return _run_static(sw)
     return _run_live(sw)
