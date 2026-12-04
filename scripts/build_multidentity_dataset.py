@@ -83,8 +83,8 @@ def main() -> int:
                 {"file": p.name, "id": tgt_id, "label": 0, "variant": vn}
             )
             total += 1
-        # giả: ghép với 3 nguồn KHÁC split (nguồn chỉ từ tập train)
-        donors = [d for d in ids if d != tgt_id and d not in TEST_IDS][:3]
+        # giả: ghép với 5 nguồn KHÁC split (nguồn chỉ từ tập train)
+        donors = [d for d in ids if d != tgt_id and d not in TEST_IDS][:5]
         for d_id in donors:
             donor = cv2.imread(str(SRC_DIR / f"{d_id}.jpg"))
             prep = sw.prepare_source(donor)
