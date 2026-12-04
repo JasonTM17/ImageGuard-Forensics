@@ -220,30 +220,43 @@ tông mặt nguồn (ánh sáng ngoài trời) về tông da mặt gốc của c
 `_match_texture` lặp ≤5 lượt khớp TỈ LỆ cao-tần mặt/cổ về khung gốc (gain cho
 phép <1 — ảnh nguồn NÉT HƠN webcam, chiều ngược lại với InSwapper).
 
-**Đo (ảnh tĩnh f00, donor portrait_02 — nữ cười, target — nam trung tính):**
+**Đo (ảnh tĩnh f00, donor portrait_02 — nữ cười, target — nam trung tính; bảng
+này thay số lần đầu vì thêm bước xóa kính + sửa lỗi ROI thiếu cổ):**
 
 | Engine | cos_src dev0/dev1 | texture (thật 1,56/1,80) | mặt đổi % | nền đổi % | ms/khung (pin) |
 | --- | --- | --- | --- | --- | --- |
 | InSwapper b2+detail | 0,856 / 0,838 | 1,545 / 1,781 (±0,02) | 72% | 1,1–1,5% | ~300 |
-| **LivePortrait** | 0,586 / 0,681 | 1,88 / 2,07 (+0,3) | **71–92%** | **0,1–0,9%** | ~360–600 |
+| **LivePortrait** | 0,674 / 0,682 | 1,80 / 2,07 (+0,25) | **84–93%** | **0,5–1,1%** | ~350–630 |
 
 - Nhận xét người dùng trên plate là trọng tài chính: cột LivePortrait "ra
-  người trong ảnh chọn" (hình mặt, cằm, mày, môi đỏ của nguồn); cột InSwapper
-  "như người cũ trang điểm".
-- cos_src LivePortrait thấp hơn trên ArcFace — đúng kỳ vọng vì ArcFace thiên vị
-  InSwapper (xem trên); 0,58–0,68 vẫn xa ngưỡng "khác người" (≈0).
-- Texture còn +0,3 so với thật: phần lớn là nét đặc trưng vốn có của nguồn
-  (mày kẻ, môi sơn) — xóa tiếp sẽ mất danh tính. Chấp nhận, ghi trung thực.
+  người trong ảnh chọn" (hình mặt, cằm, mày, răng, môi đỏ của nguồn); cột
+  InSwapper "như người cũ trang điểm".
+- cos_src LivePortrait thấp hơn InSwapper — đúng kỳ vọng vì ArcFace thiên vị
+  InSwapper (xem trên); 0,67–0,68 vẫn xa ngưỡng "khác người" (≈0). Xóa trọn
+  vùng kính làm cos tăng (kính người camera đè lên mắt nguồn gây nhiễu cả
+  ArcFace lẫn mắt người): 0,586 → 0,674 ở dev0.
+- Texture còn +0,25: phần lớn là nét đặc trưng vốn có của nguồn (mày kẻ, răng,
+  môi sơn) — xóa tiếp sẽ mất danh tính. Chấp nhận, ghi trung thực.
+- Hai lỗi tích hợp bắt được bằng plate (bài học: plate là trọng tài, số đo có
+  thể cùng lúc sai hướng): (1) `_roi_semantics` đòi đủ cổ trong ROI — khung
+  USB crop sát không có cổ → trả None → **bỏ qua luôn pasteback**, cột reenact
+  trả nguyên văn ảnh gốc; (2) reenactor dùng chéo giữa hai camera không reset →
+  tracking rơi im lặng. Đã sửa: neck chỉ còn bắt buộc cho texture-matcher;
+  guard "landmark nhảy > nửa cỡ mặt → detect lại + reset reference"; script
+  plate reset đúng.
 
-**Giới hạn (không overclaim):** (1) kính của người camera bị xóa một phần
-(vùng mặt trong mask không còn kính, gọng gần tai còn lại) — nguồn không đeo
-kính nên đây là hành vi đúng của reenactment, nhưng plate có người đeo kính sẽ
-thấy gọng lơ lửng; (2) biểu cảm nền = biểu cảm ảnh nguồn (relative motion):
-nguồn cười → deepfake cười ngay cả khi người camera trung tính; muốn "bắt
-chước biểu cảm camera tức thời" cần chế độ retargeting absolute (code đã hỗ trợ
-nhánh `flag_relative_motion=False`, chưa bật); (3) fps live chưa đo lại với
-người thật trước camera; (4) weights ~1,2 GB trong `models/liveportrait/`
-(gitignore, tải từ HF mirror Desident/LivePortrait + space KlingTeam).
+**Chế độ biểu cảm** (`--expression`): `relative` (mặc định) = deepfake giữ nụ
+cười của ảnh nguồn và camera thêm/bớt biểu cảm quanh nền đó; `absolute` =
+deepfake nháy/cười theo camera tức thì (nhánh `flag_relative_motion=False`
+chính thức, đã test chạy được trên cả hai khung). Chọn mode nào là quyết định
+thẩm mỹ của người dùng.
+
+**Giới hạn còn lại (không overclaim):** (1) gọng kính mảnh sát tai của người
+camera còn vệt mờ ngoài tầm nới mask 9% (xóa hết phải ăn vào tóc/vành tai →
+phản tác dụng); (2) fps live chưa đo với người thật + cắm sạc — `--live` đã
+sẵn (8 s/camera 0/1, in fps + lưu khung cuối); (3) weights ~1,2 GB trong
+`models/liveportrait/` (gitignore, mirror HF Desident/LivePortrait + space
+KlingTeam).
 
 Plate đối chứng 4 cột: `data/demo_output/plate_engine_cmp.png`
 (NGUỒN | GỐC THẬT | SWAP | REENACT, cả hai camera).

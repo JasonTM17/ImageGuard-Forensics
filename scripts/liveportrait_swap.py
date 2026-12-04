@@ -277,7 +277,15 @@ def concat_feat(x: np.ndarray, y: np.ndarray) -> np.ndarray:
 class LivePortraitReenactor:
     """Animate ảnh nguồn theo camera (relative motion, ảnh nguồn tĩnh)."""
 
-    def __init__(self, source_bgr: np.ndarray) -> None:
+    def __init__(
+        self, source_bgr: np.ndarray, *, expression_mode: str = "relative"
+    ) -> None:
+        """expression_mode: 'relative' = nguồn GIỮ biểu cảm nền của ảnh chọn,
+        camera thêm/bớt biểu cảm quanh nền đó; 'absolute' = deepfake NHÁY/CƯỜI
+        theo camera ngay lập tức (branch flag_relative_motion=False chính thức)."""
+        if expression_mode not in ("relative", "absolute"):
+            raise ValueError(f"expression_mode không hỗ trợ: {expression_mode!r}")
+        self.expression_mode = expression_mode
         for f in (
             "appearance_feature_extractor.onnx",
             "motion_extractor.onnx",
@@ -466,21 +474,37 @@ class LivePortraitReenactor:
         k = np.ones((9, 9), np.uint8)
         skin = cv2.erode((cls == 1).astype(np.uint8), k) > 0
         neck = cv2.erode(((cls == 14) | (cls == 15)).astype(np.uint8), k) > 0
-        if int(skin.sum()) < 200 or int(neck.sum()) < 100:
+        # Vùng KÍNH (cls 6) nới 9% mặt — để xóa trọn kính của người camera khi
+        # dán (plate 04/12: mask chỉ phủ vùng mặt nên gọng bị cắt nửa, "kính
+        # lơ lửng" nhìn rất giả).
+        gk = max(5, int(0.09 * max(w, h)) | 1)
+        glasses = (
+            cv2.dilate(
+                (cls == 6).astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gk, gk)),
+            )
+            > 0
+        )
+        # Neck CHỈ texture-matcher cần (ROI crop sát có thể không chứa cổ —
+        # đo 04/12: dev1 ROI 480x389 không đủ cổ, return None làm BỎ QUA cả
+        # pasteback, reenact trả nguyên văn ảnh gốc). Trả None chỉ khi không
+        # có cả skin lẫn glasses.
+        if int(skin.sum()) < 200 and not glasses.any():
             return None
-        return (x0, y0, x1, y1), skin, neck
+        return (x0, y0, x1, y1), skin, neck, glasses
 
     def _match_texture(
-        self, res: np.ndarray, frame: np.ndarray, bbox, m: np.ndarray
+        self,
+        res: np.ndarray,
+        frame: np.ndarray,
+        sem: tuple[tuple[int, int, int, int], np.ndarray, np.ndarray, np.ndarray],
+        m: np.ndarray,
     ) -> np.ndarray:
         """Ảnh nguồn nét hơn webcam → mặt ghép 'quá sắc' so với cảnh (đo 04/12:
         texture 2,6–2,8 so với thật 1,6–1,8). Match TỈ LỆ cao-tần mặt/cổ của
         khung kết quả về khung gốc — cùng cơ chế _match_face_detail_frame của
         inswapper, gain cho phép < 1 (giảm cao-tần)."""
-        sem = self._roi_semantics(frame, bbox)
-        if sem is None:
-            return res
-        (x0, y0, x1, y1), skin, neck = sem
+        (x0, y0, x1, y1), skin, neck, _glasses = sem
         roi_o = frame[y0:y1, x0:x1]
         hp_o = self._hp(roi_o)
         tgt = float(hp_o[skin].std()) / (float(hp_o[neck].std()) + 1e-6)
@@ -505,9 +529,9 @@ class LivePortraitReenactor:
                 break
             rf = roi_r.astype(np.float32)
             hp3 = rf - cv2.GaussianBlur(rf, (0, 0), 2.0)
-            res[y0:y1, x0:x1] = np.clip(
-                rf + (g - 1.0) * hp3 * mm, 0.0, 255.0
-            ).astype(np.uint8)
+            res[y0:y1, x0:x1] = np.clip(rf + (g - 1.0) * hp3 * mm, 0.0, 255.0).astype(
+                np.uint8
+            )
         return res
 
     def reenact(
@@ -524,9 +548,25 @@ class LivePortraitReenactor:
             lmk = self._landmark(img_rgb, np.asarray(det[2], np.float32))
         else:
             lmk = self._landmark(img_rgb, self.src_lmk_pre)
-            lmin, lmax = lmk.min(axis=0), lmk.max(axis=0)
-            face_bbox = (lmin[0], lmin[1], lmax[0] - lmin[0], lmax[1] - lmin[1])
+            drift = float(np.mean(np.linalg.norm(lmk - self.src_lmk_pre, axis=1)))
+            span_prev = float(np.max(self.src_lmk_pre.max(0) - self.src_lmk_pre.min(0)))
+            if drift > 0.5 * max(20.0, span_prev):
+                # Tracking rơi (người/cảnh mới hoàn toàn) → detect lại từ đầu,
+                # không dán bằng crop rác.
+                det = detect_primary_face_details(frame_bgr, 640)
+                if det is None:
+                    self.reset()
+                    return None, {"face": False}
+                face_bbox = det[0]
+                lmk = self._landmark(img_rgb, np.asarray(det[2], np.float32))
+                self.R_d_0 = None
+                self.x_d_0_info = None
+                self._T_fixed = None
+            else:
+                lmin, lmax = lmk.min(axis=0), lmk.max(axis=0)
+                face_bbox = (lmin[0], lmin[1], lmax[0] - lmin[0], lmax[1] - lmin[1])
         self.src_lmk_pre = lmk
+        sem = self._roi_semantics(frame_bgr, face_bbox)
         bbox = parse_bbox_from_landmark(lmk, scale=DRI_SCALE, vy_ratio=DRI_VY)
         # như pipeline gốc: [left, top, right, bot] từ 4 góc bbox_rot
         global_bbox = [bbox[0, 0], bbox[0, 1], bbox[2, 0], bbox[2, 1]]
@@ -540,10 +580,19 @@ class LivePortraitReenactor:
         s = self._src
 
         # relative motion (faster_live_portrait_pipeline._run, animation_region=all)
-        R_new = (R_d_i @ np.transpose(R_d_0, (0, 2, 1))) @ s["R_s"]
-        delta_new = s["x_s_info"]["exp"] + (d["exp"] - x_d_0["exp"])
-        scale_new = s["x_s_info"]["scale"] * (d["scale"] / x_d_0["scale"])
-        t_new = s["x_s_info"]["t"] + (d["t"] - x_d_0["t"])
+        # hoặc TUYỆT ĐỐI (nhánh flag_relative_motion=False của pipeline chính
+        # thức): biểu cảm/pose của camera áp thẳng lên đầu nguồn — deepfake
+        # nháy/cười THEO người camera thay vì giữ biểu cảm nền của ảnh chọn.
+        if self.expression_mode == "absolute":
+            R_new = R_d_i
+            delta_new = d["exp"]
+            scale_new = s["x_s_info"]["scale"]
+            t_new = d["t"]
+        else:
+            R_new = (R_d_i @ np.transpose(R_d_0, (0, 2, 1))) @ s["R_s"]
+            delta_new = s["x_s_info"]["exp"] + (d["exp"] - x_d_0["exp"])
+            scale_new = s["x_s_info"]["scale"] * (d["scale"] / x_d_0["scale"])
+            t_new = s["x_s_info"]["t"] + (d["t"] - x_d_0["t"])
         t_new = t_new.copy()
         t_new[..., 2] = 0
         x_d = scale_new * (s["x_c_s"] @ R_new + delta_new) + t_new
@@ -570,19 +619,29 @@ class LivePortraitReenactor:
         face_m = cv2.dilate(face_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, k))
         face_m = cv2.GaussianBlur(face_m, (0, 0), max(2.0, span * 0.02))
 
-        # DÁN VÀO KHUNG CAMERA: output ở crop-source-space, còn M_c2o driving ở
-        # crop-driving-space — nối similarity transform T (203-kp source-crop →
-        # 203-kp driving-crop) với M_c2o driving. T neo vào KHUNG ĐẦU TIÊN
-        # (P_d_0): motion trong crop đã là delta so với khung đó, nên đầu trong
-        # kết quả DỊCH CHUYỂN đúng theo người trước camera, không nhân đôi.
-        if self._T_fixed is None:
-            T, _inliers = cv2.estimateAffinePartial2D(
+        # DÁN VÀO KHUNG CAMERA: output ở không gian crop NGUỒN, khung ở không
+        # gian crop DRIVING — nối similarity transform T (203-kp source-crop →
+        # 203-kp driving-crop) với M_c2o driving.
+        # relative: T NEO khung đầu (motion trong crop đã là delta so với khung
+        # đó → đầu dịch đúng theo người camera, không nhân đôi).
+        # absolute: crop tự bám mặt mỗi khung nên T cập nhật theo khung — đầu
+        # đứng đúng chỗ người camera đang đứng.
+        if self.expression_mode == "absolute":
+            T, _inl = cv2.estimateAffinePartial2D(
                 s["P_s"].astype(np.float32), lmk_crop.astype(np.float32)
             )
             if T is None:
                 T = np.array([[1.0, 0, 0], [0, 1.0, 0]], np.float32)
-            self._T_fixed = T.astype(np.float32)
-        T_h = np.vstack([self._T_fixed, np.array([0, 0, 1], np.float32)])
+        else:
+            if self._T_fixed is None:
+                T, _inliers = cv2.estimateAffinePartial2D(
+                    s["P_s"].astype(np.float32), lmk_crop.astype(np.float32)
+                )
+                if T is None:
+                    T = np.array([[1.0, 0, 0], [0, 1.0, 0]], np.float32)
+                self._T_fixed = T.astype(np.float32)
+            T = self._T_fixed
+        T_h = np.vstack([T.astype(np.float32), np.array([0, 0, 1], np.float32)])
         M_full = (M_c2o @ T_h)[:2]
         fh, fw = img_rgb.shape[:2]
         back = cv2.warpAffine(
@@ -592,6 +651,16 @@ class LivePortraitReenactor:
             flags=cv2.INTER_LINEAR,
         )
         m = cv2.warpAffine(face_m, M_full, (fw, fh), flags=cv2.INTER_LINEAR)
+        # Xóa TRỌN kính của người camera: union mask với vùng kính (cls 6, đã
+        # nới 6% mặt) trong ROI khung — plate 04/12 để lộ "kính lơ lửng" vì mask
+        # mặt cắt ngang gọng. Vùng đó nhận da mặt/thái dương của nguồn.
+        if sem is not None:
+            (gx0, gy0, gx1, gy1), _sk, _nk, glasses = sem
+            if glasses.any():
+                gm = np.zeros((fh, fw), np.float32)
+                gm[gy0:gy1, gx0:gx1] = glasses.astype(np.float32)
+                gm = cv2.GaussianBlur(gm, (0, 0), 2.5)
+                m = np.clip(np.maximum(m, gm), 0.0, 1.0)
         res_rgb = np.clip(
             m[..., None] * back + (1 - m[..., None]) * img_rgb.astype(np.float32),
             0,
@@ -599,9 +668,48 @@ class LivePortraitReenactor:
         ).astype(np.uint8)
         res = cv2.cvtColor(res_rgb, cv2.COLOR_RGB2BGR)
         res = self._match_scene_tone(res, frame_bgr, m)
-        res = self._match_texture(res, frame_bgr, face_bbox, m)
+        if sem is not None:
+            res = self._match_texture(res, frame_bgr, sem, m)
         ms = (time.perf_counter() - t0) * 1000.0
         return res, {"face": True, "engine": "liveportrait", "ms": round(ms, 1)}
+
+
+def _run_live(rp: LivePortraitReenactor) -> int:
+    """Đo fps live trên camera thật — CẦN người ngồi trước camera (0 mặt sẽ
+    báo 0 khung gắn) và nên cắm sạc (pin kéo xung CPU/GPU, số phình ~3 lần)."""
+    for idx, name in ((0, "laptop"), (1, "usb")):
+        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            print(name, "không mở được")
+            continue
+        for _ in range(5):
+            cap.read()
+        rp.reset()
+        frames = swapped = 0
+        times: list[float] = []
+        last = None
+        t_end = time.time() + 8.0
+        while time.time() < t_end:
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            frames += 1
+            out, meta = rp.reenact(frame)
+            if out is not None:
+                swapped += 1
+                times.append(meta["ms"])
+                last = out
+        cap.release()
+        med = float(np.median(times)) if times else 0.0
+        print(
+            f"{name:6s}: {frames} khung / 8 s = {frames / 8:.1f} fps | gắn "
+            f"{swapped}/{frames} | median {med:.0f} ms"
+        )
+        if last is not None:
+            p = REPO / f"data/demo_output/lp_live_{name}.png"
+            cv2.imwrite(str(p), last)
+            print(f"       saved={p.relative_to(REPO)}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -612,16 +720,30 @@ def main(argv: list[str] | None = None) -> int:
         "--source", type=Path, default=REPO / "data/demo_output/sources/portrait_02.jpg"
     )
     ap.add_argument(
+        "--expression",
+        choices=("relative", "absolute"),
+        default="relative",
+        help="relative: giữ biểu cảm nền của ảnh chọn (cười->cười), camera thêm "
+        "biểu cảm quanh nền đó. absolute: deepfake nháy/cười theo camera tức thì.",
+    )
+    ap.add_argument(
         "--static",
         action="store_true",
         help="dev0/dev1 f00 -> data/demo_output/lp_static_{dev}.png",
+    )
+    ap.add_argument(
+        "--live",
+        action="store_true",
+        help="8 s/camera (0 laptop, 1 USB) -> fps + lp_live_{name}.png",
     )
     args = ap.parse_args(argv)
     donor = cv2.imread(str(args.source))
     if donor is None:
         print("thiếu ảnh nguồn", args.source)
         return 2
-    rp = LivePortraitReenactor(donor)
+    rp = LivePortraitReenactor(donor, expression_mode=args.expression)
+    if args.live:
+        return _run_live(rp)
     for dev in ("dev0", "dev1"):
         frame = cv2.imread(str(REPO / f"data/camera_demo/{dev}/camera_orig_f00.png"))
         if frame is None:
