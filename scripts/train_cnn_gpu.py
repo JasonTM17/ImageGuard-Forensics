@@ -193,6 +193,24 @@ def augment_batch(batch_rgb: np.ndarray, rng: np.random.Generator) -> np.ndarray
     for i in range(len(batch_rgb)):
         img = batch_rgb[i].copy()
         h, w = img.shape[:2]
+        if rng.random() < 0.80:
+            # Cắt/dịch ngẫu nhiên ±8% và scale 0.85–1.15: buộc model nhìn dấu hiệu
+            # CỤC BỘ thay vì nhận dạng danh tính. Đo 04/12: không có bước này,
+            # ảnh thật của người lạ bị chấm theo DANH TÍNH (p12 0,88, p15 0,56).
+            s = float(rng.uniform(0.85, 1.15))
+            cx = 0.5 + float(rng.uniform(-0.08, 0.08))
+            cy = 0.5 + float(rng.uniform(-0.08, 0.08))
+            # affine: quanh tâm (cx*w, cy*h), scale s
+            mat = np.array(
+                [[s, 0, cx * w - s * cx * w], [0, s, cy * h - s * cy * h]], np.float64
+            )
+            img = cv2.warpAffine(
+                img,
+                mat,
+                (w, h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REFLECT_101,
+            )
         if rng.random() < 0.50:
             img = np.ascontiguousarray(img[:, ::-1])
         if rng.random() < 0.40:

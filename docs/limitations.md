@@ -187,6 +187,31 @@ DFDC/FF++/Celeb-DF/DeepfakeTIMIT nên CÓ THỂ trả `SUSPICIOUS_INDICATION` kh
   (GPU), không thể khắc phục bằng học nông trên đặc trưng thủ công.
   Scripts: `build_multidentity_dataset.py`, `eval_multidentity.py`,
   `train_multidentity.py`.
+- **Detector SBI+NPR trên GPU (04/12) — có tín hiệu thật nhưng chưa dùng được.**
+  Eff‌icientNet-B0 hai kênh (RGB + phần dư nén NPR, CVPR 2024) + mẫu tự tổng hợp
+  SBI (CVPR 2022), chia 10 người train / 3 val / 3 test, người test chưa từng
+  thấy. Thêm augment cắt/scale ngẫu nhiên (buộc model nhìn dấu hiệu cục bộ thay
+  vì nhận dạng danh tính) cho kết quả sau warm-up:
+
+  | Chỉ số (3 người test) | Trước augment | Sau augment |
+  | --- | --- | --- |
+  | AUC validation | 0,767 | **0,874** |
+  | AUC test — HyperSwap | 0,850 | **0,879** |
+  | AUC test — InSwapper | 0,704 | 0,704 |
+  | AUC camera thật dev0/dev1 | 0,532 | **0,924** |
+  | AUC CoC (ảnh qua màn hình) | 0,563 | 0,531 |
+
+  Ở ngưỡng không-báo-nhầm-trên-validation (0,865): bắt **50/60** ảnh giả,
+  báo nhầm **4/12** ảnh thật (trước augment: 34/60 và 8/12). Ở ngưỡng Youden
+  (0,642): bắt 60/60 nhưng báo nhầm 8/12 ảnh thật.
+
+  **Vấn đề còn lại — phụ thuộc danh tính:** ảnh thật của hai người test bị chấm
+  cao (0,84; 0,89) trong khi người thứ ba chỉ 0,43. Với 12 ảnh thật test, một
+  người chiếm 1/3 nên con số rất nhiễu; chưa kết luận được model khái quát.
+  Trên ảnh **quay lại màn hình** (CoC) AUC ≈ 0,53 — không phân biệt được.
+  **Kết luận:** đây là detector đầu tiên có tín hiệu trên ảnh số đã nén/xoay
+  (mọi detector cũ đều 0/9), nhưng chưa đủ để thay verdict trong app. Cần thêm
+  người thật (ảnh thật) để giảm phụ thuộc danh tính.
 
 ## Deepfake screen-recapture (`deepfake_screen`, CoC Xception)
 
