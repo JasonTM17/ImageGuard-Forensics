@@ -95,3 +95,29 @@ def test_manifest_loaders_ffpp_dfdc_wilddeepfake_modelforge(tmp_path: Path) -> N
     assert len(mf_items) == 2
     forged = next(it for it in mf_items if it.label == 1)
     assert forged.mask_path == mf / "erase_0000_M.png"
+
+
+def test_eval_forensics_benchmark_end_to_end(tmp_path: Path) -> None:
+    import cv2
+
+    from scripts.eval_forensics_benchmark import evaluate_items
+
+    ds = tmp_path / "ds"
+    ds.mkdir()
+    rng = np.random.default_rng(11)
+    img_o = rng.integers(0, 255, (160, 160, 3), dtype=np.uint8)
+    img_f = img_o.copy()
+    img_f[30:90, 30:90] = 220
+    mask = np.zeros((160, 160), dtype=np.uint8)
+    mask[30:90, 30:90] = 255
+    cv2.imwrite(str(ds / "pair1_O.jpg"), img_o, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    cv2.imwrite(str(ds / "pair1_F.jpg"), img_f, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    cv2.imwrite(str(ds / "pair1_M.png"), mask)
+
+    items = load_dataset_manifest(ds, layout="modelforge")
+    report = evaluate_items("ela", items, n_bootstrap=50)
+    assert report["method"] == "ela"
+    assert report["n_total"] == 2
+    assert report["skipped"] == 0
+    assert report["pixel_n"] == 1
+    assert report["auc"] is not None

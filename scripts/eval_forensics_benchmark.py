@@ -69,15 +69,17 @@ def _sample_video_frames(path: Path, n_frames: int) -> list[np.ndarray]:
 
 
 def _make_doc(path: Path, bgr: np.ndarray) -> ImageDocument:
+    ext = path.suffix.lstrip(".").lower() or "png"
+    fmt = "jpeg" if ext == "jpg" else ext
     return ImageDocument(
-        path=path,
-        sha256="",
-        format=path.suffix.lstrip(".").upper() or "PNG",
-        size_bytes=path.stat().st_size if path.is_file() else 0,
+        array=bgr,
         width=int(bgr.shape[1]),
         height=int(bgr.shape[0]),
-        mode="BGR",
-        array=bgr,
+        channels=int(bgr.shape[2]) if bgr.ndim == 3 else 1,
+        image_format=fmt,
+        sha256="",
+        file_bytes=path.stat().st_size if path.is_file() else 0,
+        file_name=path.name,
     )
 
 

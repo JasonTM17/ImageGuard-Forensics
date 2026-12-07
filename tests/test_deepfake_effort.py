@@ -163,9 +163,10 @@ def test_multiface_detects_smaller_swapped_face_and_masks_only_suspicious(monkey
 
 @pytest.mark.skipif(
     dfe.model_integrity_error() is not None
+    or dfe.yunet_integrity_error() is not None
     or not Path("data/clips/real_camera_cam1_20261205T192705.mp4").is_file()
     or not Path("data/clip_swap_real_asian_male.mp4").is_file(),
-    reason="Effort ONNX model or real/swap 4:2:0 clips not present",
+    reason="Effort/YuNet ONNX model or real/swap 4:2:0 clips not present",
 )
 def test_real_effort_onnx_separates_420_real_from_smooth_swap() -> None:
     """Kiểm chứng ONNX thật trên CPU .venv: clip thật <= 0,55 (NO_INDICATION) vs swap 4:2:0 >= 0,78 (SUSPICIOUS)."""

@@ -29,9 +29,29 @@ import cv2
 import numpy as np
 
 from imageguard.evaluation.neural_swap import ARC128_DST, _align_face
-from imageguard.forensics.ml.face_detect import detect_primary_face_details
+from imageguard.forensics.ml import face_detect
+from imageguard.forensics.ml.face_detect import (
+    detect_primary_face_details,
+    yunet_integrity_error,
+)
 
 CROP = 256
+_ORIG_DETECT_PRIMARY = detect_primary_face_details
+_ORIG_YUNET_ERR = yunet_integrity_error
+
+
+def _yunet_err() -> str | None:
+    if yunet_integrity_error is not _ORIG_YUNET_ERR:
+        return yunet_integrity_error()
+    return face_detect.yunet_integrity_error()
+
+
+def _detect_face(bgr: np.ndarray):
+    if detect_primary_face_details is not _ORIG_DETECT_PRIMARY:
+        return detect_primary_face_details(bgr)
+    if _yunet_err() is not None:
+        return None
+    return face_detect.detect_primary_face_details(bgr)
 
 
 def _eye_mask(size: int, feather: float = 0.012) -> np.ndarray:
@@ -58,7 +78,7 @@ def source_eye_highpass(source_bgr: np.ndarray, *, sigma: float = 2.5):
 
     Trả ``(hp, mask)`` hoặc ``(None, None)`` nếu không căn chỉnh được.
     """
-    det = detect_primary_face_details(source_bgr)
+    det = _detect_face(source_bgr)
     if det is None:
         return None, None
     crop, _ = _align_face(source_bgr, det[2], ARC128_DST * 2.0, CROP)
@@ -80,10 +100,15 @@ def transfer_eye_detail(
     """
     if strength <= 0.0:
         return swapped_bgr, {"eye_detail": 0.0}
+    if (
+        detect_primary_face_details is _ORIG_DETECT_PRIMARY
+        and _yunet_err() is not None
+    ):
+        return swapped_bgr, {"eye_detail": 0.0, "reason": "yunet_unavailable"}
     hp, mask = source_eye_highpass(source_bgr)
     if hp is None:
         return swapped_bgr, {"eye_detail": 0.0, "reason": "no_source_face"}
-    det = detect_primary_face_details(swapped_bgr)
+    det = _detect_face(swapped_bgr)
     if det is None:
         return swapped_bgr, {"eye_detail": 0.0, "reason": "no_target_face"}
     crop, mat = _align_face(swapped_bgr, det[2], ARC128_DST * 2.0, CROP)

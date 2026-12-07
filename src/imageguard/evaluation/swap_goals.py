@@ -144,13 +144,22 @@ def measure_identity(
     """cos_src / cos_tgt (ArcFace) — để báo cáo cùng kết quả ghép."""
     from imageguard.evaluation.neural_swap import (
         ARC_DST,
+        ARCFACE_MIN_BYTES,
+        ARCFACE_PATH,
         _align_face,
         _embedding_from_aligned,
     )
-    from imageguard.forensics.ml.face_detect import detect_primary_face_details
+    from imageguard.forensics.ml import face_detect
+
+    if (
+        face_detect.yunet_integrity_error() is not None
+        or not ARCFACE_PATH.is_file()
+        or ARCFACE_PATH.stat().st_size < ARCFACE_MIN_BYTES
+    ):
+        return {"cos_src": None, "cos_tgt": None}
 
     def _e(img: np.ndarray) -> np.ndarray | None:
-        det = detect_primary_face_details(img)
+        det = face_detect.detect_primary_face_details(img)
         if det is None:
             return None
         aligned, _ = _align_face(img, det[2], ARC_DST, 112)

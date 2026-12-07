@@ -15,8 +15,16 @@ from imageguard.evaluation import neural_swap as ns
 from imageguard.evaluation.neural_swap import NeuralFaceSwapper
 
 
+def _mock_arcface(monkeypatch, tmp_path) -> None:
+    arc = tmp_path / "w600k_r50.onnx"
+    arc.write_bytes(b"a" * 64)
+    monkeypatch.setattr(ns, "ARCFACE_PATH", arc)
+    monkeypatch.setattr(ns, "ARCFACE_MIN_BYTES", 1)
+
+
 def test_inswapper_unavailable_without_emap(monkeypatch, tmp_path) -> None:
     """Thiếu emap → neural_swap_error('inswapper') phải trả lý do, không phải None."""
+    _mock_arcface(monkeypatch, tmp_path)
     fake = tmp_path / "inswapper_128.onnx"
     fake.write_bytes(b"x" * (101 * 1024 * 1024))  # vượt sàn 100 MB
     monkeypatch.setattr(ns, "INSWAPPER_PATH", fake)
@@ -28,6 +36,7 @@ def test_inswapper_unavailable_without_emap(monkeypatch, tmp_path) -> None:
 
 
 def test_inswapper_ok_with_emap(monkeypatch, tmp_path) -> None:
+    _mock_arcface(monkeypatch, tmp_path)
     fake = tmp_path / "inswapper_128.onnx"
     fake.write_bytes(b"x" * (101 * 1024 * 1024))
     monkeypatch.setattr(ns, "INSWAPPER_PATH", fake)
@@ -38,6 +47,7 @@ def test_inswapper_ok_with_emap(monkeypatch, tmp_path) -> None:
 
 def test_hyperswap_does_not_need_emap(monkeypatch, tmp_path) -> None:
     """HyperSwap nhận embedding L2 — không phụ thuộc emap, không bị guard chặn."""
+    _mock_arcface(monkeypatch, tmp_path)
     monkeypatch.setattr(ns, "_load_emap", lambda: None)
     monkeypatch.setattr(ns, "hyperswap_available", lambda: True)
     assert ns.neural_swap_error("hyperswap") is None

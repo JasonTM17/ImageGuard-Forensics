@@ -45,6 +45,25 @@ def test_measure_identity_handles_no_face() -> None:
     assert out == {"cos_src": None, "cos_tgt": None}
 
 
+def test_measure_identity_and_eye_detail_safe_when_models_missing(monkeypatch) -> None:
+    """CI không có thư mục models/: không được crash YuNet ONNXImporter."""
+    from imageguard.evaluation import eye_detail
+    from imageguard.forensics.ml import face_detect
+
+    monkeypatch.setattr(face_detect, "yunet_integrity_error", lambda: "missing")
+    monkeypatch.setattr(
+        face_detect,
+        "detect_primary_face_details",
+        lambda *_a, **_k: pytest.fail("YuNet must not be called when missing"),
+    )
+    blank = np.zeros((64, 64, 3), np.uint8)
+    assert sg.measure_identity(blank, blank, blank) == {"cos_src": None, "cos_tgt": None}
+    out_img, eye_meta = eye_detail.transfer_eye_detail(blank, blank, strength=0.5)
+    assert out_img.shape == blank.shape
+    assert eye_meta["eye_detail"] == 0.0
+    assert eye_meta["reason"] == "yunet_unavailable"
+
+
 _MODELS = (REPO / "models/inswapper_128_fusion.onnx").is_file() or (
     REPO / "models/inswapper_128.onnx"
 ).is_file()
