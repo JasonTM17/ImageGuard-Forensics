@@ -149,7 +149,7 @@ Không stage, commit hay push:
 - `data/` (runtime DB, artifact, ingest log).
 - `models/` (weight ONNX tải riêng).
 - `.env*`, secrets, khoá, chứng chỉ, ảnh cá nhân hoặc dữ liệu cá nhân.
-- File hướng dẫn cho agent (`AGENTS.md`, `CLAUDE.md`) và thư mục cấu hình agent (`.claude/`, `.agents/`, `.agentkit/`, `.codex/`).
+- Tệp cấu hình trợ lý/IDE cục bộ và các thư mục công cụ phát triển cá nhân không thuộc mã nguồn dự án.
 - Đường dẫn máy host (absolute path) trong file được track. Ưu tiên `.git/info/exclude` thay vì sửa `.gitignore` đang track.
 
 ## Tài liệu thêm

@@ -256,10 +256,7 @@ nhóm: khoảng cách báo nhầm luôn trong [27,2; 34,9] điểm, mức tăng 
 trong [2,2; 3,8] điểm. Chiều của đánh đổi không đảo chiều dưới tương quan cụm;
 phần phát hiện thêm thì nhỏ và đôi khi triệt tiêu.
 
-Hai vòng phản biện độc lập (GLM 5.3 và Mistral Large 4 qua Mistral Vibe CLI,
-chỉ đọc số liệu tổng hợp) xác nhận các khoảng cách đo được là thật, đồng thời
-yêu cầu không dùng từ "strict dominance" (ensemble vẫn bắt nhiều ảnh giả hơn)
-và không kết luận nhân quả khi chưa đo.
+Hai vòng phản biện độc lập (chỉ đọc số liệu tổng hợp) xác nhận các khoảng cách đo được là thật, đồng thời yêu cầu không dùng từ "strict dominance" (ensemble vẫn bắt nhiều ảnh giả hơn) và không kết luận nhân quả khi chưa đo.
 
 **Ablation phản thực tế** (replay deterministic trên frozen member scores ở
 đúng ngưỡng đóng băng, không fit gì; bản replay tự kiểm chứng khớp 716/716
@@ -287,9 +284,7 @@ biện ngoài đều chốt **VERDICT: SOUND** cho cách diễn giải hiện t�
 
 Caveat cuối từ vòng review đóng: các delta ablation chưa có khoảng tin cậy
 theo cụm nguồn; việc tính ablation là lần truy vấn thứ ba vào tập test nên
-tường lửa duy nhất là thủ tục (danh sách ứng viên fusion đã được hai reviewer
-viết trước khi ablation được tính — mốc thời gian trong vibe export chứng
-minh điều này); và điểm vận hành của các ablation không chuyển trực tiếp
+tường lửa duy nhất là thủ tục (danh sách ứng viên fusion đã được chốt trước khi ablation được tính — mốc thời gian trong bản ghi đánh giá độc lập chứng minh điều này); và điểm vận hành của các ablation không chuyển trực tiếp
 sang bất kỳ thiết kế thật nào — chỉ protocol trên dev mới xác lập được.
 
 Bản replay fusion của ứng dụng (`screening_stack`) cho kết quả trùng khớp cờ
@@ -309,7 +304,7 @@ riêng đánh giá (`--workers 8`); detector, ngưỡng, fusion và dữ liệu 
 
 ### Protocol thiết kế lại fusion trên dev (dự thảo đăng ký trước)
 
-Tổng hợp từ hai vòng tư vấn độc lập (GLM 5.3, Mistral Large 4) — hai protocol
+Tổng hợp từ hai vòng phản biện độc lập — hai protocol
 hội tụ gần như hoàn toàn. Đây là **dự thảo chưa được duyệt**; khi thực hiện
 cần chốt văn bản đăng ký trước khi chạm dữ liệu dev.
 

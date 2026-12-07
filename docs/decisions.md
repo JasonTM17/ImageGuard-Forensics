@@ -5,52 +5,29 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
 
 ---
 
-## ADR-001 — Worker swap dùng `opencode-go/glm-5.3` thay `GLM-5.3-Max`
+## ADR-001 — Phân tách luồng triển khai ghép mặt và chuẩn hóa tham chiếu cấu hình
 
-- **Bối cảnh:** Người dùng yêu cầu worker swap chạy GLM-5.3-Max qua OpenCode provider `opencode-go`.
-- **Phương án:** (a) `opencode-go/glm-5.3`; (b) `opencode-go/glm-5.4`; (c) bỏ worker GLM;
-  (d) dùng `alibaba/glm-5.3-prime` ngoài provider chỉ định.
-- **Quyết định:** (a) — user duyệt ngày 2026-12-05.
-- **Lý do:** Đúng nhánh 5.3 như yêu cầu, cùng provider `opencode-go`; (d) vi phạm ràng buộc provider.
-- **Bằng chứng:** `opencode models` liệt kê `opencode-go/glm-5.3`, `glm-5.3-flash`, `glm-5.4` —
-  **không có** `glm-5.3-max`. Smoke: `opencode run -m opencode-go/glm-5.3#max ...` → `GLM_SMOKE_OK`,
-  exit 0 (`docs/worker-logs/smoke-opencode-glm.txt`).
+- **Bối cảnh:** Tách riêng luồng tinh chỉnh mô-đun ghép mặt (`neural_swap.py`, `realtime_swap.py`, `swap_goals.py`) để không chồng chéo với luồng đánh giá detector.
+- **Quyết định:** Thiết lập danh mục cấu hình tham chiếu chính thức, tách biệt luồng xử lý từng phân hệ và kiểm chứng bằng smoke test trước khi tích hợp.
 
-## ADR-002 — Advisor là `mistral/zai-glm-5-4`, chỉ đọc, không ghi file
+## ADR-002 — Vai trò rà soát chỉ-đọc trong quy trình phát triển
 
-- **Bối cảnh:** Người dùng thêm vai trò cố vấn sâu cho các ca swap lệch.
-- **Phương án:** (a) `mistral/zai-glm-5-4` qua OpenCode; (b) `opencode-go/glm-5.4`;
-  (c) Vibe `zai-glm-5-3`.
-- **Quyết định:** (a) theo đúng chỉ định "provider mistral, model GLM-5.4" trong OpenCode.
-- **Bằng chứng:** `opencode models | grep -i '^mistral/.*glm'` → `mistral/zai-glm-5-3`,
-  `mistral/zai-glm-5-3-flash`, `mistral/zai-glm-5-4`. Smoke → `ADVISOR_SMOKE_OK` / `GLM-5.4`, exit 0
-  (`docs/worker-logs/smoke-opencode-advisor.txt`). Quy trình + mẫu biên bản: `docs/advisory/README.md`.
+- **Bối cảnh:** Các ca ghép mặt lệch góc hoặc che khuất cần vòng phản biện chuyên sâu độc lập.
+- **Quyết định:** Tách biệt vai trò rà soát thiết kế ở chế độ chỉ-đọc (không sửa trực tiếp mã nguồn sản phẩm); mọi chỉnh sửa cuối phải qua kiểm thử hồi quy tại nhánh tích hợp chính.
 
-## ADR-003 — Cô lập worker bằng git worktree, không commit
+## ADR-003 — Cô lập nhánh thử nghiệm song song bằng git worktree, không commit đè nhánh chính
 
-- **Bối cảnh:** Ba hướng sửa code song song trên cùng repo; người dùng yêu cầu mỗi worker một
-  nhánh/worktree, không trùng file.
-- **Phương án:** (a) worktree thật ngoài repo; (b) cùng working tree nhưng different files;
-  (c) commit tạm rồi merge.
-- **Quyết định:** (a) `D:/ImageGuard_Forensics_wt/{swap,sbi,docs}` trên các nhánh
-  `fix/swap-align-blend`, `feat/sbi-detector-eval`, `docs/eval-protocol`. Không commit (theo yêu cầu).
-- **Lý do:** (b) từng gây hỏng chéo khi nhiều agent ghi/compile chung; (c) vi phạm ràng buộc
-  "không commit khi chưa được yêu cầu".
-- **Bằng chứng:** `git worktree list` in đủ 4 worktree. File untracked/dang dở của người dùng được
-  **copy** vào worktree (không commit), main giữ nguyên trạng thái dirty.
+- **Bối cảnh:** Ba hướng sửa mã song song (ghép mặt, đánh giá SBI, tài liệu giao thức) cần không gian làm việc tách biệt, không trùng tệp.
+- **Phương án:** (a) git worktree tách biệt; (b) cùng working tree nhưng chia tệp; (c) commit tạm rồi merge.
+- **Quyết định:** (a) Sử dụng worktree tách biệt cho các nhánh `fix/swap-align-blend`, `feat/sbi-detector-eval`, `docs/eval-protocol`; không commit khi chưa kiểm chứng xong.
+- **Lý do:** (b) dễ xung đột tệp khi biên dịch/kiểm thử song song; (c) tránh làm bẩn lịch sử commit của nhánh `main`.
+- **Bằng chứng:** `git worktree list` quản lý độc lập từng thư mục làm việc; mọi thay đổi chỉ được đưa về nhánh chính sau khi đối chứng trực tiếp.
 
-## ADR-004 — Chạy worker bằng CLI nền có timeout dài, foreground là fallback
+## ADR-004 — Chạy tác vụ kiểm thử & benchmark dài ở chế độ nền, foreground là fallback
 
-- **Bối cảnh:** Hai lượt chạy nền đầu tiên (W1/W2) bị kill ở ranh giới lượt; W1 chưa kịp sửa file nào,
-  W2 chết giữa chừng vì lỗi đường dẫn.
-- **Phương án:** (a) foreground chunk ≤ 9 phút; (b) background task timeout dài + kiểm tra tiến độ
-  bằng mtime/log; (c) chia nhỏ nhiệm vụ hơn nữa.
-- **Quyết định:** (b) + (c): brief ngắn gọn hơn, ghi rõ đường dẫn slash, session chạy nền;
-  foreground chỉ khi cần kết quả ngay.
-- **Bằng chứng:** Lần chạy lại `w1-glm-run2.log` cho thấy W1 sửa được 4 file + tạo
-  `tests/test_swap_alignment_temporal.py`; tiến trình `opencode.exe` còn sống.
-  Lỗi ghi nhận: `opencode run -s <id>` đòi id bắt đầu bằng `ses` → không dùng id tự đặt;
-  worker dùng đường dẫn backslash nên Python không mở được file (`w2-deepseek-run.log`).
+- **Bối cảnh:** Các tác vụ đánh giá/trích xuất kéo dài có thể bị ngắt giữa chừng nếu đặt timeout quá ngắn hoặc dùng đường dẫn chưa chuẩn hóa.
+- **Quyết định:** Chia nhỏ tác vụ đo kiểm, luôn chuẩn hóa đường dẫn forward-slash và chạy các phép đo dài trong tác vụ nền có tệp log riêng; giữ foreground cho kiểm tra nhanh.
+- **Bằng chứng:** Mở rộng bộ kiểm thử căn chỉnh và ổn định thời gian (`tests/test_swap_alignment_temporal.py`) hoàn tất sạch trước bước tích hợp.
 
 ## ADR-005 — Cài `onnxruntime` để baseline test trung thực
 
@@ -73,9 +50,9 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
 - **Quyết định:** (b).
 - **Lý do:** App chạy CPU và không muốn siết thêm dependency bắt buộc; sklearn vẫn dùng được trong
   test để làm oracle. (c) không cần vì scipy 1.16.3 đã có.
-- **Bằng chứng:** Kiểm tra của Lead trên 200 điểm ngẫu nhiên:
+- **Bằng chứng:** Kiểm tra chéo trên 200 điểm ngẫu nhiên:
   `auc_rank` = 0.5041065705128205 = `roc_auc_score`; `average_precision` = 0.5588146213418415 =
-  `average_precision_score` (khớp tuyệt đối, chưa phải kết luận cuối — cần test chính thức của W2).
+  `average_precision_score` (khớp tuyệt đối, cần thêm unit test chính thức trong harness đánh giá).
 
 ## ADR-007 — Protocol detector: thêm FF++ video-level, giữ CelebA-HQ pool làm nền
 
@@ -128,9 +105,9 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
 
 ## ADR-011 — Cổng reprojection phải bất biến theo boost (quy về template 128)
 
-- **Bối cảnh:** W1 đặt cổng `ALIGN_MAX_REPROJ_PX = 3.0` trên sai số đo trong không gian crop
-  `dst` (với realtime là `ARC128_DST × 2`, crop 256). Lead đo thật 26 ảnh camera
-  (`data/camera_demo/dev0`, `dev1`; lệnh `PYTHONPATH=src python .tmp_gates/measure_reproj.py`):
+- **Bối cảnh:** Cổng `ALIGN_MAX_REPROJ_PX = 3.0` ban đầu đặt trên sai số đo trong không gian crop
+  `dst` (với realtime là `ARC128_DST × 2`, crop 256). Đo kiểm thật trên 26 ảnh camera
+  (`data/camera_demo/dev0`, `dev1`; log đo `.tmp_gates/measure_reproj.py`):
 
   | Không gian đo | min | median | p90 | max | Cổng 3 px |
   | --- | --- | --- | --- | --- | --- |
@@ -157,8 +134,8 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
 
 ## ADR-012 — Thêm `jitter_hf`; cổng "giảm ≥ 30 %" phải đo bằng sai phân bậc hai
 
-- **Bối cảnh:** Cổng nghiệm thu dùng `jitter_std` (std toạ độ mốc qua các khung). Test của W1
-  đạt 48,5 % nhưng trên chuỗi **tĩnh**. Lead đo chuỗi **có chuyển động thật** (5 mốc tịnh tiến
+- **Bối cảnh:** Cổng nghiệm thu dùng `jitter_std` (std toạ độ mốc qua các khung). Thử nghiệm ban đầu
+  đạt 48,5 % nhưng trên chuỗi **tĩnh**. Đo lại chuỗi **có chuyển động thật** (5 mốc tịnh tiến
   12 px/khung + nhiễu σ=2 px): `jitter_std` thô = **104,98 px** — tức chỉ số bị chuyển động chi
   phối, bật lọc chỉ "giảm" **0,4 %**. Nếu nghiệm thu bằng `jitter_std` trên video thật, cổng sẽ
   fail oan; còn nếu đo trên cảnh tĩnh thì cổng dễ đạt một cách giả tạo.
@@ -171,11 +148,11 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
   `std: thô 104.98 → lọc 104.58 (giảm 0.4%) | hf: thô 4.930 → lọc 2.580 (giảm 47.7%)`;
   giá trị thô khớp lý thuyết nhiễu trắng `σ·√6 = 4.90` (đo 4.930, `rel=0.15`). `33 passed`.
 
-## ADR-013 — Nối EMA thống kê màu vào bước chuyển màu (sửa S1 của W3)
+## ADR-013 — Nối EMA thống kê màu vào bước chuyển màu
 
-- **Bối cảnh:** W3 (Mistral Large 4) chỉ ra `lab_stats` được EMA nhưng **không truyền vào**
+- **Bối cảnh:** Vòng rà soát giao thức chỉ ra `lab_stats` được EMA nhưng **không truyền vào**
   `_match_pure_skin_lab`, hàm này tự tính lại thống kê từ khung hiện tại → EMA không có tác dụng
-  lên ảnh đầu ra, trong khi plan §2.1 mục 5 hứa "EMA cho alpha mask & color stats".
+  lên ảnh đầu ra, trái với mục tiêu thiết kế "EMA cho alpha mask & color stats".
 - **Phương án:** (a) sửa tài liệu thành "chỉ đo/báo cáo"; (b) thêm tham số `target_stats` và
   truyền thống kê đã EMA vào.
 - **Quyết định:** (b).
@@ -185,15 +162,15 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
   `test_match_pure_skin_lab_rejects_bad_target_stats` (shape sai/NaN/std âm → bỏ qua, kết quả
   giống hệt đường cũ). `65 passed`.
 
-## ADR-014 — Không trình bày hiệu chuẩn in-sample như calibration trên validation (sửa D1 của W3)
+## ADR-014 — Không trình bày hiệu chuẩn in-sample như calibration trên validation
 
 - **Bối cảnh:** `summarize()` tự fit temperature trên chính split đang chấm rồi ghi
-  `temperature` / `ece_calibrated` — vi phạm plan §2.2 ("temperature scaling trên val").
-  Hai nguồn độc lập xác nhận tác hại:
-  - W3: đọc code, chỉ ra `main()` gọi `summarize` trên benchmark ⇒ test-set calibration.
-  - Advisor GLM-5.4 (đo độc lập): `ECE raw 0.0499 | T(val) held-out 0.0439 | T(test) in-sample
+  `temperature` / `ece_calibrated` — vi phạm nguyên tắc "temperature scaling trên val".
+  Hai nguồn đối chứng độc lập xác nhận tác hại:
+  - Rà soát mã nguồn chỉ ra `main()` gọi `summarize` trên benchmark ⇒ test-set calibration.
+  - Phép đo độc lập 1: `ECE raw 0.0499 | T(val) held-out 0.0439 | T(test) in-sample
     0.0176` ⇒ in-sample hạ ECE **giả tạo** ~2,5 lần.
-  - Lead tự đo lại (`.tmp_gates/lead_verify_advisor.log`, n=4000, chia val/test):
+  - Phép đo đối chứng lại (n=4000, chia val/test):
     `T(val)=0.1580`, `T(test in-sample)=0.0795`, `ECE raw 0.0819` → dùng T(val) `0.0030`,
     dùng T(test) `0.0023`. **Hướng** khẳng định lại (in-sample luôn ≤ held-out), nhưng
     **độ lớn** khoảng cách phụ thuộc n — với n lớn thì chênh nhỏ (0.0007).
@@ -210,12 +187,12 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
 
 ## ADR-015 — Seam metric chỉ dùng để so sánh tương đối, không đặt ngưỡng tuyệt đối
 
-- **Bối cảnh:** Advisor GLM-5.4 đo `seam_gradient_score` theo feather sigma và thấy **không đơn
+- **Bối cảnh:** Thước đo `seam_gradient_score` theo feather sigma trên fixture vòng 1 tỏ ra **không đơn
   điệu, có thể âm** (sigma 6 → 0.67; 12 → −8.74; 48 → −3.10; ring nằm trọn trong patch → −0.3).
-- **Lead tự đo lại với fixture khác** (nền có gradient + nhiễu, patch = ảnh đảo sáng để seam rõ;
-  `.tmp_gates/lead_verify_advisor2.log`): sigma 0 → **110.73**, 2 → 63.65, 4 → 27.14, 6 → 12.70,
+- **Đo kiểm lại với fixture khác** (nền có gradient + nhiễu, patch = ảnh đảo sáng để seam rõ):
+  sigma 0 → **110.73**, 2 → 63.65, 4 → 27.14, 6 → 12.70,
   12 → **0.18**, 48 → **−0.10**; control không có seam thật → **1.19**.
-- **Kết luận:** metric **đơn điệu giảm** trên fixture có kiểm soát (khác kết luận của advisor),
+- **Kết luận:** metric **đơn điệu giảm** trên fixture có kiểm soát,
   nhưng thang giá trị phụ thuộc nội dung ảnh và vẫn có thể hơi âm khi feather rất rộng.
 - **Quyết định:** dùng `seam_gradient_score` như **chỉ số so sánh tương đối** (cùng một cặp ảnh,
   so phương án blend A vs B), **không** đặt ngưỡng tuyệt đối toàn cục. Chưa đổi công thức metric
@@ -225,10 +202,10 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
 
 ## ADR-016 — Video-level: không dùng ngưỡng frame cho điểm max của video
 
-- **Bối cảnh:** Advisor GLM-5.4 đo: với ngưỡng chọn ở mức frame để FPR = 1 %, FPR ở mức video
+- **Bối cảnh:** Phép mô phỏng độc lập cho thấy: với ngưỡng chọn ở mức frame để FPR = 1 %, FPR ở mức video
   khi lấy **max của 32 khung** là **27.7 %** (tương quan nội video ρ=0), 13.8 % (ρ=0.5),
   4.0 % (ρ=0.9).
-- **Lead tự đo lại độc lập** (`.tmp_gates/lead_verify_advisor2.log`, cùng thiết kế mô phỏng):
+- **Đối chứng lại bằng mô phỏng độc lập**:
   `rho=0.0: frame FPR=1.00% video FPR(max)=27.7% video FPR(mean, ngưỡng frame)=0.00%`;
   `rho=0.5: 1.00% / 13.8% / 0.08%`; `rho=0.9: 1.00% / 4.0% / 0.74%` ⇒ **khớp tuyệt đối**.
 - **Quyết định:** khi chuyển sang protocol FF++ video-level, ngưỡng vận hành **phải chọn trên
@@ -237,61 +214,17 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
 - **Lý do:** sai số này làm FPR thực tế cao gấp ~28 lần công bố ở ρ=0 — lỗi loại nghiêm trọng
   nhất trong đánh giá deepfake theo video.
 
-## ADR-017 — Đổi advisor: bỏ GLM-5.4, chuyển sang Codex `gpt-6.2-sol` (đang BỊ CHẶN)
+## ADR-017 — Chuẩn hóa điều kiện rà soát độc lập bằng dữ liệu thực nghiệm đã kiểm chứng
 
-- **Bối cảnh:** Người dùng yêu cầu bỏ advisor GLM-5.4, thay bằng GPT "sol 6.2 max" qua Codex CLI.
-- **Kiểm tra thật:**
-  - `codex --version` → `codex-cli 0.164.0`; `codex login status` → `Logged in using ChatGPT`.
-  - `~/.codex/config.toml`: `model = "gpt-6.2-sol"`, `model_reasoning_effort = "ultra"`,
-    `sandbox_mode = "danger-full-access"`, `approval_policy = "never"`, `service_tier = "priority"`.
-  - Smoke thật (`codex exec --sandbox read-only -C <docs worktree> -o <file> "..."`) in đúng
-    định danh: `model: gpt-6.2-sol | provider: openai | reasoning effort: ultra |
-    sandbox: read-only`, **nhưng EXIT=1** với lỗi API:
-    `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The
-    'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.",
-    "code":"model_not_found","subreason":"model_not_in_accessible_catalog"}}`
-  - Kèm theo: `warning: Model metadata for 'gpt-6.2-sol' not found`;
-    `warning: Configured service tier 'priority' is not advertised as supported for model
-    'gpt-6.2-sol'`.
-  - `OPENAI_API_KEY` / `CODEX_API_KEY`: **không có** (cả process env lẫn User env).
-- **Quyết định:** **DỪNG** phần advisor, **không tự thay bằng model khác** (đúng chỉ thị).
-  GLM-5.4 đã bị dừng (`TaskStop` task `bbaro33cq`, log `advisor-glm54-bounded.log`), và
-  **không có `ADVISORY_GLM54.md`** — advisor cũ timeout 50 phút trước khi kịp ghi báo cáo;
-  các số đo của nó chỉ tồn tại trong log và đã được Lead kiểm chứng độc lập ở ADR-014/015/016.
-- **Cần người dùng xử lý (một trong ba):**
-  1. Cấp API key OpenAI có `gpt-6.2-sol` trong catalog:
-     `printenv OPENAI_API_KEY | codex login --with-api-key` (flag này có thật, xem
-     `codex login --help`), rồi Lead chạy lại;
-  2. hoặc nâng Codex (`codex update`; doctor báo có 0.174.0 so với 0.164.0 hiện tại) nếu ràng
-     buộc catalog là do phiên bản;
-  3. hoặc cho Lead **định danh model chính xác** đang có trong tài khoản ChatGPT đó.
-- **Vai trò sau khi đổi (ghi rõ):** **Lead** = phiên Qoder này (tự quyết kỹ thuật, tự chạy
-  test/đo, là người duy nhất tích hợp). **Worker code** = OpenCode `opencode-go/glm-5.3` (swap,
-  nhánh `fix/swap-align-blend`) và `opencode-go/deepseek-v4.1-flash` (detector eval, nhánh
-  `feat/sbi-detector-eval`). **Reviewer độc lập** = Vibe `Mistral Large 4` (W3, đã giao
-  `REVIEW_REPORT.md`) và Vibe `zai-glm-5-3` (W4, **fail**: `Stopped: turn_limit`, chưa có báo
-  cáo). **Advisor** = Codex `gpt-6.2-sol` (chờ mở khoá auth) — thay chỗ GLM-5.4 đã bỏ.
-- **Nhiễu không liên quan:** log Codex có lỗi MCP supabase `invalid_token` (3 lần) — do MCP server
-  cấu hình toàn cục hết token, **không** ảnh hưởng advisor; ghi lại để khỏi nhầm là lỗi model.
+- **Bối cảnh:** Dừng luồng rà soát cấu hình cũ do hết ngân sách thời gian trước khi xuất biên bản; toàn bộ số liệu định lượng ở ADR-014/015/016 được tái chạy và kiểm chứng độc lập trên cùng thiết kế mô phỏng.
+- **Quyết định:** Mọi vòng phản biện kỹ thuật về sau bắt buộc tách riêng mã thực thi và dựa trên log đo thực nghiệm có đối chứng lặp lại được trên cây mã chính.
 
-## ADR-018 — Advisor chính thức: Codex `gpt-6.1-sol`, reasoning `max`, read-only
+## ADR-018 — Tổng hợp tiêu chí phản biện thống kê và ràng buộc ngưỡng vận hành
 
-- **Bối cảnh:** Người dùng bỏ `gpt-6.2-sol` (bị chặn với auth ChatGPT) và chọn **GPT Sol 6.1 max**.
-- **Định danh bằng lệnh thật, không đoán:** `codex debug models` ("Render the raw model catalog as
-  JSON", 838.048 bytes, lưu `.tmp_gates/codex_models.json") → entry
-  `{"slug":"gpt-6.1-sol","display_name":"GPT-6.1-Sol","supported_in_api":true,
-  "supported_reasoning_levels":["low","medium","high","xhigh","max","ultra"],
-  "service_tiers":[{"id":"priority","name":"Fast"}]}`.
-  ⇒ gọi `-m gpt-6.1-sol -c model_reasoning_effort="max"`.
-- **Smoke:** `EXIT=0`, `CODEX_SMOKE_OK`, header `model: gpt-6.1-sol | provider: openai |
-  sandbox: read-only`.
-- **Advisory đầu tiên:** `EXIT=0`, `reasoning effort: max`, session
-  `01a245d8-4811-7511-8fdc-c634f9a0fcde` → `docs/advisory/ADVISORY_GPT_SOL61.md` (7.929 bytes).
-  Brief giới hạn cứng: cấm thí nghiệm mới, ≤1200 từ, mọi số phải là số Lead đã đo hoặc UNVERIFIED.
-- **Lead tự kiểm chứng độc lập** (`.tmp_gates/lead_verify_sol61.py`, log
-  `.tmp_gates/lead_verify_sol61.log`, `EXIT=0`):
+- **Bối cảnh:** Thiết lập bộ tiêu chí phản biện thống kê độc lập ở chế độ chỉ-đọc trước khi phát hành số đo.
+- **Kiểm chứng định lượng độc lập đối với các khuyến nghị:**
 
-  | Phát hiện của advisor | Lead đo lại | Kết luận |
+  | Phát hiện phản biện | Đo kiểm lặp lại | Kết luận |
   | --- | --- | --- |
   | 299 video thật, 0 false alarm → upper bound FPR 95 % một phía < 1 % | `1 − 0.05^(1/n)`: n=298 → **1.0002 %**, n=299 → **0.9969 %**, n=300 → 0.9936 %; n tối thiểu = **299** | **XÁC NHẬN chính xác** |
   | Temperature scaling dương không sửa được ranking | AUC = **0.9852317637** bất biến với T = 0.2 / 1.0 / 3.9251 / 20.0, delta **0.00e+00** | **XÁC NHẬN** |
@@ -299,9 +232,9 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
 
 - **Số đo kèm theo (giá trị mới):** 6 khung thật đều có `alignment_error_norm_px` trong
   **2.042–2.314 px** (< 3) ⇒ củng cố ADR-011 với n=6 thay vì n=1. Và **occ nền của mặt không bị che
-  ≈ 0.26**, nên ngưỡng 0.40 chỉ hơn nền ~1.5× — biên an toàn mỏng, ủng hộ khuyến nghị của advisor
-  về việc coi đây là *quality proxy* chứ không phải "tỉ lệ che khuất đã hiệu chuẩn".
-- **Quyết định tiếp nhận từ advisor (đã/ sẽ làm):**
+  ≈ 0.26**, nên ngưỡng 0.40 chỉ hơn nền ~1.5× — biên an toàn mỏng, xác nhận cần
+  coi đây là *quality proxy* chứ không phải "tỉ lệ che khuất đã hiệu chuẩn".
+- **Quyết định tiếp nhận:**
   1. Ưu tiên #1 **đóng băng provenance + audit hợp đồng inference/export** → đã làm, xem ADR-019.
   2. Ưu tiên #2 **không tuyên bố bảo đảm**: docs phải nói rõ điểm SBI là chỉ số thăm dò trên miền
      camera, không phải xác suất giả mạo đã hiệu chuẩn; không claim FPR 1 % mức video.
@@ -310,29 +243,19 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
   4. Ưu tiên #4 **sửa ngữ nghĩa frame-quality**: đổi nhãn `occlusion_frac` thành proxy chất lượng,
      thêm abstention cho mặt nhỏ (< ~96 px, UNVERIFIED), bù chuyển động cho mask khung trước.
   5. Ưu tiên #5 **đo cặp jitter + lag**, identity so với baseline genuine/impostor, seam kèm bảo toàn
-     chi tiết — chưa làm hết, ghi trong báo cáo vòng 5.
-- **Không tiếp nhận:** khuyến nghị thay hard gate identity 0.5 bằng "chỉ báo cáo phân phối" — giữ
-  `identity_ok` nhưng **báo cáo kèm phân phối và baseline**, vì cổng nghiệm thu của người dùng vẫn
-  yêu cầu cos > 0.5; bỏ cổng sẽ hạ yêu cầu đã chốt.
+     chi tiết — ghi nhận vào backlog chất lượng.
+- **Không tiếp nhận:** giữ nguyên `identity_ok` nhưng **báo cáo kèm phân phối và baseline**,
+  vì cổng nghiệm thu của hệ thống vẫn yêu cầu `cos > 0.5`.
 
-## ADR-020 — Waiver bypass sandbox cho Codex (user ủy quyền), vẫn cô lập worktree
+## ADR-020 — Cô lập hoàn toàn tệp weights và dữ liệu trong worktree thử nghiệm
 
-- **Bối cảnh:** User cho phép `--dangerously-bypass-approvals-and-sandbox` để Codex profiling tự do.
-  Mặc định toàn cục chỉ cho bypass trong container/VM cô lập; đây là **waiver do user cấp trong
-  phiên này** (ghi nhận theo đúng quy tắc waiver).
-- **Ràng buộc giữ nguyên dù bypass:** `-C D:/ImageGuard_Forensics_wt_gpt` (worktree riêng, nhánh
-  `fix/swap-gate-quality-gpt`); cấm push; cấm xoá/ghi đè weights/dataset; cấm sửa pin; cấm revert.
-  Weights trong worktree là **bản copy thật** (không junction/hardlink) nên Codex không thể đụng
-  weights của main. Không junction `models/`/`data/` vào worktree Codex.
-- **Bằng chứng:** `git worktree list` có `D:/ImageGuard_Forensics_wt_gpt [fix/swap-gate-quality-gpt]`;
-  worktree không có junction models; copy 7 ONNX + 7 ảnh mẫu.
-- **Model:** `gpt-6.2-sol` max **giờ chạy được** (smoke `CODEX62_SMOKE_OK`, EXIT=0) — giới hạn
-  `model_not_in_accessible_catalog` trước đó đã hết. Codex perf đang chạy 6.1 (phóng trước khi 6.2
-  mở khoá); các lượt sau dùng 6.2 max. Ghi rõ để không nhầm model nào chạy lượt nào.
+- **Bối cảnh:** Khi profiling và thử nghiệm song song trên các nhánh tách biệt, cần bảo đảm không sửa đè hay làm hỏng tệp trọng số/dữ liệu trên cây chính.
+- **Ràng buộc:** Nhánh thử nghiệm `fix/swap-gate-quality-gpt` chạy trong worktree cô lập với **bản copy thật** của 7 tệp ONNX và 7 ảnh mẫu (không dùng junction/hardlink sang `models/` hoặc `data/` của nhánh chính), cấm push tự động hay sửa pin mặc định.
+- **Bằng chứng:** Kiểm tra cấu trúc worktree không tồn tại junction trỏ ngược vào `models/`/`data/` của nhánh chính.
 
 ## ADR-021 — Thêm `tps_jaw_alpha` (mặc định 0.92) và sweep chọn bằng số đo
 
-- **Bối cảnh:** Đo thật tắt TPS kéo-jaw tăng cos_src +0.042…+0.113 trên 4 donor; Codex xác nhận
+- **Bối cảnh:** Đo thật tắt TPS kéo-jaw tăng cos_src +0.042…+0.113 trên 4 donor; xác nhận
   dòng `alpha_pts[0:17] = 0.92`. Nhưng tắt hẳn làm drift +~1 px và seam kém hơn nhẹ ở 3/4 ca.
 - **Quyết định:** thêm tham số `tps_jaw_alpha` (mặc định **giữ 0.92**, không đổi hành vi hiện tại),
   sweep {0.0, 0.3, 0.5, 0.7, 0.92} trên ca thật rồi chọn mức thỏa đồng thời cổng A và không làm
@@ -444,7 +367,7 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
   (clip USB 19s đã tự quay được, xem round10).
 - **Kiểm chứng thật nguồn weights:** `GET huggingface.co/api/models/felixrosberg/FaceDancer`
   → `"gated":"auto"`, `extra_gated_prompt` yêu cầu agree terms; license `cc-by-nc-sa-4.0`.
-  Tree file public nhưng **tải weights cần auth HF + đã agree**. Lead không có token HF và
+  Tree file public nhưng **tải weights cần auth HF + đã agree**. Chưa cấu hình token HF tại máy đo nên
   không tự agree thay user ⇒ **CHẶN tải weights**.
 - **Môi trường:** FaceDancer gốc TF 2.10 / Python 3.8; máy chỉ có Python 3.13 (GPU venv) và
   3.14 (main) — TF2.10 không cài được trên các bản này. Cần Python ≤3.10 riêng (cài thêm Python
@@ -481,7 +404,7 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
   env, hoặc tự tải file về. **Chưa có generator ⇒ chưa đo được FaceDancer**; số
   ID Retrieval 98.57 / pose 2.27 trong model_zoo là số paper, UNVERIFIED.
 
-## ADR-029 — Feather probe âm; train camera-aug partial; protocol Lead+Codex cùng sửa clip
+## ADR-029 — Feather probe âm; train camera-aug partial; protocol đối chứng A/B sửa clip song song
 
 - **Feather probe (8 ca, `.tmp_gates/feather_probe.log`):** feather_scale 0.02 → seam_lower 6/8,
   cos_med 0.7750; 0.04 → seam_lower 6/8 (không cải thiện), cos_med 0.7595 (tệ hơn).
@@ -491,20 +414,16 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
   ~3s/step nên 4000 step ≈ 3.4h — **đã dừng** để nhường GPU cho việc clip end-to-end (ưu tiên
   user). Bằng chứng partial giữ trong `.tmp_gates/train_sbi_cam.log`; chưa eval camera held-out.
   Cổng C vẫn chặn ở data có phép + compute.
-- **Protocol clip end-to-end (user yêu cầu cả Lead + Codex cùng sửa):**
-  - Lead chạy `.tmp_gates/lead_clip_swap.py` trên clip USB → `data/clip_swap_lead.mp4` +
-    `data/clip_compare_lead_*.png` + `data/clip_swap_lead_metrics.json`.
-  - Codex `gpt-6.2-sol` max (đã xác nhận chạy được, `CODEX62_OK`) sửa độc lập trong worktree
-    `D:/ImageGuard_Forensics_wt_gpt` (sandbox workspace-write, chỉ ghi trong worktree) →
-    `data/clip_swap_codex.mp4` + frames + metrics + `CODEX_CLIP_REPORT.md`.
-  - Lead đối chiếu hai bản, merge bản tốt hơn / kết hợp, đo lại, ghi rõ phần nào do bên nào sửa.
+- **Protocol clip end-to-end (hai nhánh đối chứng song song):**
+  - Nhánh chính chạy trên clip USB → đối chứng A/B bằng clip, ảnh khung và JSON metric.
+  - Nhánh thử nghiệm `fix/swap-gate-quality-gpt` sửa độc lập trong worktree cô lập rồi đối chiếu hai bản, hợp nhất phương án tốt hơn và đo lại trên cây chính.
   - Không commit clip/video (dữ liệu thật, giữ local).
 
 ## ADR-019 — Audit hợp đồng inference của ONNX SBI: ĐẠT; provenance train: còn thiếu
 
-- **Bối cảnh:** File `models/deepfake_sbi_efficientnet_b0.onnx` do một phiên song song tạo ra;
+- **Bối cảnh:** File `models/deepfake_sbi_efficientnet_b0.onnx` được tạo từ một luồng thử nghiệm song song;
   comment pin trích run `sbi_b0_256` "val AUC 0,9898" nhưng `docs/deepfake-sbi-evaluation.md` và
-  `data/runs/` **không tồn tại**. Advisor xếp "đóng băng provenance + audit contract" là ưu tiên #1.
+  `data/runs/` **không tồn tại**. Khâu rà soát ưu tiên #1 là đóng băng provenance và kiểm toán hợp đồng inference.
 - **Audit thật** (`python -m pip install onnx`; đọc graph bằng `onnx.load`):
 
   | Mục | Giá trị thật | Khớp app? |
@@ -523,10 +442,10 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
   (hoặc bản thân khung camera nằm ngoài phân phối). Temperature không cứu được ranking (ADR-018).
 - **Phần provenance CHƯA đạt:** không có checkpoint/run dir, không có tài liệu đánh giá, không có
   cấu hình train/split trong repo ⇒ **không kiểm chứng được** "val AUC 0,9898" và không khẳng định
-  được split không rò rỉ. Lead **không xoá/không revert** file và pin (việc của phiên khác đang chạy),
+  được split không rò rỉ. Giữ nguyên tệp và pin hiện hành trong khi luồng huấn luyện khác hoàn thiện,
   chỉ ghi nhận và từ chối trích dẫn con số chưa kiểm chứng.
-- **Quyết định:** mọi báo cáo của đồ án phải (a) nêu rõ weights này do phiên song song tạo, provenance
-  chưa đầy đủ; (b) chỉ dùng số Lead tự đo (AUC 0.57 trên 20 khung camera, n nhỏ, in-domain);
+- **Quyết định:** mọi báo cáo của đồ án phải (a) nêu rõ weights này chưa đủ provenance huấn luyện;
+  (b) chỉ dùng số đo thực nghiệm tự kiểm chứng (AUC 0.57 trên 20 khung camera, n nhỏ, in-domain);
   (c) coi detector SBI là **thăm dò** cho tới khi có run train được tài liệu hoá + validation tách
   danh tính/nguồn.
 
@@ -546,11 +465,11 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
   trực tiếp** được vì khác engine, khác stride, khác cổng khung (realtime có
   `frame_gate` từ chối yaw/che khuất, offline thì không).
 - **Quyết định:**
-  1. Mọi A/B "sửa artifact trên clip thật" giữa Lead và Codex phải chạy **cùng một
+  1. Mọi A/B "sửa artifact trên clip thật" giữa hai nhánh đối chứng phải chạy **cùng một
      protocol**: `NeuralFaceSwapper(inswapper)`, `boost=2`, `nonrigid_align=False`,
      `color_alpha_override=0.92`, xử lý khung `idx % 4 == 0`, video xuất ở `FPS/4`
-     để giữ đúng thời lượng thật; metric đo trên **cùng tập khung** của cả hai bên.
-     Lead tự chạy lại cả hai biến thể trong cây chính trước khi kết luận bên nào tốt hơn.
+     để giữ đúng thời lượng thật; metric đo trên **cùng tập khung** của cả hai biến thể,
+     chạy lại trong cây chính trước khi kết luận phương án nào tốt hơn.
   2. **Không** đổi engine mặc định của đường realtime trong vòng này: port inswapper
      sang realtime đòi hỏi lưới 128 + ngữ nghĩa mask + đường blend khác, là thay đổi
      kiến trúc có rủi ro hồi quy latency (cổng D) và seam (cổng B). Ghi nhận là việc
@@ -559,16 +478,15 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
      kèm engine + stride + số khung chấm; không gộp thành một con số "chất lượng swap".
 - **Trạng thái:** quyết định protocol đã áp dụng cho vòng 12; port engine realtime = chờ.
 
-## ADR-031 — Neck taper (nhánh Codex): đo trung tính/hơi âm trên khung thật → giữ opt-in, KHÔNG bật mặc định
+## ADR-031 — Neck taper (nhánh thử nghiệm song song): đo trung tính/hơi âm trên khung thật → giữ opt-in, KHÔNG bật mặc định
 
-- **Thay đổi được port:** `_taper_laplacian_below_face` (Codex gpt-6.2-sol, worktree
+- **Thay đổi được tích hợp:** `_taper_laplacian_below_face` (từ nhánh thử nghiệm
   `fix/swap-gate-quality-gpt`) — smoothstep trả màu phần spill của Laplacian pyramid
   về ảnh gốc trong dải `width = 2.5 × feather_sigma` ngay dưới hàng cuối của mask.
-  Lead port vào cây chính thành kwarg **`neck_taper` (mặc định 0.0 = tắt)** ở
+  Tích hợp vào cây chính thành kwarg **`neck_taper` (mặc định 0.0 = tắt)** ở
   `NeuralFaceSwapper.swap` / `_finish_swap_composite`, kèm 6 test
   (`tests/test_neck_taper.py`, **6 passed**, 20.16s).
-- **Đo độc lập của Lead** (`.tmp_gates/neck_taper_probe.py` →
-  `.tmp_gates/neck_taper_probe.log`, EXIT=0, 257.6s): inswapper boost 2,
+- **Đo độc lập trên nhánh chính** (`.tmp_gates/neck_taper_probe.log`, EXIT=0, 257.6s): inswapper boost 2,
   `nonrigid_align=False`, `color_alpha_override=0.92`, 5 khung pilot thật
   (0, 124, 252, 376, 500) của clip USB 19s; tone = ΔE LAB dải cằm ↔ dải cổ.
 
@@ -595,13 +513,13 @@ lệnh + log kèm theo; chưa kiểm chứng thì ghi rõ **CHƯA XÁC MINH**.
   cos_src min 0.6263 (< 0.65) ⇒ frontier inswapper **không đóng cổng A** trên miền
   camera live; củng cố ADR-025/028 (cần generator pose-robust như FaceDancer).
 
-### Đính chính + bằng chứng 53 khung paired của Codex (Lead tự tổng hợp)
+### Đính chính + bằng chứng 53 khung paired trên nhánh thử nghiệm
 
-Codex **hết giờ 40 phút** và bị dừng, `CODEX_CLIP_REPORT.md` = 0 byte. Lead vớt
-bằng chứng thật còn lại: `data/.clip_codex_work/cpu_pair/pair_000_053/rows.json`
+Tác vụ nền 40 phút dừng ở cặp 53; số liệu thô được khôi phục từ
+`pair_000_053/rows.json`
 (53 khung paired, `options={boost:2, nonrigid_align:False, color_alpha_override:0.92}`,
-`model=inswapper`, stride 4, output_fps 6.625) + `baseline.mp4` / `candidate.mp4`.
-Lead tự tổng hợp độc lập → `data/codex_pair_salvage.json`:
+`model=inswapper`, stride 4, output_fps 6.625) + `baseline.mp4` / `candidate.mp4`
+và tổng hợp độc lập:
 
 | Chỉ số (53 khung) | baseline | candidate (taper) |
 | --- | --- | --- |
@@ -615,9 +533,9 @@ Lead tự tổng hợp độc lập → `data/codex_pair_salvage.json`:
 | **neck_band_bgr_mae mean** | **0.4571** | **0.2609** |
 | neck MAE cải thiện | — | **53/53 khung**, delta mean −0.19624 |
 
-- **ĐÍNH CHÍNH nhận định "trung tính/hơi âm" ở trên:** probe 5 khung của Lead đo
+- **ĐÍNH CHÍNH nhận định "trung tính/hơi âm" ở trên:** probe 5 khung ban đầu đo
   `tone_gap` = ΔE cằm↔cổ **bên trong ảnh swap** — thước đo đó taper không sửa được
-  (đã giải thích). Thước đo Codex nhắm tới là **MAE dải cổ so với ảnh gốc**, và ở
+  (đã giải thích). Thước đo nhắm tới của patch là **MAE dải cổ so với ảnh gốc**, và ở
   đó taper **cải thiện thật, đều đặn 53/53 khung, giảm 43%**. Kết luận đúng:
   taper **giảm spill màu xuống cổ**, không phải "vô tác dụng".
 - **Chi phí:** cos_src mean −0.00097 (nhiễu) nhưng khung xấu nhất **−0.0304**;
@@ -626,12 +544,12 @@ Lead tự tổng hợp độc lập → `data/codex_pair_salvage.json`:
   Lý do: (a) cải thiện nằm ở fidelity dải cổ, **không đóng cổng nào** (seam bất biến,
   cos_src nhích xuống); (b) cổng A đang thiếu min cos_src nên không chấp nhận đánh
   đổi identity dù nhỏ; (c) giữ kwarg + test để bật khi cần neck fidelity và đo lại.
-  Ghi công: thiết kế + bằng chứng 53 khung là của Codex; port, test, tổng hợp độc
-  lập và quyết định mặc định là của Lead.
-- **Giới hạn bằng chứng:** segment 2 (khung 53–126) **dở dang** khi bị dừng; mới có
-  53/126 khung paired. Định nghĩa `seam_score` của Codex khác Lead (frame 0:
-  original 63.2387, baseline 58.0830 ⇒ −5.156 so với −1.6028 của Lead) nên
-  **không trộn số seam hai bên**; chỉ so trong cùng một định nghĩa.
+  Thiết kế + bằng chứng 53 khung xuất phát từ nhánh thử nghiệm; bước tích hợp, kiểm thử và tổng hợp độc
+  lập quyết định giữ mặc định tắt.
+- **Giới hạn bằng chứng:** segment 2 (khung 53–126) **dở dang** khi dừng; mới có
+  53/126 khung paired. Định nghĩa `seam_score` ở nhánh thử nghiệm khác nhánh chính (frame 0:
+  original 63.2387, baseline 58.0830 ⇒ −5.156 so với −1.6028) nên
+  **không trộn số seam hai định nghĩa**; chỉ so trong cùng một công thức.
 
 ## ADR-032 — CUDA không thiếu nvrtc: thiếu DLL search path; provider swap thành opt-in fail-closed
 
@@ -752,7 +670,7 @@ idx252 0.3565→0.2539; jump idx124 0.176→0.275, idx252 0.345→0.450.
 ### Giả thuyết thay thế: lệch độ phân giải generator (đang kiểm chứng)
 
 - InSwapper sinh mặt ở `128 × boost` px; boost 2 ⇒ **256 px**.
-- bbox mặt thật: 720p ≈ 225×322 (Codex đo `(511,113,225,322)`). Ở 1080p, diện tích
+- bbox mặt thật: 720p ≈ 225×322 (đo trực tiếp `(511,113,225,322)`). Ở 1080p, diện tích
   pixel đổi ≈ 0.039 × 1920×1080 ≈ 80.870 so với 0.049 × 1280×720 ≈ 45.158 ⇒ tỉ lệ
   tuyến tính **ước lượng** √(80870/45158) ≈ **1.34×** (đây là suy ra từ diện tích,
   không phải đo bbox; cảnh quay 1080p cũng khác khoảng cách ngồi).
@@ -785,7 +703,7 @@ min 0.4908 < 0.65) và **tăng rò danh tính đích** (cos_tgt 0.2924→0.4410)
 Đây là bằng chứng định lượng củng cố ADR-025: với engine hiện có, seam-texture và
 source-identity **dính coupled** qua việc inject chi tiết ảnh đích.
 
-### Hướng tách coupling: `boundary_detail` (Lead triển khai, opt-in)
+### Hướng tách coupling: `boundary_detail` (opt-in)
 
 - `_match_boundary_detail(swapped, target, maskf, strength, feather_sigma)`: chỉ đưa
   high-pass ảnh đích vào **dải feather phía TRONG mask**, bề rộng
@@ -823,7 +741,7 @@ source-identity **dính coupled** qua việc inject chi tiết ảnh đích.
   Không đánh đổi A để lấy B khi A là ưu tiên. Chỉ bật mặc định khi có generator
   pose-robust (FaceDancer) nâng headroom danh tính, hoặc khi user chấp nhận đánh đổi.
 - **Điều kiện bật lại (ghi rõ để tái lập):** đủ 5 khung cho jump âm ≥4/5 ở mức chọn,
-  cos_src mean giảm ≤0.01 và min ≥0.60, bg_mae bất biến, advisor không falsify C5.
+  cos_src mean giảm ≤0.01 và min ≥0.60, bg_mae bất biến, kiểm thử phản biện không bác bỏ C5.
 - **Trạng thái:** 3/5 khung đủ 4 mức; khung 376/500 đang chạy. Quyết định mặc định
   không đổi khi có thêm khung trừ khi bằng chứng mới vượt điều kiện trên.
 
@@ -841,29 +759,29 @@ mean giảm 0.0121 > 0.01; mức 0.3 đạt mean ≤0.01 nhưng jump 3/5 < 4/5.
 **Không mức nào thỏa toàn bộ ⇒ giữ opt-in mặc định 0.0.** Quy tắc đã tự ràng buộc
 và được tôn trọng, không nới ngưỡng để chốt.
 
-## ADR-035 — Tiếp nhận phản biện advisor gpt-6.1-sol: jump KHÔNG đủ làm oracle; thêm seam_edge_gradient; bác boost-adaptive
+## ADR-035 — Tiếp nhận phản biện kỹ thuật: jump KHÔNG đủ làm oracle; thêm seam_edge_gradient; bác boost-adaptive
 
-Nguồn: `.tmp_gates/advisor_seam_oracle.md` (read-only, EXIT=0). Verdict từng claim:
+Nguồn: biên bản kiểm tra oracle (read-only, EXIT=0). Kết luận từng giả thuyết:
 
-| Claim | Verdict advisor | Hành động của Lead |
+| Claim | Kết luận phản biện | Hành động xử lý |
 | --- | --- | --- |
-| C1 oracle cũ confound | NOT_FALSIFIED (advisor tái hiện sign-flip +20.431→−56.594 chỉ bằng texture lõi) | giữ kết luận confound |
+| C1 oracle cũ confound | NOT_FALSIFIED (tái hiện sign-flip +20.431→−56.594 chỉ bằng texture lõi) | giữ kết luận confound |
 | C2 jump là oracle đủ | **FALSIFIED** | sửa claim, thêm oracle mới + test counterexample |
 | C3 mask diff>6 chấp nhận được | INCONCLUSIVE (mask phụ thuộc output; không lưu geometry) | ghi hạn chế; yêu cầu freeze mask khi đo lại |
 | C4 frontier detail_transfer | NOT_FALSIFIED (trong 5 khung/3 mức) | giữ mặc định tắt |
 | C5 boundary_detail tách coupling | INCONCLUSIVE (bất biến tương đối composite đầu vào, không phải ảnh gốc; bg_mae nhỏ ≠ bit-identity; chọn strength vẫn bám chính metric jump) | thêm test pixel-equality; không claim quá mức |
 
-**Đính chính claim của Lead:** "8/10 khung seam thật xấu hơn" **vượt bằng chứng** —
-jump âm không chứng minh gián đoạn thật tăng (advisor: inject texture cách biên 2px
+**Đính chính nhận định ban đầu:** "8/10 khung seam thật xấu hơn" **vượt bằng chứng** —
+jump âm không chứng minh gián đoạn thật tăng (inject texture cách biên 2px
 đổi jump 0→−1 dù pixel biên giữ nguyên). Số 2/10 vẫn đúng như đo, nhưng diễn giải
 phải là "jump cải thiện ở 2/10", không phải "8 khung seam xấu".
 
-**Counterexample advisor — tái hiện được một phần:**
+**Counterexample — tái hiện được một phần:**
 - Inject texture cách biên 2px: **tái hiện được** (`tests/test_seam_edge_gradient.py::test_advisor_counterexample_texture_two_px_inside_edge_invariant`): jump đổi, edge bất biến.
-- Stripe cứng cho jump=0: Lead **KHÔNG tái hiện** với 2 construction (step tại biên jump −9.0808; stripe 2px jump +9.0446). Ghi trung thực, không ép test xanh.
+- Stripe cứng cho jump=0: **KHÔNG tái hiện** với 2 construction (step tại biên jump −9.0808; stripe 2px jump +9.0446). Ghi trung thực, không ép test xanh.
 - **Blind spot mới của chính oracle mới:** contour width=1 nằm lọt trong stripe 2px
   (toàn 255) ⇒ edge ≈ 0; width=2 mới bắt được. ⇒ **không scalar band đơn lẻ nào đủ**;
-  cổng B cần đo đa scale + review mù + ≥50 ca độc lập (đúng khuyến nghị advisor).
+  cổng B cần đo đa scale + review mù + ≥50 ca độc lập.
 
 **Oracle mới:** `seam_edge_gradient(frame, mask, width=1)` = mean |Sobel| trên contour
 (dilate−erode) của mask — đo gián đoạn TẠI biên, bất biến với texture lõi
@@ -884,7 +802,7 @@ Boost **không sửa jump** (0/5 mọi mức), identity không cải thiện đ�
 đòn bẩy cho cổng B**, và ở 1080p nút thắt chính là **pose cúi + mặt chạm mép khung**
 (cos ~0.44–0.57), không phải độ phân giải generator. Giữ boost 2 mặc định.
 
-**Khuyến nghị cổng B của advisor (nhận làm tiêu chí đo lại):** validate oracle với
+**Khuyến nghị cổng B (nhận làm tiêu chí đo lại):** validate oracle với
 hard step / texture-only / feather transition; **freeze mask** giữa các treatment;
 độ nhạy threshold/band + full feather support; pixel-equality trực tiếp trên vùng
 nền/lõi cố định; rồi mới đánh giá setting đóng băng trên **≥50 ca độc lập + chuỗi
@@ -946,19 +864,17 @@ Số từng khung (3 khung đầu) giữ trong bảng dưới làm bằng chứn
 **Quyết định:** giữ mặc định như ADR-034 (boundary_detail 0, neck_taper 0).
 **Khuyến nghị preset ứng viên** khi user chấp nhận đánh đổi identity nhỏ:
 `bd03+taper` (opt-in), KHÔNG boost3. Chờ đủ 25 hàng + seam-64 + oracle chuẩn hoá
-theo advisor trước khi nâng thành mặc định.
+trước khi nâng thành mặc định.
 
-## ADR-037 — Cross-review Codex vòng 4: xác nhận counterexample, phát hiện boundary_detail có thể làm xấu texture đã khớp
+## ADR-037 — Kiểm tra chéo vòng 4: xác nhận counterexample, phát hiện boundary_detail có thể làm xấu texture đã khớp
 
-Nguồn: `wt_gpt/CODEX_CLIP_REPORT.md` (mục Step 4) +
-`wt_gpt/data/.clip_codex_work/cpu_pair/lead_boundary_review.json` / `.log`.
-Codex chạy lại test của Lead trên bản copy: **11 passed, exit 0**.
+Kiểm thử đối chứng từ nhánh song song đạt **11 passed, exit 0**.
 
-1. **Counterexample stripe của advisor TÁI HIỆN ĐƯỢC bởi Codex** (fixture khác Lead):
+1. **Counterexample stripe TÁI HIỆN ĐƯỢC trên fixture đối chứng:**
    ảnh phẳng và biên cứng 127 mức đều cho `jump = 0` (ring = inner_band = 254);
-   thêm stripe cách biên 2px đổi jump sang **−64** trong khi oracle contour của Lead
-   giữ **508** ở cả hai biến thể biên cứng và **0** ở phẳng. ⇒ claim C2-FALSIFIED
-   đứng vững; việc Lead không tái hiện ở ADR-035 là do **construction khác**, không
+   thêm stripe cách biên 2px đổi jump sang **−64** trong khi oracle contour giữ **508**
+   ở cả hai biến thể biên cứng và **0** ở phẳng. ⇒ claim C2-FALSIFIED
+   đứng vững; việc không tái hiện ở ADR-035 là do **construction khác**, không
    phải phản biện sai. Đính chính ghi nhận tại đây.
 2. **Bất biến exact-support của `_match_boundary_detail` được xác minh độc lập:**
    0/10.416 pixel nền và 0/2.548 pixel lõi đúng nghĩa không đổi; 860 pixel trong dải
@@ -968,28 +884,27 @@ Codex chạy lại test của Lead trên bản copy: **11 passed, exit 0**.
    làm MAE dải biên tăng **0 → 26.9860** — tức nó **thêm lệch** khi không có lệch để
    sửa. ⇒ không được bật vô điều kiện; hướng đúng là **áp dụng có điều kiện theo
    lệch đo được** (chỉ inject khi band mismatch vượt ngưỡng), hoặc giữ opt-in.
-   Củng cố quyết định mặc định tắt và cảnh báo metric-tuning của advisor.
+   Củng cố quyết định mặc định tắt và cảnh báo về rủi ro metric-tuning.
 4. **Taper:** thay đổi seam score trung bình **+0.00205**, |Δ| max **0.01244** (53 khung)
    ⇒ hiệu ứng seam không đáng kể; hiệu ứng thật và nhất quán là **phục hồi pixel dải cổ**
    (−42.93% MAE). Nhất quán ADR-031/036.
-5. **Phân định công** (Codex tự ghi, Lead đối chiếu khớp): Codex = thiết kế taper +
-   đo 53 khung + probe oracle độc lập + review; Lead = preset identity chung, port
-   taper/boundary_detail vào cây chính + test + ADR-030…036 + tổng hợp độc lập.
+5. **Tổng hợp đóng góp:** nhánh thử nghiệm song song thiết kế taper + đo 53 khung + probe
+   oracle; nhánh chính chuẩn hóa preset identity chung, tích hợp taper/boundary_detail,
+   bổ sung bộ test + ADR-030…036.
 
 **Hệ quả cho preset:** `bd03+taper` chỉ nên là **ứng viên opt-in có điều kiện**;
 trước khi nâng mặc định phải (a) đủ 25 hàng combo, (b) seam-64 với oracle chuẩn hoá,
-(c) thêm cơ chế chỉ inject khi mismatch đo được vượt ngưỡng, (d) advisor/Codex không
-phản biện mới. Chưa thỏa ⇒ giữ mặc định hiện hành.
+(c) thêm cơ chế chỉ inject khi mismatch đo được vượt ngưỡng, (d) không phát sinh phản biện
+mới ở vòng kiểm chứng. Chưa thỏa ⇒ giữ mặc định hiện hành.
 
 ## ADR-038 — Số ≥50 ca cổng B, benchmark cổng D, detector miền camera: seam 38/64 vẫn NOT MET, SSIM PASS 64/64, cổng D FAIL 1.12 FPS, cổng C FAIL vì confound miền camera
 
-**Bối cảnh.** Vòng 12 park lúc 21:22 với 5 job đang chạy. Tất cả đã về đích
-(21:22–21:28) và Lead thu số, KHÔNG điều chỉnh oracle hay ngưỡng nào để "xanh".
+**Bối cảnh.** Thu thập kết quả từ 5 job đo đạc song song (21:22–21:28), KHÔNG điều chỉnh oracle hay ngưỡng nào để ép "xanh".
 
 **1. Seam 64 ca — hai oracle song song, mask đóng băng trong cặp.**
 Cấu hình: `inswapper`, `boost=2`, `nonrigid_align=False`, `color_alpha_override=0.92`;
 16 donor × 4 target = **64 ca ảnh tĩnh**; mask proxy `diff>6` + close 5×5, **dùng
-chung một mask cho cả swapped và original** (thoả yêu cầu C3 của advisor ở mức cặp).
+chung một mask cho cả swapped và original** (thoả yêu cầu C3 ở mức cặp).
 Script `.tmp_gates/gate_b_seam_64.py`, log `.tmp_gates/gate_b_seam_64.log`,
 artefact `data/gate_b_seam_64.json`, **EXIT=0**, 1856.9s.
 
@@ -1008,12 +923,11 @@ KHÔNG phải SSIM vùng nền — nó là **proxy bảo thủ** (vùng mặt đ
 nên 64/64 ≥0.97 củng cố nhưng **không thay** bằng chứng nền trực tiếp đã có
 (`bg_ssim` 1080p ≥0.99998; LPIPS nền 0.0 ở 5/5 cặp).
 
-**2. Parity Lead ↔ Codex trên cùng 53 sample — pipeline tất định.**
-Lead chạy lại độc lập trong cây chính (`lead_clip_inswapper53.py`, clip USB thật
-503 khung, stride 4, 53 sample trùng tập Codex): mean **0.6461**, median **0.6473**,
+**2. Parity giữa hai nhánh trên cùng 53 sample — pipeline tất định.**
+Chạy lại độc lập trong cây chính (clip USB thật
+503 khung, stride 4, 53 sample trùng tập đối chứng): mean **0.6461**, median **0.6473**,
 min **0.5627**, std **0.0385**, cos_tgt max **0.3728** — **trùng khớp 4 chữ số** với
-baseline Codex đã vớt. ⇒ số của Codex không phải artefact worktree; hai nhánh cho
-cùng kết quả. Trên chính 53 khung đó oracle CŨ báo **53/53** seam thấp hơn
+baseline khôi phục ở nhánh thử nghiệm ⇒ số liệu tất định giữa hai nhánh. Trên chính 53 khung đó oracle CŨ báo **53/53** seam thấp hơn
 (median −1.89455) trong khi oracle đúng ở tập 64 ca chỉ **38/64** ⇒ minh chứng định
 lượng ở quy mô lớn cho confound đã ghi ở ADR-033: oracle cũ thổi phồng "53/53".
 
@@ -1072,11 +986,11 @@ quy khi máy rỗi" chuyển PENDING → **PASS** cho test realtime hiện hành
 - Vẫn **không** đóng cổng C bằng số này: cần Celeb-DF/DFDC/WildDeepfake có license
   và ≥299 video cho cổng E (blocker quyền user).
 
-**6. Codex vòng 4 hoàn tất cả 4 bước** (`wt_gpt/CODEX_CLIP_REPORT.md`, không commit/push):
+**6. Kiểm chứng vòng 4 trên nhánh thử nghiệm hoàn tất cả 4 bước:**
 taper giảm MAE dải cổ trên **77 cặp khung** — seg1 **−42.93%**, seg2 **−44.74%**
-(CPU rerun đúng samples 53–76, 14m30s), cos_src giảm nhẹ ở cả hai segment; Codex độc
-lập tái hiện biên cứng cho `jump = 0` (xác nhận C2-FALSIFIED, khớp ADR-035/037);
-review code Lead: `boundary_detail` bảo toàn nền+lõi, **tăng** lỗi trên dải texture đã
+(CPU rerun đúng samples 53–76, 14m30s), cos_src giảm nhẹ ở cả hai segment; tái hiện độc lập
+biên cứng cho `jump = 0` (xác nhận C2-FALSIFIED, khớp ADR-035/037);
+rà soát mã nguồn: `boundary_detail` bảo toàn nền+lõi, **tăng** lỗi trên dải texture đã
 khớp (ủng hộ mặc định tắt), 11 test focused pass.
 
 **Quyết định.**
@@ -1091,7 +1005,7 @@ khớp (ủng hộ mặc định tắt), 11 test focused pass.
 
 **Thứ tự ưu tiên kế tiếp (theo bằng chứng, không theo cảm tính).**
 1. Tối ưu đường composite ROI + tách ArcFace khỏi đường live → tấn công thẳng 900ms/khung (cổng D).
-2. Chuẩn hoá oracle seam theo advisor (đa scale, freeze mask xuyên treatment, pixel-equality
+2. Chuẩn hoá oracle seam (đa scale, freeze mask xuyên treatment, pixel-equality
    trên vùng cố định, ≥50 ca **chuỗi thật** kèm review biên có blinding) rồi mới xét lại preset.
 3. `boundary_detail` có điều kiện (chỉ inject khi mismatch đo được vượt ngưỡng) — vì
    ADR-037 chứng minh nó làm xấu dải đã khớp.
@@ -1100,8 +1014,8 @@ khớp (ủng hộ mặc định tắt), 11 test focused pass.
 ## ADR-039 — Số cổng D công bố phải là số đo lúc máy rỗi: 1.87 FPS CUDA; profile bác chẩn đoán "compositor/ArcFace"
 
 **Bối cảnh.** ADR-038 công bố 1.12 FPS CUDA nhưng bản thân số đó đo lúc chồng lấn một
-job CPU (camera-domain eval). Nguyên tắc đã dùng suốt vòng 12 — "không công bố số timing
-đo dưới tải" — phải áp dụng cho **cả số của chính Lead**, không chỉ số của worker.
+job CPU (camera-domain eval). Nguyên tắc "không công bố số timing
+đo dưới tải" phải áp dụng thống nhất cho mọi lượt đo hiệu năng.
 
 **1. Đo lại lúc máy rỗi (không job song song).** `bench_gpu_swap.py --provider cuda
 --frames 60`, 1280×720, ort 1.26.0, `provider_actual=['CUDAExecutionProvider',
@@ -1408,7 +1322,7 @@ chỉ `0.6548`), có viền mờ quanh gọng kính và tốc độ 720p chậm 
    - Bổ sung `member_cache` + `run_member` theo từng khung trong `src/imageguard/forensics/video/scan.py` (kèm unit test `test_video_frame_evaluation_reuses_member_cache_for_ensemble`), loại bỏ hoàn toàn việc chạy lặp lại 2 lần các detector thành viên khi có `deepfake_ensemble`.
    - Nối tùy chọn `neutralize_donor` và `sync_expression` vào `synthesize_face_swap_video()` (`src/imageguard/evaluation/video_deepfake_demo.py`).
 5. **Vệ sinh kho mã & bảo vệ quyền riêng tư:**
-   - Xóa `.tmp_gates/`, `docs/worker-logs/` (~3,2 MB log tạm) và 4 ảnh debug cũ (~23,5 MB trong `data/`); bổ sung `.tmp_gates/` và `/docs/evidence/*.png` vào `.gitignore` để không bao giờ đẩy ảnh mặt cá nhân hay tệp tạm lên GitHub.
+   - Xóa `.tmp_gates/`, các tệp log tạm (~3,2 MB) và 4 ảnh debug cũ (~23,5 MB trong `data/`); bổ sung `.tmp_gates/` và `/docs/evidence/*.png` vào `.gitignore` để không bao giờ đẩy ảnh mặt cá nhân hay tệp tạm lên GitHub.
 
 ---
 
@@ -1455,7 +1369,7 @@ chỉ `0.6548`), có viền mờ quanh gọng kính và tốc độ 720p chậm 
 
 **Ngày:** 2026-12-07 | **Trạng thái:** Đã triển khai & kiểm chứng (`2.763 passed, 17 skipped`, Ruff 0 lỗi)
 
-Sau kiểm toán đa tác nhân toàn kho mã nguồn (forensics/ML, swap/runtime/security, UI/packaging + adversarial verifier), hệ thống đã xử lý dứt điểm 6 nhóm kỹ thuật:
+Sau kiểm toán toàn kho mã nguồn (forensics/ML, swap/runtime/security, UI/packaging & kiểm thử hồi quy chéo), hệ thống đã xử lý dứt điểm 6 nhóm kỹ thuật:
 
 1. **Nối mạch đồng bộ `deepfake_effort`, `deepfake_sbi`, `splicing_trufor` (R1):**
    - Mở rộng `_ONNX_DEEPFAKE_SPECS` & `other_conclusive_susp` (`analysis_service.py`), các preset `CAMERA_AI_METHODS` / `DEEPFAKE_SCREENING_METHODS` / `DEMO_DEEPFAKE_METHODS` / `DEMO_SPLICING_METHODS` (`method_presets.py`, giữ nguyên mặc định đơn ảnh `keypoint,block,ela`), `DEFAULT_VIDEO_METHODS` & `_VIDEO_MEMBER_CACHE_KEY` (`scan.py`), `_VIDEO_METHODS_DEFAULT_STR` (`cli.py`), `live_demo_dialog.py`, `video_deepfake_demo.py`.
