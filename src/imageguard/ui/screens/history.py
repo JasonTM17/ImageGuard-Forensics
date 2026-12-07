@@ -78,6 +78,10 @@ class HistoryScreen(QWidget):
         apply_a11y(self.btn_export, strings.A11Y_HISTORY_EXPORT)
         self.btn_export.setEnabled(False)
         self.btn_export.clicked.connect(self._export)
+        self.btn_export_json = QPushButton(strings.BTN_EXPORT_JSON_SHORT)
+        apply_a11y(self.btn_export_json, strings.A11Y_EXPORT_JSON)
+        self.btn_export_json.setEnabled(False)
+        self.btn_export_json.clicked.connect(self._export_json)
         self.btn_delete = QPushButton(strings.BTN_DELETE)
         apply_a11y(self.btn_delete, strings.A11Y_HISTORY_DELETE)
         self.btn_delete.setEnabled(False)
@@ -85,6 +89,7 @@ class HistoryScreen(QWidget):
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         btns.addWidget(self.btn_reopen)
         btns.addWidget(self.btn_export)
+        btns.addWidget(self.btn_export_json)
         btns.addWidget(self.btn_delete)
         btns.addStretch(1)
         lay.addLayout(btns)
@@ -101,6 +106,7 @@ class HistoryScreen(QWidget):
         has_row = self._selected_id() is not None
         self.btn_reopen.setEnabled(has_row)
         self.btn_export.setEnabled(has_row)
+        self.btn_export_json.setEnabled(has_row)
         self.btn_delete.setEnabled(has_row)
         if has_row:
             self.lbl_status.setText("")
@@ -189,27 +195,14 @@ class HistoryScreen(QWidget):
             return
         aid = self._selected_id()
         assert aid is not None
-        from imageguard.services.report_service import ReportService
-        default_name = f"report_{aid[:8]}.md"
-        save_path, _ = QFileDialog.getSaveFileName(
-            self, "Xuất báo cáo phân tích", default_name, "Markdown (*.md)"
-        )
-        if not save_path:
+        _run_export_dialog(self, self._svc.store, aid, kind="markdown")
+
+    def _export_json(self) -> None:
+        if not self._need_selection():
             return
-        rep_svc = ReportService(self._svc.store)
-        try:
-            res = rep_svc.export_markdown(aid, Path(save_path))
-        except Exception as e:  # noqa: BLE001 - ranh giới UI: báo lỗi cho người dùng, không crash
-            QMessageBox.warning(self, "Xuất thất bại",
-                                f"Không xuất được báo cáo:\n{sanitize_exception_text(e)}")
-            return
-        if not res:
-            QMessageBox.warning(self, "Xuất thất bại",
-                                "Không đọc được report.json hoặc không ghi được file đích.")
-            return
-        QMessageBox.information(
-            self, "Thành công", f"Đã xuất báo cáo phân tích thành công:\n{save_path}"
-        )
+        aid = self._selected_id()
+        assert aid is not None
+        _run_export_dialog(self, self._svc.store, aid, kind="json")
 
 
 class AnalysisDetailDialog(QDialog):
@@ -235,6 +228,10 @@ class AnalysisDetailDialog(QDialog):
         btn_exp = QPushButton(strings.BTN_EXPORT_REPORT_SHORT)
         btn_exp.clicked.connect(self._export)
         top_h.addWidget(btn_exp)
+        btn_exp_json = QPushButton(strings.BTN_EXPORT_JSON_SHORT)
+        apply_a11y(btn_exp_json, strings.A11Y_EXPORT_JSON)
+        btn_exp_json.clicked.connect(self._export_json)
+        top_h.addWidget(btn_exp_json)
         lay.addLayout(top_h)
         methods_host = QWidget()
         methods_lay = QVBoxLayout(methods_host)
@@ -308,24 +305,45 @@ class AnalysisDetailDialog(QDialog):
         self.canvas.set_image(img)
 
     def _export(self) -> None:
-        from imageguard.services.report_service import ReportService
-        default_name = f"report_{self._aid[:8]}.md"
-        save_path, _ = QFileDialog.getSaveFileName(
-            self, "Xuất báo cáo phân tích", default_name, "Markdown (*.md)"
+        _run_export_dialog(self, self._svc.store, self._aid, kind="markdown")
+
+    def _export_json(self) -> None:
+        _run_export_dialog(self, self._svc.store, self._aid, kind="json")
+
+
+def _run_export_dialog(parent: QWidget, store, aid: str, *, kind: str) -> None:
+    from imageguard.services.report_service import ReportService
+
+    if kind == "json":
+        default_name = f"report_{aid[:8]}.json"
+        file_filter = "JSON (*.json)"
+        fn_name = "export_json"
+    else:
+        default_name = f"report_{aid[:8]}.md"
+        file_filter = "Markdown (*.md)"
+        fn_name = "export_markdown"
+    save_path, _ = QFileDialog.getSaveFileName(
+        parent, "Xuất báo cáo phân tích", default_name, file_filter
+    )
+    if not save_path:
+        return
+    rep_svc = ReportService(store)
+    try:
+        res = getattr(rep_svc, fn_name)(aid, Path(save_path))
+    except Exception as e:  # noqa: BLE001 - ranh giới UI: báo lỗi cho người dùng, không crash
+        QMessageBox.warning(
+            parent,
+            "Xuất thất bại",
+            f"Không xuất được báo cáo:\n{sanitize_exception_text(e)}",
         )
-        if not save_path:
-            return
-        rep_svc = ReportService(self._svc.store)
-        try:
-            res = rep_svc.export_markdown(self._aid, Path(save_path))
-        except Exception as e:  # noqa: BLE001 - ranh giới UI: báo lỗi cho người dùng, không crash
-            QMessageBox.warning(self, "Xuất thất bại",
-                                f"Không xuất được báo cáo:\n{sanitize_exception_text(e)}")
-            return
-        if not res:
-            QMessageBox.warning(self, "Xuất thất bại",
-                                "Không đọc được report.json hoặc không ghi được file đích.")
-            return
-        QMessageBox.information(
-            self, "Thành công", f"Đã xuất báo cáo phân tích thành công:\n{save_path}"
+        return
+    if not res:
+        QMessageBox.warning(
+            parent,
+            "Xuất thất bại",
+            "Không đọc được report.json hoặc không ghi được file đích.",
         )
+        return
+    QMessageBox.information(
+        parent, "Thành công", f"Đã xuất báo cáo phân tích thành công:\n{save_path}"
+    )

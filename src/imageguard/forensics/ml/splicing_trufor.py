@@ -25,6 +25,7 @@ bản quyền phi thương mại học thuật GRIP-UNINA; thiếu file trả ``
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from functools import lru_cache
@@ -128,6 +129,133 @@ def preprocess_trufor(
     rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32) / 256.0
     tensor = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None], dtype=np.float32)
     return tensor, (oh, ow, rh, rw)
+
+
+def _cfg_int(cfg: ThresholdSet, section: str, key: str, default: int) -> int:
+    try:
+        return int(cfg.value(section, key))
+    except KeyError:
+        return default
+
+
+def _grid_positions(length: int, win: int, stride: int) -> list[int]:
+    """Sinh danh sách tọa độ bắt đầu 1D phủ kín ``[0, length)`` với cửa sổ ``win``."""
+    if length <= win:
+        return [0]
+    pos = list(range(0, max(1, length - win), stride))
+    last = length - win
+    if not pos or pos[-1] != last:
+        pos.append(last)
+    return pos
+
+
+def compute_tile_grid(
+    h: int,
+    w: int,
+    tile_size: int = 512,
+    stride: int = 384,
+    max_tiles: int = 9,
+) -> tuple[list[tuple[int, int, int, int]], float]:
+    """Tính lưới ô trượt ``(y0, x0, y1, x1)`` và hệ số tỉ lệ ``work_scale``.
+
+    Khi tổng số ô ở độ phân giải 1:1 ``<= max_tiles``, giữ nguyên ``work_scale = 1.0``.
+    Khi ảnh quá lớn (vượt ``max_tiles``), co đều tối thiểu đủ để số ô ``<= max_tiles``.
+    """
+    tile = max(64, (int(tile_size) // 32) * 32)
+    step = max(32, min(tile, (int(stride) // 32) * 32))
+    cap = max(1, int(max_tiles))
+    ys = _grid_positions(h, tile, step)
+    xs = _grid_positions(w, tile, step)
+    work_scale = 1.0
+    sh, sw = h, w
+    if len(ys) * len(xs) > cap:
+        est = math.sqrt(cap / float(len(ys) * len(xs)))
+        work_scale = min(1.0, max(min(tile / float(max(h, 1)), tile / float(max(w, 1))), est * 0.98))
+        for _ in range(12):
+            sh = max(min(h, tile), round(h * work_scale))
+            sw = max(min(w, tile), round(w * work_scale))
+            ys = _grid_positions(sh, tile, step)
+            xs = _grid_positions(sw, tile, step)
+            if len(ys) * len(xs) <= cap or work_scale <= 0.1:
+                break
+            work_scale *= 0.90
+    boxes = [(y0, x0, min(sh, y0 + tile), min(sw, x0 + tile)) for y0 in ys for x0 in xs]
+    return boxes, float(work_scale)
+
+
+def _tile_blend_window(th: int, tw: int) -> np.ndarray:
+    """Cửa sổ cosine 2D giảm mượt trọng số ở mép ô chồng lấn."""
+    wy = 0.5 - 0.5 * np.cos(np.linspace(0.0, 2.0 * math.pi, th, endpoint=False, dtype=np.float32))
+    wx = 0.5 - 0.5 * np.cos(np.linspace(0.0, 2.0 * math.pi, tw, endpoint=False, dtype=np.float32))
+    w2d = np.outer(np.maximum(wy, 0.10), np.maximum(wx, 0.10))
+    return np.ascontiguousarray(w2d, dtype=np.float32)
+
+
+def _infer_tiled(
+    bgr: np.ndarray,
+    *,
+    tile_size: int,
+    stride: int,
+    max_tiles: int,
+    cancel: threading.Event | None = None,
+) -> tuple[np.ndarray | None, np.ndarray | None, list[float], bool, float]:
+    """Chạy TruFor theo lưới ô 512×512 chồng lấn để bảo toàn chi tiết ghép nhỏ."""
+    oh, ow = bgr.shape[:2]
+    tile = max(64, (int(tile_size) // 32) * 32)
+    boxes, work_scale = compute_tile_grid(oh, ow, tile_size=tile, stride=stride, max_tiles=max_tiles)
+    sh = max((y1 for _y0, _x0, y1, _x1 in boxes), default=oh)
+    sw = max((x1 for _y0, _x0, _y1, x1 in boxes), default=ow)
+    work = (
+        cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        if (sh, sw) != (oh, ow)
+        else bgr
+    )
+    prob_acc = np.zeros((sh, sw), dtype=np.float32)
+    conf_acc = np.zeros((sh, sw), dtype=np.float32)
+    weight_acc = np.zeros((sh, sw), dtype=np.float32)
+    win_cache: dict[tuple[int, int], np.ndarray] = {}
+    tile_scores: list[float] = []
+    for y0, x0, y1, x1 in boxes:
+        if cancelled(cancel):
+            return None, None, tile_scores, True, work_scale
+        crop = work[y0:y1, x0:x1]
+        ch, cw = crop.shape[:2]
+        ph = max(0, tile - ch)
+        pw = max(0, tile - cw)
+        padded = (
+            cv2.copyMakeBorder(crop, 0, ph, 0, pw, cv2.BORDER_REFLECT_101)
+            if (ph > 0 or pw > 0)
+            else crop
+        )
+        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32) / 256.0
+        tensor = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None], dtype=np.float32)
+        tmap_pad, cmap_pad, det = infer_trufor(tensor)
+        tile_scores.append(float(det))
+        key = (ch, cw)
+        win = win_cache.get(key)
+        if win is None:
+            win = _tile_blend_window(ch, cw)
+            win_cache[key] = win
+        prob_acc[y0:y1, x0:x1] += tmap_pad[:ch, :cw] * win
+        conf_acc[y0:y1, x0:x1] += cmap_pad[:ch, :cw] * win
+        weight_acc[y0:y1, x0:x1] += win
+
+    w_safe = np.maximum(weight_acc, 1e-6)
+    prob_work = prob_acc / w_safe
+    conf_work = conf_acc / w_safe
+    if (sh, sw) != (oh, ow):
+        prob_full = cv2.resize(prob_work, (ow, oh), interpolation=cv2.INTER_LINEAR)
+        conf_full = cv2.resize(conf_work, (ow, oh), interpolation=cv2.INTER_LINEAR)
+    else:
+        prob_full = prob_work
+        conf_full = conf_work
+    return (
+        np.clip(prob_full.astype(np.float32), 0.0, 1.0),
+        np.clip(conf_full.astype(np.float32), 0.0, 1.0),
+        tile_scores,
+        False,
+        work_scale,
+    )
 
 
 def infer_trufor(
@@ -271,6 +399,9 @@ class SplicingTruFor:
         fake_thresh = float(cfg.value("splicing_trufor", "fake_thresh"))
         real_thresh = float(cfg.value("splicing_trufor", "real_thresh"))
         mask_thresh = float(cfg.value("splicing_trufor", "mask_thresh"))
+        tile_size = _cfg_int(cfg, "splicing_trufor", "tile_size", 512)
+        tile_stride = _cfg_int(cfg, "splicing_trufor", "tile_stride", 384)
+        max_tiles = _cfg_int(cfg, "splicing_trufor", "max_tiles", 9)
 
         tensor, (orig_h, orig_w, rh, rw) = preprocess_trufor(doc.array, max_side=max_side)
         if cancelled(cancel):
@@ -282,7 +413,7 @@ class SplicingTruFor:
                 {**evidence, "unavailable_reason": "cancelled"},
             )
         try:
-            tmap_pad, cmap_pad, det_score = infer_trufor(tensor)
+            tmap_pad, cmap_pad, global_det_score = infer_trufor(tensor)
         except Exception as exc:  # noqa: BLE001 - inference boundary
             return self._done(
                 Verdict.ERROR,
@@ -301,6 +432,46 @@ class SplicingTruFor:
             prob_full = prob_crop
             conf_full = conf_crop
         prob_full = np.clip(prob_full.astype(np.float32), 0.0, 1.0)
+        det_score = float(global_det_score)
+
+        tiled_mode = False
+        tiles_evaluated = 0
+        tile_max_det: float | None = None
+        tile_work_scale = 1.0
+        if max(orig_h, orig_w) > max_side and max_tiles > 0:
+            try:
+                tile_prob, tile_conf, tile_scores, was_cancelled, tile_work_scale = _infer_tiled(
+                    doc.array,
+                    tile_size=tile_size,
+                    stride=tile_stride,
+                    max_tiles=max_tiles,
+                    cancel=cancel,
+                )
+            except Exception:  # noqa: BLE001 - fallback cleanly to global bucket
+                tile_prob = None
+                tile_conf = None
+                tile_scores = []
+                was_cancelled = False
+            if was_cancelled:
+                return self._done(
+                    Verdict.INCONCLUSIVE,
+                    None,
+                    t0,
+                    ["cancelled", *lim],
+                    {**evidence, "unavailable_reason": "cancelled"},
+                )
+            if tile_prob is not None and tile_scores:
+                tiled_mode = True
+                tiles_evaluated = len(tile_scores)
+                tile_max_det = float(max(tile_scores))
+                prob_full = np.maximum(prob_full, tile_prob)
+                if tile_conf is not None:
+                    conf_full = np.maximum(conf_full, tile_conf)
+                tile_area_frac = float(np.mean(tile_prob >= mask_thresh))
+                if (
+                    tile_max_det >= fake_thresh and tile_area_frac >= 0.002
+                ) or tile_max_det < fake_thresh:
+                    det_score = max(det_score, tile_max_det)
 
         verdict = verdict_for_score(det_score, fake_thresh, real_thresh)
         mask: np.ndarray | None = None
@@ -317,6 +488,11 @@ class SplicingTruFor:
             {
                 "model_available": True,
                 "det_score": round(det_score, 6),
+                "global_det_score": round(float(global_det_score), 6),
+                "tile_max_det_score": round(tile_max_det, 6) if tile_max_det is not None else None,
+                "tiles_evaluated": tiles_evaluated,
+                "tiled_mode": tiled_mode,
+                "tile_work_scale": round(float(tile_work_scale), 4),
                 "max_pixel_prob": round(float(prob_full.max()), 4),
                 "mean_confidence": round(float(conf_full.mean()), 4),
                 "tampered_area_frac": round(tampered_area_frac, 6),

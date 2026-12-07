@@ -142,7 +142,10 @@ LBL_PARAMS_GROUP = "Tham số"
 
 BTN_ENHANCE_RUN = "Tăng cường"
 BTN_EXPORT_REPORT = "Xuất báo cáo (Markdown)"
+BTN_EXPORT_JSON = "Xuất báo cáo (JSON)…"
 BTN_EXPORT_REPORT_SHORT = "Xuất báo cáo"
+BTN_EXPORT_JSON_SHORT = "Xuất JSON"
+A11Y_EXPORT_JSON = "Xuất báo cáo phân tích sang tệp JSON"
 BTN_EXPORT_ENHANCED = "Xuất ảnh tăng cường (PNG)"
 BTN_REFRESH = "Làm mới"
 
@@ -153,6 +156,8 @@ FMT_OVERLAY_SKIP_DIMS = (
 OVERLAY_MASK_FMT = "Lớp phủ vùng — {label}"
 OVERLAY_HEATMAP_FMT = "Bản đồ nhiệt — {label}"
 OVERLAY_PAIRS_FMT = "Cặp điểm nối — {label}"
+OVERLAY_FUSED_UNION = "Mặt nạ hợp nhất (Union — mọi bộ dò)"
+OVERLAY_FUSED_INTERSECT = "Mặt nạ đồng thuận (Intersection — trùng khớp)"
 # Giữ tên cũ — trỏ sang format mới (placeholder {label}, không phải method id).
 FMT_OVERLAY_MASK = OVERLAY_MASK_FMT
 FMT_OVERLAY_HEATMAP = OVERLAY_HEATMAP_FMT

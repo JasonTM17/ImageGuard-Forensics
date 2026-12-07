@@ -1462,18 +1462,33 @@ class VideoDeepfakeScanner:
         return f"{cls._ts_value(index, fps):.1f}".replace(".", ",")
 
     def _aggregate(self, report: VideoScanReport) -> Verdict:
-        """Verdict tổng thận trọng — xét toàn bộ khung đã quét."""
+        """Verdict tổng thận trọng k-of-N (ADR-016) — xét toàn bộ khung đã quét."""
         frames = report.frame_results
         if not frames:
             return Verdict.INCONCLUSIVE
-        any_susp = any(fr.verdict is Verdict.SUSPICIOUS_INDICATION for fr in frames)
-        if any_susp:
-            report.suspicious_frame_indices = [
-                fr.frame_index
-                for fr in frames
-                if fr.verdict is Verdict.SUSPICIOUS_INDICATION
-            ]
+        susp_indices = [
+            fr.frame_index
+            for fr in frames
+            if fr.verdict is Verdict.SUSPICIOUS_INDICATION
+        ]
+        report.suspicious_frame_indices = susp_indices
+        try:
+            min_susp = max(1, int(self.cfg.value("video_scan", "min_suspicious_frames")))
+        except KeyError:
+            min_susp = 2
+        try:
+            min_n = max(1, int(self.cfg.value("video_scan", "min_frames_for_k_of_n")))
+        except KeyError:
+            min_n = 6
+        required_k = min_susp if len(frames) >= min_n else 1
+        if len(susp_indices) >= required_k:
             return Verdict.SUSPICIOUS_INDICATION
+        if susp_indices:
+            report.limitations.append(
+                f"chỉ có {len(susp_indices)}/{len(frames)} khung vượt ngưỡng "
+                f"(cần tối thiểu {required_k} khung theo k-of-N ADR-016) — giữ kết luận ở mức chưa đủ cơ sở"
+            )
+            return Verdict.INCONCLUSIVE
         all_na = report.face_coverage == 0.0 and all(
             fr.outcomes
             and all(o.verdict is Verdict.NOT_APPLICABLE for o in fr.outcomes)

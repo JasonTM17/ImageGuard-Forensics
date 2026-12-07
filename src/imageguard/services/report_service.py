@@ -54,6 +54,23 @@ class ReportService:
             return out_path
         return self.store.abs_path(f"{analysis_id}/report.md")
 
+    def export_json(self, analysis_id: str,
+                    out_path: Path | None = None) -> Path | None:
+        """Xuất bản sao report.json đã đọc lại từ ArtifactStore ra tệp đích."""
+        rep = self.read_report_json(analysis_id)
+        if rep is None:
+            return None
+        canonical = self.store.root.resolve() / self.store.rel_path(analysis_id, "report.json")
+        self._guard_export_destination(canonical, canonical)
+        if out_path is None:
+            return self.store.abs_path(f"{analysis_id}/report.json")
+        out_path = Path(out_path)
+        self._guard_export_destination(out_path, canonical)
+        data = json.dumps(rep, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+        if out_path.resolve() != canonical:
+            self._write_external(out_path, data, canonical)
+        return out_path
+
     def _guard_export_destination(self, destination: Path, canonical: Path) -> None:
         target = destination.resolve()
         artifacts_root = self.store.root.resolve()

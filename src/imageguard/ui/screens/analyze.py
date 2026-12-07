@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from imageguard.core.errors import ErrorResult
 from imageguard.core.models import ForensicReport, ImageDocument
 from imageguard.forensics.fusion import deepfake_screening_detail
+from imageguard.forensics.localize.fusion_masks import fuse_masks
 from imageguard.forensics.localize.heatmap import overlay_mask
 from imageguard.ingest.session_reference import SessionReferenceStore
 from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
@@ -317,11 +318,18 @@ class AnalyzeScreen(QWidget):
         self.overlay_box.currentIndexChanged.connect(self._apply_overlay)
         self.overlay_box.hide()
         rl.addWidget(self.overlay_box)
+        export_row = QHBoxLayout()
         self.btn_export = QPushButton(strings.BTN_EXPORT_REPORT)
         apply_a11y(self.btn_export, strings.A11Y_ANALYZE_EXPORT)
         self.btn_export.clicked.connect(self._export_report)
         self.btn_export.hide()
-        rl.addWidget(self.btn_export)
+        self.btn_export_json = QPushButton(strings.BTN_EXPORT_JSON)
+        apply_a11y(self.btn_export_json, strings.A11Y_EXPORT_JSON)
+        self.btn_export_json.clicked.connect(self._export_json)
+        self.btn_export_json.hide()
+        export_row.addWidget(self.btn_export, 1)
+        export_row.addWidget(self.btn_export_json, 1)
+        rl.addLayout(export_row)
 
         self.btn_send_enhance = QPushButton(strings.BTN_SEND_TO_ENHANCE)
         self.btn_send_enhance.setEnabled(False)
@@ -674,6 +682,7 @@ class AnalyzeScreen(QWidget):
         self.overlay_box.blockSignals(False)
         self.overlay_box.hide()
         self.btn_export.hide()
+        self.btn_export_json.hide()
         for i in reversed(range(self.cards_layout.count())):
             item = self.cards_layout.itemAt(i)
             w = item.widget() if item else None
@@ -696,6 +705,8 @@ class AnalyzeScreen(QWidget):
             not running and self._deepfake_model_path is not None
         )
         self.btn_run.setEnabled(not running and self._path is not None)
+        self.btn_export.setEnabled(not running and self._report is not None)
+        self.btn_export_json.setEnabled(not running and self._report is not None)
         self.btn_send_enhance.setEnabled(not running and self._path is not None)
         self.btn_cancel.setEnabled(running)
         self._refresh_ref_status()
@@ -851,6 +862,7 @@ class AnalyzeScreen(QWidget):
         }
         best_mask_idx: int | None = None
         best_mask_rank = 99
+        valid_binary_masks = []
         for m in methods:
             self.cards_layout.addWidget(MethodCard(m))
             label = strings.METHOD_LABEL.get(m.method.value, m.method.value)
@@ -859,6 +871,8 @@ class AnalyzeScreen(QWidget):
                 self.overlay_box.addItem(
                     strings.OVERLAY_MASK_FMT.format(label=label), ("mask", m)
                 )
+                if bool(m.mask.any()):
+                    valid_binary_masks.append(m.mask)
                 if m.verdict.value == "suspicious_indication" and bool(m.mask.any()):
                     rank = mask_priority.get(m.method.value, 3)
                     if rank < best_mask_rank:
@@ -872,6 +886,23 @@ class AnalyzeScreen(QWidget):
                 self.overlay_box.addItem(
                     strings.OVERLAY_PAIRS_FMT.format(label=label), ("pairs", m)
                 )
+        if len(valid_binary_masks) >= 2:
+            doc_shape = self._doc.array.shape[:2] if self._doc is not None else None
+            shaped_masks = [
+                msk for msk in valid_binary_masks
+                if doc_shape is None or msk.shape[:2] == doc_shape
+            ]
+            if len(shaped_masks) >= 2:
+                union_mask = fuse_masks(shaped_masks, mode="any", close_k=5)
+                if union_mask is not None and bool(union_mask.any()):
+                    self.overlay_box.addItem(
+                        strings.OVERLAY_FUSED_UNION, ("fused_mask", union_mask)
+                    )
+                inter_mask = fuse_masks(shaped_masks, mode="all", close_k=3)
+                if inter_mask is not None and bool(inter_mask.any()):
+                    self.overlay_box.addItem(
+                        strings.OVERLAY_FUSED_INTERSECT, ("fused_mask", inter_mask)
+                    )
         self.cards_layout.addStretch(1)
         if best_mask_idx is not None:
             self.overlay_box.setCurrentIndex(best_mask_idx)
@@ -910,7 +941,10 @@ class AnalyzeScreen(QWidget):
         self.banner.show()
         self._populate_result_overlays(out.methods)
         self.overlay_box.show()
+        self.btn_export.setEnabled(True)
         self.btn_export.show()
+        self.btn_export_json.setEnabled(True)
+        self.btn_export_json.show()
         self._apply_overlay()
         if self._cancel_event is not None and self._cancel_event.is_set():
             self.lbl_status.setText(strings.STATUS_ANALYZE_CANCELLED)
@@ -926,6 +960,12 @@ class AnalyzeScreen(QWidget):
         self.btn_send_enhance.setEnabled(False)
 
     def _export_report(self) -> None:
+        self._export_report_file("markdown")
+
+    def _export_json(self) -> None:
+        self._export_report_file("json")
+
+    def _export_report_file(self, kind: str) -> None:
         if self._report is None:
             return
         from PySide6.QtWidgets import QFileDialog, QMessageBox
@@ -933,15 +973,22 @@ class AnalyzeScreen(QWidget):
         from imageguard.services.report_service import ReportService
 
         stem = self._path.stem if self._path else "image"
-        default_name = f"report_{stem}_{self._report.report_id[:8]}.md"
+        if kind == "json":
+            default_name = f"report_{stem}_{self._report.report_id[:8]}.json"
+            file_filter = "JSON (*.json)"
+            fn_name = "export_json"
+        else:
+            default_name = f"report_{stem}_{self._report.report_id[:8]}.md"
+            file_filter = "Markdown (*.md)"
+            fn_name = "export_markdown"
         save_path, _ = QFileDialog.getSaveFileName(
-            self, "Xuất báo cáo phân tích", default_name, "Markdown (*.md)"
+            self, "Xuất báo cáo phân tích", default_name, file_filter
         )
         if not save_path:
             return
         rep_svc = ReportService(self._svc.store)
         try:
-            res = rep_svc.export_markdown(self._report.report_id, Path(save_path))
+            res = getattr(rep_svc, fn_name)(self._report.report_id, Path(save_path))
         except Exception as e:  # noqa: BLE001 - ranh giới UI: báo lỗi cho người dùng
             QMessageBox.warning(
                 self,
@@ -964,6 +1011,15 @@ class AnalyzeScreen(QWidget):
     def _build_overlay_pixmap(self, kind: str, m, shape: tuple[int, int]):
         """Tạo ``(QPixmap, alpha)`` cho một overlay đã kiểm tra kích thước."""
         assert self._doc is not None
+        if kind == "fused_mask" and m is not None:
+            arr = m
+            valid = arr.shape[:2] == shape and (
+                arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] == 1)
+            )
+            if not valid:
+                return None, "mask", arr.shape
+            blend = overlay_mask(self._doc.array, arr, color=(255, 0, 180), alpha=0.42)
+            return (ndarray_to_qpixmap(blend), 1.0), "mask", arr.shape
         if kind == "mask" and m.mask is not None:
             arr = m.mask
             valid = arr.shape[:2] == shape and (
@@ -1016,11 +1072,15 @@ class AnalyzeScreen(QWidget):
         except ValueError:
             built = None
             label_kind = "heatmap" if kind == "heat" else kind
-            arr = (
-                m.heatmap
-                if kind == "heat"
-                else (m.mask if kind == "mask" else m.evidence.get("pairs_image"))
-            )
+            if kind == "fused_mask":
+                arr = m
+                label_kind = "mask"
+            elif kind == "heat":
+                arr = m.heatmap
+            elif kind == "mask":
+                arr = m.mask
+            else:
+                arr = m.evidence.get("pairs_image")
             dims = arr.shape if arr is not None else ()
         if built is False:
             self.lbl_err.setText("")

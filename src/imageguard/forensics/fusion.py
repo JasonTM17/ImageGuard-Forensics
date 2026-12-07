@@ -115,19 +115,34 @@ def deepfake_screening_detail(results: list[AlgorithmResult]) -> str:
     return "không đủ điều kiện sàng lọc; xem từng phương pháp."
 
 
+_SPATIAL_SPLICING_CORROBORATORS = {
+    MethodName.COPY_MOVE_BLOCK,
+    MethodName.ELA,
+    MethodName.NOISE_INCONSISTENCY,
+    MethodName.NOISE_LOCAL,
+    MethodName.FREQUENCY_ANALYSIS,
+    MethodName.SPLICING_CUES,
+    MethodName.SPLICING_TRUFOR,
+}
+
+
 def combine(
     results: list[AlgorithmResult],
+    *,
+    policy: str = "any",
 ) -> tuple[Verdict, list[str], list[str]]:
     """Kết hợp verdict nhiều method — không gộp điểm số.
 
-    Bỏ NOT_APPLICABLE; ERROR → warning, không fusion. **Chỉ cần một**
-    SUSPICIOUS_INDICATION trong ``usable`` → overall SUSPICIOUS (copy-move
-    hoặc ML deepfake có thể đẩy overall). Nếu mọi method usable đều
-    NO_INDICATION → NO_INDICATION.
-    Còn lại INCONCLUSIVE; ≥2 aux INCONCLUSIVE → ghi ``aux_corroboration``.
-
-    Trả ``(verdict, signals, warnings)`` — ``signals`` liệt kê method đóng góp.
+    Bỏ NOT_APPLICABLE; ERROR → warning, không fusion.
+    - ``policy="any"`` (mặc định giữ nguyên contract): ≥1 SUSPICIOUS_INDICATION
+      trong ``usable`` → overall SUSPICIOUS.
+    - ``policy="corroborated"``: nếu CHỈ MỘT MÌNH ``copy_move_keypoint`` báo
+      SUSPICIOUS giữa ≥2 method khả dụng mà không có method nào khác đồng thuận
+      (SUSPICIOUS hoặc spatial/splicing cue ở INCONCLUSIVE), hạ overall xuống
+      INCONCLUSIVE để giảm false positive đơn lẻ (~21,36% trên CASIA gốc).
     """
+    if policy not in {"any", "corroborated"}:
+        raise ValueError(f"Unsupported fusion policy: {policy!r}")
     signals: list[str] = []
     warnings: list[str] = []
     active = [r for r in results if r.verdict != Verdict.NOT_APPLICABLE]
@@ -142,6 +157,32 @@ def combine(
         r.method.value for r in usable if r.verdict == Verdict.SUSPICIOUS_INDICATION
     ]
     if suspicious:
+        if (
+            policy == "corroborated"
+            and set(suspicious) == {MethodName.COPY_MOVE_KEYPOINT.value}
+            and len(usable) >= 2
+        ):
+            corroborated = any(
+                r.method is not MethodName.COPY_MOVE_KEYPOINT
+                and not r.evidence.get("cue_unavailable")
+                and (
+                    (
+                        r.method not in AUX_METHODS
+                        and r.verdict in {Verdict.SUSPICIOUS_INDICATION, Verdict.INCONCLUSIVE}
+                    )
+                    or (
+                        r.method in _SPATIAL_SPLICING_CORROBORATORS
+                        and r.verdict == Verdict.INCONCLUSIVE
+                    )
+                )
+                for r in usable
+            )
+            if not corroborated:
+                signals.append(f"uncorroborated_keypoint: {MethodName.COPY_MOVE_KEYPOINT.value}")
+                warnings.append(
+                    "copy_move_keypoint cảnh báo đơn lẻ chưa được bộ dò khác xác nhận — hạ INCONCLUSIVE"
+                )
+                return Verdict.INCONCLUSIVE, signals, warnings
         signals.extend(suspicious)
         return Verdict.SUSPICIOUS_INDICATION, signals, warnings
 
@@ -162,3 +203,10 @@ def combine(
     if not usable:
         warnings.append("không method nào chạy được — toàn NOT_APPLICABLE/ERROR")
     return Verdict.INCONCLUSIVE, signals, warnings
+
+
+def combine_corroborated(
+    results: list[AlgorithmResult],
+) -> tuple[Verdict, list[str], list[str]]:
+    """Alias tiện lợi cho ``combine(results, policy='corroborated')``."""
+    return combine(results, policy="corroborated")

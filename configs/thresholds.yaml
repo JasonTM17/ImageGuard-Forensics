@@ -120,6 +120,9 @@ splicing_trufor:
   real_thresh: { value: 0.35, source: "calibrated — ranh giới dưới vùng xám của TruFor det_score (ADR-050)", range: [0.05, 0.6] }
   mask_thresh: { value: 0.50, source: "calibrated — ngưỡng nhị phân hóa bản đồ xác suất pixel đạt Mean Pixel F1=0,9910 (ADR-050)", range: [0.2, 0.85] }
   max_side: { value: 512, unit: px, source: "default — cạnh bucket cố định (512×512 / 384×512 / 512×384) giữ tốc độ CPU ~1,7s và tránh CUDA JIT lặp lại", range: [256, 1024] }
+  tile_size: { value: 512, unit: px, source: "default — kích thước ô trượt 1:1 (chia hết 32) cho ảnh lớn hơn max_side nhằm giữ nguyên Noiseprint++ (ADR-053)", range: [256, 512] }
+  tile_stride: { value: 384, unit: px, source: "default — bước trượt chồng lấn 25% giữa các ô 512x512 để loại bỏ vết biên (ADR-053)", range: [128, 512] }
+  max_tiles: { value: 9, unit: tiles, source: "default — giới hạn tối đa số ô suy luận mỗi ảnh (0 = tắt tiled, chỉ chạy global bucket) (ADR-053)", range: [0, 36] }
 
 # Heuristic exploration only. These defaults have NOT been calibrated on a
 # labeled real/deepfake dataset; changing them does not establish accuracy.
@@ -177,6 +180,8 @@ video_scan:
   temporal_pulse_jitter_low: { value: 1.54, source: "calibrated:mp4v-420-pulse-20261203 — real mp4v 1.411, neural 1.691, Poisson 1.848", range: [1.0, 3.0] }
   temporal_pulse_jitter_high: { value: 1.86, source: "calibrated:mp4v-420-pulse-20261203 — bão hòa lệch nhịp màu Lab má vs nền (FakeCatcher)", range: [1.2, 4.0] }
   temporal_promote_thresh: { value: 0.60, source: "calibrated:mp4v-420-20261203 — ngưỡng đẩy SUSPICIOUS trên khung 4:2:0 có xác nhận chuỗi thời gian", range: [0.3, 1.0] }
+  min_suspicious_frames: { value: 2, unit: frames, source: "calibrated:ADR-016-k-of-N — yêu cầu ít nhất k khung SUSPICIOUS khi video lấy mẫu >= min_frames_for_k_of_n khung để dập báo nhầm 1 khung đơn lẻ (ADR-053)", range: [1, 10] }
+  min_frames_for_k_of_n: { value: 6, unit: frames, source: "default — clip ngắn < 6 khung giữ k=1 để không bỏ sót video ngắn (ADR-053)", range: [2, 48] }
 
 deepfake_physics:
   fake_thresh: { value: 0.60, source: "calibrated:native-cfa-srm-20261202 — 0% FPR trên burst/video camera thật, 100% TPR trên HyperSwap/GFPGAN/InSwapper lossless", range: [0.3, 1.0] }
