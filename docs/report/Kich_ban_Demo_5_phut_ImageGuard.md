@@ -6,7 +6,7 @@ Tài liệu tóm tắt thao tác thực hành tại buổi báo cáo trước gi
 
 ## 0. Kiểm tra trước giờ lên trình bày (30 giây)
 
-Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuard Forensics` để tự động kiểm tra nhanh phần cứng/ONNX rồi mở GUI, hoặc mở PowerShell chạy:
+Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuard_Forensics` để tự động kiểm tra nhanh phần cứng/ONNX rồi mở GUI, hoặc mở PowerShell chạy:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\demo_preflight.py --smoke-live --camera 0
@@ -67,7 +67,7 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
 ## Phút 3:30 – 4:30 | Demo 3: Tạo Copy-Move ngay trên ảnh Camera USB & Kiểm chứng SIFT / Block-DCT
 
 1. **Cách nhanh ngay tại phòng bảo vệ (Live Copy-Move):** Hướng Camera USB xuống mặt bàn/tài liệu có hoa văn hoặc ảnh vừa chụp → bấm **Chụp & Tạo Copy-Move trên ảnh thật** trong `LiveDemoStudioDialog` (hoặc dùng **Mục 6** trong *Tạo kịch bản ảnh mẫu…*). Hệ thống tự trích vùng giàu gradient kết cấu, nhân bản dịch vị trí và cho `SIFT Keypoint + RANSAC` cùng `Block-DCT` bắt ngay cặp vùng sao chép (vẽ các đường nối khớp màu xanh trên ảnh đối chứng).
-2. **Đối chứng ảnh chuẩn nghiên cứu (`CoMoFoD`):** Mở thêm mẫu thực tế **`028_F.png`**, chạy preset **Mặc định (3)** (`SIFT Keypoint`, `Block-DCT`, `ELA`), chuyển đổi mục **Lớp phủ (Overlay)** giữa *Mặt nạ vùng* / *Cặp khớp điểm* / *Bản đồ nhiệt* và xuất **Báo cáo Markdown**.
+2. **Đối chứng ảnh chuẩn nghiên cứu (`CoMoFoD` / Cắt ghép / Batch):** Mở thêm mẫu thực tế **`028_F.png`** (hoặc ảnh cắt ghép khác nguồn với `TruFor`), thử preset **Mặc định (3)** (`SIFT Keypoint`, `Block-DCT`, `ELA` kèm JPEG Ghost) hoặc bật **Xác nhận chéo Keypoint** (`--fusion-policy corroborated` để hạ cảnh báo SIFT đơn độc). Chuyển đổi mục **Lớp phủ (Overlay)** (*Mặt nạ vùng* / *Mặt nạ hợp nhất* / *Cặp khớp điểm* / *Bản đồ nhiệt*, kèm thanh **Colorbar TruFor `[0,00..1,00]`**), kéo thanh **Rèm so sánh** trước/sau ngay trên canvas, thử nút **Quét thư mục…** xuất nhanh CSV/JSON, rồi xuất **Báo cáo Markdown (`report.md`)** và **JSON (`report.json`)**.
 
 ---
 
@@ -77,7 +77,7 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
    - **Tab Lịch sử:** Phiên vừa phân tích được lưu trong `SQLite WAL` cùng mã băm `SHA-256`.
    - **Tab Thống kê:** Thống kê tổng hợp số lượng ca và phân bố kết luận.
    - **Tab Cài đặt:** Cây tham số tập trung `configs/thresholds.yaml` dạng chỉ đọc có nguồn trích dẫn khoa học từng ngưỡng.
-2. **Câu chốt khi thầy hỏi về giới hạn:** *"Hệ thống xuất kết luận sàng lọc dấu hiệu kỹ thuật theo hợp đồng 5 trạng thái (`NOT_APPLICABLE / ERROR / NO_INDICATION / INCONCLUSIVE / SUSPICIOUS_INDICATION`) để hỗ trợ chuyên gia kiểm chứng, tuyệt đối không khẳng định xác suất thật/giả tuyệt đối. `deepfake_physics` đọc pixel gốc; JPEG/MP4 nén 4:2:0 mạnh làm mất vết CFA nên trần verdict bị hạ — swap nén q≤70 vẫn có thể lọt, và đó là giới hạn đã đo, không nới ngưỡng. Song song ở nhánh nghiên cứu GPU ngoại tuyến, mô hình `SBI + NPR` (`EfficientNet-B0` 6 kênh) đã nâng AUC nhận diện trên ảnh số nén/mờ/xoay đa danh tính từ `0,465–0,582` lên **`0,8500`** (`0,7037` cross-generator `InSwapper-128`), nhưng chưa gộp vào production vì còn lệch miền trên webcam mờ (`0,5324`) và ảnh màn hình CoC (`0,5625`)."*
+2. **Câu chốt khi thầy hỏi về giới hạn:** *"Hệ thống xuất kết luận sàng lọc dấu hiệu kỹ thuật theo hợp đồng 5 trạng thái (`NOT_APPLICABLE / ERROR / NO_INDICATION / INCONCLUSIVE / SUSPICIOUS_INDICATION`) để hỗ trợ chuyên gia kiểm chứng, tuyệt đối không khẳng định xác suất thật/giả tuyệt đối. Về miền vật lý: `deepfake_physics` đọc nhiễu cảm biến Bayer CFA nên video/ảnh nén `4:2:0` mạnh làm mất vết CFA; hệ thống khắc phục lỗ hổng này bằng **`deepfake_effort` (ICML 2025 CLIP ViT-L/14 SVD)** đạt **`Video AUC = 1,0000`** trên 12 clip webcam `4:2:0`, **`AUC = 0,9864`** trên `JPEG Q60` (`0/39 FPR`, tối đa 4 khuôn mặt kèm mặt nạ BiSeNet-19), kết hợp **`splicing_trufor` (tiled 1:1)** định vị cắt ghép liên ảnh (`Mean Pixel F1 = 0,9910`) và kiểm toán `EXIF thumbnail / DQT / C2PA marker (non-cryptographic) / JPEG Ghost`. Ở nhánh nghiên cứu, `SBI + NPR` (`EfficientNet-B0` 6 kênh) đạt `AUC = 0,8500` trên ảnh nén/mờ số thuần nhưng vẫn giữ ở chế độ tùy chọn để tránh lệch miền trên webcam mờ (`0,5324`) và ảnh màn hình CoC (`0,5625`)."*
 
 ---
 
