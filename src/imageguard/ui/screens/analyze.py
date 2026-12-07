@@ -181,6 +181,10 @@ class AnalyzeScreen(QWidget):
         self.chk_dfmc.setChecked(False)
         self.chk_dfens = QCheckBox(strings.METHOD_LABEL["deepfake_ensemble"])
         self.chk_dfens.setChecked(False)
+        self.chk_dfsbi = QCheckBox(strings.METHOD_LABEL["deepfake_sbi"])
+        self.chk_dfsbi.setChecked(False)
+        self.chk_dfeffort = QCheckBox(strings.METHOD_LABEL["deepfake_effort"])
+        self.chk_dfeffort.setChecked(False)
         self.chk_aigen = QCheckBox(strings.METHOD_LABEL["aigen_cues"])
         self.chk_aigen.setChecked(False)
         self._deepfake_screening_checks = {
@@ -189,7 +193,11 @@ class AnalyzeScreen(QWidget):
             "deepfake_screen": self.chk_dfscreen,
             "deepfake_ensemble": self.chk_dfens,
         }
-        for check in (*self._deepfake_screening_checks.values(), self.chk_dfmc):
+        for check in (
+            *self._deepfake_screening_checks.values(),
+            self.chk_dfeffort,
+            self.chk_dfmc,
+        ):
             check.toggled.connect(
                 lambda _checked, check=check: self._automatic_deepfake_checks.discard(
                     check
@@ -209,6 +217,8 @@ class AnalyzeScreen(QWidget):
             ("deepfake_screen_coc", self.chk_dfscreen),
             ("deepfake_multicam", self.chk_dfmc),
             ("deepfake_ensemble", self.chk_dfens),
+            ("deepfake_sbi", self.chk_dfsbi),
+            ("deepfake_effort", self.chk_dfeffort),
             ("aigen_cues", self.chk_aigen),
         )
         for i, (method_key, c) in enumerate(method_checks):
@@ -483,6 +493,8 @@ class AnalyzeScreen(QWidget):
             "splicing": self.chk_spl,
             "deepfake": self.chk_df,
             "deepfake_multicam": self.chk_dfmc,
+            "deepfake_sbi": self.chk_dfsbi,
+            "deepfake_effort": self.chk_dfeffort,
             "aigen_cues": self.chk_aigen,
             **self._deepfake_screening_checks,
         }
@@ -521,6 +533,17 @@ class AnalyzeScreen(QWidget):
                 check.setChecked(True)
                 self._automatic_deepfake_checks.add(check)
                 enabled_any = True
+        try:
+            from imageguard.forensics.ml import deepfake_effort as _dfe
+
+            if _dfe.model_integrity_error() is None and not self.chk_dfeffort.isChecked():
+                self.chk_dfeffort.setChecked(True)
+                self._automatic_deepfake_checks.add(self.chk_dfeffort)
+                enabled_any = True
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).debug("Effort auto-enable skipped", exc_info=True)
         if enabled_any:
             self.lbl_status.setText(strings.DEEPFAKE_AUTO_ENABLED)
 
@@ -649,6 +672,8 @@ class AnalyzeScreen(QWidget):
         ("chk_dfscreen", "deepfake_screen"),
         ("chk_dfmc", "deepfake_multicam"),
         ("chk_dfens", "deepfake_ensemble"),
+        ("chk_dfsbi", "deepfake_sbi"),
+        ("chk_dfeffort", "deepfake_effort"),
         ("chk_aigen", "aigen_cues"),
     )
 
@@ -716,6 +741,8 @@ class AnalyzeScreen(QWidget):
             "deepfake_ensemble": 1,
             "deepfake_screen_coc": 2,
             "deepfake_ml": 3,
+            "deepfake_effort": 2,
+            "deepfake_sbi": 4,
         }
         best_mask_idx: int | None = None
         best_mask_rank = 99

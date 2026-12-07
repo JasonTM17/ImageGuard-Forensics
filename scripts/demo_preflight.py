@@ -18,7 +18,9 @@ from imageguard.evaluation.face_swap_demo import (
     synthesize_face_swap_file,
 )
 from imageguard.forensics.ml import (
+    deepfake_effort,
     deepfake_genconvit,
+    deepfake_sbi,
     deepfake_screen_coc,
     face_detect,
 )
@@ -81,6 +83,20 @@ def _check_environment_and_models() -> bool:
         "Hợp lệ (SHA-256 khớp)" if c_err is None else f"Cảnh báo: {c_err}",
     )
 
+    sbi_err = deepfake_sbi.model_integrity_error()
+    _print_row(
+        "PASS" if sbi_err is None else "WARN",
+        "SBI EfficientNet-B0 (deepfake_sbi)",
+        "Hợp lệ (SHA-256 khớp)" if sbi_err is None else f"Tùy chọn: {sbi_err}",
+    )
+
+    eff_err = deepfake_effort.model_integrity_error()
+    _print_row(
+        "PASS" if eff_err is None else "WARN",
+        "Effort CLIP ViT-L/14 (effort)",
+        "Hợp lệ (SHA-256 khớp)" if eff_err is None else f"Tùy chọn: {eff_err}",
+    )
+
     naf = model_root() / "models" / "deblurring_nafnet_2025may.onnx"
     _print_row(
         "PASS" if naf.is_file() else "WARN",
@@ -95,7 +111,8 @@ def _check_environment_and_models() -> bool:
     neural_items = (
         ("ArcFace w600k_r50 (Identity)", ns.ARCFACE_PATH, ns.ARCFACE_MIN_BYTES),
         ("InSwapper-128 (Identity Swap)", ns.inswapper_path(), 100 * 1024 * 1024),
-        ("HyperSwap-256 (Recon Swap)", ns.HYPER_PATH, ns.HYPER_MIN_BYTES),
+        ("HyperSwap-256 (Recon Swap)", ns.hyperswap_path(), ns.HYPER_MIN_BYTES),
+        ("FaceDancer-256 (Expression Swap)", ns.FACEDANCER_PATH, ns.FACEDANCER_MIN_BYTES),
         ("BiSeNet-19 (Face Parsing)", ns.BISENET_PATH, ns.BISENET_MIN_BYTES),
         ("XSeg (Occlusion Mask)", ns.XSEG_PATH, ns.XSEG_MIN_BYTES),
         ("2DFAN-4 (68-pt Landmarks/TPS)", ns.FAN68_PATH, ns.FAN68_MIN_BYTES),

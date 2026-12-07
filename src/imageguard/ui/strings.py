@@ -48,6 +48,8 @@ METHOD_LABEL = {
     "deepfake_physics": "Deepfake Vật lý Cảm biến — CFA/SRM & Phổ FFT",
     "deepfake_multicam": "Đối chiếu Đa Camera — Danh tính & Cảm biến chéo",
     "deepfake_ensemble": "Nhận diện Deepfake tổng hợp (ensemble nhiều mô hình)",
+    "deepfake_sbi": "Deepfake SBI — tự hoà trộn (model học sâu)",
+    "deepfake_effort": "Deepfake Effort — CLIP ViT-L/14 SVD (4:2:0 video)",
     "aigen_cues": "Dấu hiệu ảnh sinh bởi AI (phổ & nhiễu)",
     "deepfake": "Dấu hiệu Deepfake / AI",
 }

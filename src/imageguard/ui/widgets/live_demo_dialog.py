@@ -74,6 +74,9 @@ from imageguard.ui.widgets.camera_utils import (
     draw_live_hud,
     format_camera_label,
     friendly_camera_names,
+    load_preferred_camera,
+    resolve_camera_index,
+    save_preferred_camera,
 )
 from imageguard.ui.widgets.image_canvas import ndarray_to_qpixmap
 
@@ -82,6 +85,7 @@ _DEMO_COMPARE_METHODS = [
     "deepfake",
     "deepfake_ml",
     "deepfake_screen",
+    "deepfake_effort",
     "deepfake_ensemble",
 ]
 _DEMO_SCREEN_METHODS = [
@@ -99,6 +103,7 @@ _METHOD_SHORT = (
     ("deepfake_cues", "DeepfakeCues (6 trụ cột)"),
     ("deepfake_ml", "GenConViT-ED (ML)"),
     ("deepfake_screen_coc", "CoC Xception (Màn hình)"),
+    ("deepfake_effort", "Effort CLIP ViT-L/14"),
     ("deepfake_ensemble", "Ensemble hợp nhất"),
 )
 _PLATE_BAR_SHORT = (
@@ -106,6 +111,7 @@ _PLATE_BAR_SHORT = (
     ("deepfake_cues", "6 trụ cột DIP"),
     ("deepfake_ml", "GenConViT-ED"),
     ("deepfake_screen_coc", "CoC Xception"),
+    ("deepfake_effort", "Effort CLIP L/14"),
     ("deepfake_ensemble", "Ensemble hợp nhất"),
 )
 _COPYMOVE_SHORT = (
@@ -228,6 +234,7 @@ def _extract_primary_mask(
         if mode == "copymove"
         else (
             "deepfake_physics",
+            "deepfake_effort",
             "deepfake_ensemble",
             "deepfake_screen_coc",
             "deepfake_ml",
@@ -477,19 +484,29 @@ class LiveDemoStudioDialog(QDialog):
         burst_row.addWidget(self.spin_burst_frames)
         burst_row.addWidget(QLabel("Engine:"))
         self.cmb_burst_engine = QComboBox()
+        from imageguard.evaluation.neural_swap import (
+            facedancer_available,
+            neural_swap_error,
+        )
+
         self.cmb_burst_engine.addItem(
             "Neural AI — Khớp mặt tối đa (InSwapper-128)", "neural"
         )
         self.cmb_burst_engine.addItem(
             "Neural AI — Tái tạo nét cao (HyperSwap-256)", "neural_hyperswap"
         )
+        if facedancer_available():
+            self.cmb_burst_engine.addItem(
+                "Neural AI — Giữ biểu cảm & biên mượt (FaceDancer-256)",
+                "neural_facedancer",
+            )
         self.cmb_burst_engine.addItem("Classical (Laplacian + Giữ kính)", "poisson")
-        from imageguard.evaluation.neural_swap import neural_swap_error
 
         if neural_swap_error() is None:
             self.cmb_burst_engine.setCurrentIndex(0)
         else:
-            self.cmb_burst_engine.setCurrentIndex(2)
+            p_idx = self.cmb_burst_engine.findData("poisson")
+            self.cmb_burst_engine.setCurrentIndex(max(0, p_idx))
         self.cmb_burst_engine.setToolTip(
             "Dùng cho Live Viewfinder, F5 Face-Swap, F9 Burst và F10 Đa Camera. "
             "InSwapper-128 (boost=2) khớp danh tính mặt nguồn cao nhất (cos_src "
@@ -710,12 +727,24 @@ class LiveDemoStudioDialog(QDialog):
         indices = list(range(max(2, len(names))))[:4]
         for idx in indices:
             self.cmb_camera.addItem(format_camera_label(idx, names), idx)
+        # Khôi phục lựa chọn đã lưu; fallback tử tế nếu thiết bị vắng mặt.
+        preferred = load_preferred_camera(0)
+        chosen, fell_back = resolve_camera_index(preferred, indices)
+        pos = self.cmb_camera.findData(chosen)
+        if pos >= 0:
+            self.cmb_camera.setCurrentIndex(pos)
+        if fell_back:
+            self._show_error(
+                f"Camera đã lưu (index={preferred}) không còn khả dụng; "
+                f"tạm dùng index={chosen}. Cắm lại thiết bị hoặc chọn nguồn khác."
+            )
 
     def _current_camera_index(self) -> int:
         data = self.cmb_camera.currentData()
         return int(data) if isinstance(data, int) else 0
 
     def _on_camera_changed(self, *_args) -> None:
+        save_preferred_camera(self._current_camera_index())
         self.stop_live_preview()
 
     def _on_donor_or_engine_changed(self, *_args) -> None:
@@ -784,14 +813,19 @@ class LiveDemoStudioDialog(QDialog):
 
     def _selected_swap_goal(self) -> str:
         val = str(self.cmb_burst_engine.currentData() or "poisson")
-        return "reconstruction" if val == "neural_hyperswap" else "identity"
+        if val == "neural_hyperswap":
+            return "reconstruction"
+        if val == "neural_facedancer":
+            return "expression"
+        return "identity"
 
     def _selected_engine(self) -> str:
         val = str(self.cmb_burst_engine.currentData() or "poisson")
-        if val in ("neural", "neural_hyperswap"):
+        if val in ("neural", "neural_hyperswap", "neural_facedancer"):
             from imageguard.evaluation.neural_swap import neural_swap_error
 
-            if neural_swap_error() is None:
+            model_check = "facedancer" if val == "neural_facedancer" else None
+            if neural_swap_error(model_check) is None:
                 return "neural"
         return "poisson"
 
@@ -896,7 +930,7 @@ class LiveDemoStudioDialog(QDialog):
                 if self._closed:
                     return
                 if use_rt:
-                    rt = self._get_realtime_swapper(source_path)
+                    rt = self._get_realtime_swapper(source_path, goal=swap_goal)
                     swapped_out, meta = rt.swap(snap)
                     if swapped_out is None:
                         swapped_out = None
@@ -943,8 +977,20 @@ class LiveDemoStudioDialog(QDialog):
             self._live_comp = FaceTrackerCompositor()
         return self._live_comp
 
-    def _get_realtime_swapper(self, source_path: Path):
-        rt = self._live_rt_swappers.get(str(source_path))
+    def _get_realtime_swapper(self, source_path: Path, *, goal: str | None = None):
+        from imageguard.evaluation.neural_swap import neural_swap_error
+
+        eff_goal = goal or self._selected_swap_goal()
+        goal_map = {
+            "identity": "inswapper",
+            "reconstruction": "hyperswap",
+            "expression": "facedancer",
+        }
+        want_model = goal_map.get(eff_goal, "inswapper")
+        if neural_swap_error(want_model) is not None:
+            want_model = "hyperswap" if want_model != "hyperswap" else "inswapper"
+        cache_key = f"{want_model}:{source_path}"
+        rt = self._live_rt_swappers.get(cache_key)
         if rt is None:
             from imageguard.evaluation.realtime_swap import RealtimeFaceSwapper
 
@@ -952,8 +998,15 @@ class LiveDemoStudioDialog(QDialog):
             bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
             if bgr is None:
                 raise ValueError("Không giải mã được tệp ảnh mặt nguồn.")
-            rt = RealtimeFaceSwapper(bgr)
-            self._live_rt_swappers[str(source_path)] = rt
+            rt = RealtimeFaceSwapper(
+                bgr,
+                model=want_model,
+                boost=1,
+                use_xseg=False,
+                use_laplacian=False,
+                detect_max_side=480,
+            )
+            self._live_rt_swappers[cache_key] = rt
         return rt
 
     def _apply_live_swap(self, frame: np.ndarray) -> tuple[np.ndarray, str]:
@@ -1205,7 +1258,11 @@ class LiveDemoStudioDialog(QDialog):
         self.stop_live_preview()
         frame_count = int(self.spin_burst_frames.value())
         raw_engine = str(self.cmb_burst_engine.currentData() or "poisson")
-        engine = "neural" if raw_engine in ("neural", "neural_hyperswap") else "poisson"
+        engine = (
+            "neural"
+            if raw_engine in ("neural", "neural_hyperswap", "neural_facedancer")
+            else "poisson"
+        )
         swap_goal = self._selected_swap_goal()
         if engine == "neural":
             from imageguard.evaluation.neural_swap import neural_swap_error
@@ -1282,20 +1339,28 @@ class LiveDemoStudioDialog(QDialog):
         raw_src = np.fromfile(str(source_path), dtype=np.uint8)
         donor_bgr = cv2.imdecode(raw_src, cv2.IMREAD_COLOR)
         if engine == "neural":
-            goal_lbl = (
-                "InSwapper-128 (Identity)"
-                if swap_goal == "identity"
-                else "HyperSwap-256"
-            )
+            from imageguard.evaluation.neural_swap import gfpgan_available
+
+            goal_lbl = {
+                "identity": "InSwapper-128 (Identity)",
+                "reconstruction": "HyperSwap-256",
+                "expression": "FaceDancer-256 (Biểu cảm)",
+            }.get(swap_goal, "Neural")
             emit_prog(
                 35,
-                f"Bước 2/4 — Tổng hợp gắn mặt Deepfake Neural {goal_lbl} (boost=2)…",
+                f"Bước 2/4 — Tổng hợp gắn mặt Deepfake Neural {goal_lbl}…",
             )
+            from imageguard.evaluation.swap_goals import DEFAULT_NEURAL_SWAP_KWARGS
+
             swapper, prepared, def_boost = self._get_neural_swapper_and_source(
                 source_path, goal=swap_goal
             )
             fake_bgr, meta = swapper.swap(
-                orig_bgr, prepared, boost=def_boost, enhance=False
+                orig_bgr,
+                prepared,
+                boost=def_boost,
+                enhance=gfpgan_available(),
+                **DEFAULT_NEURAL_SWAP_KWARGS,
             )
             ok_f, enc_f = cv2.imencode(".png", fake_bgr)
             if not ok_f:
@@ -2116,7 +2181,7 @@ class LiveDemoStudioDialog(QDialog):
     def _extract_physics_heatmap(
         by_fake: dict[str, AlgorithmResult],
     ) -> np.ndarray | None:
-        for hm_key in ("deepfake_physics", "deepfake_ensemble"):
+        for hm_key in ("deepfake_physics", "deepfake_effort", "deepfake_ensemble"):
             cand_r = by_fake.get(hm_key)
             if cand_r is not None and cand_r.heatmap is not None:
                 return cand_r.heatmap

@@ -80,5 +80,7 @@ ALL_ANALYZE_METHODS: tuple[str, ...] = (
     "deepfake_screen",
     "deepfake_multicam",
     "deepfake_ensemble",
+    "deepfake_sbi",
+    "deepfake_effort",
     "aigen_cues",
 )

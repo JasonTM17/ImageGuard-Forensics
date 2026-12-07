@@ -102,6 +102,17 @@ class MethodCard(QFrame):
                 if result.method is MethodName.DEEPFAKE_CUES
                 else f"score = {result.score:.4g}"
             )
+            if (
+                result.method is MethodName.DEEPFAKE_ENSEMBLE
+                and result.evidence.get("promoted_from_member") == "deepfake_physics"
+            ):
+                phys_ev = result.evidence.get("physics_corroborator")
+                phys_sc = phys_ev.get("score") if isinstance(phys_ev, dict) else None
+                if isinstance(phys_sc, (int, float)):
+                    score_text = (
+                        f"{score_text} (tổng hợp ML; đẩy nghi vấn bởi "
+                        f"Vật lý CFA/SRM = {float(phys_sc):.2f})"
+                    )
             score_lbl = QLabel(f"{score_text}\n({result.score_definition})")
             score_lbl.setWordWrap(True)
             lay.addWidget(score_lbl)
@@ -359,12 +370,38 @@ def _deepfake_ensemble_context_lines(evidence: dict | None) -> list[str]:
     return lines
 
 
+def _deepfake_sbi_context_lines(evidence: dict | None) -> list[str]:
+    """Diễn giải detector SBI: điểm và ngưỡng vận hành."""
+    if not evidence or evidence.get("face_detected") is False:
+        return []
+    prob = evidence.get("fake_prob")
+    if not isinstance(prob, (int, float)):
+        return []
+    thr = evidence.get("fake_thresh")
+    thr_txt = f" ≥ {float(thr):.2f}" if isinstance(thr, (int, float)) else ""
+    return [f"SBI fake_prob = {float(prob):.3f}{thr_txt} · crop 68 mốc, nề 1/8"]
+
+
+def _deepfake_effort_context_lines(evidence: dict | None) -> list[str]:
+    """Diễn giải detector Effort CLIP ViT-L/14 (ICML 2025): điểm và ngưỡng vận hành."""
+    if not evidence or evidence.get("face_detected") is False:
+        return []
+    prob = evidence.get("fake_prob")
+    if not isinstance(prob, (int, float)):
+        return []
+    thr = evidence.get("fake_thresh")
+    thr_txt = f" ≥ {float(thr):.2f}" if isinstance(thr, (int, float)) else ""
+    return [f"Effort CLIP ViT-L/14 fake_prob = {float(prob):.3f}{thr_txt} · 4:2:0/swap SVD"]
+
+
 def _method_context_lines(result: AlgorithmResult) -> list[str]:
     builders = {
         MethodName.DEEPFAKE_CUES: _deepfake_context_lines,
         MethodName.DEEPFAKE_ENSEMBLE: _deepfake_ensemble_context_lines,
         MethodName.DEEPFAKE_PHYSICS: _deepfake_physics_context_lines,
         MethodName.DEEPFAKE_MULTICAM: _deepfake_multicam_context_lines,
+        MethodName.DEEPFAKE_SBI: _deepfake_sbi_context_lines,
+        MethodName.DEEPFAKE_EFFORT: _deepfake_effort_context_lines,
     }
     fn = builders.get(result.method)
     return fn(result.evidence) if fn is not None else []

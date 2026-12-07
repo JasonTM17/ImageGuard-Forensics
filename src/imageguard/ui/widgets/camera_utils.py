@@ -28,6 +28,43 @@ def format_camera_label(index: int, names: list[str] | None = None) -> str:
     return f"[{idx}] Camera #{idx}"
 
 
+def _settings():
+    from PySide6.QtCore import QSettings
+
+    return QSettings("ImageGuard", "Forensics")
+
+
+def load_preferred_camera(default: int = 0) -> int:
+    """Đọc lựa chọn camera người dùng đã lưu (QSettings); mặc định ``default``."""
+    try:
+        val = _settings().value("live/camera_index", default)
+        return int(val)
+    except Exception:  # noqa: BLE001 - hỏng config thì về mặc định, không crash
+        return int(default)
+
+
+def save_preferred_camera(index: int) -> None:
+    """Lưu lựa chọn camera để lần mở sau giữ nguyên nguồn."""
+    try:
+        _settings().setValue("live/camera_index", int(index))
+    except Exception:  # noqa: BLE001 - không lưu được thì bỏ qua, không crash
+        pass
+
+
+def resolve_camera_index(preferred: int, available: list[int]) -> tuple[int, bool]:
+    """Chọn camera: ưu tiên ``preferred`` nếu còn trong ``available``.
+
+    Trả ``(index_chọn, đã_fallback)``. Nếu preferred vắng mặt (rút USB, đổi cổng),
+    fallback về thiết bị khả dụng đầu tiên và báo để UI thông báo tử tế.
+    """
+    avail = [int(i) for i in available]
+    if not avail:
+        return int(preferred), True
+    if int(preferred) in avail:
+        return int(preferred), False
+    return avail[0], True
+
+
 def _hud_font(size: int = 14) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     for p in (
         Path("C:/Windows/Fonts/segoeui.ttf"),

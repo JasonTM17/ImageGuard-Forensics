@@ -57,10 +57,18 @@ _VIDEO_METHOD_KEYS: tuple[tuple[str, str], ...] = (
     ("deepfake_ml", strings.METHOD_LABEL["deepfake_ml"]),
     ("deepfake_screen", strings.METHOD_LABEL["deepfake_screen_coc"]),
     ("deepfake_ensemble", strings.METHOD_LABEL["deepfake_ensemble"]),
+    ("deepfake_sbi", strings.METHOD_LABEL["deepfake_sbi"]),
+    ("deepfake_effort", strings.METHOD_LABEL["deepfake_effort"]),
 )
+# Method có model vẫn phải được người dùng chọn chủ động (chưa đo/hiệu chuẩn trên video).
+# Effort (ICML 2025) đã vượt Promotion Gate trên video 4:2:0 (Video AUC=1,0000, 0% FPR)
+# nên được bật mặc định khi file ONNX hợp lệ.
+_OPT_IN_VIDEO_SPECS = frozenset({"deepfake_sbi"})
 _ONNX_SPEC_MODULES = {
     "deepfake_ml": "imageguard.forensics.ml.deepfake_genconvit",
     "deepfake_screen": "imageguard.forensics.ml.deepfake_screen_coc",
+    "deepfake_sbi": "imageguard.forensics.ml.deepfake_sbi",
+    "deepfake_effort": "imageguard.forensics.ml.deepfake_effort",
 }
 _PREVIEW_MAX_W = 420
 
@@ -221,11 +229,43 @@ class _VideoScanWorker(QRunnable):
 
 
 def _draw_frame_overlay(bgr: np.ndarray, boxes: list, suspicious: bool) -> np.ndarray:
-    """Vẽ hộp mặt lên bản copy khung; màu cam khi khung nghi vấn."""
+    """Khoanh vùng khuôn mặt trên bản copy khung; phủ vùng bầu dục mờ màu cam/đỏ khi nghi vấn."""
     out = bgr.copy()
-    color = (71, 168, 255) if suspicious else (80, 190, 80)  # BGR
+    if not boxes:
+        return out
+    color = (45, 110, 255) if suspicious else (80, 190, 80)  # BGR
+    ih, iw = out.shape[:2]
+    if suspicious:
+        tint = out.copy()
+        for x, y, w, h in boxes:
+            cx, cy = round(x + w * 0.5), round(y + h * 0.5)
+            rx, ry = max(4, round(w * 0.44)), max(4, round(h * 0.50))
+            cv2.ellipse(tint, (cx, cy), (rx, ry), 0.0, 0.0, 360.0, (30, 50, 235), -1)
+        out = cv2.addWeighted(out, 0.78, tint, 0.22, 0.0)
     for x, y, w, h in boxes:
         cv2.rectangle(out, (x, y), (x + w, y + h), color, 2)
+        if suspicious:
+            corner = max(6, min(w, h) // 5)
+            for cx0, cy0, dx, dy in (
+                (x, y, 1, 1),
+                (x + w, y, -1, 1),
+                (x, y + h, 1, -1),
+                (x + w, y + h, -1, -1),
+            ):
+                cv2.line(out, (cx0, cy0), (cx0 + dx * corner, cy0), (0, 220, 255), 3)
+                cv2.line(out, (cx0, cy0), (cx0, cy0 + dy * corner), (0, 220, 255), 3)
+            label_y = max(16, y - 6)
+            if ih >= 48 and iw >= 80:
+                cv2.putText(
+                    out,
+                    "NGHI VAN DEEPFAKE",
+                    (max(2, x), label_y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48,
+                    (0, 220, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
     return out
 
 
@@ -296,7 +336,7 @@ class VideoDeepfakeDialog(QDialog):
         for i, (spec, label) in enumerate(_VIDEO_METHOD_KEYS):
             chk = QCheckBox(label)
             available = _model_available(spec)
-            chk.setChecked(available)
+            chk.setChecked(available and spec not in _OPT_IN_VIDEO_SPECS)
             chk.setEnabled(available)
             if not available:
                 chk.setToolTip(strings.VIDEO_MODEL_MISSING.format(spec=spec))
