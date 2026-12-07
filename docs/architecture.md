@@ -60,9 +60,14 @@ src/imageguard/
                keypoint/   detectors.py matchers.py pipeline.py …
                block/      dct_blocks.py pipeline.py voting.py …
                auxiliary/  ela.py noise_map.py noise_local.py freq_view.py
-                           splicing.py deepfake_cues.py meta_report.py
-               ml/         face_detect.py deepfake_genconvit.py
-                           deepfake_screen_coc.py
+                           splicing.py deepfake_cues.py aigen_cues.py
+                           learned_deepfake.py meta_report.py
+               ml/         face_detect.py ort_runtime.py
+                           deepfake_effort.py deepfake_sbi.py sbi_crop.py
+                           deepfake_physics.py deepfake_genconvit.py
+                           deepfake_screen_coc.py deepfake_ensemble.py
+                           multi_camera_forensics.py liveportrait/engine.py
+               video/      scan.py (quét khung + cache thành viên ensemble + temporal 4:2:0)
                localize/   fusion_masks.py heatmap.py
   enhancement/ derive.py nafnet.py
   ingest/      folder.py commands.py config.py custody.py http_pull.py camera.py
@@ -76,12 +81,13 @@ src/imageguard/
   storage/     db.py artifacts.py repository.py models.py
   evaluation/  synthforge.py metrics.py runner.py comofod.py datasets.py
                robustness.py modelforge.py modelbench.py
-               blind_kernel.py enhance_ops.py enhance_metrics.py
-               enhance_study.py enhance_bootstrap.py nafnet_arm.py
-               splicing_study.py
-  ui/          app.py main_window.py workers.py strings.py a11y.py
+               neural_swap.py realtime_swap.py expression_sync.py swap_goals.py
+               face_swap_demo.py video_deepfake_demo.py tracker_compositor.py
+               deepfake_metrics.py sbi_synthesis.py …
+  ui/          app.py main_window.py workers.py strings.py method_presets.py a11y.py
                screens/  analyze.py enhance.py history.py stats.py settings.py
                widgets/  image_canvas.py verdict_panel.py camera_dialog.py
+                         video_deepfake_dialog.py live_demo_dialog.py
 configs/thresholds.yaml
 tests/
 docs/      xem README.md — chỉ mục đầy đủ

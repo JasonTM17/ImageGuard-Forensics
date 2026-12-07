@@ -125,10 +125,40 @@ Tải bằng `.\.venv\Scripts\python.exe scripts\download_neural_swap.py` (tất
 
 | Mô hình | File | Kích thước | SHA-256 (16 hex đầu) | Vai trò |
 | --- | --- | --- | --- | --- |
-| HyperSwap 1A 256 | `models/hyperswap_1a_256.onnx` | 402 742 682 B | `c0e98a8a03a238f4` | Bộ sinh hoán đổi mặt 256px (hỗ trợ strided `boost=2` → 512px) |
-| InSwapper 128 | `models/inswapper_128.onnx` | 554 253 681 B | `e4a3f08c753cb72d` | Generator fallback 128px (hỗ trợ strided `boost=2/4`) |
+| HyperSwap 1C 256 *(ưu tiên)* | `models/hyperswap_1c_256.onnx` | 402 742 682 B | `5528c2d76fe9986c` | Bộ sinh hoán đổi mặt 256px chính (`facefusion/models-3.3.0`, FP16 nội tại) |
+| HyperSwap 1A 256 *(fallback)* | `models/hyperswap_1a_256.onnx` | 402 742 682 B | `c0e98a8a03a238f4` | Bộ sinh hoán đổi mặt 256px dự phòng (hỗ trợ strided `boost=2` → 512px) |
+| FaceDancer HQ 256 | `models/facedancer_c_hq.onnx` | 90 021 564 B | *(local export)* | Generator giữ biểu cảm 256px (`felixrosberg/FaceDancer`, export TF→ONNX) |
+| FaceDancer ArcFace R50 | `models/facedancer_arcface_r50.onnx` | 161 070 434 B | *(local export)* | Backbone ArcFace R50 đồng bộ với `facedancer_c_hq.onnx` |
+| InSwapper 128 | `models/inswapper_128.onnx` | 554 253 681 B | `e4a3f08c753cb72d` | Generator ưu tiên danh tính 128px (hỗ trợ strided `boost=2/4`) |
 | ArcFace w600k_r50 | `models/w600k_r50.onnx` | 174 383 860 B | `4c06341c33c2ca1f` | Embedding danh tính 512-D cho cả hoán đổi mặt và `deepfake_multicam` |
-| GFPGAN 1.4 | `models/gfpgan_1.4.onnx` | 340 299 087 B | `accc4757b26bdb89` | Khôi phục độ nét 512px (hòa trộn 4 tầng Laplacian trên mask BiSeNet+XSeg) |
-| BiSeNet ResNet-34 | `models/bisenet_resnet_34.onnx` | 93 632 546 B | `4a0b8c958a3c9389` | Phân đoạn 19 lớp khuôn mặt (tạo mặt nạ ghép + dẫn hướng `deepfake_physics`) |
+| GFPGAN 1.4 | `models/gfpgan_1.4.onnx` | 340 299 087 B | `accc4757b26bdb89` | Khôi phục độ nét 512px (hòa trộn ROI chặt, giữ gọng kính & vi nhiễu sau enhance) |
+| BiSeNet ResNet-34 | `models/bisenet_resnet_34.onnx` | 93 632 546 B | `4a0b8c958a3c9389` | Phân đoạn 19 lớp khuôn mặt (mask ghép, `deepfake_physics` & khoanh vùng `deepfake_effort`) |
 | XSeg-1 | `models/xseg_1.onnx` | 70 324 286 B | `c4d1498b8a03b5fe` | Tách vật che khuất (gọng kính, tóc mái, tay) khỏi vùng ghép |
-| 2DFAN-4 | `models/2dfan4.onnx` | 97 904 803 B | `678c6fa539d52335` | Tinh chỉnh 68 mốc mặt (hàm/mắt/môi/lông mày) + đo EAR/MAR đa camera |
+| 2DFAN-4 | `models/2dfan4.onnx` | 97 904 803 B | `678c6fa539d52335` | Tinh chỉnh 68 mốc mặt (hàm/mắt/môi/lông mày), đo EAR/MAR & `expression_sync` |
+| LivePortrait (9 tệp) | `models/liveportrait/*` | ~1,06 GB tổng | *(KlingTeam)* | Trung tính hóa khẩu hình ảnh nguồn (`stitching_lip.onnx` + `WarpDecodeEngine`) |
+
+## 7. Effort CLIP ViT-L/14 SVD (`deepfake_effort` — ICML 2025 Spotlight) & SBI EfficientNet-B0 (`deepfake_sbi`)
+
+### 7.1 Effort CLIP ViT-L/14 SVD (`deepfake_effort`)
+
+| Mục | Giá trị |
+| --- | --- |
+| File | `models/deepfake_effort_clip_l14.onnx` |
+| Kích thước | 606 827 883 bytes (~578,7 MB, tệp đơn ONNX FP16, I/O `float32`) |
+| SHA-256 | `1fadad09e1a63878f5b9ee26a17d084180650c5cf9077531bf2412449d799a44` |
+| Nguồn checkpoint | `huggingface.co/boom2511/effort` (`effort_clip_L14_trainOn_FaceForensic.pth`) |
+| Bài báo gốc | Yan et al., *"Orthogonal Subspace Decomposition for Generalizable AI-Generated Image Detection"*, **ICML 2025 Spotlight** |
+| Runtime | `onnxruntime` (tự động chọn `CUDAExecutionProvider` ~20 ms/ảnh hoặc `CPUExecutionProvider` ~516 ms/ảnh qua `ort_runtime.py`) |
+| Tiền xử lý & Hiệu chuẩn | Crop vuông `1,15×` tâm bbox YuNet, resize `224×224` (`INTER_AREA` khi thu nhỏ, `INTER_CUBIC` khi phóng to), chuẩn hóa CLIP mean/std; `fake_thresh=0,78`, `real_thresh=0,55` (**0/39 FPR** trên 4 bộ kiểm chuẩn thực tế, **Video AUC = 1,0000** trên video 4:2:0 webcam, **AUC = 0,9864** trên JPEG Q60 — xem ADR-048 & ADR-049) |
+| Khoanh vùng | Phân đoạn đường viền mặt giải phẫu bằng BiSeNet-19 (fallback bầu dục mặt) + bản đồ nhiệt không gian `heatmap` INFERNO |
+| Licence | Chỉ dùng cho nghiên cứu / học thuật phi thương mại (trọng số huấn luyện trên FaceForensics++ & backbone CLIP) |
+
+### 7.2 SBI EfficientNet-B0 (`deepfake_sbi`)
+
+| Mục | Giá trị |
+| --- | --- |
+| File | `models/deepfake_sbi_efficientnet_b0.onnx` |
+| Kích thước | 16 034 277 bytes (~15,3 MB) |
+| SHA-256 | `699a4124d479d7e28258b2f986c7af9a0c4b782fbc90449bf7255dea39c41a40` |
+| Nguồn / Phương pháp | Tự huấn luyện theo Shiohara & Yamasaki (*Self-Blended Images*, CVPR 2022 Oral) bằng `scripts/train_sbi_detector.py` trên CelebA-HQ (`val AUC 0,9898`, chế độ tùy chọn) |
+| Licence | Chỉ dùng nghiên cứu phi thương mại (dữ liệu CelebA-HQ) |

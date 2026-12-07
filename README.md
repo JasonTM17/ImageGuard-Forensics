@@ -6,6 +6,24 @@
 
 Báo cáo cuối kỳ chính thức: [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx).
 
+### Nâng cấp chuyên sâu SOTA 2025–2026 (12/2026 — ADR-040 → ADR-049)
+
+Hệ thống Deepfake Forensics & Đối chứng Face-Swap đã được kiểm toán thực nghiệm trên phần cứng thật (RTX 3060 Laptop 6GB + CPU `.venv`) và nâng cấp toàn diện ở cả 3 nhánh:
+
+1. **Nhận diện Deepfake 4 lớp chuyên biệt + Khoanh vùng giải phẫu BiSeNet:**
+   - **`deepfake_effort` (Effort — Yan et al., ICML 2025 Spotlight, CLIP ViT-L/14 SVD ONNX FP16):** Lấp lỗ hổng video nén 4:2:0 và ảnh nén mạng xã hội (`JPEG Q85/Q75/Q60`) nơi dấu vết Bayer CFA bị phá hủy. Hợp nhất phần dư SVD hạng 1 vào 96 lớp attention `Linear`, chống răng cưa `INTER_AREA` khi thu nhỏ về `224×224`, tự động nạp `CUDAExecutionProvider` (20 ms/ảnh; CPU 0,5 s/ảnh) qua `ort_runtime.py`.
+     - **Video webcam 4:2:0 (12 clip, 144 khung):** **Video AUC = `1,0000`**, Frame AUC = `0,9597`, **0/6 báo nhầm (0,00% FPR)**.
+     - **Chịu nén mạng xã hội (`Cam_4Gen`, 21 thật + 21 giả HyperSwap):** `RAW_PNG` **20/21 (95,2%)**, `JPEG Q85` **19/21 (90,5%)**, `JPEG Q75` **20/21 (95,2%)**, `JPEG Q60` **17/21 (81,0%, AUC = `0,9864`)** — giữ chặt **0/84 báo nhầm (0,00% FPR)** ở ngưỡng hiệu chuẩn `fake_thresh = 0,78`.
+     - **Khoanh vùng trực quan:** Tự động cắt mặt nạ đường viền khuôn mặt bằng **BiSeNet-19** (không dính nền/tóc/cổ) kèm **bản đồ nhiệt INFERNO** trên `AnalyzeScreen`, `LiveDemoStudioDialog` và overlay khung cảnh báo trên `VideoDeepfakeDialog`.
+   - **`deepfake_physics` (Bayer CFA / KV-SRM / 2D-FFT):** `AUC = 1,0000` (21/21 TPR, 0/21 FPR) trên ảnh camera gốc chưa nén; tích hợp cơ chế phủ quyết chéo cùng `deepfake_effort` trên video 4:2:0 (`VideoDeepfakeScanner`: **5/5 video giả bắt trúng, 0/5 video thật báo nhầm**, gồm cả webcam mờ giá rẻ).
+   - **`deepfake_screen` (CoC Xception) & `deepfake_ensemble`:** `AUC = 0,9844` trên miền chụp lại màn hình (`CoC_Pilot`); đã khử trùng lặp suy luận thành viên theo từng khung trong `VideoDeepfakeScanner` (tái dùng `member_cache`, không chạy lặp GenConViT/CoC/Physics 2 lần) và thống nhất tăng tốc CUDA tự động cho toàn bộ 4 detector ONNX qua `src/imageguard/forensics/ml/ort_runtime.py`.
+   - **`deepfake_sbi` (Self-Blended Images EfficientNet-B0):** Detector tùy chọn tự huấn luyện, pin SHA-256.
+2. **Tối ưu Ghép mặt đối chứng 3 Engine & Realtime 720p (`12,9–19,8 FPS` GPU):**
+   - Nâng cấp generator mặc định lên **`HyperSwap 1c-256`** (`facefusion/models-3.3.0`), tích hợp đầy đủ **`FaceDancer HQ-256`** (`expression`) và **`InSwapper-128`** (`identity`), hợp nhất toàn bộ 5-pt alignment lên `umeyama_similarity()`, cắt kính trong suốt bằng XSeg + đặt `preserve_glasses`/`micrograin` sau `enhance_face`.
+   - Tối ưu `_match_local_shading` (nhanh **11×**: `32,6 → 2,98 ms`) và `_composite` bằng `cv2.blendLinear` SIMD (nhanh **15,5×**: `11,89 → 0,77 ms`, sai khác `MAD = 0,44/255`), bổ sung **`AsyncRealtimeSwapper`** 2 luồng producer/consumer: đạt **`19,77 FPS`** (`facedancer`), **`16,68 FPS`** (`hyperswap_1c`, `cos_src=0,786`), **`12,85 FPS`** (`inswapper`) ở độ phân giải 720p trên RTX 3060 Laptop 6GB.
+3. **Đồng bộ biểu cảm & khẩu hình cổng MAR (`src/imageguard/evaluation/expression_sync.py`):**
+   - `neutralize_donor_mouth_liveportrait` (chạy 1 lần/ảnh nguồn bằng `models/liveportrait/stitching_lip.onnx` + `WarpDecodeEngine`, giảm **`MAR MAE` `-67,7%`**: `0,0789 → 0,0255`, triệt tiêu rò răng trắng khi ảnh nguồn đang cười) và `sync_mouth_expression_gated` (TPS cục bộ chỉ dịch 20 mốc miệng `48:68` khi `|ΔMAR| > 0,08`, chạy sạch cả CPU & GPU, giảm `MAR MAE` `-48,7%`, nâng **`MAR corr` lên `+0,960`**).
+
 ### Phần Deepfake hiện làm được gì?
 
 Đây là nhánh **sàng lọc dấu hiệu trên vùng mặt bằng xử lí ảnh cổ điển**;
@@ -213,6 +231,9 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/dataset-strategy.md`](docs/dataset-strategy.md) | synthforge, CoMoFoD, split |
 | [`docs/evaluation-methodology.md`](docs/evaluation-methodology.md) | Metric R1–R5, runner |
 | [`docs/deepfake-evaluation.md`](docs/deepfake-evaluation.md) | Manifest, huấn luyện DIP, grouped CV, test, coverage và chống rò rỉ dữ liệu |
+| [`docs/third-party-models.md`](docs/third-party-models.md) | Danh mục đầy đủ model ONNX/PyTorch (Effort ICML 2025, SBI, GenConViT, CoC, HyperSwap 1c, FaceDancer, LivePortrait), SHA-256 & licence |
+| [`docs/decisions.md`](docs/decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-049) kèm số liệu đo thực nghiệm |
+| [`docs/deepfake-generalization-research.md`](docs/deepfake-generalization-research.md) | Nghiên cứu tổng quát hóa Deepfake (SBI, Effort, domain shift & Promotion Gate) |
 | [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md) | Quét Deepfake từng khung trên video: CLI/GUI, contract JSON, luật verdict |
 | [`docs/aigen-calibration.md`](docs/aigen-calibration.md) | Hiệu chuẩn `aigen_cues` trên bộ ảnh thật/sinh có nhãn: AUC, Youden, operating point; không tự sửa YAML |
 | [`docs/deepfake-facefit-validation-2026-12-02.md`](docs/deepfake-facefit-validation-2026-12-02.md) | Đối chứng ca trực 2026-12-02: đo face-fit (cos/drift/SSIM), vật lý detector trên swap neural, camera sống dev0/dev1 |

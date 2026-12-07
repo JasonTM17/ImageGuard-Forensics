@@ -59,7 +59,17 @@ Model phải khớp bộ trích đặc trưng và cấu hình đã dùng khi fit
      `docs/third-party-models.md`): classifier học sâu chấm crop khuôn mặt, có thể
      trả *Có dấu hiệu đáng ngờ* khi điểm vượt ngưỡng. Ảnh không có mặt → không áp dụng.
      Chỉ dùng phi thương mại (licence weights CC BY-NC 4.0).
- Mặc định tab Phân tích chạy Copy-Move keypoint + Block DCT + ELA. Mở ảnh đơn có khuôn mặt (YuNet) tự bật GenConViT, CoC Xception và ensemble. Khi chụp từ Camera hoặc bấm *Chế độ Camera / AI*, hệ thống thêm nhiễu cục bộ, phổ, splicing cues, và các detector deepfake đó — Copy-Move và deepfake ML đều có thể trả *Có dấu hiệu nghi vấn*.
+   - *Deepfake SBI - tự hoà trộn* (L3 - `deepfake_sbi`, tùy chọn): detector do đồ án
+     train trên ảnh thật theo Self-Blended Images (CVPR 2022) -
+     `scripts/train_sbi_detector.py`.
+     Cần YuNet + 2DFAN-4; thiếu model hoặc thiếu mặt → *Không áp dụng*. Chọn
+     tick để chạy; chỉ dùng phi thương mại (train trên CelebA-HQ).
+   - *Deepfake Effort — CLIP ViT-L/14 SVD (4:2:0 video)* (L3 — `deepfake_effort`,
+     tự bật khi ảnh/video có mặt và đã cài `models/deepfake_effort_clip_l14.onnx`):
+     detector ICML 2025 Spotlight chuyên trị video nén 4:2:0 và ảnh nén mạng xã hội
+     (JPEG Q85/Q75/Q60), tự sinh mặt nạ khoanh vùng giải phẫu BiSeNet-19 và bản đồ
+     nhiệt INFERNO (chỉ dùng nghiên cứu/học thuật phi thương mại — xem `docs/third-party-models.md`).
+ Mặc định tab Phân tích chạy Copy-Move keypoint + Block DCT + ELA. Mở ảnh đơn có khuôn mặt (YuNet) tự bật Physics CFA/SRM, GenConViT, CoC Xception, Effort CLIP ViT-L/14 (nếu có model) và ensemble. Khi chụp từ Camera hoặc bấm *Chế độ Camera / AI*, hệ thống thêm nhiễu cục bộ, phổ, splicing cues, và các detector deepfake đó — Copy-Move và deepfake ML đều có thể trả *Có dấu hiệu nghi vấn*.
 4. **Phân tích** — thanh progress theo stage; nút "Hủy" dừng mềm giữa
    stages (cooperative cancel).
 5. **Đọc kết quả** —

@@ -39,5 +39,9 @@ htmlcov/
 !ImageGuard.spec
 nul
 # Local verification artifacts
+.tmp_gates/
+/docs/advisory/
+/docs/research/
+/docs/evidence/*.png
 /docs/evidence/cloud_stability_2026-11-27.json
 /scripts/verify_deepfake_ml_samples.py
