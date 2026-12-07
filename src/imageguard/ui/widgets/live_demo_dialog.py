@@ -94,6 +94,7 @@ _DEMO_SCREEN_METHODS = [
     "deepfake",
     "deepfake_ml",
     "deepfake_screen",
+    "deepfake_effort",
     "deepfake_ensemble",
 ]
 _DEMO_COPYMOVE_METHODS = ["keypoint", "block", "ela"]
@@ -123,6 +124,7 @@ _SCREEN_SHORT = (
     ("deepfake_screen_coc", "CoC Xception (Màn hình)"),
     ("deepfake_physics", "Physics CFA/SRM & FFT"),
     ("deepfake_ml", "GenConViT-ED (ML)"),
+    ("deepfake_effort", "Effort CLIP ViT-L/14"),
     ("frequency_analysis", "Phân tích 2D FFT"),
     ("deepfake_cues", "DeepfakeCues (6 trụ cột)"),
     ("deepfake_ensemble", "Ensemble hợp nhất"),
@@ -143,6 +145,7 @@ class _StudioWorker(QRunnable):
         task: Callable[[Callable[[int, str], None], threading.Event], object],
     ) -> None:
         super().__init__()
+        self.setAutoDelete(False)
         self._op = op
         self._task = task
         self.cancelled = threading.Event()
@@ -276,7 +279,10 @@ class LiveDemoStudioDialog(QDialog):
         )
         self._capture_fn = capture_fn
         self._worker: _StudioWorker | None = None
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(1)
         self._closed = False
+        self._live_running = threading.Event()
 
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(85)
@@ -293,6 +299,7 @@ class LiveDemoStudioDialog(QDialog):
         self._neural_donor_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
         self._live_neural_lock = threading.Lock()
         self._live_neural_busy = False
+        self._live_neural_thread: threading.Thread | None = None
         self._live_neural_result: np.ndarray | None = None
         self._live_neural_mask: np.ndarray | None = None
         self._live_neural_prev_pts: np.ndarray | None = None
@@ -888,10 +895,12 @@ class LiveDemoStudioDialog(QDialog):
         self._live_last_ts = time.perf_counter()
         self._live_fps = 0.0
         self._live_face = None
+        self._live_running.set()
         self.btn_live.setText(strings.LIVE_DEMO_STOP)
         self._live_timer.start()
 
     def stop_live_preview(self) -> None:
+        self._live_running.clear()
         if self._live_timer.isActive():
             self._live_timer.stop()
         if self._live_cap is not None:
@@ -919,7 +928,11 @@ class LiveDemoStudioDialog(QDialog):
         from imageguard.evaluation.neural_swap import OneEuroLandmarkFilter
 
         with self._live_neural_lock:
-            if self._live_neural_busy:
+            if (
+                self._live_neural_busy
+                or self._closed
+                or not self._live_running.is_set()
+            ):
                 return
             self._live_neural_busy = True
             if self._live_euro_filter is None:
@@ -936,7 +949,7 @@ class LiveDemoStudioDialog(QDialog):
             new_pts: np.ndarray | None = None
             new_mask: np.ndarray | None = None
             try:
-                if self._closed:
+                if self._closed or not self._live_running.is_set():
                     return
                 if use_rt:
                     rt = self._get_realtime_swapper(source_path, goal=swap_goal)
@@ -959,7 +972,7 @@ class LiveDemoStudioDialog(QDialog):
                 err_msg = str(exc)
             finally:
                 with self._live_neural_lock:
-                    if not self._closed and self._live_timer.isActive():
+                    if not self._closed and self._live_running.is_set():
                         if swapped_out is not None:
                             self._live_neural_result = swapped_out
                             self._live_neural_mask = new_mask
@@ -968,7 +981,15 @@ class LiveDemoStudioDialog(QDialog):
                         self._live_neural_error = err_msg
                     self._live_neural_busy = False
 
-        threading.Thread(target=_run, daemon=True).start()
+        thread = threading.Thread(
+            target=_run, name="LiveNeuralSwapWorker", daemon=True
+        )
+        with self._live_neural_lock:
+            if self._closed or not self._live_running.is_set():
+                self._live_neural_busy = False
+                return
+            self._live_neural_thread = thread
+        thread.start()
 
     def _live_realtime_fast(self) -> bool:
         """Chế độ 'Nhanh' cho live viewfinder: HyperSwap-256 + cache mask (~2 fps
@@ -999,23 +1020,24 @@ class LiveDemoStudioDialog(QDialog):
         if neural_swap_error(want_model) is not None:
             want_model = "hyperswap" if want_model != "hyperswap" else "inswapper"
         cache_key = f"{want_model}:{source_path}"
-        rt = self._live_rt_swappers.get(cache_key)
-        if rt is None:
-            from imageguard.evaluation.realtime_swap import RealtimeFaceSwapper
+        with self._neural_cache_lock:
+            rt = self._live_rt_swappers.get(cache_key)
+            if rt is None:
+                from imageguard.evaluation.realtime_swap import RealtimeFaceSwapper
 
-            raw = np.fromfile(str(source_path), dtype=np.uint8)
-            bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
-            if bgr is None:
-                raise ValueError("Không giải mã được tệp ảnh mặt nguồn.")
-            rt = RealtimeFaceSwapper(
-                bgr,
-                model=want_model,
-                boost=1,
-                use_xseg=False,
-                use_laplacian=False,
-                detect_max_side=480,
-            )
-            self._live_rt_swappers[cache_key] = rt
+                raw = np.fromfile(str(source_path), dtype=np.uint8)
+                bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+                if bgr is None:
+                    raise ValueError("Không giải mã được tệp ảnh mặt nguồn.")
+                rt = RealtimeFaceSwapper(
+                    bgr,
+                    model=want_model,
+                    boost=1,
+                    use_xseg=False,
+                    use_laplacian=False,
+                    detect_max_side=480,
+                )
+                self._live_rt_swappers[cache_key] = rt
         return rt
 
     def _apply_live_swap(self, frame: np.ndarray) -> tuple[np.ndarray, str]:
@@ -1156,13 +1178,17 @@ class LiveDemoStudioDialog(QDialog):
             self.btn_live_copymove,
             self.btn_burst_control,
             self.btn_browse_donor,
+            self.cmb_burst_engine,
+            self.spin_burst_frames,
         ):
             w.setEnabled(not busy)
         if busy:
             self.btn_open_orig.setEnabled(False)
             self.btn_open_fake.setEnabled(False)
+            self.btn_open_enhance.setEnabled(False)
             self.btn_save_plate.setEnabled(False)
         else:
+            self.btn_open_enhance.setEnabled(self._dual_result_path is not None)
             has_comp = self._compare_result is not None
             has_cross = self._cross_result is not None
             has_burst = self._burst_paths is not None
@@ -1222,7 +1248,7 @@ class LiveDemoStudioDialog(QDialog):
         worker.signals.progress.connect(self._on_worker_progress)
         worker.signals.completed.connect(self._on_worker_done)
         self._set_busy(True)
-        QThreadPool.globalInstance().start(worker)
+        self._pool.start(worker)
 
     @Slot(int, str)
     def _on_worker_progress(self, pct: int, msg: str) -> None:
@@ -1316,6 +1342,7 @@ class LiveDemoStudioDialog(QDialog):
                     "deepfake_physics",
                     "deepfake",
                     "deepfake_ml",
+                    "deepfake_effort",
                     "deepfake_screen",
                 ],
                 engine=engine,
@@ -2093,6 +2120,16 @@ class LiveDemoStudioDialog(QDialog):
                     f"CoC Xception TB: {_fmt_m(fake, 'deepfake_screen')}",
                     f"6 trụ cột DIP TB: {_fmt_m(fake, 'deepfake')}",
                 ]
+                if (
+                    "deepfake_effort" in clean.get("mean_scores", {})
+                    or "deepfake_effort" in fake.get("mean_scores", {})
+                ):
+                    orig_lines.append(
+                        f"Effort CLIP L/14 TB: {_fmt_m(clean, 'deepfake_effort')}"
+                    )
+                    fake_lines.append(
+                        f"Effort CLIP L/14 TB: {_fmt_m(fake, 'deepfake_effort')}"
+                    )
                 fit = devices[0].get("face_fit")
                 if isinstance(fit, dict) and fit.get("cos_src") is not None:
                     cs = f"{fit['cos_src']:.3f}".replace(".", ",")
@@ -2675,18 +2712,48 @@ class LiveDemoStudioDialog(QDialog):
         self.send_to_enhance = True
         self.accept()
 
-    def done(self, result: int) -> None:
+    def _shutdown_workers(self) -> None:
+        """Dừng sạch timer, capture, thread nền và swapper trước khi đóng hộp thoại."""
         self._closed = True
-        self.stop_live_preview()
+        self._live_running.clear()
         if self._worker is not None:
             self._worker.cancelled.set()
+        self.stop_live_preview()
+        self._pool.waitForDone(3000)
+        with self._live_neural_lock:
+            thread = self._live_neural_thread
+            self._live_neural_thread = None
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=3.0)
+        with self._neural_cache_lock:
+            rt_swappers = list(self._live_rt_swappers.values())
+            self._live_rt_swappers.clear()
+            self._neural_swappers.clear()
+            self._neural_donor_cache.clear()
+        for rt in rt_swappers:
+            close_fn = getattr(rt, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "realtime swapper close ignored", exc_info=True
+                    )
+
+    def done(self, result: int) -> None:
+        self._shutdown_workers()
         self._cleanup_unselected_temp_paths()
         super().done(result)
 
+    def reject(self) -> None:
+        self._shutdown_workers()
+        super().reject()
+
     def closeEvent(self, event) -> None:
-        self._closed = True
-        self.stop_live_preview()
-        if self._worker is not None:
-            self._worker.cancelled.set()
+        self._shutdown_workers()
         self._cleanup_unselected_temp_paths()
         super().closeEvent(event)

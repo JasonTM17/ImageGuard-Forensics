@@ -151,3 +151,138 @@ def test_markdown_report_has_both_legs_and_limits(
     assert "| goc |" in md_text and "| deepfake |" in md_text
     assert "Giới hạn" in md_text and "không overclaim" in md_text
     assert payload["evidence_files"]["fake_video"].endswith(".mp4")
+
+
+def test_run_video_deepfake_control_includes_effort_and_forwards_expr_flags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Mặc định thêm ``deepfake_effort`` khi khả dụng và truyền ``neutralize_donor``/``sync_expression``."""
+    from imageguard.core.enums import Verdict
+    from imageguard.evaluation import video_deepfake_demo as vd
+    from imageguard.forensics.ml import deepfake_effort
+    from imageguard.forensics.video import VideoScanReport
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"0" * 64)
+    out_dir = tmp_path / "out"
+    captured: dict[str, object] = {}
+
+    def _fake_scan(_self, _path, *, methods, max_frames, cancel=None):
+        captured.setdefault("scan_methods", []).append(list(methods))
+        return VideoScanReport(
+            report_id="r1",
+            video_name="clip.mp4",
+            video_bytes=64,
+            width=64,
+            height=64,
+            fps=12.0,
+            total_frames=4,
+            duration_s=0.33,
+            sampled_frames=2,
+            methods=list(methods),
+            frame_results=[],
+            suspicious_frame_indices=[],
+            face_coverage=1.0,
+            overall_screening=Verdict.NO_INDICATION,
+            wall_ms=10,
+        )
+
+    def _fake_synth(
+        _video_in,
+        video_out,
+        _source_bgr,
+        *,
+        neutralize_donor=False,
+        sync_expression=False,
+        **kwargs,
+    ):
+        captured["neutralize_donor"] = neutralize_donor
+        captured["sync_expression"] = sync_expression
+        out_p = Path(video_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(b"1" * 32)
+        return {
+            "frames_total": 4,
+            "frames_with_face": 4,
+            "frames_swapped": 4,
+            "source_frames_est": 4,
+            "max_synth_frames": None,
+            "truncated": False,
+            "sample_orig": None,
+            "sample_swapped": None,
+            "sample_meta": None,
+            "cancelled": False,
+            "fps": 12.0,
+            "width": 64,
+            "height": 64,
+            "codec": "mp4v",
+            "boost": 1,
+            "video_out": str(out_p),
+        }
+
+    monkeypatch.setattr(deepfake_effort, "model_integrity_error", lambda: None)
+    monkeypatch.setattr(vd.VideoDeepfakeScanner, "scan", _fake_scan)
+    monkeypatch.setattr(vd, "synthesize_face_swap_video", _fake_synth)
+
+    payload = vd.run_video_deepfake_control(
+        vid,
+        out_dir,
+        source_bgr=np.zeros((64, 64, 3), dtype=np.uint8),
+        neutralize_donor=True,
+        sync_expression=True,
+    )
+    assert "deepfake_effort" in captured["scan_methods"][0]
+    assert "deepfake_effort" in payload["methods"]
+    assert captured["neutralize_donor"] is True
+    assert captured["sync_expression"] is True
+
+    # Khi model Effort thiếu, không đưa vào chosen_methods mặc định.
+    captured.clear()
+    monkeypatch.setattr(deepfake_effort, "model_integrity_error", lambda: "missing")
+    vd.run_video_deepfake_control(
+        vid,
+        tmp_path / "out2",
+        source_bgr=np.zeros((64, 64, 3), dtype=np.uint8),
+    )
+    assert "deepfake_effort" not in captured["scan_methods"][0]
+
+
+def test_synthesize_face_swap_video_releases_cap_on_init_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Nếu ``_init_video_swap_engine`` ném lỗi thì ``VideoCapture`` vẫn phải được release."""
+    from imageguard.evaluation import video_deepfake_demo as vd
+
+    class _FakeCap:
+        def __init__(self) -> None:
+            self.released = 0
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop: int) -> float:
+            if prop == cv2.CAP_PROP_FPS:
+                return 24.0
+            if prop in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT):
+                return 128.0
+            return 0.0
+
+        def release(self) -> None:
+            self.released += 1
+
+    fake_cap = _FakeCap()
+    monkeypatch.setattr(vd, "yunet_integrity_error", lambda: None)
+    monkeypatch.setattr(vd.cv2, "VideoCapture", lambda _p: fake_cap)
+    monkeypatch.setattr(
+        vd,
+        "_init_video_swap_engine",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("missing source face")),
+    )
+
+    with pytest.raises(ValueError, match="missing source face"):
+        vd.synthesize_face_swap_video(
+            tmp_path / "in.mp4",
+            tmp_path / "out.mp4",
+            np.zeros((64, 64, 3), dtype=np.uint8),
+        )
+    assert fake_cap.released == 1

@@ -725,6 +725,32 @@ def _validated_target_stats(target_stats: np.ndarray | None) -> np.ndarray | Non
     return arr
 
 
+def _resolve_pure_skin_region(
+    target_bgr: np.ndarray,
+    pure_skin: np.ndarray | None,
+    fallback_mask_u8: np.ndarray,
+) -> np.ndarray | None:
+    """Xác định mặt nạ bool vùng da thuần cho thống kê & hoà màu LAB."""
+    if (
+        pure_skin is not None
+        and np.asarray(pure_skin).shape[:2] == target_bgr.shape[:2]
+        and int(np.count_nonzero(pure_skin)) >= 128
+    ):
+        return np.asarray(pure_skin, dtype=bool)
+    fb = np.asarray(fallback_mask_u8) > 0
+    if not np.any(fb):
+        return None
+    ycc = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2YCrCb)
+    skin = (
+        (ycc[:, :, 1] >= 126)
+        & (ycc[:, :, 1] <= 185)
+        & (ycc[:, :, 2] >= 72)
+        & (ycc[:, :, 2] <= 135)
+    )
+    skin_fb = fb & skin
+    return skin_fb if int(np.count_nonzero(skin_fb)) >= 128 else fb
+
+
 def _match_pure_skin_lab(
     face_bgr: np.ndarray,
     target_bgr: np.ndarray,
@@ -732,6 +758,8 @@ def _match_pure_skin_lab(
     fallback_mask_u8: np.ndarray,
     alpha: float = 0.72,
     target_stats: np.ndarray | None = None,
+    *,
+    target_lab: np.ndarray | None = None,
 ) -> np.ndarray:
     """Chuyển phân bố Lab chỉ tính trên pixel da thuần (loại lông mày/mắt/môi/kính).
 
@@ -739,35 +767,29 @@ def _match_pure_skin_lab(
     làm mượt theo thời gian (EMA) — khi truyền vào, bước chuyển màu dùng đúng
     thống kê đó thay vì tính lại từ khung hiện tại, nhờ vậy tông da không nhấp
     nháy giữa các khung. ``None`` (mặc định) giữ hành vi cũ: tự tính trên
-    ``region``.
+    ``region``. ``target_lab`` tuỳ chọn cho phép tái dùng ảnh LAB đích đã tính sẵn.
     """
-    region: np.ndarray | None = None
-    if pure_skin is not None and int(np.count_nonzero(pure_skin)) >= 128:
-        region = np.asarray(pure_skin, dtype=bool)
-    else:
-        fb = np.asarray(fallback_mask_u8) > 0
-        if not np.any(fb):
-            return face_bgr
-        ycc = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2YCrCb)
-        skin = (
-            (ycc[:, :, 1] >= 126)
-            & (ycc[:, :, 1] <= 185)
-            & (ycc[:, :, 2] >= 72)
-            & (ycc[:, :, 2] <= 135)
-        )
-        skin_fb = fb & skin
-        region = skin_fb if int(np.count_nonzero(skin_fb)) >= 128 else fb
+    region = _resolve_pure_skin_region(target_bgr, pure_skin, fallback_mask_u8)
+    if region is None:
+        return face_bgr
 
-    t_lab = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    ts = _validated_target_stats(target_stats)
+    t_lab: np.ndarray | None = None
+    if ts is None:
+        t_lab = (
+            np.asarray(target_lab, dtype=np.float32)
+            if target_lab is not None
+            else cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        )
     f_lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     m_lab = f_lab.copy()
-    ts = _validated_target_stats(target_stats)
     for ch in range(3):
         if ts is not None:
             # W3-S1: dùng thống kê đích đã EMA (ổn định theo thời gian).
             t_mean = float(ts[ch, 0])
             t_std = float(ts[ch, 1]) + 1e-4
         else:
+            assert t_lab is not None
             t_mean = float(t_lab[:, :, ch][region].mean())
             t_std = float(t_lab[:, :, ch][region].std()) + 1e-4
         f_mean = float(f_lab[:, :, ch][region].mean())
@@ -841,6 +863,8 @@ def _match_local_shading(
     target_bgr: np.ndarray,
     maskf: np.ndarray,
     strength: float = 0.65,
+    *,
+    target_lab: np.ndarray | None = None,
 ) -> np.ndarray:
     """Chuyển trường chiếu sáng tần số thấp (CIELab shading) bên trong mask mặt."""
     if strength <= 0.0:
@@ -854,7 +878,11 @@ def _match_local_shading(
         return face_bgr
     sigma = max(12.0, size * 0.14)
     f_lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    t_lab = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    t_lab = (
+        np.asarray(target_lab, dtype=np.float32)
+        if target_lab is not None
+        else cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    )
     # Trường chiếu sáng tần số rất thấp (sigma >= 12..36px): tính GaussianBlur trên
     # lưới thu nhỏ tối đa 64px rồi nội suy tuyến tính — khớp >99.9% và nhanh ~25×.
     h_in, w_in = face_bgr.shape[:2]
@@ -2120,7 +2148,16 @@ class NeuralFaceSwapper:
         boundary_detail: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, bool, bool]:
         mask_u8 = (maskf_crop > 0.25).astype(np.uint8) * 255
-        if np.any(mask_u8 > 0):
+        has_mask = bool(np.any(mask_u8 > 0))
+        need_target_lab = bool(local_shading) or (
+            has_mask and _validated_target_stats(target_lab_stats) is None
+        )
+        aligned_lab = (
+            cv2.cvtColor(aligned, cv2.COLOR_BGR2LAB).astype(np.float32)
+            if need_target_lab
+            else None
+        )
+        if has_mask:
             color_alpha = 0.72 if self.model == "hyperswap" else 0.78
             if color_alpha_override is not None:
                 color_alpha = float(color_alpha_override)
@@ -2131,6 +2168,7 @@ class NeuralFaceSwapper:
                 mask_u8,
                 alpha=color_alpha,
                 target_stats=target_lab_stats,
+                target_lab=aligned_lab,
             )
 
         if self.model != "hyperswap" and detail_transfer > 0.0:
@@ -2162,7 +2200,7 @@ class NeuralFaceSwapper:
 
         if local_shading:
             face_bgr = _match_local_shading(
-                face_bgr, aligned, maskf_crop, strength=0.82
+                face_bgr, aligned, maskf_crop, strength=0.82, target_lab=aligned_lab
             )
         face_bgr = _restore_eyeglass_glare(face_bgr, aligned, lens_mask)
 

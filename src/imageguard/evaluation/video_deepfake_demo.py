@@ -419,55 +419,55 @@ def synthesize_face_swap_video(
         raise ValueError(f"engine không hỗ trợ: {engine!r} (poisson|neural)")
 
     cap = cv2.VideoCapture(str(video_in))
-    if not cap.isOpened():
-        raise ValueError(f"Không mở được video: {Path(video_in).name}")
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 24.0
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-    if width <= 0 or height <= 0:
-        cap.release()
-        raise ValueError("Không đọc được kích thước khung video.")
-
-    neural_swapper, neural_source, euro_filter, prepared, def_boost = (
-        _init_video_swap_engine(
-            source_bgr,
-            engine,
-            fps=fps,
-            swap_goal=swap_goal,
-            neutralize_donor=neutralize_donor,
-        )
-    )
-    eff_boost = def_boost if boost is None else int(boost)
-    out_req = Path(video_out)
+    stream_entered = False
     try:
+        if not cap.isOpened():
+            raise ValueError(f"Không mở được video: {Path(video_in).name}")
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 24.0
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if width <= 0 or height <= 0:
+            raise ValueError("Không đọc được kích thước khung video.")
+
+        neural_swapper, neural_source, euro_filter, prepared, def_boost = (
+            _init_video_swap_engine(
+                source_bgr,
+                engine,
+                fps=fps,
+                swap_goal=swap_goal,
+                neutralize_donor=neutralize_donor,
+            )
+        )
+        eff_boost = def_boost if boost is None else int(boost)
+        out_req = Path(video_out)
         writer, codec_used, actual_out = _open_video_writer(
             out_req,
             fps,
             (width, height),
             lossless=lossless,
         )
-    except ValueError:
-        cap.release()
-        raise
-
-    stream_res = _swap_video_stream(
-        cap,
-        writer,
-        neural_swapper,
-        neural_source,
-        euro_filter,
-        prepared,
-        blend_mode=blend_mode,
-        smooth_skin=smooth_skin,
-        detect_max_side=detect_max_side,
-        enhance_realism=enhance_realism,
-        boost=eff_boost,
-        enhance=enhance,
-        max_synth_frames=max_synth_frames,
-        progress_cb=progress_cb,
-        cancel=cancel,
-        sync_expression=sync_expression,
-    )
+        stream_entered = True
+        stream_res = _swap_video_stream(
+            cap,
+            writer,
+            neural_swapper,
+            neural_source,
+            euro_filter,
+            prepared,
+            blend_mode=blend_mode,
+            smooth_skin=smooth_skin,
+            detect_max_side=detect_max_side,
+            enhance_realism=enhance_realism,
+            boost=eff_boost,
+            enhance=enhance,
+            max_synth_frames=max_synth_frames,
+            progress_cb=progress_cb,
+            cancel=cancel,
+            sync_expression=sync_expression,
+        )
+    finally:
+        if not stream_entered:
+            cap.release()
     return {
         **stream_res,
         "fps": fps,
@@ -693,11 +693,12 @@ def _write_video_control_artifacts(
             "deepfake_physics": "Physics CFA/SRM",
             "deepfake_ml": "GenConViT-ED",
             "deepfake_screen": "CoC Xception",
+            "deepfake_effort": "Effort CLIP L/14",
             "deepfake": "6 trụ cột DIP",
             "deepfake_ensemble": "Ensemble",
         }
         metric_bars: list[tuple[str, float | None, float | None]] = []
-        for spec in (clean_scan.methods or [])[:4]:
+        for spec in (clean_scan.methods or [])[:5]:
             lbl = bar_labels.get(spec, spec)
             orig_lines.append(
                 f"{lbl} TB: {_fmt_score(clean_leg.mean_scores.get(spec))}"
@@ -813,12 +814,24 @@ def run_video_deepfake_control(
     out.mkdir(parents=True, exist_ok=True)
     eff_cfg = cfg or load_thresholds()
     scanner = VideoDeepfakeScanner(eff_cfg)
-    chosen_methods = methods or [
-        "deepfake_physics",
-        "deepfake",
-        "deepfake_ml",
-        "deepfake_screen",
-    ]
+    if methods:
+        chosen_methods = list(methods)
+    else:
+        chosen_methods = [
+            "deepfake_physics",
+            "deepfake",
+            "deepfake_ml",
+            "deepfake_screen",
+        ]
+        try:
+            from imageguard.forensics.ml import deepfake_effort
+
+            if deepfake_effort.model_integrity_error() is None:
+                chosen_methods.append("deepfake_effort")
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "Effort availability check skipped", exc_info=True
+            )
 
     def _p(frac: float, stage: str) -> None:
         if progress_cb is not None:
@@ -846,6 +859,8 @@ def run_video_deepfake_control(
         swap_goal=swap_goal,
         boost=boost,
         enhance=enhance,
+        neutralize_donor=neutralize_donor,
+        sync_expression=sync_expression,
         lossless=lossless,
         max_synth_frames=max_synth_frames,
         progress_cb=lambda f, s: _p(0.35 + 0.3 * f, s),

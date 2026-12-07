@@ -50,6 +50,7 @@ from imageguard.evaluation.neural_swap import (
     _inswapper_session,
     _match_local_shading,
     _match_pure_skin_lab,
+    _resolve_pure_skin_region,
     _restore_eyeglass_glare,
     _run_facedancer,
     _run_hyperswap,
@@ -329,7 +330,12 @@ def ema_update(prev: np.ndarray | None, cur: np.ndarray, alpha: float) -> np.nda
     return (a * c + (1.0 - a) * np.asarray(prev, dtype=np.float32)).astype(np.float32)
 
 
-def lab_color_stats(face_bgr: np.ndarray, maskf: np.ndarray) -> np.ndarray:
+def lab_color_stats(
+    face_bgr: np.ndarray,
+    maskf: np.ndarray,
+    *,
+    lab_img: np.ndarray | None = None,
+) -> np.ndarray:
     """Thống kê màu LAB bên trong mask: mảng ``(3, 2)`` = [mean, std] mỗi kênh.
 
     Mask rỗng → lấy toàn crop (đã tài liệu hoá: crop mặt gần như luôn có da).
@@ -340,7 +346,11 @@ def lab_color_stats(face_bgr: np.ndarray, maskf: np.ndarray) -> np.ndarray:
     sel = m > 0.5
     if not np.any(sel):
         sel = np.ones(m.shape, dtype=bool)
-    lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab = (
+        np.asarray(lab_img, dtype=np.float32)
+        if lab_img is not None
+        else cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    )
     out = np.zeros((3, 2), dtype=np.float32)
     for ch in range(3):
         vals = lab[:, :, ch][sel]
@@ -439,8 +449,14 @@ class TemporalSwapState:
         self._mask_ema = ema_update(self._mask_ema, maskf, self.mask_alpha)
         return self._mask_ema.copy()
 
-    def smooth_color_stats(self, face_bgr: np.ndarray, maskf: np.ndarray) -> np.ndarray:
-        cur = lab_color_stats(face_bgr, maskf)
+    def smooth_color_stats(
+        self,
+        face_bgr: np.ndarray,
+        maskf: np.ndarray,
+        *,
+        lab_img: np.ndarray | None = None,
+    ) -> np.ndarray:
+        cur = lab_color_stats(face_bgr, maskf, lab_img=lab_img)
         self._lab_ema = ema_update(self._lab_ema, cur, self.color_alpha)
         return self._lab_ema.copy()
 
@@ -535,6 +551,7 @@ class RealtimeFaceSwapper:
         self._reuse_streak = 0
         self._prev_mask_full: np.ndarray | None = None
         self._prev_bbox: tuple[int, int, int, int] | None = None
+        self._prev_face_id: int | None = None
         self.stats = RealtimeStats()
         self._lock = threading.Lock()
 
@@ -550,6 +567,7 @@ class RealtimeFaceSwapper:
         self._reuse_streak = 0
         self._prev_mask_full = None
         self._prev_bbox = None
+        self._prev_face_id = None
         self.stats = RealtimeStats()
 
     def _reset_face_lost(self) -> None:
@@ -565,6 +583,7 @@ class RealtimeFaceSwapper:
         self._reuse_streak = 0
         self._prev_mask_full = None
         self._prev_bbox = None
+        self._prev_face_id = None
 
     def swap(self, frame_bgr: np.ndarray) -> tuple[np.ndarray | None, dict[str, Any]]:
         """Trả ``(frame đã gắn mặt, meta)``; ``(None, meta)`` nếu không có mặt
@@ -590,6 +609,12 @@ class RealtimeFaceSwapper:
             pts_f = self._filter.filter(np.asarray(pts, dtype=np.float32))
             jumped = self._jumped(pts_f)
             face_id = self._tracker.update(bbox)
+            prev_face_id = getattr(self, "_prev_face_id", None)
+            if prev_face_id is not None and face_id != prev_face_id:
+                self._prev_mask_full = None
+                self._prev_bbox = None
+                self._prev_good_mat = None
+                self._reuse_streak = 0
             bbox_s = self._temporal.smooth_bbox(bbox)
             # Che khuất đo trên mask ngữ nghĩa KHUNG TRƯỚC (chỉ slice vùng bbox
             # cũ tương ứng với bbox mới thay vì warpAffine cả khung 720p/1080p).
@@ -617,9 +642,12 @@ class RealtimeFaceSwapper:
                 gate_mask = sub_m
             gate_ok, yaw_deg, occ_frac, gate_reason = frame_gate(pts_f, bbox, gate_mask)
             if not gate_ok:
-                # Từ chối có kiểm soát: không swap mặt méo/mờ; meta nói rõ lý do.
-                self._prev_mask_full = None
-                self._prev_bbox = None
+                # Từ chối có kiểm soát: giữ _prev_mask_full khi cùng mặt bị từ chối
+                # tạm thời (yaw/occlusion); chỉ xoá khi tracking lỗi/degenerate.
+                if gate_reason == "degenerate":
+                    self._prev_mask_full = None
+                    self._prev_bbox = None
+                self._prev_face_id = face_id
                 ms = (time.perf_counter() - t0) * 1000.0
                 return None, {
                     "face": True,
@@ -710,16 +738,35 @@ class RealtimeFaceSwapper:
             # EMA mask alpha: dập nhấp nháy biên mask giữa các lần refresh mask
             # ngữ nghĩa (mask_every) — biên hoà mượt dần qua các khung.
             maskf = self._temporal.smooth_mask(maskf)
-            lab_stats = self._temporal.smooth_color_stats(aligned, maskf)
+            mask_u8 = (maskf > 0.2).astype(np.uint8) * 255
+            synced_skin: np.ndarray | None = pure_skin
+            if pure_skin is not None and np.asarray(pure_skin).shape[:2] == aligned.shape[:2]:
+                masked_skin = np.asarray(pure_skin, dtype=bool) & (maskf > 0.2)
+                if int(np.count_nonzero(masked_skin)) >= 128:
+                    synced_skin = masked_skin
+            skin_region = _resolve_pure_skin_region(aligned, synced_skin, mask_u8)
+            aligned_lab = cv2.cvtColor(aligned, cv2.COLOR_BGR2LAB).astype(np.float32)
+            stats_mask = skin_region if skin_region is not None else maskf
+            lab_stats = self._temporal.smooth_color_stats(
+                aligned, stats_mask, lab_img=aligned_lab
+            )
+            blend_skin = (
+                skin_region
+                if skin_region is not None and int(np.count_nonzero(skin_region)) >= 128
+                else synced_skin
+            )
             face_bgr = _match_pure_skin_lab(
                 face_bgr,
                 aligned,
-                pure_skin,
-                (maskf > 0.2).astype(np.uint8) * 255,
+                blend_skin,
+                mask_u8,
                 alpha=0.80 if is_hyper else 0.90,
                 target_stats=lab_stats,
+                target_lab=aligned_lab,
             )
-            face_bgr = _match_local_shading(face_bgr, aligned, maskf, strength=0.60)
+            face_bgr = _match_local_shading(
+                face_bgr, aligned, maskf, strength=0.60, target_lab=aligned_lab
+            )
             face_bgr = _restore_eyeglass_glare(face_bgr, aligned, lens)
             has_rim = bool(rim is not None and float(np.max(rim)) > 0.05)
 
@@ -734,6 +781,7 @@ class RealtimeFaceSwapper:
             )
             self._prev_mask_full = maskf_full
             self._prev_bbox = bbox
+            self._prev_face_id = face_id
             ms = (time.perf_counter() - t0) * 1000.0
             self.stats.record(ms)
             self._prev_pts = pts_f
@@ -963,6 +1011,8 @@ class AsyncRealtimeSwapper:
         deadline = time.perf_counter() + float(timeout)
         with self._cond:
             while (self._pending is not None or self._busy) and not self._stop:
+                if not self._worker.is_alive():
+                    break
                 rem = deadline - time.perf_counter()
                 if rem <= 0.0:
                     break
@@ -993,23 +1043,34 @@ class AsyncRealtimeSwapper:
         self.close()
 
     def _loop(self) -> None:
-        while True:
-            with self._cond:
-                while self._pending is None and not self._stop:
-                    self._cond.wait()
-                if self._stop:
-                    return
-                frame = self._pending
-                self._pending = None
-                self._busy = True
-            try:
-                out, meta = self._swapper.swap(frame)
-            finally:
+        try:
+            while True:
+                out: np.ndarray | None = None
+                meta: dict[str, Any] = {}
                 with self._cond:
-                    self._busy = False
-                    if "out" in locals() and out is not None:
-                        self._latest_frame = out
-                    if "meta" in locals():
+                    while self._pending is None and not self._stop:
+                        self._cond.wait()
+                    if self._stop:
+                        return
+                    frame = self._pending
+                    self._pending = None
+                    self._busy = True
+                try:
+                    if frame is not None:
+                        out, meta = self._swapper.swap(frame)
+                except Exception as exc:  # noqa: BLE001 - giữ worker sống khi lỗi 1 khung
+                    out = None
+                    meta = {"error": type(exc).__name__, "swapped": False}
+                finally:
+                    with self._cond:
+                        self._busy = False
+                        if out is not None:
+                            self._latest_frame = out
                         self._latest_meta = meta
-                    self._processed += 1
-                    self._cond.notify_all()
+                        self._processed += 1
+                        self._cond.notify_all()
+        finally:
+            with self._cond:
+                self._stop = True
+                self._busy = False
+                self._cond.notify_all()

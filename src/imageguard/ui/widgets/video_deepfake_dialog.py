@@ -11,7 +11,9 @@ signal; cancel = cooperative threading.Event.
 
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -73,15 +75,131 @@ _ONNX_SPEC_MODULES = {
 _PREVIEW_MAX_W = 420
 
 
+_VERIFIED_MODEL_CACHE: dict[tuple[str, int, int, str], bool] = {}
+_VERIFY_LOCK = threading.Lock()
+
+
 def _model_available(spec: str) -> bool:
     """True nếu method ONNX có model hợp lệ; method khác luôn True."""
     module = _ONNX_SPEC_MODULES.get(spec)
     if module is None:
         return True
-    import importlib
-
     integrity = importlib.import_module(module).model_integrity_error
     return integrity() is None
+
+
+_ORIG_MODEL_AVAILABLE = _model_available
+
+
+def _fast_model_available(spec: str) -> tuple[bool, bool]:
+    """Kiểm tra nhanh không băm SHA-256 trên GUI thread; trả ``(available, needs_verify)``."""
+    if _model_available is not _ORIG_MODEL_AVAILABLE:
+        return bool(_model_available(spec)), False
+    module = _ONNX_SPEC_MODULES.get(spec)
+    if module is None:
+        return True, False
+    mod = importlib.import_module(module)
+    integrity_fn = getattr(mod, "model_integrity_error", None)
+    if (
+        not callable(integrity_fn)
+        or getattr(integrity_fn, "__module__", None) != mod.__name__
+    ):
+        return (bool(integrity_fn() is None) if callable(integrity_fn) else False), False
+    raw_path = getattr(mod, "MODEL_PATH", None)
+    expected_bytes = getattr(mod, "MODEL_BYTES", None)
+    expected_sha = getattr(mod, "MODEL_SHA256", None)
+    if raw_path is None or expected_bytes is None or expected_sha is None:
+        return bool(integrity_fn() is None), False
+    path = Path(raw_path)
+    try:
+        st = path.stat()
+    except OSError:
+        return False, False
+    if not path.is_file() or st.st_size != int(expected_bytes):
+        return False, False
+
+    from imageguard.forensics.ml import face_detect
+
+    if getattr(mod, "sha256_file", None) is not face_detect.sha256_file:
+        return True, True
+    try:
+        resolved = os.fspath(path.resolve())
+    except OSError:
+        resolved = os.fspath(path)
+    key = (resolved, int(st.st_size), int(st.st_mtime_ns), str(expected_sha))
+    with _VERIFY_LOCK:
+        cached = _VERIFIED_MODEL_CACHE.get(key)
+    if cached is not None:
+        return cached, False
+    return True, True
+
+
+class _ModelVerifySignals(QObject):
+    verified = Signal(str, bool, int)  # spec, available, gen
+    finished = Signal(object)
+
+
+class _ModelVerifyWorker(QRunnable):
+    """Kiểm tra SHA-256 model ONNX trên pool riêng để không chặn UI hoặc pool quét."""
+
+    def __init__(self, specs: list[str], gen: int) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        self._specs = list(specs)
+        self._gen = gen
+        self.cancelled = threading.Event()
+        self.signals = _ModelVerifySignals()
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+
+    def run(self) -> None:
+        try:
+            for spec in self._specs:
+                if self.cancelled.is_set():
+                    return
+                try:
+                    ok = bool(_model_available(spec))
+                    completed = True
+                except Exception:  # noqa: BLE001 - treat unreadable file as unavailable
+                    ok = False
+                    completed = False
+                if completed:
+                    self._record_cache(spec, ok)
+                if self.cancelled.is_set():
+                    return
+                self.signals.verified.emit(spec, ok, self._gen)
+        finally:
+            self.signals.finished.emit(self)
+
+    @staticmethod
+    def _record_cache(spec: str, ok: bool) -> None:
+        if _model_available is not _ORIG_MODEL_AVAILABLE:
+            return
+        module = _ONNX_SPEC_MODULES.get(spec)
+        if module is None:
+            return
+        mod = importlib.import_module(module)
+        from imageguard.forensics.ml import face_detect
+
+        if getattr(mod, "sha256_file", None) is not face_detect.sha256_file:
+            return
+        raw_path = getattr(mod, "MODEL_PATH", None)
+        expected_bytes = getattr(mod, "MODEL_BYTES", None)
+        expected_sha = getattr(mod, "MODEL_SHA256", None)
+        if raw_path is None or expected_bytes is None or expected_sha is None:
+            return
+        path = Path(raw_path)
+        try:
+            st = path.stat()
+            resolved = os.fspath(path.resolve())
+        except OSError:
+            return
+        if st.st_size != int(expected_bytes):
+            return
+        key = (resolved, int(st.st_size), int(st.st_mtime_ns), str(expected_sha))
+        with _VERIFY_LOCK:
+            _VERIFIED_MODEL_CACHE[key] = ok
 
 
 class _VideoScanSignals(QObject):
@@ -228,44 +346,116 @@ class _VideoScanWorker(QRunnable):
             self.signals.finished.emit(result)
 
 
-def _draw_frame_overlay(bgr: np.ndarray, boxes: list, suspicious: bool) -> np.ndarray:
+def _box_iou(
+    a: tuple[int, int, int, int], b: tuple[int, int, int, int]
+) -> float:
+    """IoU của hai bbox ``(x, y, w, h)``; trả 0.0 nếu suy biến."""
+    ax, ay, aw, ah = (float(v) for v in a)
+    bx, by, bw, bh = (float(v) for v in b)
+    if aw <= 0.0 or ah <= 0.0 or bw <= 0.0 or bh <= 0.0:
+        return 0.0
+    iw = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+    ih = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    inter = iw * ih
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _select_suspicious_boxes(fr) -> list[tuple[int, int, int, int]] | None:
+    """Chọn chỉ các ROI nghi vấn từ ``per_face_scores`` khi mọi method nghi vấn đều có."""
+    if fr.verdict is not Verdict.SUSPICIOUS_INDICATION:
+        return None
+    susp_outcomes = [
+        o for o in fr.outcomes if o.verdict is Verdict.SUSPICIOUS_INDICATION
+    ]
+    if not susp_outcomes:
+        return None
+    selected: list[tuple[int, int, int, int]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    for outcome in susp_outcomes:
+        summary = getattr(outcome, "evidence_summary", None)
+        pfs = summary.get("per_face_scores") if isinstance(summary, dict) else None
+        if not isinstance(pfs, list) or not pfs:
+            return None
+        outcome_boxes: list[tuple[int, int, int, int]] = []
+        for entry in pfs:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("verdict") != Verdict.SUSPICIOUS_INDICATION.value:
+                continue
+            rect = entry.get("roi_rect")
+            if isinstance(rect, (list, tuple)) and len(rect) == 4:
+                box = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+                if box[2] > 0 and box[3] > 0:
+                    outcome_boxes.append(box)
+        if not outcome_boxes:
+            return None
+        for box in outcome_boxes:
+            if box not in seen:
+                seen.add(box)
+                selected.append(box)
+    return selected or None
+
+
+def _draw_frame_overlay(
+    bgr: np.ndarray,
+    boxes: list,
+    suspicious: bool = False,
+    suspicious_boxes: list[tuple[int, int, int, int]] | None = None,
+) -> np.ndarray:
     """Khoanh vùng khuôn mặt trên bản copy khung; phủ vùng bầu dục mờ màu cam/đỏ khi nghi vấn."""
     out = bgr.copy()
-    if not boxes:
+    if not boxes and not (suspicious and suspicious_boxes):
         return out
-    color = (45, 110, 255) if suspicious else (80, 190, 80)  # BGR
     ih, iw = out.shape[:2]
+    norm_boxes = [tuple(int(v) for v in b) for b in boxes]
     if suspicious:
+        if suspicious_boxes:
+            sus_boxes = [tuple(int(v) for v in b) for b in suspicious_boxes]
+            clean_boxes = [
+                b
+                for b in norm_boxes
+                if not any(_box_iou(b, sb) >= 0.5 for sb in sus_boxes)
+            ]
+        else:
+            sus_boxes = norm_boxes
+            clean_boxes = []
+    else:
+        sus_boxes = []
+        clean_boxes = norm_boxes
+
+    if sus_boxes:
         tint = out.copy()
-        for x, y, w, h in boxes:
+        for x, y, w, h in sus_boxes:
             cx, cy = round(x + w * 0.5), round(y + h * 0.5)
             rx, ry = max(4, round(w * 0.44)), max(4, round(h * 0.50))
             cv2.ellipse(tint, (cx, cy), (rx, ry), 0.0, 0.0, 360.0, (30, 50, 235), -1)
         out = cv2.addWeighted(out, 0.78, tint, 0.22, 0.0)
-    for x, y, w, h in boxes:
-        cv2.rectangle(out, (x, y), (x + w, y + h), color, 2)
-        if suspicious:
-            corner = max(6, min(w, h) // 5)
-            for cx0, cy0, dx, dy in (
-                (x, y, 1, 1),
-                (x + w, y, -1, 1),
-                (x, y + h, 1, -1),
-                (x + w, y + h, -1, -1),
-            ):
-                cv2.line(out, (cx0, cy0), (cx0 + dx * corner, cy0), (0, 220, 255), 3)
-                cv2.line(out, (cx0, cy0), (cx0, cy0 + dy * corner), (0, 220, 255), 3)
-            label_y = max(16, y - 6)
-            if ih >= 48 and iw >= 80:
-                cv2.putText(
-                    out,
-                    "NGHI VAN DEEPFAKE",
-                    (max(2, x), label_y),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.48,
-                    (0, 220, 255),
-                    1,
-                    cv2.LINE_AA,
-                )
+    for x, y, w, h in clean_boxes:
+        cv2.rectangle(out, (x, y), (x + w, y + h), (80, 190, 80), 2)
+    for x, y, w, h in sus_boxes:
+        cv2.rectangle(out, (x, y), (x + w, y + h), (45, 110, 255), 2)
+        corner = max(6, min(w, h) // 5)
+        for cx0, cy0, dx, dy in (
+            (x, y, 1, 1),
+            (x + w, y, -1, 1),
+            (x, y + h, 1, -1),
+            (x + w, y + h, -1, -1),
+        ):
+            cv2.line(out, (cx0, cy0), (cx0 + dx * corner, cy0), (0, 220, 255), 3)
+            cv2.line(out, (cx0, cy0), (cx0, cy0 + dy * corner), (0, 220, 255), 3)
+        label_y = max(16, y - 6)
+        if ih >= 48 and iw >= 80:
+            cv2.putText(
+                out,
+                "NGHI VAN DEEPFAKE",
+                (max(2, x), label_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 220, 255),
+                1,
+                cv2.LINE_AA,
+            )
     return out
 
 
@@ -284,8 +474,13 @@ class VideoDeepfakeDialog(QDialog):
         self._results_dir: Path | None = None
         self._video_meta: dict[str, object] | None = None
         self._frame_previews: list[tuple[np.ndarray, str]] = []
+        self._closed = False
+        self._verify_gen = 0
+        self._verify_workers: list[_ModelVerifyWorker] = []
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
+        self._verify_pool = QThreadPool(self)
+        self._verify_pool.setMaxThreadCount(1)
 
         root = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -299,6 +494,7 @@ class VideoDeepfakeDialog(QDialog):
         left.addWidget(self.lbl_preview, 1)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
+        self.progress.setValue(0)
         left.addWidget(self.progress)
         self.lbl_status = QLabel("")
         self.lbl_status.setWordWrap(True)
@@ -333,17 +529,22 @@ class VideoDeepfakeDialog(QDialog):
         methods_box = QGroupBox(strings.VIDEO_LBL_METHODS)
         methods_grid = QGridLayout(methods_box)
         self._method_checks: dict[str, QCheckBox] = {}
+        verify_specs: list[str] = []
         for i, (spec, label) in enumerate(_VIDEO_METHOD_KEYS):
             chk = QCheckBox(label)
-            available = _model_available(spec)
+            available, needs_verify = _fast_model_available(spec)
             chk.setChecked(available and spec not in _OPT_IN_VIDEO_SPECS)
             chk.setEnabled(available)
             if not available:
                 chk.setToolTip(strings.VIDEO_MODEL_MISSING.format(spec=spec))
+            if needs_verify:
+                verify_specs.append(spec)
             apply_a11y(chk, label)
             methods_grid.addWidget(chk, i, 0)
             self._method_checks[spec] = chk
         right.addWidget(methods_box)
+        if verify_specs:
+            self._start_model_verification(verify_specs)
 
         frames_row = QHBoxLayout()
         frames_row.addWidget(QLabel(strings.VIDEO_LBL_MAX_FRAMES))
@@ -631,11 +832,54 @@ class VideoDeepfakeDialog(QDialog):
             self._control_worker.cancel()
         self.lbl_status.setText("Đang hủy…")
 
-    def closeEvent(self, event) -> None:
+    def _start_model_verification(self, specs: list[str]) -> None:
+        if not specs or self._closed:
+            return
+        self._verify_gen += 1
+        for prev in list(self._verify_workers):
+            prev.cancel()
+        worker = _ModelVerifyWorker(specs, self._verify_gen)
+        worker.signals.verified.connect(self._on_model_verified)
+        worker.signals.finished.connect(self._on_verify_finished)
+        self._verify_workers.append(worker)
+        self._verify_pool.start(worker)
+
+    def _on_verify_finished(self, worker: object) -> None:
+        if worker in self._verify_workers:
+            self._verify_workers.remove(worker)  # type: ignore[arg-type]
+
+    def _on_model_verified(self, spec: str, available: bool, gen: int) -> None:
+        if self._closed or gen != self._verify_gen:
+            return
+        if not available:
+            chk = self._method_checks.get(spec)
+            if chk is not None:
+                chk.setChecked(False)
+                chk.setEnabled(False)
+                chk.setToolTip(strings.VIDEO_MODEL_MISSING.format(spec=spec))
+
+    def _shutdown_workers(self) -> None:
+        self._closed = True
+        self._verify_gen += 1
         if self._worker is not None:
             self._worker.cancel()
         if self._control_worker is not None:
             self._control_worker.cancel()
+        for vw in list(self._verify_workers):
+            vw.cancel()
+        self._pool.waitForDone(3000)
+        self._verify_pool.waitForDone(3000)
+
+    def done(self, result: int) -> None:
+        self._shutdown_workers()
+        super().done(result)
+
+    def reject(self) -> None:
+        self._shutdown_workers()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._shutdown_workers()
         super().closeEvent(event)
 
     # ------------------------------------------------------------- control
@@ -726,6 +970,9 @@ class VideoDeepfakeDialog(QDialog):
         self._pool.start(self._control_worker)
 
     def _on_control_done(self, payload) -> None:
+        if self._closed:
+            self._control_worker = None
+            return
         self._reset_controls()
         legs = payload["legs"]
         clean, fake = legs[0], legs[1]
@@ -853,17 +1100,24 @@ class VideoDeepfakeDialog(QDialog):
             self.lbl_status.setText(detail)
 
     def _on_control_failed(self, message: str) -> None:
+        if self._closed:
+            self._control_worker = None
+            return
         self._reset_controls()
         self.lbl_status.setText(message)
 
     # ------------------------------------------------------------- updates
 
     def _on_progress(self, frac: float, stage: str) -> None:
+        if self._closed:
+            return
         self.progress.setValue(int(frac * 100))
         self.lbl_status.setText(stage)
 
     def _on_frame_done(self, fr, bgr) -> None:
         """Thêm hàng bảng + vẽ preview khung vừa quét (GUI thread)."""
+        if self._closed:
+            return
         row = self.table.rowCount()
         self.table.insertRow(row)
 
@@ -893,10 +1147,12 @@ class VideoDeepfakeDialog(QDialog):
             item(warn_txt, verdict_color if fr.warnings else None),
         )
 
+        sus_boxes = _select_suspicious_boxes(fr)
         overlay = _draw_frame_overlay(
             bgr,
             fr.face_boxes,
             fr.verdict is Verdict.SUSPICIOUS_INDICATION,
+            suspicious_boxes=sus_boxes,
         )
         detail = (
             f"Khung #{fr.frame_index} ({fr.timestamp_s:.1f}s) · {verdict_txt} · "
@@ -910,6 +1166,9 @@ class VideoDeepfakeDialog(QDialog):
         self.table.scrollToBottom()
 
     def _on_finished(self, result) -> None:
+        if self._closed:
+            self._worker = None
+            return
         self._reset_controls()
         if isinstance(result, ErrorResult):
             self.lbl_status.setText(f"{result.code.value}: {result.message}")
@@ -946,14 +1205,25 @@ class VideoDeepfakeDialog(QDialog):
             self.table.setSpan(row, 0, 1, 6)
 
     def _on_failed(self, message: str) -> None:
+        if self._closed:
+            self._worker = None
+            return
         self._reset_controls()
         self.lbl_status.setText(message)
 
     def _on_cancelled(self) -> None:
+        if self._closed:
+            self._worker = None
+            self._control_worker = None
+            return
         self._reset_controls()
         self.lbl_status.setText("Đã hủy thao tác.")
 
     def _reset_controls(self) -> None:
+        if self._closed:
+            self._worker = None
+            self._control_worker = None
+            return
         self._worker = None
         self._control_worker = None
         has_video = getattr(self, "_video_path", None) is not None
@@ -966,8 +1236,19 @@ class VideoDeepfakeDialog(QDialog):
         self.cmb_control_engine.setEnabled(True)
         self.cmb_donor.setEnabled(True)
         self.btn_pick_donor.setEnabled(True)
+        verify_specs: list[str] = []
         for spec, chk in self._method_checks.items():
-            chk.setEnabled(_model_available(spec))
+            available, needs_verify = _fast_model_available(spec)
+            chk.setEnabled(available)
+            if not available:
+                chk.setChecked(False)
+                chk.setToolTip(strings.VIDEO_MODEL_MISSING.format(spec=spec))
+            else:
+                chk.setToolTip("")
+            if needs_verify:
+                verify_specs.append(spec)
+        if verify_specs:
+            self._start_model_verification(verify_specs)
 
     # ------------------------------------------------------------- export
 

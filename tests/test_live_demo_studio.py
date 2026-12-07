@@ -456,3 +456,124 @@ def test_presentation_shortcuts_registered(qtbot, services, tmp_path: Path) -> N
     assert "F7" in dlg.btn_live_copymove.toolTip()
     assert "F8" in dlg.btn_live.toolTip()
     assert dlg._sc_live.key().toString() == "F8"
+
+
+def test_live_demo_studio_burst_includes_effort_and_owned_pool_busy_state(
+    qtbot, services, monkeypatch, tmp_path: Path
+) -> None:
+    """F9 phải gửi ``deepfake_effort``, dùng pool riêng và khóa điều khiển khi bận."""
+    import threading
+
+    from PySide6.QtCore import QThreadPool
+
+    from imageguard.evaluation import camera_deepfake_demo as cam_demo
+    from imageguard.evaluation.face_swap_demo import PreparedSourceFace
+    from imageguard.ingest import camera as ingest_cam
+
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+
+    assert dlg._pool is not QThreadPool.globalInstance()
+    assert dlg._pool.parent() is dlg
+    assert isinstance(dlg._live_running, threading.Event)
+
+    dlg._set_busy(True)
+    assert not dlg.cmb_burst_engine.isEnabled()
+    assert not dlg.spin_burst_frames.isEnabled()
+    assert not dlg.btn_open_enhance.isEnabled()
+    dlg._set_busy(False)
+    assert dlg.cmb_burst_engine.isEnabled()
+    assert dlg.spin_burst_frames.isEnabled()
+    assert not dlg.btn_open_enhance.isEnabled()
+
+    captured: dict[str, object] = {}
+
+    def _fake_burst(
+        devices,
+        source_bgr,
+        out_dir,
+        *,
+        methods=None,
+        **_kw,
+    ):
+        captured["methods"] = list(methods or [])
+        return {
+            "devices": [],
+            "failures": [{"device_index": 0, "message": "mocked"}],
+            "evidence_dir": str(tmp_path),
+        }
+
+    fake_donor = PreparedSourceFace(
+        bgr=np.zeros((32, 32, 3), np.uint8),
+        bbox=(2, 2, 28, 28),
+        landmarks=np.zeros((5, 2), np.float32),
+        label="mock",
+    )
+    monkeypatch.setattr(dlg, "_get_prepared_donor", lambda: fake_donor)
+    monkeypatch.setattr(ingest_cam, "probe_camera_indices", lambda **_kw: [0])
+    monkeypatch.setattr(
+        cam_demo, "run_multi_camera_deepfake_control", _fake_burst
+    )
+    idx_p = dlg.cmb_burst_engine.findData("poisson")
+    dlg.cmb_burst_engine.setCurrentIndex(idx_p)
+    dlg.run_burst_multi_camera_control()
+    qtbot.waitUntil(lambda: dlg._worker is None, timeout=5000)
+    assert "deepfake_effort" in captured["methods"]
+    dlg.close()
+
+
+def test_live_demo_studio_lifecycle_stops_live_and_joins_thread(
+    qtbot, services, tmp_path: Path
+) -> None:
+    """``reject()``/``closeEvent()`` đặt ``_closed``, dừng live, join thread và đóng swapper."""
+    import threading
+
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+
+    class _MockCap:
+        def __init__(self) -> None:
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            self.released = True
+
+    class _MockSwapper:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    gate = threading.Event()
+    finished = threading.Event()
+
+    def _bg() -> None:
+        gate.wait(timeout=2.0)
+        finished.set()
+
+    thread = threading.Thread(target=_bg, daemon=True)
+    cap = _MockCap()
+    swapper = _MockSwapper()
+    dlg._live_cap = cap
+    dlg._live_running.set()
+    dlg._live_timer.start()
+    dlg._live_neural_thread = thread
+    dlg._live_rt_swappers["k"] = swapper
+    thread.start()
+    gate.set()
+
+    dlg.reject()
+    assert dlg._closed is True
+    assert not dlg._live_running.is_set()
+    assert not dlg._live_timer.isActive()
+    assert cap.released is True
+    assert finished.is_set()
+    assert not thread.is_alive()
+    assert swapper.closed is True
+    assert dlg._live_rt_swappers == {}

@@ -351,11 +351,24 @@ def test_realtime_passes_ema_color_stats_into_blend(monkeypatch) -> None:
     real_fn = mod._match_pure_skin_lab
     captured: dict = {}
 
-    def _spy(face_bgr, target_bgr, pure_skin, fallback_mask_u8, alpha=0.72, target_stats=None):
+    def _spy(
+        face_bgr,
+        target_bgr,
+        pure_skin,
+        fallback_mask_u8,
+        alpha=0.72,
+        target_stats=None,
+        **kwargs,
+    ):
         captured["target_stats"] = target_stats
         return real_fn(
-            face_bgr, target_bgr, pure_skin, fallback_mask_u8,
-            alpha=alpha, target_stats=target_stats,
+            face_bgr,
+            target_bgr,
+            pure_skin,
+            fallback_mask_u8,
+            alpha=alpha,
+            target_stats=target_stats,
+            **kwargs,
         )
 
     monkeypatch.setattr(mod, "_match_pure_skin_lab", _spy)
@@ -498,3 +511,169 @@ def test_async_realtime_swapper_latest_drop_and_flush() -> None:
         assert latest_f is not None and latest_m["tag"] == 4
         # Đảm bảo worker kết thúc sạch
         time.sleep(0.01)
+
+
+def test_async_realtime_swapper_exception_preserves_latest_and_stays_alive() -> None:
+    """Lỗi ở 1 khung không được ghi đè ``_latest_frame`` bằng biến cũ hoặc giết worker."""
+
+    class _FlakySwapper:
+        def __init__(self) -> None:
+            self.stats = RealtimeStats()
+
+        def swap(self, frame_bgr: np.ndarray):
+            tag = int(frame_bgr[0, 0, 0])
+            if tag == 2:
+                raise RuntimeError("transient swap failure")
+            self.stats.record(5.0)
+            return frame_bgr.copy(), {"tag": tag, "swapped": True}
+
+    with mod.AsyncRealtimeSwapper(_FlakySwapper()) as async_sw:  # type: ignore[arg-type]
+        async_sw.submit(np.full((8, 8, 3), 1, np.uint8))
+        out1, meta1 = async_sw.flush(timeout=2.0)
+        assert out1 is not None and int(out1[0, 0, 0]) == 1
+        assert meta1["tag"] == 1
+
+        async_sw.submit(np.full((8, 8, 3), 2, np.uint8))
+        out2, meta2 = async_sw.flush(timeout=2.0)
+        assert out2 is not None and int(out2[0, 0, 0]) == 1  # giữ frame 1 hợp lệ
+        assert meta2 == {"error": "RuntimeError", "swapped": False}
+
+        async_sw.submit(np.full((8, 8, 3), 3, np.uint8))
+        out3, meta3 = async_sw.flush(timeout=2.0)
+        assert out3 is not None and int(out3[0, 0, 0]) == 3  # worker vẫn sống
+        assert meta3["tag"] == 3
+        assert async_sw.stats["processed"] == 3
+
+
+def test_async_realtime_swapper_flush_returns_early_when_worker_dead() -> None:
+    """``flush()`` phải thoát ngay nếu thread nền đã chết dù ``_pending`` chưa rỗng."""
+    import time
+
+    class _Dummy:
+        stats = RealtimeStats()
+
+        def swap(self, frame_bgr: np.ndarray):
+            return frame_bgr, {"swapped": True}
+
+    async_sw = mod.AsyncRealtimeSwapper(_Dummy())  # type: ignore[arg-type]
+    async_sw.close(timeout=2.0)
+    with async_sw._cond:
+        async_sw._stop = False
+        async_sw._pending = np.zeros((4, 4, 3), np.uint8)
+    t0 = time.perf_counter()
+    _out, _meta = async_sw.flush(timeout=3.0)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+
+
+def test_realtime_preserves_prev_mask_full_on_transient_gate_rejection(
+    monkeypatch,
+) -> None:
+    """Bị gate yaw/occlusion tạm thời phải giữ ``_prev_mask_full``; mất mặt/đổi id mới xoá."""
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (
+            aligned.copy(),
+            np.ones(aligned.shape[:2], np.float32),
+        ),
+    )
+    frame = np.zeros((240, 320, 3), np.uint8)
+    cv2.circle(frame, (160, 120), 70, (150, 160, 170), -1)
+    frontal = _tpl_pts5(160.0, 130.0, 0.9)
+    profile = np.array(
+        [
+            [150.0, 100.0],
+            [153.0, 100.5],
+            [200.0, 128.0],
+            [192.0, 155.0],
+            [196.0, 155.0],
+        ],
+        np.float32,
+    )
+    sw = _build_synth_swapper(frontal, (100, 60, 120, 130))
+    out1, meta1 = sw.swap(frame)
+    assert out1 is not None and meta1["swapped"] is True
+    saved_mask = sw._prev_mask_full
+    assert saved_mask is not None
+
+    # Khung 2 quay nghiêng cùng face_id → bị cổng yaw từ chối nhưng vẫn giữ mask cũ.
+    sw._detect = lambda _f: ((100, 60, 120, 130), 0.95, profile)  # type: ignore[method-assign]
+    sw._filter.reset()
+    out2, meta2 = sw.swap(frame)
+    assert out2 is None and meta2["gate_reason"] == "yaw"
+    assert sw._prev_mask_full is saved_mask
+
+    # Khung 3 quay thẳng lại → gate_mask dùng được từ mask đã giữ → reason "ok".
+    sw._detect = lambda _f: ((100, 60, 120, 130), 0.95, frontal)  # type: ignore[method-assign]
+    sw._filter.reset()
+    out3, meta3 = sw.swap(frame)
+    assert out3 is not None and meta3["gate_reason"] == "ok"
+
+    # Đổi sang mặt khác → xoá mask cũ; mất mặt → xoá mask cũ.
+    sw._detect = lambda _f: None  # type: ignore[method-assign]
+    out4, meta4 = sw.swap(frame)
+    assert out4 is None and meta4["face"] is False
+    assert sw._prev_mask_full is None
+
+
+def test_realtime_syncs_pure_skin_and_avoids_redundant_bgr2lab(monkeypatch) -> None:
+    """``lab_stats`` phải đo đúng trên ``pure_skin`` và ``aligned`` chỉ đổi BGR→LAB 1 lần."""
+    from imageguard.evaluation import neural_swap as ns
+
+    sem = np.zeros((256, 256), dtype=np.float32)
+    sem[32:224, 32:224] = 1.0
+    pure_skin = np.zeros((256, 256), dtype=bool)
+    pure_skin[80:180, 80:180] = True
+
+    monkeypatch.setattr(
+        ns,
+        "_parse_crop_semantics",
+        lambda *_a, **_k: (sem.copy(), pure_skin.copy(), None, None),
+    )
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+
+    captured_aligned: list[np.ndarray] = []
+
+    def _fake_hyper(_s, _e, aligned):
+        captured_aligned.append(aligned)
+        return np.full(aligned.shape, 90, dtype=np.uint8), np.ones(
+            aligned.shape[:2], np.float32
+        )
+
+    monkeypatch.setattr(mod, "_run_hyperswap", _fake_hyper)
+
+    # Đếm số lần chuyển BGR2LAB trên đúng buffer aligned (khung đích crop).
+    orig_cvt = cv2.cvtColor
+    bgr2lab_aligned_calls = 0
+
+    def _counting_cvt(src, code, *args, **kwargs):
+        nonlocal bgr2lab_aligned_calls
+        if (
+            code == cv2.COLOR_BGR2LAB
+            and isinstance(src, np.ndarray)
+            and captured_aligned
+            and src is captured_aligned[-1]
+        ):
+            bgr2lab_aligned_calls += 1
+        return orig_cvt(src, code, *args, **kwargs)
+
+    monkeypatch.setattr(mod.cv2, "cvtColor", _counting_cvt)
+    monkeypatch.setattr(ns.cv2, "cvtColor", _counting_cvt)
+
+    # Tạo khung có vùng mặt ngoài tối (10,10,10) và vùng má/mũi trong sáng (150,170,190).
+    frame = np.full((360, 480, 3), 10, dtype=np.uint8)
+    frame[110:250, 170:310] = (150, 170, 190)
+    sw = _build_synth_swapper(_tpl_pts5(240.0, 180.0, 1.3), (140, 80, 200, 220))
+    out, meta = sw.swap(frame)
+    assert out is not None and meta["swapped"] is True
+    assert bgr2lab_aligned_calls == 1
+
+    # Kiểm tra L mean trong lab_stats gần vùng da thuần (150,170,190 -> L ~ 179),
+    # không bị vùng tối ngoài pure_skin bên trong sem kéo xuống.
+    expected_lab = orig_cvt(
+        np.full((4, 4, 3), (150, 170, 190), dtype=np.uint8), cv2.COLOR_BGR2LAB
+    )
+    assert float(meta["lab_stats"][0][0]) > float(expected_lab[0, 0, 0]) - 25.0

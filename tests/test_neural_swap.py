@@ -538,3 +538,80 @@ def test_hyperswap_path_prefers_1c_over_1a(
     assert neural_swap.hyperswap_path() == p1a
     p1c.write_bytes(b"c" * 32)
     assert neural_swap.hyperswap_path() == p1c
+
+
+def test_lab_color_helpers_avoid_redundant_target_bgr2lab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_match_pure_skin_lab`` bỏ qua BGR→LAB khi có ``target_stats`` và tái dùng ``target_lab``."""
+    rng = np.random.default_rng(19)
+    face = rng.integers(30, 220, (64, 64, 3), dtype=np.uint8)
+    target = rng.integers(30, 220, (64, 64, 3), dtype=np.uint8)
+    mask_u8 = np.full((64, 64), 255, dtype=np.uint8)
+    pure_skin = np.ones((64, 64), dtype=bool)
+    maskf = np.ones((64, 64), dtype=np.float32)
+
+    orig_cvt = cv2.cvtColor
+    target_lab = orig_cvt(target, cv2.COLOR_BGR2LAB).astype(np.float32)
+    base_match = neural_swap._match_pure_skin_lab(
+        face, target, pure_skin, mask_u8, alpha=0.8
+    )
+    with_tlab = neural_swap._match_pure_skin_lab(
+        face, target, pure_skin, mask_u8, alpha=0.8, target_lab=target_lab
+    )
+    np.testing.assert_array_equal(base_match, with_tlab)
+
+    base_shade = neural_swap._match_local_shading(face, target, maskf, strength=0.6)
+    shade_tlab = neural_swap._match_local_shading(
+        face, target, maskf, strength=0.6, target_lab=target_lab
+    )
+    np.testing.assert_array_equal(base_shade, shade_tlab)
+
+    # Khi có target_stats, không chuyển target_bgr sang LAB nữa.
+    target_lab_calls = 0
+
+    def _spy_cvt(src, code, *args, **kwargs):
+        nonlocal target_lab_calls
+        if code == cv2.COLOR_BGR2LAB and src is target:
+            target_lab_calls += 1
+        return orig_cvt(src, code, *args, **kwargs)
+
+    monkeypatch.setattr(neural_swap.cv2, "cvtColor", _spy_cvt)
+    stats = np.array([[130.0, 12.0], [132.0, 4.0], [134.0, 4.0]], dtype=np.float32)
+    out_stats = neural_swap._match_pure_skin_lab(
+        face, target, pure_skin, mask_u8, alpha=0.8, target_stats=stats
+    )
+    assert out_stats.shape == face.shape
+    assert target_lab_calls == 0
+
+    # Trong _finish_swap_composite với local_shading=True & target_lab_stats=None,
+    # aligned chỉ chuyển BGR2LAB đúng 1 lần cho cả _match_pure_skin_lab và _match_local_shading.
+    sw, big_target, aligned, gen_face, mat, maskf_128 = _composite_fixtures()
+    aligned_lab_calls = 0
+
+    def _spy_aligned_cvt(src, code, *args, **kwargs):
+        nonlocal aligned_lab_calls
+        if code == cv2.COLOR_BGR2LAB and src is aligned:
+            aligned_lab_calls += 1
+        return orig_cvt(src, code, *args, **kwargs)
+
+    monkeypatch.setattr(neural_swap.cv2, "cvtColor", _spy_aligned_cvt)
+    sw._finish_swap_composite(
+        big_target,
+        aligned,
+        gen_face,
+        mat,
+        (68, 68, 120, 120),
+        np.zeros((5, 2), np.float32),
+        maskf_128,
+        None,
+        None,
+        None,
+        1,
+        local_shading=True,
+        detail_transfer=0.0,
+        enhance=False,
+        micrograin=False,
+        preserve_glasses=False,
+    )
+    assert aligned_lab_calls == 1

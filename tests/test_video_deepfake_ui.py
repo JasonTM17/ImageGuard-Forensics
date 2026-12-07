@@ -191,3 +191,179 @@ def test_control_done_renders_two_legs(dialog) -> None:
     assert "7/8" in dialog.lbl_summary.text() and "0/8" in dialog.lbl_summary.text()
     assert "orig_control.md" in dialog.lbl_status.text()
     assert dialog.btn_control.isEnabled()  # reset xong bật lại
+
+
+def test_video_dialog_nonblocking_verify_pool_and_bad_digest_disables(
+    qtbot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``__init__`` khởi tạo tức thì qua stat, băm SHA-256 trên ``_verify_pool`` và tắt khi sai digest."""
+    import threading
+    import time
+
+    from imageguard.forensics.ml import deepfake_effort
+    from imageguard.ui.widgets import video_deepfake_dialog as vdd
+
+    bad_onnx = tmp_path / "fake_effort.onnx"
+    bad_onnx.write_bytes(b"corrupt-model-bytes-for-test-only")
+
+    monkeypatch.setattr(deepfake_effort, "MODEL_PATH", bad_onnx)
+    monkeypatch.setattr(deepfake_effort, "MODEL_BYTES", bad_onnx.stat().st_size)
+    monkeypatch.setattr(deepfake_effort, "MODEL_SHA256", "0" * 64)
+
+    hash_started = threading.Event()
+    allow_hash = threading.Event()
+
+    def _slow_bad_sha(_path: Path) -> str:
+        hash_started.set()
+        allow_hash.wait(timeout=3.0)
+        return "f" * 64
+
+    monkeypatch.setattr(deepfake_effort, "sha256_file", _slow_bad_sha)
+
+    t0 = time.perf_counter()
+    dlg = vdd.VideoDeepfakeDialog(load_thresholds())
+    elapsed = time.perf_counter() - t0
+    qtbot.addWidget(dlg)
+
+    try:
+        assert elapsed < 1.0
+        assert dlg._verify_pool is not dlg._pool
+        chk = dlg._method_checks["deepfake_effort"]
+        assert chk.isEnabled()  # fast check khớp size nên mở ngay
+        assert hash_started.wait(timeout=2.0)
+
+        allow_hash.set()
+        dlg._verify_pool.waitForDone(3000)
+        qtbot.waitUntil(lambda: not chk.isEnabled(), timeout=3000)
+        assert not chk.isChecked()
+    finally:
+        allow_hash.set()
+        dlg.close()
+
+
+def test_draw_frame_overlay_selective_per_face_scores_and_fallback(
+    dialog,
+) -> None:
+    """Khoanh chỉ ROI nghi vấn khi ``per_face_scores`` đủ; thiếu thì fallback toàn bộ."""
+    from imageguard.core.enums import MethodName
+    from imageguard.forensics.video.scan import MethodOutcome
+
+    frame = np.zeros((160, 240, 3), dtype=np.uint8)
+    face0 = (10, 20, 60, 70)
+    face1 = (140, 20, 60, 70)
+
+    # Selective: chỉ face1 nghi vấn -> face0 không bị tô vàng/đỏ ở góc trên
+    selective = _draw_frame_overlay(
+        frame, [face0, face1], suspicious=True, suspicious_boxes=[face1]
+    )
+    assert np.array_equal(selective[20, 10], np.array([80, 190, 80], dtype=np.uint8))
+    assert np.array_equal(selective[20, 140], np.array([0, 220, 255], dtype=np.uint8))
+
+    # _on_frame_done với deepfake_effort per_face_scores chỉ nghi vấn face1
+    dialog.table.setRowCount(0)
+    dialog._frame_previews.clear()
+    fr_sel = FrameScanResult(
+        frame_index=1,
+        timestamp_s=0.1,
+        frame_sha256="b" * 64,
+        width=240,
+        height=160,
+        face_count=2,
+        face_boxes=[face0, face1],
+        outcomes=[
+            MethodOutcome(
+                spec="deepfake_effort",
+                verdict=Verdict.SUSPICIOUS_INDICATION,
+                score=0.92,
+                evidence_summary={
+                    "per_face_scores": [
+                        {
+                            "face_index": 0,
+                            "roi_rect": list(face0),
+                            "fake_prob": 0.12,
+                            "verdict": Verdict.NO_INDICATION.value,
+                        },
+                        {
+                            "face_index": 1,
+                            "roi_rect": list(face1),
+                            "fake_prob": 0.92,
+                            "verdict": Verdict.SUSPICIOUS_INDICATION.value,
+                        },
+                    ]
+                },
+            )
+        ],
+        warnings=["deepfake_effort: nghi vấn"],
+        verdict=Verdict.SUSPICIOUS_INDICATION,
+    )
+    dialog._on_frame_done(fr_sel, frame)
+    overlay_sel, _ = dialog._frame_previews[-1]
+    assert np.array_equal(overlay_sel[20, 10], np.array([80, 190, 80], dtype=np.uint8))
+    assert np.array_equal(overlay_sel[20, 140], np.array([0, 220, 255], dtype=np.uint8))
+
+    # Thêm một outcome nghi vấn khác không có per_face_scores -> fallback highlight cả 2 mặt
+    fr_fb = FrameScanResult(
+        frame_index=2,
+        timestamp_s=0.2,
+        frame_sha256="c" * 64,
+        width=240,
+        height=160,
+        face_count=2,
+        face_boxes=[face0, face1],
+        outcomes=[
+            fr_sel.outcomes[0],
+            MethodOutcome(
+                spec=MethodName.DEEPFAKE_ML.value,
+                verdict=Verdict.SUSPICIOUS_INDICATION,
+                score=0.88,
+                evidence_summary={},
+            ),
+        ],
+        warnings=["deepfake_ml: nghi vấn"],
+        verdict=Verdict.SUSPICIOUS_INDICATION,
+    )
+    dialog._on_frame_done(fr_fb, frame)
+    overlay_fb, _ = dialog._frame_previews[-1]
+    assert np.array_equal(overlay_fb[20, 10], np.array([0, 220, 255], dtype=np.uint8))
+    assert np.array_equal(overlay_fb[20, 140], np.array([0, 220, 255], dtype=np.uint8))
+
+
+def test_video_dialog_closed_guards_and_shutdown(qapp) -> None:
+    """Sau khi đóng, signal muộn bị bỏ qua an toàn và ``reject()`` đặt ``_closed``."""
+    from imageguard.forensics.video import VideoScanReport
+
+    dlg = VideoDeepfakeDialog(load_thresholds())
+    dlg.reject()
+    assert dlg._closed is True
+
+    dlg._on_progress(0.5, "should ignore")
+    assert dlg.progress.value() == 0
+    fr = FrameScanResult(
+        frame_index=0,
+        timestamp_s=0.0,
+        frame_sha256="d" * 64,
+        width=64,
+        height=64,
+        face_count=0,
+        face_boxes=[],
+        outcomes=[],
+        warnings=[],
+        verdict=Verdict.NO_INDICATION,
+    )
+    dlg._on_frame_done(fr, np.zeros((64, 64, 3), dtype=np.uint8))
+    assert dlg.table.rowCount() == 0
+    dlg._on_finished(
+        VideoScanReport(
+            report_id="r-closed",
+            video_name="x.mp4",
+            video_bytes=1,
+            width=64,
+            height=64,
+            fps=10.0,
+            total_frames=1,
+            duration_s=0.1,
+            sampled_frames=1,
+            methods=["deepfake"],
+        )
+    )
+    assert dlg._report is None
