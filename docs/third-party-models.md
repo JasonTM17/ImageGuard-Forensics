@@ -148,9 +148,9 @@ Tải bằng `.\.venv\Scripts\python.exe scripts\download_neural_swap.py` (tất
 | SHA-256 | `1fadad09e1a63878f5b9ee26a17d084180650c5cf9077531bf2412449d799a44` |
 | Nguồn checkpoint | `huggingface.co/boom2511/effort` (`effort_clip_L14_trainOn_FaceForensic.pth`) |
 | Bài báo gốc | Yan et al., *"Orthogonal Subspace Decomposition for Generalizable AI-Generated Image Detection"*, **ICML 2025 Spotlight** |
-| Runtime | `onnxruntime` (tự động chọn `CUDAExecutionProvider` ~20 ms/ảnh hoặc `CPUExecutionProvider` ~516 ms/ảnh qua `ort_runtime.py`) |
-| Tiền xử lý & Hiệu chuẩn | Crop vuông `1,15×` tâm bbox YuNet, resize `224×224` (`INTER_AREA` khi thu nhỏ, `INTER_CUBIC` khi phóng to), chuẩn hóa CLIP mean/std; `fake_thresh=0,78`, `real_thresh=0,55` (**0/39 FPR** trên 4 bộ kiểm chuẩn thực tế, **Video AUC = 1,0000** trên video 4:2:0 webcam, **AUC = 0,9864** trên JPEG Q60 — xem ADR-048 & ADR-049) |
-| Khoanh vùng | Phân đoạn đường viền mặt giải phẫu bằng BiSeNet-19 (fallback bầu dục mặt) + bản đồ nhiệt không gian `heatmap` INFERNO |
+| Runtime | `onnxruntime` (đa EP qua `ort_runtime.py`: `TensorrtExecutionProvider` FP16 / `CUDAExecutionProvider` ~20 ms/ảnh / `DmlExecutionProvider` DirectML / `CoreMLExecutionProvider` / `CPUExecutionProvider` ~516 ms/ảnh) |
+| Tiền xử lý & Hiệu chuẩn | Quét độc lập tối đa `max_faces=4` khuôn mặt (đồng bộ `deepfake_physics`), crop vuông `1,15×` tâm bbox YuNet, resize `224×224` (`INTER_AREA` khi thu nhỏ, `INTER_CUBIC` khi phóng to), chuẩn hóa CLIP mean/std; `fake_thresh=0,78`, `real_thresh=0,55` (**0/39 FPR** trên 4 bộ kiểm chuẩn thực tế, **Video AUC = 1,0000** trên video 4:2:0 webcam, **AUC = 0,9864** trên JPEG Q60 — xem ADR-048, ADR-049 & ADR-051) |
+| Khoanh vùng | Phân đoạn đường viền mặt giải phẫu bằng BiSeNet-19 (fallback bầu dục mặt) + bản đồ nhiệt không gian `heatmap` INFERNO — chỉ tô chọn lọc đúng các khuôn mặt vượt `fake_thresh` |
 | Licence | Chỉ dùng cho nghiên cứu / học thuật phi thương mại (trọng số huấn luyện trên FaceForensics++ & backbone CLIP) |
 
 ### 7.2 SBI EfficientNet-B0 (`deepfake_sbi`)
@@ -162,3 +162,17 @@ Tải bằng `.\.venv\Scripts\python.exe scripts\download_neural_swap.py` (tất
 | SHA-256 | `699a4124d479d7e28258b2f986c7af9a0c4b782fbc90449bf7255dea39c41a40` |
 | Nguồn / Phương pháp | Tự huấn luyện theo Shiohara & Yamasaki (*Self-Blended Images*, CVPR 2022 Oral) bằng `scripts/train_sbi_detector.py` trên CelebA-HQ (`val AUC 0,9898`, chế độ tùy chọn) |
 | Licence | Chỉ dùng nghiên cứu phi thương mại (dữ liệu CelebA-HQ) |
+
+### 7.3 TruFor Splicing Localization (`splicing_trufor`) — CVPR 2023
+
+| Mục | Giá trị |
+| --- | --- |
+| File | `models/splicing_trufor.onnx` |
+| Kích thước | 138 940 233 bytes (~132,5 MB, ONNX FP16 đơn tệp với I/O & `confpool` FP32) |
+| SHA-256 | `47b7eeb809a0d450a6debd2319f2d107160951ec3837ad9a8a7164615b31e9c1` |
+| Nguồn gốc | GRIP-UNINA (`grip-unina/TruFor`), checkpoint gốc `trufor.pth.tar` (`sha256=ac1d90e3...`), kiến trúc CMX SegFormer-B2 + Noiseprint++ (DnCNN 17 lớp) + `confpool` |
+| Bài báo gốc | Guillaro et al., *"TruFor: Leveraging All-Round Forgery Traces for Image Manipulation Detection and Localization"*, **CVPR 2023** |
+| Runtime | `onnxruntime` đa EP qua `ort_runtime.py` (`~85 ms` CUDA, `~1,1–1,7 s` CPU), bucket cố định `512×512` / `384×512` / `512×384` |
+| Hiệu chuẩn & Đo đạc | `fake_thresh=0,65`, `real_thresh=0,35`, `mask_thresh=0,50`: **0/24 (0,00% FPR)** trên ảnh thật đa nguồn (`max=0,5996`), **Image AUC = 1,0000** (20/20 TPR) và **Mean Pixel F1 = 0,9910** trên cắt ghép liên ảnh kèm nén JPEG Q85 (ADR-050) |
+| Giới hạn | Mạnh nhất trên cắt ghép liên ảnh (splicing); Copy-Move cùng cảm biến dùng `copy_move_keypoint`/`block`, xóa AI LaMa cùng ảnh dùng `noise_local` |
+| Licence | Phi thương mại / học thuật (`GRIP-UNINA Non-Profit License`) |

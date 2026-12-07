@@ -19,7 +19,7 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
 
 **Kiểm tra nhanh trên bảng preflight:**
 - Màn hình mở đầu chỉ in các dòng `[PASS]` / `[WARN]`. Bước dò cổng `0..3` tắt log OpenCV (`OPENCV_LOG_LEVEL=SILENT` và `cv2.setLogLevel(0)`), nên không còn `[WARN]` / `[ERROR] Camera index out of range`.
-- Đủ **11 mô hình ONNX**: 4 mô hình phân tích/tăng cường (`YuNet`, `GenConViT-ED`, `CoC Xception`, `NAFNet`) và 7 mô hình Neural Face-Swap (`ArcFace w600k_r50`, `InSwapper-128`, `HyperSwap-256`, `BiSeNet-19`, `XSeg`, `2DFAN-4`, `GFPGAN 1.4`) đều báo `[PASS]`.
+- Đủ **15 mô hình ONNX** được kiểm tra SHA-256/kích thước ngay khi preflight: **6 mô hình phân tích/tăng cường** (`YuNet`, `GenConViT-ED`, `CoC Xception`, `Effort CLIP ViT-L/14`, `TruFor Splicing`, `NAFNet` + tùy chọn `SBI`) và **8 mô hình Neural Face-Swap** (`ArcFace w600k_r50`, `InSwapper-128`, `HyperSwap 1c-256`, `FaceDancer HQ-256`, `BiSeNet-19`, `XSeg`, `2DFAN-4`, `GFPGAN 1.4`) đều báo `[PASS]`.
 - Hai thiết bị `[0] Integrated Webcam` và `[1] USB Camera` báo `[PASS]` (nếu `[WARN] bão hòa >= 5%`, xoay nhẹ Camera USB tránh đèn trần rọi thẳng vào trán).
 - **Lưu ý kỹ thuật:** Hệ thống luôn đọc camera tuần tự qua `CAP_DSHOW` để tránh treo `CAP_MSMF` và tránh nghẽn băng thông USB 2.0. Khi chuyển từ Webcam `0` sang Camera USB `1`, ứng dụng tự nhả thiết bị trước đó.
 

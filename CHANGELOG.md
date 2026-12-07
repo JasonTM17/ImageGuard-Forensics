@@ -5,6 +5,23 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
 
 ## [Unreleased]
 
+### Nâng cấp chuyên sâu SOTA, Định vị Splicing TruFor, Đa khuôn mặt Effort & Xanh hóa CI — 2026-12-06 → 2026-12-07
+
+- **Định vị cắt ghép ảnh tổng quát mức pixel `splicing_trufor` (TruFor CVPR 2023 — ADR-050):**
+  - Xuất bản đơn tệp ONNX FP16 `models/splicing_trufor.onnx` (132,5 MB, SHA-256 pinned, CMX SegFormer-B2 + Noiseprint++) từ checkpoint chính thức GRIP-UNINA (`score_diff=0,0011`, `map_mean_diff=0,0012`).
+  - Đo thực nghiệm: **0/24 (0,00% FPR)** trên ảnh thật đa nguồn (`max=0,5996`), **20/20 (100% TPR, Image AUC = `1,0000`)** và **Mean Pixel F1 = `0,9910`** trên cắt ghép liên ảnh kèm nén lại JPEG Q85 tại ngưỡng `fake_thresh=0,65`. Tích hợp đầy đủ registry, GUI (`AnalyzeScreen`, `VerdictPanel`), `demo_preflight.py` và `tests/test_splicing_trufor.py`.
+- **Detector Deepfake tổng quát `deepfake_effort` (Effort ICML 2025 Spotlight — ADR-048, ADR-049, ADR-051):**
+  - Hợp nhất phần dư SVD hạng 1 vào 96 lớp attention CLIP ViT-L/14, xuất ONNX FP16 `models/deepfake_effort_clip_l14.onnx` (606,8 MB, SHA-256 pinned; `20 ms` GPU / `516 ms` CPU).
+  - Chống răng cưa `INTER_AREA` (`Video AUC = 1,0000` trên 12 clip 4:2:0, `JPEG Q60 AUC = 0,9864`, `0/39 FPR` xuyên suốt 4 benchmark), nâng cấp **đa khuôn mặt (`max_faces = 4`)** với mặt nạ giải phẫu **BiSeNet-19 + heatmap INFERNO** chỉ khoanh đúng các khuôn mặt nghi vấn.
+  - Bổ sung cơ chế phủ quyết chéo cùng `deepfake_physics` trên `VideoDeepfakeScanner` (`0/5` video thật báo nhầm, `5/5` video giả bắt trúng) và `member_cache` chống chạy trùng lặp detector thành viên trong `deepfake_ensemble`.
+- **Tối ưu Face-Swap Realtime GPU, Đa Execution Provider & Đồng bộ khẩu hình MAR (ADR-048, ADR-051):**
+  - Nâng cấp `HyperSwap 1c-256`, tích hợp `FaceDancer HQ-256`, tối ưu `_match_local_shading` (11×) + `cv2.blendLinear` SIMD (15,5×), bổ sung `AsyncRealtimeSwapper` (16,7–19,8 FPS 720p trên RTX 3060) và `expression_sync.py` (giảm `MAR MAE` `-48,7%` CPU+GPU / `-67,7%` với LivePortrait donor neutralization).
+  - Mở rộng `ort_runtime.py` & `neural_swap.py` hỗ trợ đa EP: **TensorRT FP16 (kèm engine cache)**, **CUDA (`HEURISTIC`)**, **DirectML (`DmlExecutionProvider`)**, **CoreML** và **CPU**.
+- **Khung hiệu chuẩn xác suất & đánh giá Gates C/E (`benchmark_calibration.py`, `scripts/eval_forensics_benchmark.py`):**
+  - Hỗ trợ Brier Score, Wilson 95% CI, Cluster Bootstrap 95% CI, Temperature Scaling ECE, Pixel F1/IoU và bộ nạp manifest chuẩn `FaceForensics++` / `DFDC` / `WildDeepfake` / `ModelForge`.
+- **Xanh hóa GitHub Actions CI & Vệ sinh kho mã:**
+  - Sửa toàn bộ **40 lỗi Ruff** trên 5 script SBI (`scripts/*sbi*.py`, `scripts/build_generator_benchmark.py`) và 34 cảnh báo lint cũ, đưa `python -m ruff check src tests scripts` về **0 lỗi**. Dọn `.tmp_gates/`, `docs/worker-logs/` và ảnh debug dư thừa.
+
 ### Guard "CFA không tin cậy" — bỏ báo nhầm ảnh màn hình nén — 2026-12-03
 
 - **`deepfake_physics` thêm `cfa_trust_ratio` (0,90):** ảnh quay lại màn hình

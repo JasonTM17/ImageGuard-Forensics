@@ -1410,9 +1410,41 @@ chỉ `0.6548`), có viền mờ quanh gọng kính và tốc độ 720p chậm 
 5. **Vệ sinh kho mã & bảo vệ quyền riêng tư:**
    - Xóa `.tmp_gates/`, `docs/worker-logs/` (~3,2 MB log tạm) và 4 ảnh debug cũ (~23,5 MB trong `data/`); bổ sung `.tmp_gates/` và `/docs/evidence/*.png` vào `.gitignore` để không bao giờ đẩy ảnh mặt cá nhân hay tệp tạm lên GitHub.
 
+---
 
+## ADR-050: Tích hợp **TruFor** (CVPR 2023 — CMX SegFormer-B2 + Noiseprint++ ONNX FP16) cho định vị cắt ghép (Splicing) mức pixel
 
+**Ngày:** 2026-12-07 | **Trạng thái:** Đã triển khai, kiểm chứng & tích hợp GUI/CLI
 
+- **Động lực:** Hai mảng Copy-Move (`copy_move_keypoint`, `copy_move_block`) và Deepfake khuôn mặt (`deepfake_physics`, `deepfake_effort`, `deepfake_screen`) đã có detector chính thức kèm khoanh vùng giải phẫu, trong khi cắt ghép liên ảnh phi khuôn mặt (splicing) trước đây chỉ có `ela`, `noise_local`, `splicing_cues` ở nhóm `AUX_METHODS` (tối đa `INCONCLUSIVE`).
+- **Xuất mô hình & Kiểm chứng tương đương số học:**
+  - Nạp checkpoint chính thức GRIP-UNINA CVPR 2023 (`trufor.pth.tar`, `281,496,429` bytes, `sha256=ac1d90e329a72e0d66e8665e123a19e94bfae3209c3ef8a4f9ca3b91578c7844`, giấy phép phi thương mại học thuật GRIP-UNINA).
+  - Xuất bản đơn tệp **ONNX FP16** (giữ I/O + `Softmax`/`LogSoftmax`/`ReduceLogSumExp`/`LayerNormalization`/`Resize` ở FP32 để bảo toàn `weighted_statistics_pooling`) vào `models/splicing_trufor.onnx` (`138,940,233` bytes, `sha256=47b7eeb809a0d450a6debd2319f2d107160951ec3837ad9a8a7164615b31e9c1`).
+  - Sai số tuyệt đối PyTorch FP32 ↔ ONNX FP16: `score_diff = 0,00111`, `map_mean_diff = 0,00123` (`384×512`, `1,14 s` CPU); `score_diff = 0,00995`, `map_mean_diff = 0,00111` (`512×512`, `1,75 s` CPU; `~85 ms` CUDA).
+  - **Thiết kế bucket tỉ lệ cố định** (`512×512`, `384×512`, `512×384`, chia hết cho 32, padding `BORDER_REFLECT_101` khi ảnh nhỏ hơn bucket) giúp giữ nguyên pixel gốc cho Noiseprint++ đồng thời loại bỏ độ trễ CUDA JIT (~20 s/kích thước mới).
+- **Kết quả kiểm chuẩn thực nghiệm (ngưỡng vận hành `fake_thresh = 0,65`, `real_thresh = 0,35`, `mask_thresh = 0,50`):**
+  - **Ảnh gốc thật đa nguồn (20 CoMoFoD gốc + 4 webcam thật = 24 ảnh):** `mean = 0,1475`, `max = 0,5996`, **0 / 24 báo nhầm (0,00% FPR)**.
+  - **Cắt ghép liên ảnh khác nguồn + nén lại JPEG Q85 (20 cặp):** **Image AUC = `1,0000`** (Bootstrap 95% CI `[1,0000, 1,0000]`), **20 / 20 (100,0%) TPR**, định vị pixel đạt **Mean Pixel F1 = `0,9910`**, ECE cải thiện `0,0804 → 0,0230` sau Temperature Scaling (`T = 0,3462`).
+  - **Giới hạn đã đo và ghi nhận trung thực (không che giấu):**
+    1. *Copy-Move cùng ảnh (`CoMoFoD 20 cặp`):* cùng cảm biến & Noiseprint++ nên TruFor chỉ đạt `AUC = 0,575` (`0/20 FPR` ở `0,65`, `Mean Pixel F1 = 0,1967`) — phải phối hợp `copy_move_keypoint` / `copy_move_block` (`Block-DCT Macro IoU = 0,7074`).
+    2. *Xóa vật thể AI nội suy `LaMa` cùng ảnh (15 cặp composited trên CoMoFoD):* TruFor trả `0/15` ở `0,65` (`mean = 0,1314`) — phải phối hợp `noise_local` (`IoU = 0,665, bF1@8 = 0,888`).
+- **Tích hợp & Kiểm thử:** `MethodName.SPLICING_TRUFOR = "splicing_trufor"` (nhóm detector chính thức, không thuộc `AUX_METHODS`, mặt nạ & bản đồ nhiệt chỉ xuất khi `SUSPICIOUS_INDICATION`), `src/imageguard/forensics/ml/splicing_trufor.py`, `registry.py`, `configs/thresholds.yaml`, `AnalyzeScreen`, `VerdictPanel`, `demo_preflight.py`, `tests/test_splicing_trufor.py` (kèm test ONNX thật trên CPU).
 
+---
 
+## ADR-051: Đa khuôn mặt cho `deepfake_effort`, Đa Execution Provider (TensorRT FP16 / CUDA / DirectML / CoreML), Khung hiệu chuẩn Gates C/E & Xanh hóa CI
 
+**Ngày:** 2026-12-07 | **Trạng thái:** Đã triển khai & kiểm chứng
+
+1. **Đa khuôn mặt top-K & khoanh vùng chọn lọc cho `deepfake_effort`:**
+   - Nâng cấp `src/imageguard/forensics/ml/deepfake_effort.py` từ chấm 1 khuôn mặt lớn nhất (`detect_primary_face_details`) sang lặp độc lập tối đa `max_faces = 4` khuôn mặt qua `detect_faces_details()` (đồng bộ `deepfake_physics` và cấu hình `deepfake_effort.max_faces`).
+   - Điểm tổng hợp lấy `max(fake_prob)` trên các khuôn mặt hợp lệ; ghi đầy đủ `faces_evaluated`, `suspicious_face_count`, `per_face_scores` vào `evidence`; chỉ dựng mặt nạ BiSeNet-19 + `heatmap` cho **đúng các khuôn mặt vượt `fake_thresh`** (không tô đỏ sang mặt người thật trong ảnh nhóm). Regression: `test_multiface_detects_smaller_swapped_face_and_masks_only_suspicious`.
+2. **Hạ tầng suy luận đa Execution Provider (`ort_runtime.py` + `neural_swap.py`):**
+   - Thống nhất hỗ trợ **`TensorrtExecutionProvider`** (FP16 + bộ nhớ đệm engine trên đĩa `.cache/trt_engines/`), **`CUDAExecutionProvider`** (`cudnn_conv_algo_search="HEURISTIC"` tránh khựng autotune trên ảnh biến đổi kích thước), **`DmlExecutionProvider`** (DirectML cho GPU AMD/Intel/Windows không cài CUDA), **`CoreMLExecutionProvider`** (macOS) và **`CPUExecutionProvider`**, bật `ORT_ENABLE_ALL`.
+   - `IMAGEGUARD_SWAP_PROVIDER` mở rộng sang `cpu` (mặc định) | `cuda` | `dml` | `directml` | `tensorrt` | `trt` | `coreml` | `auto`, giữ chặt nguyên tắc **fail-closed** cho mọi provider chọn tường minh. Regression: `tests/test_swap_provider.py` (6/6 PASS).
+   - *Ranh giới phần cứng trung thực:* trên máy kiểm thử RTX 3060 Laptop 6GB hiện có `onnxruntime-gpu 1.26.0` (CUDA sẵn sàng: `FaceDancer 17,15–19,77 FPS`, `HyperSwap 1c 16,68–16,85 FPS` 720p), chưa cài bộ SDK TensorRT native (`nvinfer*.dll`) và không cài DirectML đồng thời trong cùng venv CUDA; nhánh DirectML & TensorRT được kiểm chứng bằng contract test mock EP và sẵn sàng kích hoạt ngay trên máy có driver/SDK tương ứng.
+3. **Khung hiệu chuẩn xác suất & đánh giá Gates C/E (`benchmark_calibration.py` + `scripts/eval_forensics_benchmark.py`):**
+   - Bổ sung `brier_score`, `wilson_ci` (95% CI cho TPR/FPR), `pixel_f1_iou`, `calibrate_and_summarize` (ROC-AUC + Cluster Bootstrap 95% CI, PR-AUC, EER, TPR@FPR=1%/5%, ECE & Brier trước/sau Temperature Scaling, cờ cỡ mẫu `gate_c_power_met` `>= 299` cụm video/danh tính) và bộ nạp manifest chuẩn `load_dataset_manifest()` cho **`FaceForensics++`**, **`DFDC`**, **`WildDeepfake`**, **`ModelForge`** và JSON/CSV.
+   - *Ranh giới dữ liệu có bản quyền:* repo không phân phối hay vượt cổng bản quyền `FaceForensics++` / `DFDC` / `WildDeepfake`; người dùng có quyền truy cập hợp pháp chỉ cần chạy 1 lệnh `python scripts/eval_forensics_benchmark.py --method deepfake_effort --dataset <đường-dẫn>` để xuất báo cáo Gates C/E chuẩn mực.
+4. **Sửa triệt để lỗi CI GitHub Actions (`.github/workflows/ci.yml`):**
+   - Xử lý toàn bộ **40 lỗi lint Ruff** tồn đọng trên 5 script huấn luyện SBI (`build_generator_benchmark.py`, `eval_sbi_detector.py`, `finetune_sbi_camera_domain.py`, `prepare_sbi_realpool.py`, `train_sbi_detector.py`) khiến job `Ruff` trên CI đỏ từ ngày 04/12; đưa `python -m ruff check src tests scripts` về **0 lỗi**.

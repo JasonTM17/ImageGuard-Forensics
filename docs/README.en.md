@@ -1,9 +1,16 @@
 # ImageGuard Forensics — English summary
 
 Desktop application (Python + PySide6) that analyses **suspicious indications** in digital
-images — an Image Processing course project. Focus areas: copy-move (SIFT/ORB keypoint,
-block DCT), ELA for JPEG, auxiliary signals (noise/frequency/metadata), conservative
-verdict fusion, and a seeded evaluation harness.
+images, live multi-camera feeds, and **video files** — an Image Processing capstone project.
+Focus areas: blind 4-layer forensics (copy-move SIFT/ORB & block DCT, **TruFor CVPR 2023**
+pixel-level splicing localization, **Effort ICML 2025 CLIP ViT-L/14 SVD** multi-face deepfake
+detection with BiSeNet-19 anatomical localization, **Bayer CFA/SRM** camera physics,
+**CoC Xception** screen-recapture detection, auxiliary ELA/EXIF/noise/frequency/AI-gen cues),
+conservative 5-state verdict fusion, closed-loop 3-engine realtime face-swap verification
+(`HyperSwap 1c`, `FaceDancer HQ`, `InSwapper`, MAR-gated expression sync), multi-EP ONNX
+Runtime acceleration (`TensorRT FP16` / `CUDA` / `DirectML` / `CoreML` / `CPU`), and a
+calibrated benchmark harness (`ECE`, `Brier`, `Wilson 95% CI`, `Cluster Bootstrap 95% CI`,
+`FaceForensics++` / `DFDC` / `WildDeepfake` manifest loaders).
 
 This page summarises the Vietnamese [`README.md`](../README.md); the full documentation
 set is in Vietnamese. No new numbers or claims are introduced here — all values are

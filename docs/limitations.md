@@ -317,7 +317,21 @@ Giới hạn tài nguyên `safe_open` (100 MB, 80 MP) và SSRF khi bật ingest 
   (tight/aligned/context). Kết luận: đây là **giới hạn dữ liệu** — JPEG loại bỏ
   chính dải tần số mang vết ghép; không có hậu xử lý nào khôi phục được. Ba cue
   nội dung ("mặt ≠ cổ", "da quá mượt", "đường biên ghép") đều đo âm tính vì
-  engine tự xoá bằng shading/lab matching và Laplacian blending. **Khuyến nghị
-  vận hành:** ghi/video USB ở nguồn lossless (PNG, FFV1 `.mkv` — mặc định của
-  `record_device_video`) hoặc JPEG ≥ q92 trên camera laptop; không dùng ảnh USB
-  đã nén mạnh làm bằng chứng nghiệm thu.
+  engine tự xoá bằng shading/lab matching và Laplacian blending. **Khuyến nghị vận hành:** ghi/video USB ở nguồn lossless (PNG, FFV1 `.mkv` — mặc định của `record_device_video`) hoặc JPEG ≥ q92 trên camera laptop; không dùng ảnh USB đã nén mạnh làm bằng chứng nghiệm thu.
+
+## Detector Deepfake tổng quát `deepfake_effort` (ICML 2025 — ADR-048, ADR-049, ADR-051)
+
+- Khắc phục lỗ hổng nén 4:2:0 và nén lại JPEG mạng xã hội mà `deepfake_physics` không thể đọc dấu vết Bayer CFA: trên 12 clip webcam 4:2:0 đạt **Video AUC = `1,0000`**, trên `Cam_4Gen` nén `JPEG Q60` đạt **`17/21` (`AUC = 0,9864`)**, giữ **0/39 FPR** ở ngưỡng `fake_thresh = 0,78`; bản ADR-051 hỗ trợ quét độc lập tối đa `max_faces = 4` khuôn mặt và chỉ tô mặt nạ BiSeNet-19 lên khuôn mặt vượt ngưỡng.
+- **Giới hạn đã biết:**
+  1. `fake_prob` là điểm chỉ báo chưa hiệu chuẩn xác suất tuyệt đối; trên miền chụp lại màn hình (`CoC_Pilot`), Effort chỉ đạt `AUC = 0,6562` (0/8 FPR) nên vẫn cần phối hợp `deepfake_screen` (`CoC Xception`, `AUC = 0,9844`).
+  2. Ảnh nhóm có >4 khuôn mặt hoặc mặt quá nhỏ (`<32 px`) ngoài top-4 diện tích lớn nhất sẽ không được chấm điểm.
+  3. Cỡ mẫu kiểm chuẩn nội bộ (`39` mẫu thật, `12` video webcam 4:2:0, `8` video `SDFVD`) chưa đạt ngưỡng thống kê Gates C/E (`>= 299` cụm video từ các bộ có bản quyền `FaceForensics++` / `DFDC` / `WildDeepfake`); khung `scripts/eval_forensics_benchmark.py` đã sẵn sàng cho người dùng có quyền truy cập hợp pháp tự chạy thẩm định.
+
+## Định vị cắt ghép ảnh tổng quát `splicing_trufor` (CVPR 2023 — ADR-050)
+
+- Nâng cấp nhánh phát hiện cắt ghép liên ảnh (splicing) phi khuôn mặt lên detector chính thức có bản đồ xác suất mức pixel (`CMX SegFormer-B2 + Noiseprint++`): đạt **Image AUC = `1,0000`**, **20/20 TPR**, **0/24 FPR** (ảnh thật `max = 0,5996 < 0,65`) và **Mean Pixel F1 = `0,9910`** trên bài kiểm thử cắt ghép liên ảnh nén JPEG Q85.
+- **Giới hạn đã đo trung thực:**
+  1. **Copy-Move cùng ảnh:** vì mảnh ghép đến từ cùng cảm biến/cùng ảnh nên cùng dấu vân tay Noiseprint++ (`CoMoFoD 20 cặp`: `AUC = 0,575`, `0/20 FPR` ở `0,65`); cần dùng song song `copy_move_keypoint` / `copy_move_block`.
+  2. **AI-Inpainting (`LaMa`) cùng ảnh:** trên 15 ảnh CoMoFoD xóa vật thể bằng LaMa, TruFor trả `0/15` ở `0,65` (`mean = 0,1314`); cần kết hợp `noise_local` (`IoU = 0,665`).
+  3. **Ảnh chụp màn hình / ảnh ghép đa khung (`plate`):** ranh giới ghép giữa nhiều khung ảnh sẽ kích hoạt TruFor là bất thường (đúng bản chất cắt ghép), nên chỉ áp dụng cho ảnh đơn (`capture_layout == "single"`).
+  4. **Giấy phép:** mô hình dùng cho mục đích nghiên cứu/phi thương mại theo `GRIP-UNINA Non-Profit License`.
