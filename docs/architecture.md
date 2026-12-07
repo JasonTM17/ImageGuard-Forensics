@@ -88,7 +88,8 @@ src/imageguard/
                deepfake_metrics.py sbi_synthesis.py …
   ui/          app.py main_window.py workers.py strings.py method_presets.py a11y.py
                screens/  analyze.py enhance.py history.py stats.py settings.py
-               widgets/  image_canvas.py verdict_panel.py camera_dialog.py
+               widgets/  image_canvas.py verdict_panel.py colorbar.py
+                         batch_folder_dialog.py camera_dialog.py
                          video_deepfake_dialog.py live_demo_dialog.py
 configs/thresholds.yaml
 tests/

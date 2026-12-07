@@ -72,7 +72,7 @@ Tổng hợp **18 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 ### Câu 10. Hợp đồng 5 trạng thái (`Verdict`) trong `fusion.combine()` hoạt động như thế nào và có bao giờ trả kết luận "Thật 100%" không?
 **Trả lời:**
 - Tuyệt đối không. Hợp đồng đầu ra quy định cứng 5 trạng thái: `NOT_APPLICABLE`, `ERROR`, `NO_INDICATION`, `INCONCLUSIVE`, `SUSPICIOUS_INDICATION`.
-- Chỉ nhóm **Detector chính thức** (`copy_move_keypoint`, `copy_move_block`, `deepfake_ml`, `deepfake_screen_coc`, `deepfake_ensemble`) mới được quyền trả `SUSPICIOUS_INDICATION`. Các bộ dò khám phá `AUX_METHODS` (`ela`, `exif_audit`, `noise_inconsistency`, `noise_local`, `frequency_analysis`, `splicing_cues`, `deepfake_cues`) tối đa chỉ trả `INCONCLUSIVE`. Kết quả `NO_INDICATION` chỉ có nghĩa *chưa thấy dấu hiệu bất thường theo bộ dò đã chọn*, không chứng minh ảnh nguyên bản.
+- Chỉ nhóm **Detector chính thức** (`copy_move_keypoint`, `copy_move_block`, `deepfake_ml`, `deepfake_screen_coc`, `deepfake_ensemble`) mới được quyền trả `SUSPICIOUS_INDICATION`. Các bộ dò khám phá `AUX_METHODS` (`ela` — gồm cả JPEG Ghost, `exif_audit` — gồm kiểm toán thumbnail/DQT/marker C2PA không chữ ký, `noise_inconsistency`, `noise_local`, `frequency_analysis`, `splicing_cues`, `deepfake_cues`) tối đa chỉ trả `INCONCLUSIVE`. Khi bật tùy chọn xác nhận chéo (`--fusion-policy corroborated` / checkbox GUI), cảnh báo đơn độc từ `copy_move_keypoint` cũng được hạ về `INCONCLUSIVE`. Kết quả `NO_INDICATION` chỉ có nghĩa *chưa thấy dấu hiệu bất thường theo bộ dò đã chọn*, không chứng minh ảnh nguyên bản.
 
 ---
 

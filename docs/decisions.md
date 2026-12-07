@@ -1492,3 +1492,25 @@ Sau kiểm toán đa tác nhân toàn kho mã nguồn (forensics/ML, swap/runtim
 4. **Fusion có xác nhận chéo (`fusion.py`) & Hợp nhất mặt nạ UI (`analyze.py`):**
    - Giữ mặc định `combine(results, policy="any")` bảo toàn contract, bổ sung `policy="corroborated"` / `combine_corroborated()` hạ cảnh báo đơn độc của `copy_move_keypoint` (vốn có ~21,36% FPR đơn lẻ trên CASIA) về `INCONCLUSIVE` khi không có detector khác đồng thuận.
    - Gọi `fuse_masks()` (`mode="any"` & `mode="all"`) trong `AnalyzeScreen._populate_result_overlays()` để tạo trực tiếp lớp phủ *Mặt nạ hợp nhất (Union)* và *Mặt nạ đồng thuận (Intersection)* khi ≥ 2 bộ dò cùng xuất mask.
+
+---
+
+## ADR-054: Hoàn thiện Chuyên sâu Tier-1 (Corroborated Fusion E2E, EXIF Thumbnail/DQT/C2PA & JPEG Ghost, Analyze UX & Async Swap/VRAM Eviction)
+
+**Ngày:** 2026-12-07 | **Trạng thái:** Đã triển khai & kiểm chứng (`2.774 passed, 17 skipped`, Ruff 0 lỗi, `174` tệp / `51.353 LOC` trong `src/imageguard/`)
+
+Sau khi nối mạch TruFor tiled và `k-of-N` (`ADR-053`), đợt nâng cấp chuyên sâu cuối kỳ hoàn thiện 5 hạng mục còn lại cùng dọn dẹp kho mã nguồn:
+
+1. **Nối mạch `corroborated` fusion E2E (`analysis_service.py`, `cli.py`, `analyze.py`, `strings.py`):**
+   - Bổ sung `fusion_policy: str = "any"` vào `AnalysisRequest`, CLI `analyze --fusion-policy {any,corroborated}`, và checkbox *Xác nhận chéo Keypoint* (`chk_corroborated_fusion`, khóa trong `_set_running()`) trên `AnalyzeScreen` nhằm cho phép hạ cảnh báo đơn độc của `copy_move_keypoint` về `INCONCLUSIVE` khi người dùng cần độ đặc hiệu cao.
+2. **Pháp y Metadata chuyên sâu & JPEG Ghost (`metadata.py`, `io.py`, `meta_report.py`, `ela.py`):**
+   - Mở rộng `extract_exif(source, *, main_bgr=...)` (truyền `main_bgr` từ `core/io.py`) với kiểm tra marker `C2PA / JUMBF`, bảng lượng tử `JPEG DQT` bất thường (`jpeg_dqt`), và đối chiếu ảnh thu nhỏ nhúng `EXIF thumbnail` (`thumbnail_audit`: tỷ lệ khung hình, `SSIM`, `MSE`). `meta_report.py` nổi bật rõ phát hiện lệch thumbnail / DQT và chú thích giới hạn không xác thực mật mã cho C2PA.
+   - Bổ sung `compute_jpeg_ghost(rgb, qualities, block=16)` trong `ela.py`, ghi nhận `ghost_contrast`, `ghost_q_std`, `ghost_best_q_mode` vào `evidence` trên ảnh có tín hiệu nén khác biệt (bảo toàn khóa hợp đồng ảnh phẳng cho `test_ela_flat_course.py`).
+3. **Nâng cấp trực quan `AnalyzeScreen` & Quét thư mục hàng loạt (`image_canvas.py`, `colorbar.py`, `batch_folder_dialog.py`, `analyze.py`):**
+   - Thêm chế độ rèm kéo trước/sau trên `ImageCanvas` (`set_overlay_split()` + vạch ngăn `_split_line`), thanh trượt `sld_split` (`0..100`), `ProbabilityColorbar` (`COLORMAP_JET` `[0,00 .. 1,00]`) hiển thị khi chọn heatmap xác suất `splicing_trufor`.
+   - Thêm hộp thoại `BatchFolderDialog` (`collect_folder_images`, chạy nền `QThreadPool` 1 luồng kèm nút Hủy và xuất tổng hợp JSON/CSV nguyên tử ra ngoài `data_root()`), mở trực tiếp qua nút *Quét thư mục…* trên `AnalyzeScreen`.
+4. **Mượt hóa Face-Swap thời gian thực & Thu hồi bộ nhớ phiên (`neural_swap.py`, `realtime_swap.py`, `live_demo_dialog.py`):**
+   - Bổ sung `unload_swap_sessions(keep=None)` (khóa `_session_lock`) giải phóng các session ONNX (`inswapper`, `hyperswap`, `facedancer`, `emap`) khi đóng `LiveDemoStudioDialog` hoặc chuyển mô hình.
+   - Hỗ trợ `async_mask=True` trên `RealtimeFaceSwapper` làm mới `BiSeNet` trên luồng nền qua `_ensure_mask_lock()` (tương thích cả mock `__new__`) và `close(timeout=2.0)` dừng luồng sạch sẽ khi kết thúc.
+5. **Dọn dẹp tệp dư & mã chết:**
+   - Xóa thư mục audit tạm `docs/reports/` (12 tệp markdown ngày 05/12), xóa `scripts/live_audit_test.py` không dùng, và gỡ 5 hằng số không tham chiếu (`ERR_TITLE`, `FMT_OVERLAY_MASK`, `FMT_OVERLAY_HEATMAP`, `FMT_OVERLAY_TWIN`, `VIDEO_STATUS_FMT`) trong `src/imageguard/ui/strings.py`.

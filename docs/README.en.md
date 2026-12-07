@@ -58,7 +58,7 @@ needed if you call `\.venv\Scripts\python.exe` directly.
   [--methods keypoint,block,ela] [--no-persist]
 ```
 
-Stdout is a `ForensicReport` JSON (same structure as the persisted artifact). A non-zero
+Stdout is a `ForensicReport` JSON (same structure as the persisted artifact). Pass `--fusion-policy corroborated` to require cross-detector corroboration before promoting standalone `copy_move_keypoint` hits to `suspicious_indication`. A non-zero
 exit code means a file open/read error (`ErrorResult`), not a forensic verdict.
 
 ## Measured limits

@@ -5,6 +5,14 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
 
 ## [Unreleased]
 
+### Nâng cấp chuyên sâu Tier-1 (Corroborated Fusion E2E, EXIF Thumbnail/DQT/C2PA & JPEG Ghost, Analyze UX & Async Swap/VRAM Eviction) — 2026-12-07 (ADR-054)
+
+- **Corroborated Fusion End-to-End:** nối `fusion_policy: str = "any"` trong `AnalysisRequest` / `AnalysisService.analyze()`, thêm `--fusion-policy {any,corroborated}` cho CLI `analyze` và checkbox *Xác nhận chéo Keypoint* (`chk_corroborated_fusion`) trên `AnalyzeScreen` (hạ cảnh báo đơn độc của `copy_move_keypoint` về `INCONCLUSIVE` khi không có detector khác đồng thuận).
+- **Pháp y Metadata nâng cao & JPEG Ghost:** mở rộng `extract_exif()` kiểm tra marker `C2PA / JUMBF` (ghi rõ giới hạn không xác thực chữ ký số), bảng lượng tử hóa `JPEG DQT` bất thường, và kiểm toán `EXIF thumbnail` đối chiếu SSIM/MSE với ảnh chính (`meta_report.py`). Bổ sung `compute_jpeg_ghost(rgb, qualities, block=16)` trong `ELA.analyze()` (bảo toàn contract ảnh phẳng).
+- **AnalyzeScreen UX & Quét thư mục hàng loạt:** thêm chế độ *Rèm so sánh* trước/sau trên `ImageCanvas` (`set_overlay_split`), `ProbabilityColorbar` `[0,00 .. 1,00]` (`COLORMAP_JET`) cho `splicing_trufor`, và `BatchFolderDialog` (*Quét thư mục…*, tối đa 200 ảnh, hỗ trợ Hủy và xuất JSON/CSV nguyên tử ngoài `data_root()`).
+- **Mượt hóa Face-Swap thời gian thực & Thu hồi VRAM:** hỗ trợ `async_mask=True` làm mới `BiSeNet` bất đồng bộ (với `_ensure_mask_lock()` & `close()`), cùng `unload_swap_sessions(keep=...)` giải phóng ONNX `inswapper`/`hyperswap`/`emap` khi đóng studio hoặc đổi model.
+- **Dọn dẹp & kiểm chứng:** gỡ thư mục audit nháp `docs/reports/` (12 tệp), `scripts/live_audit_test.py` và 5 hằng số chết trong `ui/strings.py`; kiểm chứng `2.774 passed, 17 skipped`, `ruff check src tests scripts` 0 lỗi (`174` tệp Python / `51.353 LOC` trong `src/imageguard/`).
+
 ### Hoàn thiện Xuất JSON UI, TruFor Tiled 1:1, Video `k-of-N`, Corroborated Fusion & Đồng bộ Tài liệu (ADR-053) — 2026-12-07
 
 - **Xuất JSON đầy đủ cho tab Phân tích & Lịch sử (`ReportService.export_json`):** Thêm `export_json()` kèm kiểm tra an toàn đường dẫn và nút xuất `.json` trực tiếp trên `AnalyzeScreen`, `HistoryScreen` và `AnalysisDetailDialog`.

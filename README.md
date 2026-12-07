@@ -6,7 +6,9 @@
 
 Báo cáo cuối kỳ chính thức: [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx).
 
-### Nâng cấp chuyên sâu SOTA 2025–2026 (12/2026 — ADR-040 → ADR-053)
+### Nâng cấp chuyên sâu SOTA 2025–2026 (12/2026 — ADR-040 → ADR-054)
+
+- **Tier-1 End-to-End & Pháp y Metadata nâng cao (`ADR-054`):** nối `--fusion-policy {any,corroborated}` từ Engine tới CLI/GUI (*Xác nhận chéo Keypoint*); bổ sung kiểm toán `EXIF thumbnail` (SSIM/MSE/tỷ lệ), bảng lượng tử `JPEG DQT`, phát hiện marker `C2PA/JUMBF` và `compute_jpeg_ghost` trong `ELA`; thêm *Rèm so sánh* trước/sau, `Colorbar TruFor [0,00..1,00]`, hộp thoại *Quét thư mục…* (`BatchFolderDialog`, xuất CSV/JSON) trên `AnalyzeScreen`; làm mới `BiSeNet` bất đồng bộ (`async_mask=True`) và `unload_swap_sessions()` giải phóng VRAM trong `LiveDemoStudioDialog`.
 
 Hệ thống Pháp y ảnh mù 4 tầng & Đối chứng Face-Swap khép kín đã được kiểm toán thực nghiệm trên phần cứng thật (RTX 3060 Laptop 6GB + CPU `.venv`) và nâng cấp toàn diện:
 
@@ -235,7 +237,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/evaluation-methodology.md`](docs/evaluation-methodology.md) | Metric R1–R5, runner |
 | [`docs/deepfake-evaluation.md`](docs/deepfake-evaluation.md) | Manifest, huấn luyện DIP, grouped CV, test, coverage và chống rò rỉ dữ liệu |
 | [`docs/third-party-models.md`](docs/third-party-models.md) | Danh mục đầy đủ model ONNX/PyTorch (Effort ICML 2025, SBI, GenConViT, CoC, HyperSwap 1c, FaceDancer, LivePortrait), SHA-256 & licence |
-| [`docs/decisions.md`](docs/decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-053) kèm số liệu đo thực nghiệm |
+| [`docs/decisions.md`](docs/decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-054) kèm số liệu đo thực nghiệm |
 | [`docs/deepfake-generalization-research.md`](docs/deepfake-generalization-research.md) | Nghiên cứu tổng quát hóa Deepfake (SBI, Effort, domain shift & Promotion Gate) |
 | [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md) | Quét Deepfake từng khung trên video: CLI/GUI, contract JSON, luật verdict |
 | [`docs/aigen-calibration.md`](docs/aigen-calibration.md) | Hiệu chuẩn `aigen_cues` trên bộ ảnh thật/sinh có nhãn: AUC, Youden, operating point; không tự sửa YAML |

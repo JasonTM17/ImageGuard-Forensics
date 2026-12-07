@@ -25,7 +25,7 @@ mới, dùng source hiện tại thay vì mặc định executable cũ đã ch�
 
 ```powershell
 .\.venv\Scripts\python.exe -m imageguard analyze <file> `
-  [--methods keypoint,block,ela] [--no-persist]
+  [--methods keypoint,block,ela] [--fusion-policy any|corroborated] [--no-persist]
 ```
 
 Lệnh in ra stdout cùng cấu trúc JSON mà ứng dụng lưu khi phân tích (báo cáo dấu hiệu).
@@ -52,7 +52,12 @@ Model phải khớp bộ trích đặc trưng và cấu hình đã dùng khi fit
 3. **Chọn phương pháp** —
    - *Copy-Move keypoint (SIFT/ORB)*: tìm vùng nhân đôi trong cùng ảnh.
    - *Copy-Move block (DCT)*: baseline kinh điển, chậm hơn nhưng độc lập.
-   - *ELA*: chỉ có ý nghĩa với JPEG; PNG/BMP sẽ hiện "Không áp dụng".
+   - *ELA / EXIF / JPEG Ghost*: *ELA* quét nén đa chất lượng (tự tách thêm tín hiệu *JPEG Ghost* khi có khác biệt chất lượng cục bộ) — chỉ áp dụng với JPEG; *EXIF Audit* kiểm tra cả bất thường bảng lượng tử `DQT`, sai lệch ảnh thu nhỏ `EXIF thumbnail` và marker `C2PA/JUMBF` (chú thích rõ giới hạn không xác thực chữ ký số).
+   - *Tùy chọn xác nhận chéo & Công cụ trực quan (Tab Phân tích)*:
+     - **Xác nhận chéo Keypoint** (`--fusion-policy corroborated`): hạ cảnh báo `copy_move_keypoint` đơn lẻ về `INCONCLUSIVE` khi không có detector khác đồng thuận.
+     - **Rèm so sánh**: thanh kéo `0..100%` chia đôi ảnh gốc và lớp phủ overlay để đối chiếu biên vùng chỉnh sửa.
+     - **Colorbar TruFor**: tự hiển thị thang màu `COLORMAP_JET [0,00 .. 1,00]` khi xem heatmap xác suất của `splicing_trufor`.
+     - **Quét thư mục…**: mở hộp thoại quét hàng loạt tối đa 200 ảnh trong thư mục, hỗ trợ hủy giữa chừng và xuất bảng tổng hợp `JSON`/`CSV`.
    - *Noise inconsistency / Frequency / Splicing cues / Dấu hiệu Deepfake / AI (biên khuôn mặt & phổ)* (L2 — `deepfake`): bằng chứng
      khám phá (`AUX_METHODS`) — KHÔNG BAO GIỜ tự kết luận.
    - *Deepfake ML — GenConViT* (L3 — `deepfake_ml`, tùy chọn, cần tải model theo
