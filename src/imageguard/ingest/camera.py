@@ -17,6 +17,7 @@ import json
 import logging
 import secrets
 import sys
+import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -566,23 +567,73 @@ def detect_exposure_warning(bgr: np.ndarray) -> str | None:
     return None
 
 
+_STDERR_MUTE_LOCK = threading.RLock()
+
+
+def _safe_close_fd(fd: int) -> None:
+    import os
+
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 class _MutedProcessStderr:
     """Tắt fd 2 trong lúc mở cổng. Plugin FFmpeg bỏ qua log level của OpenCV."""
+
+    def __init__(self) -> None:
+        self._null: int | None = None
+        self._saved: int | None = None
+        self._locked = False
 
     def __enter__(self) -> Self:
         import os
 
-        self._null = os.open(os.devnull, os.O_WRONLY)
-        self._saved = os.dup(2)
-        os.dup2(self._null, 2)
+        _STDERR_MUTE_LOCK.acquire()
+        self._locked = True
+        try:
+            null_fd = os.open(os.devnull, os.O_WRONLY)
+            try:
+                saved_fd = os.dup(2)
+            except OSError:
+                _safe_close_fd(null_fd)
+                raise
+            try:
+                os.dup2(null_fd, 2)
+            except OSError:
+                _safe_close_fd(saved_fd)
+                _safe_close_fd(null_fd)
+                raise
+            self._null = null_fd
+            self._saved = saved_fd
+        except OSError:
+            self._null = None
+            self._saved = None
+        except BaseException:
+            self._locked = False
+            _STDERR_MUTE_LOCK.release()
+            raise
         return self
 
     def __exit__(self, *_exc: object) -> bool:
         import os
 
-        os.dup2(self._saved, 2)
-        os.close(self._saved)
-        os.close(self._null)
+        try:
+            if self._saved is not None:
+                try:
+                    os.dup2(self._saved, 2)
+                except OSError:
+                    pass
+                _safe_close_fd(self._saved)
+                self._saved = None
+            if self._null is not None:
+                _safe_close_fd(self._null)
+                self._null = None
+        finally:
+            if self._locked:
+                self._locked = False
+                _STDERR_MUTE_LOCK.release()
         return False
 
 

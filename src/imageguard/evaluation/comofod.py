@@ -17,16 +17,65 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Iterable
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
+from imageguard.core import limits
 from imageguard.evaluation.datasets import Sample, split_of
 
 log = logging.getLogger(__name__)
 
 _PATTERN = re.compile(r"^(?P<id>.+?)_(?P<kind>F|O|B|C|M)\.(?P<ext>png|jpg|jpeg|tif|bmp)$", re.IGNORECASE)
+
+
+def _assert_under_root(path: Path, root_resolved: Path) -> Path:
+    resolved = path.resolve()
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"path escapes CoMoFoD root: {path.name!r}")
+    return resolved
+
+
+def _open_bounded_image(path: Path, root_resolved: Path) -> Image.Image:
+    resolved = _assert_under_root(path, root_resolved)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"missing CoMoFoD file: {resolved.name}")
+    size = resolved.stat().st_size
+    if size > limits.MAX_FILE_BYTES:
+        raise ValueError(
+            f"CoMoFoD file too large ({size} > {limits.MAX_FILE_BYTES} bytes): {resolved.name}"
+        )
+    chunks: list[bytes] = []
+    total = 0
+    with resolved.open("rb") as fh:
+        while total <= limits.MAX_FILE_BYTES:
+            chunk = fh.read(min(1024 * 1024, limits.MAX_FILE_BYTES - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limits.MAX_FILE_BYTES:
+                raise ValueError(
+                    f"CoMoFoD file exceeds byte cap ({limits.MAX_FILE_BYTES}): {resolved.name}"
+                )
+            chunks.append(chunk)
+    raw = b"".join(chunks)
+    try:
+        with Image.open(BytesIO(raw)) as probe:
+            w, h = probe.size
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError) as exc:
+        raise ValueError(f"CoMoFoD image invalid or bomb ({resolved.name}): {exc}") from exc
+    if (
+        w <= 0
+        or h <= 0
+        or w * h > limits.MAX_PIXELS
+        or max(w, h) > limits.MAX_DECODE_SIDE
+    ):
+        raise ValueError(
+            f"CoMoFoD image dimensions {w}x{h} exceed limits ({resolved.name})"
+        )
+    return Image.open(BytesIO(raw))
 
 
 class CoMoFoDAdapter:
@@ -41,6 +90,7 @@ class CoMoFoDAdapter:
         return "absent" if not self.root.exists() else "present-unverified"
 
     def _discover(self) -> list[Sample]:
+        root_resolved = self.root.resolve()
         forged: dict[str, Path] = {}
         originals: dict[str, Path] = {}
         masks: dict[str, Path] = {}
@@ -48,6 +98,7 @@ class CoMoFoDAdapter:
             m = _PATTERN.match(f.name)
             if not m:
                 continue
+            _assert_under_root(f, root_resolved)
             kind = m["kind"].upper()
             if kind == "F":
                 forged[m["id"]] = f
@@ -88,10 +139,16 @@ class CoMoFoDAdapter:
         """Kiểm dims mask==image trên mọi forged pair. Trả report dict —
         caller (script) in ra cho user verify semantic bằng mắt."""
         report = {"checked": 0, "dim_mismatch": [], "mask_values": {}}
+        if not self.root.exists():
+            return report
+        root_resolved = self.root.resolve()
         for s in self.samples("dev"):
             if s.gt_mask_path is None:
                 continue
-            with Image.open(s.image_path) as im, Image.open(s.gt_mask_path) as mk:
+            with (
+                _open_bounded_image(s.image_path, root_resolved) as im,
+                _open_bounded_image(s.gt_mask_path, root_resolved) as mk,
+            ):
                 report["checked"] += 1
                 if im.size != mk.size:
                     report["dim_mismatch"].append(s.image_path.name)

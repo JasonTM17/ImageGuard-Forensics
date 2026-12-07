@@ -21,14 +21,18 @@ import hashlib
 import json
 import math
 import platform
+import re
 import subprocess
 import time
 import uuid
+from io import BytesIO
 from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 
+from imageguard.core import limits
 from imageguard.core.config import ThresholdSet
 from imageguard.core.enums import Verdict
 from imageguard.core.io import safe_open
@@ -36,6 +40,49 @@ from imageguard.forensics.base import Method
 
 # Repo root (src/imageguard/evaluation/modelbench.py → 3 levels up).
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+_MANIFEST_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
+_MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+
+
+def _validate_manifest_id(stem: object) -> str:
+    if (
+        not isinstance(stem, str)
+        or not stem
+        or stem in {".", ".."}
+        or not _MANIFEST_ID.fullmatch(stem)
+    ):
+        raise ValueError(
+            f"manifest id invalid or unsafe: {stem!r} "
+            "(allowed: letters, digits, _, -, .; no path segments)"
+        )
+    return stem
+
+
+def _path_under_root(set_dir_resolved: Path, filename: str) -> Path:
+    cand = (set_dir_resolved / filename).resolve()
+    if cand == set_dir_resolved or not cand.is_relative_to(set_dir_resolved):
+        raise ValueError(f"path escapes set_dir: {filename!r}")
+    return cand
+
+
+def _read_bounded_bytes(path: Path, max_bytes: int) -> bytes:
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f"file too large ({size} > {max_bytes} bytes): {path.name}")
+    chunks: list[bytes] = []
+    total = 0
+    with path.open("rb") as fh:
+        while total <= max_bytes:
+            chunk = fh.read(min(1024 * 1024, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"file exceeds limit ({max_bytes} bytes): {path.name}"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 # ---------- metrics ----------
 
@@ -161,20 +208,28 @@ def run_bench(
 ) -> dict:
     """Đọc meta.json của modelforge set → full report dict."""
     set_dir = Path(set_dir)
-    manifest_path = set_dir / "meta.json"
-    manifest_bytes = manifest_path.read_bytes()
+    set_dir_resolved = set_dir.resolve()
+    manifest_path = _path_under_root(set_dir_resolved, "meta.json")
+    manifest_bytes = _read_bounded_bytes(manifest_path, _MAX_MANIFEST_BYTES)
     meta = json.loads(manifest_bytes)
+    if not isinstance(meta, list):
+        raise TypeError("meta.json must be a JSON array")
+    for entry in meta:
+        if not isinstance(entry, dict):
+            raise TypeError("each entry in meta.json must be a JSON object")
+        _validate_manifest_id(entry.get("id"))
     samples = []
     n_missing = 0
     n_unreadable = 0
     for e in meta:
+        stem = _validate_manifest_id(e["id"])
         ext = ".jpg" if e.get("format") == "jpeg" else ".png"
-        fp = set_dir / f"{e['id']}_F{ext}"
+        fp = _path_under_root(set_dir_resolved, f"{stem}_F{ext}")
         doc = safe_open(fp, cfg)
         if hasattr(doc, "code"):
             n_unreadable += 1
             continue
-        gt_path = set_dir / f"{e['id']}_M.png"
+        gt_path = _path_under_root(set_dir_resolved, f"{stem}_M.png")
         gt_img = _imread_unicode(gt_path, cv2.IMREAD_GRAYSCALE)
         if gt_img is None:
             # GT mask thiếu/hỏng — bỏ qua sample, ghi nhận để báo cáo trung thực.
@@ -187,11 +242,11 @@ def run_bench(
             continue
         gt = gt_img > 0
         row = analyze_sample(doc, gt, methods, cfg)
-        row.update(id=e["id"], kind=e["kind"], format=e.get("format", "png"),
+        row.update(id=stem, kind=e["kind"], format=e.get("format", "png"),
                    gt_frac=float(gt.mean()))
         samples.append(row)
     originals, n_missing_originals = _run_original_controls(
-        set_dir, meta, methods, cfg)
+        set_dir_resolved, meta, methods, cfg)
     git_sha, git_clean = _git_snapshot()
     run_id = (f"modelbench-{set_dir.name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-"
               f"{uuid.uuid4().hex[:8]}")
@@ -234,11 +289,27 @@ def run_bench(
 
 
 def _imread_unicode(path: Path, flags: int) -> np.ndarray | None:
-    """cv2.imread không đọc được đường dẫn non-ASCII trên Windows — đọc bytes
-    rồi imdecode thay vì để mất sample âm thầm."""
+    """cv2.imread không đọc được đường dẫn non-ASCII trên Windows — đọc có giới hạn
+    byte + kiểm tra header kích thước trước khi imdecode để chặn image bomb."""
+    if not path.is_file():
+        return None
     try:
-        data = path.read_bytes()
-    except OSError:
+        data = _read_bounded_bytes(path, limits.MAX_FILE_BYTES)
+    except (OSError, ValueError):
+        return None
+    if not data:
+        return None
+    try:
+        with Image.open(BytesIO(data)) as probe:
+            w, h = probe.size
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError):
+        return None
+    if (
+        w <= 0
+        or h <= 0
+        or w * h > limits.MAX_PIXELS
+        or max(w, h) > limits.MAX_DECODE_SIDE
+    ):
         return None
     try:
         return cv2.imdecode(np.frombuffer(data, np.uint8), flags)
@@ -248,14 +319,17 @@ def _imread_unicode(path: Path, flags: int) -> np.ndarray | None:
 
 def _dataset_sha256(set_dir: Path, meta: list[dict]) -> str:
     """Fingerprint manifest plus original, edited, and GT bytes in stable order."""
+    set_dir_resolved = set_dir.resolve()
     digest = hashlib.sha256()
-    paths = {set_dir / "meta.json"}
+    paths = {_path_under_root(set_dir_resolved, "meta.json")}
     for entry in meta:
-        stem = entry["id"]
+        stem = _validate_manifest_id(entry["id"])
         ext = ".jpg" if entry.get("format") == "jpeg" else ".png"
-        paths.update({set_dir / f"{stem}_O.png",
-                      set_dir / f"{stem}_F{ext}",
-                      set_dir / f"{stem}_M.png"})
+        paths.update({
+            _path_under_root(set_dir_resolved, f"{stem}_O.png"),
+            _path_under_root(set_dir_resolved, f"{stem}_F{ext}"),
+            _path_under_root(set_dir_resolved, f"{stem}_M.png"),
+        })
     for path in sorted(paths, key=lambda item: item.name):
         digest.update(path.name.encode("utf-8"))
         digest.update(b"\0")
@@ -293,10 +367,12 @@ def _run_original_controls(
     cfg: ThresholdSet,
 ) -> tuple[list[dict], int]:
     """Measure cue masks/verdicts on each untouched source image."""
+    set_dir_resolved = set_dir.resolve()
     samples = []
     skipped = 0
     for entry in meta:
-        image_path = set_dir / f"{entry['id']}_O.png"
+        stem = _validate_manifest_id(entry["id"])
+        image_path = _path_under_root(set_dir_resolved, f"{stem}_O.png")
         doc = safe_open(image_path, cfg)
         if hasattr(doc, "code"):
             skipped += 1

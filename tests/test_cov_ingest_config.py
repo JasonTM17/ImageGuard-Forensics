@@ -78,3 +78,18 @@ def test_load_ingest_config_rejects_non_mapping_yaml(tmp_path: Path) -> None:
     path.write_text("- a\n- b\n", encoding="utf-8")
     with pytest.raises(IngestConfigError, match="must be a YAML mapping"):
         load_ingest_config(path)
+
+
+def test_load_ingest_config_matches_registry_method_specs(tmp_path: Path) -> None:
+    from imageguard.forensics.registry import METHOD_SPECS
+
+    all_methods = ", ".join(sorted(METHOD_SPECS))
+    valid_path = tmp_path / "all_methods.yaml"
+    valid_path.write_text(f"methods: [{all_methods}]\n", encoding="utf-8")
+    cfg = load_ingest_config(valid_path)
+    assert set(cfg.methods) == set(METHOD_SPECS)
+
+    stale_path = tmp_path / "stale_exif.yaml"
+    stale_path.write_text("methods: [exif]\n", encoding="utf-8")
+    with pytest.raises(IngestConfigError, match="unsupported method"):
+        load_ingest_config(stale_path)

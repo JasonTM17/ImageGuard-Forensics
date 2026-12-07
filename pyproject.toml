@@ -17,6 +17,7 @@ dependencies = [
     "SQLAlchemy>=2.0",
     "PyYAML>=6.0",
     "PySide6>=6.10.1",
+    "onnx>=1.16,<2",
 ]
 
 [project.optional-dependencies]

@@ -42,6 +42,8 @@ def data_root() -> Path:
 
 
 def model_root() -> Path:
+    if FROZEN:
+        return Path(sys.executable).resolve().parent
     if _is_nuitka_standalone():
         return _nuitka_dist_root()
     return Path(__file__).resolve().parents[3]

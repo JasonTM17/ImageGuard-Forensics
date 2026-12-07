@@ -34,6 +34,16 @@ from imageguard.evaluation.deepfake_metrics import (
 
 GATE_C_MIN_CLUSTERS = 299  # Ngưỡng cỡ mẫu video/danh tính cho cổng thống kê Gates C/E
 _Z_95 = 1.959963984540054
+_MAX_MANIFEST_BYTES = 32 * 1024 * 1024  # 32 MiB — chặn manifest JSON/CSV phình lớn
+_MAX_MANIFEST_ROWS = 100_000
+_CALIBRATION_INSAMPLE_NOTE = (
+    "temperature fit in-sample trên chính tập đang chấm — KHÔNG phải hiệu chuẩn "
+    "validation (ADR-014); ece_calibrated_insample chỉ để chẩn đoán. Muốn có "
+    "ece_calibrated thật: truyền temperature= (đã fit trên validation split)."
+)
+_CALIBRATION_VAL_NOTE = (
+    "temperature truyền vào đã fit trên validation split (out-of-sample, ADR-014)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,8 +128,15 @@ def calibrate_and_summarize(
     is_logit: bool = False,
     n_bootstrap: int = 1000,
     seed: int = 20261207,
+    temperature: float | None = None,
 ) -> dict[str, Any]:
-    """Tổng hợp đầy đủ chỉ số phân loại, hiệu chuẩn (Temperature Scaling) và 95% CI."""
+    """Tổng hợp đầy đủ chỉ số phân loại, hiệu chuẩn (Temperature Scaling) và 95% CI.
+
+    Tuân thủ ADR-014: chỉ khi ``temperature`` (đã fit trên validation tách biệt)
+    được truyền vào thì ``temperature`` / ``ece_calibrated`` / ``brier_calibrated``
+    mới có giá trị số; mặc định (``None``) giữ các trường đó là ``None`` và ghi
+    kết quả fit tại chỗ vào ``*_insample*`` kèm ``calibration_note``.
+    """
     raw = np.asarray(scores, dtype=np.float64)
     y = np.asarray(labels, dtype=np.int64)
     if is_logit:
@@ -162,15 +179,32 @@ def calibrate_and_summarize(
 
     ece_raw = float(expected_calibration_error(probs, y))
     brier_raw = brier_score(probs, y)
-    if n_fake > 0 and n_real > 0:
-        temp = float(fit_temperature(logits, y))
-        cal_probs = apply_temperature(logits, temp)
-        ece_cal = float(expected_calibration_error(cal_probs, y))
-        brier_cal = brier_score(cal_probs, y)
+    if temperature is not None:
+        cal_probs = apply_temperature(logits, temperature)
+        temp_out: float | None = round(float(temperature), 4)
+        ece_cal_out: float | None = round(float(expected_calibration_error(cal_probs, y)), 4)
+        brier_cal_out: float | None = round(brier_score(cal_probs, y), 4)
+        temp_insample_out: float | None = None
+        ece_insample_out: float | None = None
+        brier_insample_out: float | None = None
+        calib_note = _CALIBRATION_VAL_NOTE
     else:
-        temp = 1.0
-        ece_cal = ece_raw
-        brier_cal = brier_raw
+        if n_fake > 0 and n_real > 0:
+            t_fit = float(fit_temperature(logits, y))
+            cal_probs = apply_temperature(logits, t_fit)
+            ece_insample = float(expected_calibration_error(cal_probs, y))
+            brier_insample = brier_score(cal_probs, y)
+        else:
+            t_fit = 1.0
+            ece_insample = ece_raw
+            brier_insample = brier_raw
+        temp_out = None
+        ece_cal_out = None
+        brier_cal_out = None
+        temp_insample_out = round(t_fit, 4)
+        ece_insample_out = round(ece_insample, 4)
+        brier_insample_out = round(brier_insample, 4)
+        calib_note = _CALIBRATION_INSAMPLE_NOTE
 
     return {
         "n_total": n_total,
@@ -198,14 +232,56 @@ def calibrate_and_summarize(
         else [None, None],
         "ece_raw": round(ece_raw, 4),
         "brier_raw": round(brier_raw, 4),
-        "temperature": round(temp, 4),
-        "ece_calibrated": round(ece_cal, 4),
-        "brier_calibrated": round(brier_cal, 4),
+        "temperature": temp_out,
+        "ece_calibrated": ece_cal_out,
+        "brier_calibrated": brier_cal_out,
+        "temperature_insample_fit": temp_insample_out,
+        "ece_calibrated_insample": ece_insample_out,
+        "brier_calibrated_insample": brier_insample_out,
+        "calibration_note": calib_note,
     }
 
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 _VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+
+
+def _read_manifest_text(path: Path, *, max_bytes: int | None = None) -> str:
+    """Đọc tệp manifest với giới hạn kích thước byte chống DoS bộ nhớ."""
+    limit = _MAX_MANIFEST_BYTES if max_bytes is None else max_bytes
+    size = path.stat().st_size
+    if size > limit:
+        raise ValueError(
+            f"Manifest quá lớn ({size} bytes > giới hạn {limit} bytes): {path.name}"
+        )
+    chunks: list[bytes] = []
+    total = 0
+    with path.open("rb") as fh:
+        while total <= limit:
+            chunk = fh.read(min(1024 * 1024, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(
+                    f"Manifest vượt giới hạn kích thước {limit} bytes: {path.name}"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8")
+
+
+def _resolve_under_root(
+    root_resolved: Path, raw_path: str | Path, *, label: str
+) -> Path:
+    """Giải đường dẫn mẫu/mask và bắt buộc nằm trọn trong ``root_resolved``."""
+    raw_str = str(raw_path).strip()
+    if not raw_str:
+        raise ValueError(f"Đường dẫn {label} trong manifest không được rỗng")
+    cand = Path(raw_str)
+    resolved = cand.resolve() if cand.is_absolute() else (root_resolved / cand).resolve()
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"Đường dẫn {label} vượt khỏi thư mục dataset: {raw_path!r}")
+    return resolved
 
 
 def load_dataset_manifest(
@@ -251,14 +327,22 @@ def load_dataset_manifest(
 
     items: list[BenchmarkItem] = []
     if resolved == "json":
-        rows = json.loads(base.read_text(encoding="utf-8"))
-        parent = base.parent
+        dataset_root = base.parent.resolve()
+        rows = json.loads(_read_manifest_text(base))
+        if not isinstance(rows, list):
+            raise ValueError("Manifest JSON phải là mảng các đối tượng")
+        if len(rows) > _MAX_MANIFEST_ROWS:
+            raise ValueError(
+                f"Manifest vượt giới hạn số dòng ({len(rows)} > {_MAX_MANIFEST_ROWS})"
+            )
         for row in rows:
-            p = Path(row["path"])
-            if not p.is_absolute():
-                p = parent / p
+            if not isinstance(row, dict):
+                raise TypeError("Mỗi phần tử trong manifest JSON phải là object")
+            p = _resolve_under_root(dataset_root, row["path"], label="mẫu")
             mp = row.get("mask_path")
-            mask_p = (parent / mp if not Path(mp).is_absolute() else Path(mp)) if mp else None
+            mask_p = (
+                _resolve_under_root(dataset_root, mp, label="mask") if mp else None
+            )
             mtype = "video" if p.suffix.lower() in _VIDEO_EXTS else "image"
             items.append(
                 BenchmarkItem(
@@ -273,35 +357,47 @@ def load_dataset_manifest(
         return items
 
     if resolved == "csv":
-        parent = base.parent
-        with base.open("r", encoding="utf-8", newline="") as fh:
-            for row in csv.DictReader(fh):
-                p = Path(row["path"])
-                if not p.is_absolute():
-                    p = parent / p
-                mp = row.get("mask_path") or ""
-                mask_p = (
-                    (parent / mp if not Path(mp).is_absolute() else Path(mp))
-                    if mp
-                    else None
+        dataset_root = base.parent.resolve()
+        csv_text = _read_manifest_text(base)
+        for row_idx, row in enumerate(csv.DictReader(csv_text.splitlines()), start=1):
+            if row_idx > _MAX_MANIFEST_ROWS:
+                raise ValueError(
+                    f"Manifest CSV vượt giới hạn số dòng (>{_MAX_MANIFEST_ROWS})"
                 )
-                mtype = "video" if p.suffix.lower() in _VIDEO_EXTS else "image"
-                items.append(
-                    BenchmarkItem(
-                        path=p,
-                        label=int(row["label"]),
-                        cluster=str(row.get("cluster") or p.stem),
-                        mask_path=mask_p,
-                        subset=str(row.get("subset") or ""),
-                        media_type=mtype,
-                    )
+            p = _resolve_under_root(dataset_root, row["path"], label="mẫu")
+            mp = row.get("mask_path") or ""
+            mask_p = (
+                _resolve_under_root(dataset_root, mp, label="mask") if mp else None
+            )
+            mtype = "video" if p.suffix.lower() in _VIDEO_EXTS else "image"
+            items.append(
+                BenchmarkItem(
+                    path=p,
+                    label=int(row["label"]),
+                    cluster=str(row.get("cluster") or p.stem),
+                    mask_path=mask_p,
+                    subset=str(row.get("subset") or ""),
+                    media_type=mtype,
                 )
+            )
         return items
 
     if resolved == "dfdc":
-        meta = json.loads((base / "metadata.json").read_text(encoding="utf-8"))
+        dataset_root = base.resolve()
+        meta_path = dataset_root / "metadata.json"
+        if not meta_path.resolve().is_relative_to(dataset_root):
+            raise ValueError("Đường dẫn metadata.json vượt khỏi thư mục dataset")
+        meta = json.loads(_read_manifest_text(meta_path))
+        if not isinstance(meta, dict):
+            raise ValueError("DFDC metadata.json phải là mapping JSON")
+        if len(meta) > _MAX_MANIFEST_ROWS:
+            raise ValueError(
+                f"DFDC metadata vượt giới hạn số mục ({len(meta)} > {_MAX_MANIFEST_ROWS})"
+            )
         for fname, info in sorted(meta.items()):
-            p = base / fname
+            if not isinstance(info, dict):
+                raise TypeError("Mỗi mục trong DFDC metadata.json phải là object")
+            p = _resolve_under_root(dataset_root, fname, label="dfdc")
             if not p.is_file():
                 continue
             lbl = 1 if str(info.get("label", "")).upper() == "FAKE" else 0
@@ -318,6 +414,7 @@ def load_dataset_manifest(
         return items
 
     if resolved == "ffpp":
+        dataset_root = base.resolve()
         for folder, lbl in (
             (base / "original_sequences", 0),
             (base / "manipulated_sequences", 1),
@@ -326,6 +423,14 @@ def load_dataset_manifest(
                 continue
             for p in sorted(folder.rglob("*")):
                 if p.is_file() and p.suffix.lower() in (_VIDEO_EXTS | _IMAGE_EXTS):
+                    if not p.resolve().is_relative_to(dataset_root):
+                        raise ValueError(
+                            f"Đường dẫn mẫu vượt khỏi thư mục dataset: {p.name!r}"
+                        )
+                    if len(items) >= _MAX_MANIFEST_ROWS:
+                        raise ValueError(
+                            f"Dataset vượt giới hạn số mục (>{_MAX_MANIFEST_ROWS})"
+                        )
                     subset = p.relative_to(folder).parts[0] if p != folder else "ffpp"
                     # Video FF++ tên dạng 000_003.mp4 → cluster theo ID gốc đầu tiên
                     cluster = p.stem.split("_")[0]
@@ -343,6 +448,7 @@ def load_dataset_manifest(
         return items
 
     if resolved == "wilddeepfake":
+        dataset_root = base.resolve()
         roots = [base / "test", base / "train"]
         if not any(r.is_dir() for r in roots):
             roots = [base]
@@ -353,6 +459,14 @@ def load_dataset_manifest(
                     continue
                 for p in sorted(cls_dir.rglob("*")):
                     if p.is_file() and p.suffix.lower() in (_IMAGE_EXTS | _VIDEO_EXTS):
+                        if not p.resolve().is_relative_to(dataset_root):
+                            raise ValueError(
+                                f"Đường dẫn mẫu vượt khỏi thư mục dataset: {p.name!r}"
+                            )
+                        if len(items) >= _MAX_MANIFEST_ROWS:
+                            raise ValueError(
+                                f"Dataset vượt giới hạn số mục (>{_MAX_MANIFEST_ROWS})"
+                            )
                         cluster = p.parent.name if p.parent != cls_dir else p.stem
                         items.append(
                             BenchmarkItem(
@@ -368,9 +482,18 @@ def load_dataset_manifest(
         return items
 
     if resolved == "modelforge":
+        dataset_root = base.resolve()
         for orig in sorted(base.glob("*_O.*")):
             if orig.suffix.lower() not in _IMAGE_EXTS:
                 continue
+            if not orig.resolve().is_relative_to(dataset_root):
+                raise ValueError(
+                    f"Đường dẫn mẫu vượt khỏi thư mục dataset: {orig.name!r}"
+                )
+            if len(items) >= _MAX_MANIFEST_ROWS:
+                raise ValueError(
+                    f"Dataset vượt giới hạn số mục (>{_MAX_MANIFEST_ROWS})"
+                )
             stem = orig.stem[:-2]
             items.append(
                 BenchmarkItem(
@@ -384,9 +507,21 @@ def load_dataset_manifest(
         for forged in sorted(base.glob("*_F.*")):
             if forged.suffix.lower() not in _IMAGE_EXTS:
                 continue
+            if not forged.resolve().is_relative_to(dataset_root):
+                raise ValueError(
+                    f"Đường dẫn mẫu vượt khỏi thư mục dataset: {forged.name!r}"
+                )
+            if len(items) >= _MAX_MANIFEST_ROWS:
+                raise ValueError(
+                    f"Dataset vượt giới hạn số mục (>{_MAX_MANIFEST_ROWS})"
+                )
             stem = forged.stem[:-2]
             mask_candidates = list(base.glob(f"{stem}_M.*"))
             mask_p = mask_candidates[0] if mask_candidates else None
+            if mask_p is not None and not mask_p.resolve().is_relative_to(dataset_root):
+                raise ValueError(
+                    f"Đường dẫn mask vượt khỏi thư mục dataset: {mask_p.name!r}"
+                )
             subset = stem.split("_")[0]
             items.append(
                 BenchmarkItem(

@@ -35,6 +35,7 @@ class ModelSpec:
     sha256: str
     license_note: str
     role: str
+    source_note: str = ""
 
 
 MODEL_SPECS: tuple[ModelSpec, ...] = (
@@ -80,7 +81,48 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
     ),
 )
 
-_SPEC_BY_KEY = {spec.key: spec for spec in MODEL_SPECS}
+OPTIONAL_MODEL_SPECS: tuple[ModelSpec, ...] = (
+    ModelSpec(
+        key="effort",
+        filename="deepfake_effort_clip_l14.onnx",
+        size=606_827_883,
+        sha256="1fadad09e1a63878f5b9ee26a17d084180650c5cf9077531bf2412449d799a44",
+        license_note="CLIP / Effort FF++ — nghiên cứu phi thương mại (ADR-048)",
+        role="Deepfake CLIP ViT-L/14 SVD (deepfake_effort)",
+        source_note=(
+            "Checkpoint gốc: huggingface.co/boom2511/effort "
+            "(effort_clip_L14_trainOn_FaceForensic.pth); xuất ONNX FP16 vào "
+            "models/deepfake_effort_clip_l14.onnx (xem docs/third-party-models.md §7.1)."
+        ),
+    ),
+    ModelSpec(
+        key="trufor",
+        filename="splicing_trufor.onnx",
+        size=138_940_233,
+        sha256="47b7eeb809a0d450a6debd2319f2d107160951ec3837ad9a8a7164615b31e9c1",
+        license_note="GRIP-UNINA Non-Profit License — nghiên cứu / học thuật (ADR-050)",
+        role="Splicing localization RGB + Noiseprint++ (splicing_trufor)",
+        source_note=(
+            "Checkpoint gốc: grip-unina/TruFor (trufor.pth.tar); xuất ONNX FP16 vào "
+            "models/splicing_trufor.onnx (xem docs/third-party-models.md §7.3)."
+        ),
+    ),
+    ModelSpec(
+        key="sbi",
+        filename="deepfake_sbi_efficientnet_b0.onnx",
+        size=16_034_277,
+        sha256="699a4124d479d7e28258b2f986c7af9a0c4b782fbc90449bf7255dea39c41a40",
+        license_note="Tự huấn luyện trên CelebA-HQ — nghiên cứu phi thương mại",
+        role="Self-Blended Images EfficientNet-B0 (deepfake_sbi)",
+        source_note=(
+            "Tự huấn luyện theo Shiohara & Yamasaki (CVPR 2022) bằng "
+            "scripts/train_sbi_detector.py trên CelebA-HQ rồi xuất "
+            "models/deepfake_sbi_efficientnet_b0.onnx (xem docs/third-party-models.md §7.2)."
+        ),
+    ),
+)
+
+_SPEC_BY_KEY = {spec.key: spec for spec in (*MODEL_SPECS, *OPTIONAL_MODEL_SPECS)}
 
 
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -212,7 +254,12 @@ def download_one(
                 pass
 
 
-def select_specs(only: str | None, *, skip_lama: bool) -> list[ModelSpec]:
+def select_specs(
+    only: str | None,
+    *,
+    skip_lama: bool,
+    include_optional: bool = False,
+) -> list[ModelSpec]:
     """Lọc danh sách model cần xử lý theo tham số CLI."""
     if only:
         keys = [k.strip().lower() for k in only.split(",") if k.strip()]
@@ -225,6 +272,8 @@ def select_specs(only: str | None, *, skip_lama: bool) -> list[ModelSpec]:
         specs = [_SPEC_BY_KEY[k] for k in dict.fromkeys(keys)]
     else:
         specs = list(MODEL_SPECS)
+        if include_optional:
+            specs.extend(OPTIONAL_MODEL_SPECS)
     if skip_lama:
         specs = [s for s in specs if s.key != "lama"]
     return specs
@@ -241,7 +290,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tag", default=DEFAULT_RELEASE_TAG)
     ap.add_argument(
         "--only",
-        help="chỉ chọn một số model theo key (yunet,genconvit,coc,nafnet,lama)",
+        help="chỉ chọn một số model theo key (yunet,genconvit,coc,nafnet,lama,effort,trufor,sbi)",
+    )
+    ap.add_argument(
+        "--include-optional",
+        action="store_true",
+        help="bao gồm các model SOTA tùy chọn (effort, trufor, sbi)",
     )
     ap.add_argument(
         "--skip-lama",
@@ -257,7 +311,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        specs = select_specs(args.only, skip_lama=args.skip_lama)
+        specs = select_specs(
+            args.only,
+            skip_lama=args.skip_lama,
+            include_optional=args.include_optional,
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -270,6 +328,8 @@ def main(argv: list[str] | None = None) -> int:
             status = "PASS" if ok else "FAIL"
             print(f"[{status}] {spec.filename} ({spec.size:,} B) — {reason}")
             if not ok:
+                if spec.source_note:
+                    print(f"       nguồn: {spec.source_note}")
                 all_ok = False
             continue
         try:
@@ -286,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (OSError, urllib.error.URLError, ValueError) as exc:
             print(f"[FAIL] {spec.filename} — {type(exc).__name__}: {exc}", file=sys.stderr)
+            if spec.source_note:
+                print(f"       nguồn: {spec.source_note}", file=sys.stderr)
             all_ok = False
     return 0 if all_ok else 1
 

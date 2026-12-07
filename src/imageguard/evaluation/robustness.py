@@ -12,7 +12,6 @@ import tempfile
 from pathlib import Path
 
 import cv2
-import numpy as np
 
 from imageguard.core.config import ThresholdSet
 from imageguard.core.enums import Verdict
@@ -57,14 +56,10 @@ def run_battery(
             n = n_sus = n_inc = 0
             for p in forged_paths:
                 p = Path(p)
-                try:
-                    raw = np.frombuffer(p.read_bytes(), dtype=np.uint8)
-                except OSError:
+                raw_doc = safe_open(p, cfg)
+                if hasattr(raw_doc, "code"):
                     continue
-                img = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw.size else None
-                if img is None:
-                    continue
-                warped = fn(img)
+                warped = fn(raw_doc.array)
                 # Chạy trực tiếp trên ImageDocument-lite: tái dùng safe_open
                 # bằng cách encode lại — giữ đúng contract method.
                 ok, buf = cv2.imencode(".png", warped)

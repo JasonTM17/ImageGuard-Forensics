@@ -56,8 +56,25 @@ def test_calibrate_and_summarize_temperature_scaling() -> None:
     assert summary["op_fpr"] == pytest.approx(0.0)
     assert summary["gate_c_min_clusters"] == GATE_C_MIN_CLUSTERS
     assert summary["gate_c_power_met"] is False
-    assert summary["ece_calibrated"] <= summary["ece_raw"] + 1e-4
+    assert summary["temperature"] is None
+    assert summary["ece_calibrated"] is None
+    assert summary["brier_calibrated"] is None
+    assert summary["temperature_insample_fit"] is not None
+    assert summary["ece_calibrated_insample"] <= summary["ece_raw"] + 1e-4
+    assert summary["brier_calibrated_insample"] is not None
+    assert "in-sample" in summary["calibration_note"]
     assert summary["auc_ci95"][0] == pytest.approx(1.0)
+
+    val_summary = calibrate_and_summarize(
+        scores, labels, clusters, op_thresh=0.6, n_bootstrap=200, temperature=1.2
+    )
+    assert val_summary["temperature"] == pytest.approx(1.2)
+    assert val_summary["ece_calibrated"] is not None
+    assert val_summary["brier_calibrated"] is not None
+    assert val_summary["temperature_insample_fit"] is None
+    assert val_summary["ece_calibrated_insample"] is None
+    assert val_summary["brier_calibrated_insample"] is None
+    assert "validation" in val_summary["calibration_note"]
 
 
 def test_manifest_loaders_ffpp_dfdc_wilddeepfake_modelforge(tmp_path: Path) -> None:

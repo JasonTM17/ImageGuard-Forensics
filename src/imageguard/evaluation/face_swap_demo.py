@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from imageguard.core.io import safe_open
 from imageguard.core.paths import data_root, model_root
 from imageguard.evaluation.face_occlusion import apply_glasses_overlay
 from imageguard.forensics.ml.face_detect import (
@@ -42,14 +43,14 @@ class PreparedSourceFace:
 
 
 def _read_bgr_image(path: Path, role_label: str) -> np.ndarray:
-    """Đọc tệp ảnh BGR hỗ trợ đường dẫn Unicode trên Windows."""
-    if not path.is_file():
+    """Đọc tệp ảnh BGR an toàn qua ``safe_open`` (chặn image bomb, hỗ trợ Unicode)."""
+    p = Path(path)
+    if not p.is_file():
         raise ValueError(f"Không tìm thấy tệp {role_label}.")
-    raw = np.fromfile(str(path), dtype=np.uint8)
-    bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
-    if bgr is None or bgr.size == 0:
-        raise ValueError(f"Không giải mã được tệp {role_label}.")
-    return bgr
+    doc = safe_open(p)
+    if hasattr(doc, "code"):
+        raise ValueError(f"Không giải mã được tệp {role_label}: {doc.message}")
+    return doc.array
 
 
 def _match_lab_color(

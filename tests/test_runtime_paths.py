@@ -62,7 +62,7 @@ def test_pyinstaller_paths_keep_existing_bundle_and_exe_roots(
     else:
         meipass = tmp_path / "_MEI temporary 展开"
     module_file = meipass / "imageguard" / "core" / "paths.py"
-    expected_model_root = module_file.resolve().parents[3]
+    expected_model_root = app_dir
     executable = app_dir / "ImageGuard.exe"
     foreign_cwd = tmp_path / "working directory 外部"
     (meipass / "configs").mkdir(parents=True)

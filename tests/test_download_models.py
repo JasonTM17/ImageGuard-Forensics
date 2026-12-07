@@ -91,3 +91,25 @@ def test_select_specs_and_url_validation() -> None:
         dm.release_asset_url("bad repo", "models-v0.2", "a.onnx")
     with pytest.raises(ValueError):
         dm.release_asset_url(dm.DEFAULT_RELEASE_REPO, "models-v0.2", "../evil.onnx")
+
+
+def test_optional_model_specs_match_runtime_constants() -> None:
+    from imageguard.forensics.ml import (
+        deepfake_effort,
+        deepfake_sbi,
+        splicing_trufor,
+    )
+
+    opt_by_key = {s.key: s for s in dm.OPTIONAL_MODEL_SPECS}
+    assert set(opt_by_key) == {"effort", "trufor", "sbi"}
+    assert opt_by_key["effort"].size == deepfake_effort.MODEL_BYTES
+    assert opt_by_key["effort"].sha256 == deepfake_effort.MODEL_SHA256
+    assert opt_by_key["trufor"].size == splicing_trufor.MODEL_BYTES
+    assert opt_by_key["trufor"].sha256 == splicing_trufor.MODEL_SHA256
+    assert opt_by_key["sbi"].size == deepfake_sbi.MODEL_BYTES
+    assert opt_by_key["sbi"].sha256 == deepfake_sbi.MODEL_SHA256
+
+    all_specs = dm.select_specs(None, skip_lama=False, include_optional=True)
+    assert len(all_specs) == 8
+    only_opt = dm.select_specs("effort,trufor", skip_lama=False)
+    assert [s.key for s in only_opt] == ["effort", "trufor"]

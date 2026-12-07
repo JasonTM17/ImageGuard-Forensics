@@ -26,12 +26,14 @@ try:  # chạy trực tiếp (scripts/) hoặc import qua package test
     from scripts.download_models import (
         ModelSpec,
         _HttpsOnlyRedirectHandler,
+        _safe_dest_path,
         verify_local_file,
     )
 except ModuleNotFoundError:  # pragma: no cover - đường chạy script trực tiếp
     from download_models import (  # type: ignore[no-redef]
         ModelSpec,
         _HttpsOnlyRedirectHandler,
+        _safe_dest_path,
         verify_local_file,
     )
 
@@ -39,7 +41,7 @@ except ModuleNotFoundError:  # pragma: no cover - đường chạy script trực
 @dataclass(frozen=True, slots=True)
 class HfSpec:
     spec: ModelSpec
-    url: str
+    url: str | None = None
 
 
 NEURAL_SPECS: tuple[HfSpec, ...] = (
@@ -83,9 +85,44 @@ NEURAL_SPECS: tuple[HfSpec, ...] = (
             size=402_742_682,
             sha256="c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add",
             license_note="FaceFusion hyperswap — ResearchRAIL",
-            role="Neural face-swap 256px (engine mặc định khi có)",
+            role="Neural face-swap 256px dự phòng",
         ),
         "https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/hyperswap_1a_256.onnx",
+    ),
+    HfSpec(
+        ModelSpec(
+            key="hyperswap_1c",
+            filename="hyperswap_1c_256.onnx",
+            size=402_742_682,
+            sha256="5528c2d76fe9986c99d829278987ef9f3a630cb606db7628d02b57b330f406a5",
+            license_note="FaceFusion hyperswap — ResearchRAIL",
+            role="Neural face-swap 256px ưu tiên (độ nét & danh tính cao hơn 1a — ADR-047)",
+        ),
+        "https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/hyperswap_1c_256.onnx",
+    ),
+    HfSpec(
+        ModelSpec(
+            key="facedancer",
+            filename="facedancer_c_hq.onnx",
+            size=89_952_460,
+            sha256="05e6ace697492224333030e966ff93683cee8df63ae2e57f20e32e4cc70bc8d6",
+            license_note="FaceDancer (Rosberg et al. WACV 2023) — CC BY-NC-SA 4.0",
+            role="Neural face-swap 256px giữ biểu cảm (engine facedancer)",
+            source_note="Export cục bộ từ felixrosberg/FaceDancer (không có URL tải trực tiếp).",
+        ),
+        None,
+    ),
+    HfSpec(
+        ModelSpec(
+            key="facedancer_arcface",
+            filename="facedancer_arcface_r50.onnx",
+            size=161_117_420,
+            sha256="e0912ca2b5faa9c7854fa5a6a1e60e6851310f7920408ba692739e2bee64abb9",
+            license_note="FaceDancer ArcFace R50 (Rosberg et al. WACV 2023) — CC BY-NC-SA 4.0",
+            role="ArcFace R50 embedding đồng bộ cho facedancer_c_hq.onnx",
+            source_note="Export cục bộ đồng bộ với facedancer_c_hq.onnx (không có URL tải trực tiếp).",
+        ),
+        None,
     ),
     HfSpec(
         ModelSpec(
@@ -150,8 +187,14 @@ def fetch(spec: HfSpec, models_dir: Path, force: bool = False) -> str:
     import urllib.parse
     import urllib.request
 
-    dest = models_dir / spec.spec.filename
-    ok, _reason = verify_local_file(dest, spec.spec)
+    dest = _safe_dest_path(models_dir, spec.spec.filename)
+    ok, reason = verify_local_file(dest, spec.spec)
+    if spec.url is None:
+        if ok:
+            return "verified_existing"
+        if reason == "missing":
+            return "local_only_missing"
+        raise ValueError(f"{spec.spec.filename}: xác thực cục bộ thất bại ({reason})")
     if ok and not force:
         return "verified_existing"
     ctx = ssl.create_default_context()
@@ -199,29 +242,39 @@ def fetch(spec: HfSpec, models_dir: Path, force: bool = False) -> str:
             tmp_path.unlink(missing_ok=True)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true", help="chỉ verify, không tải")
     ap.add_argument("--force", action="store_true", help="tải lại")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     dest_dir = _models_dir()
     failures = 0
     for spec in NEURAL_SPECS:
-        dest = dest_dir / spec.spec.filename
+        dest = _safe_dest_path(dest_dir, spec.spec.filename)
         if args.check:
             ok, reason = verify_local_file(dest, spec.spec)
-            print(f"{'OK ' if ok else 'BAD'} {spec.spec.filename}: {reason}")
-            failures += 0 if ok else 1
+            if ok:
+                print(f"OK   {spec.spec.filename}: {reason}")
+            elif spec.url is None and reason == "missing":
+                note = spec.spec.source_note or "không có URL tải trực tiếp"
+                print(f"SKIP {spec.spec.filename}: local_only_missing ({note})")
+            else:
+                print(f"BAD  {spec.spec.filename}: {reason}")
+                failures += 1
             continue
         try:
             status = fetch(spec, dest_dir, force=args.force)
-            print(f"{status:17s} {spec.spec.filename} ({spec.spec.size} bytes)")
+            if status == "local_only_missing":
+                note = spec.spec.source_note or "không có URL tải trực tiếp"
+                print(f"{status:18s} {spec.spec.filename} ({note})")
+            else:
+                print(f"{status:18s} {spec.spec.filename} ({spec.spec.size} bytes)")
         except Exception as exc:  # noqa: BLE001 - báo gọn cho CLI
-            print(f"FAIL             {spec.spec.filename}: {exc}")
+            print(f"FAIL               {spec.spec.filename}: {exc}")
             failures += 1
     if failures:
         print(f"{failures} mục thất bại", file=sys.stderr)

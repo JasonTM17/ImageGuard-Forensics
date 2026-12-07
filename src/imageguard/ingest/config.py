@@ -9,24 +9,11 @@ from typing import Any
 
 import yaml
 
+from imageguard.forensics.registry import METHOD_SPECS
+
 DEFAULT_CONFIG_PATH = Path("data") / "ingest" / "config.yaml"
 DEFAULT_METHODS = ("keypoint", "block", "ela")
-_ALLOWED_METHODS = frozenset(
-    {
-        "keypoint",
-        "block",
-        "ela",
-        "noise",
-        "noise_local",
-        "freq",
-        "splicing",
-        "deepfake",
-        "deepfake_ml",
-        "deepfake_screen",
-        "deepfake_ensemble",
-        "exif",
-    }
-)
+_ALLOWED_METHODS = frozenset(METHOD_SPECS)
 _ABSOLUTE_PATH_TEXT = re.compile(
     r"(?i)(?:[A-Z]:[\\/]|\\\\[^\\\s]+\\|(?:^|\s)/(?:[A-Za-z0-9._~-]+)(?:/|\\|$))"
 )

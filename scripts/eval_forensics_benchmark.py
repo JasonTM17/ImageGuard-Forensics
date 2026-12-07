@@ -17,17 +17,20 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-from imageguard.core.config import load_thresholds
+from imageguard.core import limits
+from imageguard.core.config import ThresholdSet, load_thresholds
 from imageguard.core.models import ImageDocument
 from imageguard.evaluation.benchmark_calibration import (
     BenchmarkItem,
@@ -37,35 +40,140 @@ from imageguard.evaluation.benchmark_calibration import (
 )
 from imageguard.forensics.registry import load_method
 
+_METHOD_THRESHOLD_KEYS: dict[str, tuple[str, str]] = {
+    "keypoint": ("keypoint", "t_susp"),
+    "block": ("block", "min_area_frac"),
+    "ela": ("ela", "indication_p99"),
+    "freq": ("freq", "blockiness_t"),
+    "noise": ("noise", "min_outlier_frac"),
+    "noise_local": ("noise", "local_min_frac"),
+    "splicing": ("splicing", "overlap_frac"),
+    "splicing_trufor": ("splicing_trufor", "fake_thresh"),
+    "deepfake": ("deepfake", "score_thresh"),
+    "deepfake_ml": ("deepfake_ml", "fake_thresh"),
+    "deepfake_screen": ("deepfake_screen_coc", "fake_thresh"),
+    "deepfake_sbi": ("deepfake_sbi", "fake_thresh"),
+    "deepfake_effort": ("deepfake_effort", "fake_thresh"),
+    "deepfake_ensemble": ("deepfake_ensemble", "fake_thresh"),
+    "deepfake_physics": ("deepfake_physics", "fake_thresh"),
+}
+
+
+def resolve_op_thresh(method_spec: str, cfg: ThresholdSet) -> float:
+    """Tra ngưỡng vận hành chuẩn xác từ ``configs/thresholds.yaml`` theo method."""
+    if method_spec not in _METHOD_THRESHOLD_KEYS:
+        raise KeyError(
+            f"Không có ánh xạ op_thresh trong thresholds.yaml cho method {method_spec!r}"
+        )
+    section, key = _METHOD_THRESHOLD_KEYS[method_spec]
+    return float(cfg.value(section, key))
+
+
+def _normalize_score_and_thresh(
+    method_spec: str,
+    raw_scores: list[float],
+    raw_op_thresh: float,
+    cfg: ThresholdSet,
+) -> tuple[list[float], float]:
+    """Chuẩn hóa điểm heuristic không thuộc [0, 1] (vd. đếm inliers ``keypoint``)."""
+    if method_spec != "keypoint":
+        return raw_scores, float(raw_op_thresh)
+    ref = float(cfg.value("keypoint", "t_susp"))
+    scale = ref if ref > 0.0 else 1.0
+    norm_scores = [
+        max(0.0, float(s)) / (max(0.0, float(s)) + scale) for s in raw_scores
+    ]
+    t_pos = max(0.0, float(raw_op_thresh))
+    norm_thresh = t_pos / (t_pos + scale)
+    return norm_scores, norm_thresh
+
+
+def _read_image_bounded(path: Path, flags: int) -> np.ndarray | None:
+    """Đọc và giải mã ảnh có kiểm tra giới hạn kích thước file và pixel header."""
+    if not path.is_file():
+        return None
+    try:
+        if path.stat().st_size > limits.MAX_FILE_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        with path.open("rb") as fh:
+            while total <= limits.MAX_FILE_BYTES:
+                chunk = fh.read(min(1024 * 1024, limits.MAX_FILE_BYTES - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limits.MAX_FILE_BYTES:
+                    return None
+                chunks.append(chunk)
+        raw = b"".join(chunks)
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        with Image.open(BytesIO(raw)) as probe:
+            w, h = probe.size
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError):
+        return None
+    if (
+        w <= 0
+        or h <= 0
+        or w * h > limits.MAX_PIXELS
+        or max(w, h) > limits.MAX_DECODE_SIDE
+    ):
+        return None
+    return cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), flags)
+
 
 def _read_bgr(path: Path) -> np.ndarray | None:
-    raw = np.fromfile(str(path), dtype=np.uint8)
-    return cv2.imdecode(raw, cv2.IMREAD_COLOR)
+    return _read_image_bounded(path, cv2.IMREAD_COLOR)
+
+
+def _read_gray(path: Path) -> np.ndarray | None:
+    return _read_image_bounded(path, cv2.IMREAD_GRAYSCALE)
 
 
 def _sample_video_frames(path: Path, n_frames: int) -> list[np.ndarray]:
-    cap = cv2.VideoCapture(str(path))
-    if not cap.isOpened():
+    if n_frames <= 0:
         return []
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    if total <= 0:
-        frames: list[np.ndarray] = []
-        while len(frames) < n_frames:
-            ok, fr = cap.read()
-            if not ok or fr is None:
+    cap = cv2.VideoCapture(str(path))
+    try:
+        if not cap.isOpened():
+            return []
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total <= 0:
+            frames: list[np.ndarray] = []
+            while len(frames) < n_frames:
+                if not cap.grab():
+                    break
+                ok, fr = cap.retrieve()
+                if not ok or fr is None or fr.size == 0:
+                    break
+                frames.append(fr)
+            return frames
+        targets = sorted(
+            set(
+                np.linspace(
+                    0, max(0, total - 1), num=min(n_frames, total), dtype=int
+                ).tolist()
+            )
+        )
+        out: list[np.ndarray] = []
+        target_set = set(targets)
+        max_idx = targets[-1] if targets else -1
+        cur = 0
+        while cur <= max_idx:
+            if not cap.grab():
                 break
-            frames.append(fr)
+            if cur in target_set:
+                ok, fr = cap.retrieve()
+                if ok and fr is not None and fr.size > 0:
+                    out.append(fr)
+            cur += 1
+        return out
+    finally:
         cap.release()
-        return frames
-    indices = np.linspace(0, max(0, total - 1), num=min(n_frames, total), dtype=int)
-    out: list[np.ndarray] = []
-    for idx in indices.tolist():
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-        ok, fr = cap.read()
-        if ok and fr is not None:
-            out.append(fr)
-    cap.release()
-    return out
 
 
 def _make_doc(path: Path, bgr: np.ndarray) -> ImageDocument:
@@ -91,14 +199,15 @@ def evaluate_items(
     video_frames: int = 8,
     limit: int | None = None,
     n_bootstrap: int = 1000,
+    temperature: float | None = None,
 ) -> dict[str, Any]:
     cfg = load_thresholds()
     detector = load_method(method_spec)
-    if op_thresh is None:
-        try:
-            op_thresh = float(cfg.value(method_spec, "fake_thresh"))
-        except KeyError:
-            op_thresh = 0.5
+    raw_op_thresh = (
+        float(op_thresh)
+        if op_thresh is not None
+        else resolve_op_thresh(method_spec, cfg)
+    )
 
     scores: list[float] = []
     labels: list[int] = []
@@ -130,38 +239,46 @@ def evaluate_items(
                 skipped += 1
                 continue
             sc = float(res.score)
-            if item.mask_path and item.mask_path.is_file() and res.heatmap is not None:
-                gt = cv2.imdecode(
-                    np.fromfile(str(item.mask_path), dtype=np.uint8),
-                    cv2.IMREAD_GRAYSCALE,
-                )
+            if item.label == 1 and item.mask_path and item.mask_path.is_file():
+                gt = _read_gray(item.mask_path)
                 if gt is not None:
-                    if gt.shape != res.heatmap.shape:
-                        gt = cv2.resize(
-                            gt,
-                            (res.heatmap.shape[1], res.heatmap.shape[0]),
-                            interpolation=cv2.INTER_NEAREST,
-                        )
-                    pm = pixel_f1_iou(res.heatmap, gt, threshold=0.5)
-                    pixel_f1s.append(pm["f1"])
-                    pixel_ious.append(pm["iou"])
+                    if res.heatmap is None:
+                        pixel_f1s.append(0.0)
+                        pixel_ious.append(0.0)
+                    else:
+                        if gt.shape != res.heatmap.shape:
+                            gt = cv2.resize(
+                                gt,
+                                (res.heatmap.shape[1], res.heatmap.shape[0]),
+                                interpolation=cv2.INTER_NEAREST,
+                            )
+                        pm = pixel_f1_iou(res.heatmap, gt, threshold=0.5)
+                        pixel_f1s.append(pm["f1"])
+                        pixel_ious.append(pm["iou"])
         scores.append(sc)
         labels.append(item.label)
         clusters.append(item.cluster)
 
+    norm_scores, norm_op_thresh = _normalize_score_and_thresh(
+        method_spec, scores, raw_op_thresh, cfg
+    )
     summary = (
         calibrate_and_summarize(
-            scores,
+            norm_scores,
             labels,
             clusters,
-            op_thresh=op_thresh,
+            op_thresh=norm_op_thresh,
             n_bootstrap=n_bootstrap,
+            temperature=temperature,
         )
-        if scores
+        if norm_scores
         else {"n_total": 0}
     )
     summary["method"] = method_spec
     summary["skipped"] = skipped
+    if method_spec == "keypoint":
+        summary["op_thresh_raw"] = round(raw_op_thresh, 4)
+        summary["score_normalization"] = "x / (x + keypoint.t_susp)"
     if pixel_f1s:
         summary["pixel_f1_mean"] = round(float(np.mean(pixel_f1s)), 4)
         summary["pixel_iou_mean"] = round(float(np.mean(pixel_ious)), 4)
@@ -182,6 +299,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--video-frames", type=int, default=8)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--bootstrap", type=int, default=1000)
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Nhiệt độ Temperature Scaling đã fit trên validation split (ADR-014)",
+    )
     parser.add_argument("--out", type=Path, default=None, help="Lưu báo cáo JSON")
     args = parser.parse_args(argv)
 
@@ -193,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
         video_frames=args.video_frames,
         limit=args.limit,
         n_bootstrap=args.bootstrap,
+        temperature=args.temperature,
     )
     text = json.dumps(report, indent=2, ensure_ascii=False)
     print(text)

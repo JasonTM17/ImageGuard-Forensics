@@ -34,12 +34,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from imageguard import __version__
-from imageguard.core.config import load_thresholds
+from imageguard.core.config import Threshold, ThresholdSet, load_thresholds
 from imageguard.core.paths import data_root
 from imageguard.evaluation.deepfake_study import score_roc_auc
 from imageguard.forensics.video import VideoDeepfakeScanner
 
-CALIBRATION_METHODS = ("deepfake_ml", "deepfake_screen")
+CALIBRATION_METHODS = ("deepfake_ml", "deepfake_screen", "deepfake_effort")
+_YAML_SECTION_BY_METHOD: dict[str, str] = {
+    "deepfake_ml": "deepfake_ml",
+    "deepfake_screen": "deepfake_screen_coc",
+    "deepfake_effort": "deepfake_effort",
+}
 _MIN_FAKE_THRESH = 0.3  # sàn range khai báo của deepfake_ml.fake_thresh
 _MAX_FAKE_THRESH = 1.0
 # AUC dưới mức này thì ngưỡng Youden không đáng tin để override config
@@ -137,28 +142,52 @@ def collect_scores(
     return data
 
 
-def build_overrides(detectors: dict) -> dict[str, dict[str, float]]:
+def build_overrides(
+    detectors: dict,
+    cfg: ThresholdSet | None = None,
+) -> dict[str, dict[str, float]]:
     """Đổi threshold đo được → override config khi có bằng chứng đủ mạnh.
 
     Bỏ qua detector khi: AUC < ``_MIN_AUC_FOR_OVERRIDE`` (không phân biệt
-    được hai lớp) hoặc ngưỡng Youden đo được nằm NGOÀI range khai báo
-    ``[MIN, MAX]`` (vd CoC ~0,0003 — clamp thành 0,3 sẽ kích hoạt model
-    không có bằng chứng). Không clamp — thà không áp còn hơn áp sai.
+    được hai lớp) hoặc ngưỡng Youden đo được nằm NGOÀI range khai báo trong
+    ``thresholds.yaml`` (vd CoC ~0,0003 hoặc < 0,5 cho ``deepfake_screen_coc`` —
+    không clamp để tránh kích hoạt model không có bằng chứng). Ánh xạ tên
+    method sang đúng section YAML (``deepfake_screen`` → ``deepfake_screen_coc``).
     """
+    active_cfg = cfg if cfg is not None else load_thresholds()
     overrides: dict[str, dict[str, float]] = {}
     for spec, info in detectors.items():
+        section = _YAML_SECTION_BY_METHOD.get(spec)
+        if section is None or section not in active_cfg.raw:
+            continue
         best = info.get("best_threshold")
         auc = info.get("auc_frame_level")
         if not best or auc is None or float(auc) < _MIN_AUC_FOR_OVERRIDE:
             continue
         measured = float(best["threshold"])
-        if measured < _MIN_FAKE_THRESH or measured > _MAX_FAKE_THRESH:
+        fake_th = active_cfg.get(section, "fake_thresh")
+        real_th = active_cfg.get(section, "real_thresh")
+        f_lo, f_hi = (
+            fake_th.range
+            if fake_th.range is not None
+            else (_MIN_FAKE_THRESH, _MAX_FAKE_THRESH)
+        )
+        if measured < float(f_lo) or measured > float(f_hi):
             continue
-        fake_t = measured
-        real_t = min(0.3, max(0.0, fake_t - 0.3))
-        overrides[spec] = {
-            "fake_thresh": round(fake_t, 4),
-            "real_thresh": round(real_t, 4),
+        fake_t = round(measured, 4)
+        if fake_t < float(f_lo) or fake_t > float(f_hi):
+            continue
+        real_t = round(min(0.3, max(0.0, fake_t - 0.3)), 4)
+        if real_th.range is not None:
+            r_lo, r_hi = real_th.range
+            real_t = round(min(float(r_hi), max(float(r_lo), real_t)), 4)
+        if real_t >= fake_t:
+            continue
+        Threshold(value=fake_t, source="calibration", range=fake_th.range).validate()
+        Threshold(value=real_t, source="calibration", range=real_th.range).validate()
+        overrides[section] = {
+            "fake_thresh": fake_t,
+            "real_thresh": real_t,
         }
     return overrides
 
@@ -221,7 +250,7 @@ def main() -> int:
         "n_videos": len(pairs),
         "max_frames": args.max_frames,
         "detectors": detectors,
-        "recommended_overrides": build_overrides(detectors),
+        "recommended_overrides": build_overrides(detectors, cfg=cfg),
         "limitations": [
             "frame cùng một video tương quan — AUC cấp khung lạc quan hơn thực tế",
             "cỡ mẫu nhỏ (mục đích: minh hoạ quy trình, không phải benchmark)",

@@ -80,6 +80,30 @@ def test_build_overrides_skips_low_auc_detector() -> None:
     assert overrides["deepfake_ml"]["fake_thresh"] == 0.3466
 
 
+def test_build_overrides_maps_screen_coc_effort_and_enforces_ranges() -> None:
+    module = _load_calib_module()
+    assert "deepfake_effort" in module.CALIBRATION_METHODS
+    cfg = load_thresholds()
+    detectors = {
+        # deepfake_screen_coc.fake_thresh range is [0.5, 1.0] -> 0.45 must be skipped
+        "deepfake_screen": {"best_threshold": {"threshold": 0.45}, "auc_frame_level": 0.9},
+        # deepfake_effort.fake_thresh range is [0.5, 0.98] -> 0.99 must be skipped
+        "deepfake_effort": {"best_threshold": {"threshold": 0.99}, "auc_frame_level": 0.9},
+    }
+    assert module.build_overrides(detectors, cfg=cfg) == {}
+
+    detectors_ok = {
+        "deepfake_screen": {"best_threshold": {"threshold": 0.65}, "auc_frame_level": 0.88},
+        "deepfake_effort": {"best_threshold": {"threshold": 0.55}, "auc_frame_level": 0.92},
+    }
+    overrides = module.build_overrides(detectors_ok, cfg=cfg)
+    assert set(overrides) == {"deepfake_screen_coc", "deepfake_effort"}
+    cloned = clone_with_overrides(cfg, overrides)
+    assert cloned.value("deepfake_screen_coc", "fake_thresh") == 0.65
+    assert cloned.value("deepfake_effort", "fake_thresh") == 0.55
+    assert cloned.value("deepfake_effort", "real_thresh") == 0.25
+
+
 def test_clone_with_overrides_isolates_changes() -> None:
     cfg = load_thresholds()
     before = cfg.value("deepfake_ml", "fake_thresh")
