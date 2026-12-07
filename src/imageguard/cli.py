@@ -66,6 +66,12 @@ def main() -> None:
         action="store_true",
         help="không ghi cơ sở dữ liệu hay artifacts",
     )
+    analyze_p.add_argument(
+        "--fusion-policy",
+        choices=["any", "corroborated"],
+        default="any",
+        help="luật gộp verdict ('any' mặc định, hoặc 'corroborated' hạ cảnh báo keypoint đơn lẻ)",
+    )
     video_p = sub.add_parser(
         "video",
         help=("quét deepfake từng khung trên file video, in báo cáo JSON "
@@ -259,8 +265,13 @@ def _run_analyze_command(args: argparse.Namespace) -> None:
         svc = AnalysisService(cfg, ImageRepository(sf), analyses_repo, store)
 
     try:
-        req = AnalysisRequest(path=args.file, methods=methods, deepfake_model_path=model_path,
-                              deepfake_model_sha256=model_sha256)
+        req = AnalysisRequest(
+            path=args.file,
+            methods=methods,
+            deepfake_model_path=model_path,
+            deepfake_model_sha256=model_sha256,
+            fusion_policy=getattr(args, "fusion_policy", "any"),
+        )
         result = svc.analyze(req)
     finally:
         if sf is not None:

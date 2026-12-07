@@ -1036,6 +1036,7 @@ class LiveDemoStudioDialog(QDialog):
                     use_xseg=False,
                     use_laplacian=False,
                     detect_max_side=480,
+                    async_mask=True,
                 )
                 self._live_rt_swappers[cache_key] = rt
         return rt
@@ -2743,6 +2744,15 @@ class LiveDemoStudioDialog(QDialog):
                     logging.getLogger(__name__).debug(
                         "realtime swapper close ignored", exc_info=True
                     )
+        if rt_swappers:
+            try:
+                from imageguard.evaluation.neural_swap import unload_swap_sessions
+
+                unload_swap_sessions()
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "unload_swap_sessions ignored on shutdown", exc_info=True
+                )
 
     def done(self, result: int) -> None:
         self._shutdown_workers()

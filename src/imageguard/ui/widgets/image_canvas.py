@@ -18,10 +18,12 @@ from PySide6.QtGui import (
     QImage,
     QKeyEvent,
     QMouseEvent,
+    QPen,
     QPixmap,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QGraphicsLineItem,
     QGraphicsPixmapItem,
     QGraphicsScene,
     QGraphicsView,
@@ -90,6 +92,10 @@ class ImageCanvas(QGraphicsView):
         self.setScene(self._scene)
         self._base: QGraphicsPixmapItem | None = None
         self._overlay: QGraphicsPixmapItem | None = None
+        self._overlay_full: QPixmap | None = None
+        self._overlay_alpha: float = 0.45
+        self._split_ratio: float = 1.0
+        self._split_line: QGraphicsLineItem | None = None
         self._user_transformed: bool = False
         self._pan_press_pos: QPoint | None = None
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
@@ -99,10 +105,18 @@ class ImageCanvas(QGraphicsView):
         apply_a11y(self, strings.A11Y_CANVAS, strings.A11Y_CANVAS_DESC)
         self._show_placeholder()
 
+    def _clear_split_line(self) -> None:
+        if self._split_line is not None:
+            self._scene.removeItem(self._split_line)
+            self._split_line = None
+
     def _show_placeholder(self) -> None:
         self._scene.clear()
         self._base = None
         self._overlay = None
+        self._overlay_full = None
+        self._split_line = None
+        self._split_ratio = 1.0
         self._user_transformed = False
         self._pan_press_pos = None
         self.resetTransform()
@@ -129,6 +143,9 @@ class ImageCanvas(QGraphicsView):
         self._scene.clear()
         self._base = self._scene.addPixmap(pm)
         self._overlay = None
+        self._overlay_full = None
+        self._split_line = None
+        self._split_ratio = 1.0
         self._user_transformed = False
         self._pan_press_pos = None
         self.resetTransform()
@@ -143,12 +160,36 @@ class ImageCanvas(QGraphicsView):
             self.fitInView(self._base, Qt.AspectRatioMode.KeepAspectRatio)
 
     def set_overlay(self, pixmap: QPixmap | None, alpha: float = 0.45) -> None:
+        self._overlay_full = pixmap
+        self._overlay_alpha = float(alpha)
+        self._render_split_overlay()
+
+    def set_overlay_split(self, ratio: float) -> None:
+        """Điều chỉnh rèm đối chiếu lớp phủ [0,0 .. 1,0] đồng bộ zoom/pan."""
+        self._split_ratio = max(0.0, min(1.0, float(ratio)))
+        self._render_split_overlay()
+
+    def _render_split_overlay(self) -> None:
         if self._overlay is not None:
             self._scene.removeItem(self._overlay)
             self._overlay = None
-        if pixmap is not None:
-            self._overlay = self._scene.addPixmap(pixmap)
-            self._overlay.setOpacity(alpha)
+        self._clear_split_line()
+        full = self._overlay_full
+        if full is None or full.isNull():
+            return
+        w, h = full.width(), full.height()
+        if w <= 0 or h <= 0:
+            return
+        cut_w = round(w * self._split_ratio)
+        if cut_w > 0:
+            shown = full if cut_w >= w else full.copy(0, 0, cut_w, h)
+            self._overlay = self._scene.addPixmap(shown)
+            self._overlay.setOpacity(self._overlay_alpha)
+        if 0 < cut_w < w:
+            pen = QPen(Qt.GlobalColor.white)
+            pen.setWidth(2)
+            pen.setCosmetic(True)
+            self._split_line = self._scene.addLine(float(cut_w), 0.0, float(cut_w), float(h), pen)
 
     def _zoom_step(self, zoom_in: bool) -> None:
         if self._base is None:

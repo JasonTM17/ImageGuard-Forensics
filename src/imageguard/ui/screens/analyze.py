@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -50,6 +51,7 @@ from imageguard.ui.method_presets import (
     DEFAULT_ANALYZE_METHODS,
 )
 from imageguard.ui.widgets.camera_dialog import CameraCaptureDialog
+from imageguard.ui.widgets.colorbar import ProbabilityColorbar
 from imageguard.ui.widgets.image_canvas import (
     ImageCanvas,
     heat_to_qpixmap,
@@ -149,6 +151,10 @@ class AnalyzeScreen(QWidget):
         self.btn_live_demo.clicked.connect(self._open_live_demo)
         demo_row.addWidget(self.btn_demo_sample, 1)
         demo_row.addWidget(self.btn_live_demo, 1)
+        self.btn_batch_folder = QPushButton(strings.BTN_BATCH_FOLDER)
+        apply_a11y(self.btn_batch_folder, strings.A11Y_BATCH_FOLDER)
+        self.btn_batch_folder.clicked.connect(self._open_batch_folder)
+        demo_row.addWidget(self.btn_batch_folder, 1)
         rl.addLayout(demo_row)
 
         ref_row = QHBoxLayout()
@@ -283,6 +289,9 @@ class AnalyzeScreen(QWidget):
         self.lbl_deepfake_model.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_deepfake_model.setWordWrap(True)
         methods_outer.addWidget(self.lbl_deepfake_model)
+        self.chk_corroborated_fusion = QCheckBox(strings.CHK_CORROBORATED_FUSION)
+        self.chk_corroborated_fusion.setChecked(False)
+        methods_outer.addWidget(self.chk_corroborated_fusion)
         rl.addWidget(methods_box)
 
         self.btn_run = QPushButton(strings.BTN_RUN)
@@ -318,6 +327,20 @@ class AnalyzeScreen(QWidget):
         self.overlay_box.currentIndexChanged.connect(self._apply_overlay)
         self.overlay_box.hide()
         rl.addWidget(self.overlay_box)
+        self.split_row = QWidget()
+        split_lay = QHBoxLayout(self.split_row)
+        split_lay.setContentsMargins(0, 0, 0, 0)
+        split_lay.addWidget(QLabel(strings.LBL_OVERLAY_SPLIT))
+        self.sld_split = QSlider(Qt.Orientation.Horizontal)
+        self.sld_split.setRange(0, 100)
+        self.sld_split.setValue(100)
+        self.sld_split.valueChanged.connect(lambda v: self.canvas.set_overlay_split(v / 100.0))
+        split_lay.addWidget(self.sld_split, 1)
+        self.split_row.hide()
+        rl.addWidget(self.split_row)
+        self.trufor_colorbar = ProbabilityColorbar()
+        self.trufor_colorbar.hide()
+        rl.addWidget(self.trufor_colorbar)
         export_row = QHBoxLayout()
         self.btn_export = QPushButton(strings.BTN_EXPORT_REPORT)
         apply_a11y(self.btn_export, strings.A11Y_ANALYZE_EXPORT)
@@ -681,6 +704,8 @@ class AnalyzeScreen(QWidget):
         self.overlay_box.addItem(strings.OVERLAY_NONE, None)
         self.overlay_box.blockSignals(False)
         self.overlay_box.hide()
+        self.split_row.hide()
+        self.trufor_colorbar.hide()
         self.btn_export.hide()
         self.btn_export_json.hide()
         for i in reversed(range(self.cards_layout.count())):
@@ -697,10 +722,12 @@ class AnalyzeScreen(QWidget):
         self.btn_video.setEnabled(not running)
         self.btn_demo_sample.setEnabled(not running)
         self.btn_live_demo.setEnabled(not running)
+        self.btn_batch_folder.setEnabled(not running)
         self.btn_preset_default.setEnabled(not running)
         self.btn_preset_camera.setEnabled(not running)
         self.btn_preset_all.setEnabled(not running)
         self.btn_deepfake_model.setEnabled(not running)
+        self.chk_corroborated_fusion.setEnabled(not running)
         self.btn_deepfake_model_clear.setEnabled(
             not running and self._deepfake_model_path is not None
         )
@@ -804,6 +831,9 @@ class AnalyzeScreen(QWidget):
             deepfake_model_path=self._deepfake_model_path,
             deepfake_model_sha256=self._deepfake_model_sha256,
             expected_image_sha256=self._doc.sha256,
+            fusion_policy=(
+                "corroborated" if self.chk_corroborated_fusion.isChecked() else "any"
+            ),
         )
         self._worker = AnalysisWorker(self._svc, req)
         self._worker.signals.progress.connect(self._on_progress)
@@ -1059,10 +1089,19 @@ class AnalyzeScreen(QWidget):
             return (ndarray_to_qpixmap(arr), 1.0), "pairs", arr.shape
         return False, "", ()
 
+    def _open_batch_folder(self) -> None:
+        from imageguard.ui.widgets.batch_folder_dialog import BatchFolderDialog
+
+        policy = "corroborated" if self.chk_corroborated_fusion.isChecked() else "any"
+        dlg = BatchFolderDialog(self._svc, self, fusion_policy=policy)
+        dlg.exec()
+
     def _apply_overlay(self) -> None:
         data = self.overlay_box.currentData()
         if data is None or self._doc is None:
             self.lbl_err.setText("")
+            self.split_row.hide()
+            self.trufor_colorbar.hide()
             self.canvas.set_overlay(None)
             return
         kind, m = data
@@ -1084,9 +1123,13 @@ class AnalyzeScreen(QWidget):
             dims = arr.shape if arr is not None else ()
         if built is False:
             self.lbl_err.setText("")
+            self.split_row.hide()
+            self.trufor_colorbar.hide()
             self.canvas.set_overlay(None)
             return
         if built is None:
+            self.split_row.hide()
+            self.trufor_colorbar.hide()
             self.canvas.set_overlay(None)
             self.lbl_err.setText(
                 strings.FMT_OVERLAY_SKIP_DIMS.format(
@@ -1096,4 +1139,17 @@ class AnalyzeScreen(QWidget):
             return
         pix, alpha = built
         self.lbl_err.setText("")
+        self.split_row.show()
+        show_cb = False
+        if kind == "heat":
+            method_val = getattr(
+                getattr(m, "method", None), "value", getattr(m, "method", None)
+            )
+            ev = getattr(m, "evidence", None) or {}
+            show_cb = bool(
+                method_val == "splicing_trufor"
+                or ev.get("heatmap_scale") == "probability_0_1"
+            )
+        self.trufor_colorbar.setVisible(show_cb)
         self.canvas.set_overlay(pix, alpha=alpha)
+        self.canvas.set_overlay_split(self.sld_split.value() / 100.0)

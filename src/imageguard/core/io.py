@@ -186,7 +186,7 @@ def safe_open(
     # để doc.width/height khớp doc.array (mask/heatmap upscale theo doc dims).
     h, w = rgb.shape[:2]
     sha = hashlib.sha256(raw).hexdigest()
-    exif = extract_exif(raw)
+    exif = extract_exif(raw, main_bgr=bgr)
     return ImageDocument(
         array=bgr,
         width=w,

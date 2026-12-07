@@ -54,6 +54,30 @@ def audit_exif(doc: ImageDocument, cfg: ThresholdSet | None = None,
             f"DateTime={dt} ≠ DateTimeOriginal={dto} — mốc thời gian bị ghi đè "
             "(thường do re-save, cũng có thể chỉnh tay)"
         )
+    thumb = doc.exif.get("thumbnail_audit") or {}
+    if thumb.get("mismatch"):
+        findings.append(
+            "EXIF thumbnail IFD1 không khớp ảnh chính "
+            f"(ncc={thumb.get('ncc')}, lệch tỉ lệ={thumb.get('aspect_diff')}) — "
+            "ảnh có thể đã bị chỉnh sửa/cắt mà phần mềm không cập nhật thumbnail"
+        )
+    dqt = doc.exif.get("jpeg_dqt")
+    if isinstance(dqt, dict) and dqt.get("non_standard"):
+        findings.append(
+            f"bảng lượng tử hóa JPEG DQT phi chuẩn (tables={dqt.get('table_count')}, "
+            f"luma_mean={dqt.get('luma_mean')}) — thường gặp khi xuất từ trình chỉnh sửa"
+        )
+    c2pa = doc.exif.get("c2pa_marker") or {}
+    lims = [
+        ("metadata là dữ kiện khai báo — dễ chỉnh/xoá; finding chỉ gợi ý "
+         "hướng điều tra, không đứng một mình"),
+        "không có EXIF ≠ ảnh giả — nhiều pipeline hợp pháp xoá metadata",
+    ]
+    if c2pa.get("present"):
+        lims.append(
+            f"phát hiện hộp JUMBF/C2PA ({c2pa.get('container')}) — "
+            "chỉ phát hiện sự hiện diện hộp JUMBF/C2PA — chưa xác thực chữ ký mật mã X.509/COSE"
+        )
 
     verdict = Verdict.INCONCLUSIVE if findings else Verdict.NO_INDICATION
     return AlgorithmResult(
@@ -61,12 +85,14 @@ def audit_exif(doc: ImageDocument, cfg: ThresholdSet | None = None,
         verdict=verdict,
         score=None,
         score_definition="",
-        evidence={"findings": findings, "exif_present": present,
-                  "exif_missing": missing},
-        limitations=[
-            ("metadata là dữ kiện khai báo — dễ chỉnh/xoá; finding chỉ gợi ý "
-             "hướng điều tra, không đứng một mình"),
-            "không có EXIF ≠ ảnh giả — nhiều pipeline hợp pháp xoá metadata",
-        ],
+        evidence={
+            "findings": findings,
+            "exif_present": present,
+            "exif_missing": missing,
+            "thumbnail_audit": thumb,
+            "jpeg_dqt": dqt,
+            "c2pa_marker": c2pa,
+        },
+        limitations=lims,
         duration_ms=int((time.perf_counter() - t0) * 1000),
     )

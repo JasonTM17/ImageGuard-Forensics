@@ -26,6 +26,7 @@ Ràng buộc:
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import threading
@@ -142,6 +143,41 @@ _bisenet_session_obj: Any = None
 _xseg_session_obj: Any = None
 _fan68_session_obj: Any = None
 _emap_cache: np.ndarray | None = None
+
+
+_SESSION_GLOBALS: tuple[tuple[str, str], ...] = (
+    ("inswapper", "_swap_session"),
+    ("arcface", "_arc_session"),
+    ("gfpgan", "_gfp_session"),
+    ("hyperswap", "_hyper_session_obj"),
+    ("facedancer", "_facedancer_session_obj"),
+    ("facedancer_arcface", "_facedancer_arcface_session_obj"),
+    ("bisenet", "_bisenet_session_obj"),
+    ("xseg", "_xseg_session_obj"),
+    ("fan68", "_fan68_session_obj"),
+    ("emap", "_emap_cache"),
+)
+
+
+def unload_swap_sessions(keep: set[str] | None = None) -> list[str]:
+    """Giải phóng các ONNX session/cache swap toàn cục khỏi VRAM/RAM.
+
+    Nếu truyền ``keep`` (tên khóa như ``{"hyperswap", "arcface", "bisenet"}``),
+    các session nằm trong ``keep`` được giữ lại. Trả danh sách tên đã giải phóng.
+    """
+    keep_set = {str(k) for k in keep} if keep is not None else set()
+    released: list[str] = []
+    mod_globals = globals()
+    with _session_lock:
+        for name, var_name in _SESSION_GLOBALS:
+            if name in keep_set:
+                continue
+            if mod_globals.get(var_name) is not None:
+                mod_globals[var_name] = None
+                released.append(name)
+    if released:
+        gc.collect()
+    return released
 
 
 def hyperswap_path() -> Path:

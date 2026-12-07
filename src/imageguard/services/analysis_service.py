@@ -69,6 +69,7 @@ class AnalysisRequest:
     deepfake_model_path: Path | None = None  # opt-in model JSON trained on labelled dev
     deepfake_model_sha256: str | None = None  # pin the model selected by the caller
     expected_image_sha256: str | None = None
+    fusion_policy: str = "any"
 
 
 class _ReferenceOpenError(Exception):
@@ -312,7 +313,7 @@ class AnalysisService:
 
         results = _corroborate_deepfake_ml(results)
         _progress(req.progress_cb, 0.85, "fusion")
-        overall, _signals, warnings = combine(results)
+        overall, _signals, warnings = combine(results, policy=req.fusion_policy)
         wall_ms = int((time.perf_counter() - t0) * 1000)
         report = _build_report(report_id, doc, results, overall, warnings, self.cfg)
 

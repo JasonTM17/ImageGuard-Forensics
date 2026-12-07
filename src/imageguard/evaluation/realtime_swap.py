@@ -512,6 +512,7 @@ class RealtimeFaceSwapper:
         use_xseg: bool = False,
         use_laplacian: bool = True,
         detect_max_side: int = DETECT_MAX_SIDE,
+        async_mask: bool = False,
     ) -> None:
         if model not in {"hyperswap", "inswapper", "facedancer"}:
             raise ValueError(f"model không hỗ trợ: {model!r}")
@@ -554,6 +555,26 @@ class RealtimeFaceSwapper:
         self._prev_face_id: int | None = None
         self.stats = RealtimeStats()
         self._lock = threading.Lock()
+        self._async_mask = bool(async_mask)
+        self._mask_lock = threading.Lock()
+        self._mask_thread: threading.Thread | None = None
+        self._mask_closing = False
+
+    def _ensure_mask_lock(self) -> threading.Lock:
+        lock = getattr(self, "_mask_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._mask_lock = lock
+        return lock
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Dừng luồng nền cập nhật BiSeNet (nếu đang chạy) trước khi đóng."""
+        with self._ensure_mask_lock():
+            self._mask_closing = True
+            t = getattr(self, "_mask_thread", None)
+            self._mask_thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
 
     # ----------------------------------------------------------------- public
     def reset(self) -> None:
@@ -841,40 +862,97 @@ class RealtimeFaceSwapper:
         *,
         use_xseg: bool = False,
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-        """Mask ngữ nghĩa (BiSeNet) cache; fallback mask model/ellipse."""
+        """Mask ngữ nghĩa (BiSeNet) cache; hỗ trợ refresh nền bất đồng bộ khi ``async_mask=True``."""
+        mask_lock = self._ensure_mask_lock()
+        with mask_lock:
+            cached = self._mask_cache
         need = (
-            self._mask_cache is None
+            cached is None
             or jumped
             or self._frames_since_mask >= self._mask_every
         )
         if need:
-            try:
-                from imageguard.evaluation.neural_swap import _parse_crop_semantics
+            if (
+                getattr(self, "_async_mask", False)
+                and cached is not None
+                and not getattr(self, "_mask_closing", False)
+            ):
+                with mask_lock:
+                    cur_thread = getattr(self, "_mask_thread", None)
+                    running = cur_thread is not None and cur_thread.is_alive()
+                    if not running:
+                        aligned_copy = aligned.copy()
+                        eyes_copy = (
+                            (eye_centers_512[0].copy(), eye_centers_512[1].copy())
+                            if eye_centers_512 is not None
+                            else None
+                        )
 
-                sem, pure_skin, lens, rim = _parse_crop_semantics(
-                    aligned,
-                    pts68_crop=None,
-                    eye_centers_512=eye_centers_512,
-                    use_xseg=use_xseg,
-                )
-                if sem is not None:
-                    self._mask_cache = {
-                        "mask": sem,
-                        "pure_skin": pure_skin,
-                        "lens": lens,
-                        "rim": rim,
-                    }
-                    self.stats.mask_refreshes += 1
-            except Exception:  # noqa: BLE001 - mask ngữ nghĩa là tuỳ chọn
-                self._mask_cache = None
-            self._frames_since_mask = 0
+                        def _bg_parse() -> None:
+                            try:
+                                from imageguard.evaluation.neural_swap import (
+                                    _parse_crop_semantics,
+                                )
+
+                                sem, pure_skin, lens, rim = _parse_crop_semantics(
+                                    aligned_copy,
+                                    pts68_crop=None,
+                                    eye_centers_512=eyes_copy,
+                                    use_xseg=use_xseg,
+                                )
+                                if sem is not None:
+                                    with mask_lock:
+                                        if not getattr(self, "_mask_closing", False):
+                                            self._mask_cache = {
+                                                "mask": sem,
+                                                "pure_skin": pure_skin,
+                                                "lens": lens,
+                                                "rim": rim,
+                                            }
+                                            self.stats.mask_refreshes += 1
+                            except Exception:  # noqa: BLE001, S110 - mask ngữ nghĩa là tuỳ chọn
+                                pass
+
+                        t = threading.Thread(
+                            target=_bg_parse,
+                            name="BiSeNetAsyncMask",
+                            daemon=True,
+                        )
+                        self._mask_thread = t
+                        t.start()
+                self._frames_since_mask = 0
+            else:
+                try:
+                    from imageguard.evaluation.neural_swap import _parse_crop_semantics
+
+                    sem, pure_skin, lens, rim = _parse_crop_semantics(
+                        aligned,
+                        pts68_crop=None,
+                        eye_centers_512=eye_centers_512,
+                        use_xseg=use_xseg,
+                    )
+                    if sem is not None:
+                        with mask_lock:
+                            self._mask_cache = {
+                                "mask": sem,
+                                "pure_skin": pure_skin,
+                                "lens": lens,
+                                "rim": rim,
+                            }
+                            self.stats.mask_refreshes += 1
+                except Exception:  # noqa: BLE001 - mask ngữ nghĩa là tuỳ chọn
+                    with mask_lock:
+                        self._mask_cache = None
+                self._frames_since_mask = 0
         self._frames_since_mask += 1
-        if self._mask_cache is not None:
+        with mask_lock:
+            cached_now = self._mask_cache
+        if cached_now is not None:
             return (
-                self._mask_cache["mask"],
-                self._mask_cache["pure_skin"],
-                self._mask_cache["lens"],
-                self._mask_cache["rim"],
+                cached_now["mask"],
+                cached_now["pure_skin"],
+                cached_now["lens"],
+                cached_now["rim"],
             )
         if model_mask is not None:
             k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -1035,6 +1113,9 @@ class AsyncRealtimeSwapper:
             self._pending = None
             self._cond.notify_all()
         self._worker.join(timeout=timeout)
+        close_swapper = getattr(self._swapper, "close", None)
+        if callable(close_swapper):
+            close_swapper(timeout=timeout)
 
     def __enter__(self) -> Self:
         return self

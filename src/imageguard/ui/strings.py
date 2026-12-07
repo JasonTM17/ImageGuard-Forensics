@@ -129,7 +129,6 @@ TAB_ENHANCE = "Tăng cường"
 TAB_HISTORY = "Lịch sử"
 TAB_SETTINGS = "Cài đặt"
 
-ERR_TITLE = "Không mở được ảnh"
 FMT_HINT = "Định dạng hỗ trợ: JPEG, PNG, BMP, TIFF, WebP"
 CONFIRM_DELETE = "Xóa phân tích này khỏi lịch sử (kèm artifacts)?"
 EMPTY_HISTORY = "Chưa có phân tích nào."
@@ -158,10 +157,10 @@ OVERLAY_HEATMAP_FMT = "Bản đồ nhiệt — {label}"
 OVERLAY_PAIRS_FMT = "Cặp điểm nối — {label}"
 OVERLAY_FUSED_UNION = "Mặt nạ hợp nhất (Union — mọi bộ dò)"
 OVERLAY_FUSED_INTERSECT = "Mặt nạ đồng thuận (Intersection — trùng khớp)"
-# Giữ tên cũ — trỏ sang format mới (placeholder {label}, không phải method id).
-FMT_OVERLAY_MASK = OVERLAY_MASK_FMT
-FMT_OVERLAY_HEATMAP = OVERLAY_HEATMAP_FMT
-FMT_OVERLAY_TWIN = OVERLAY_PAIRS_FMT
+LBL_OVERLAY_SPLIT = "Rèm so sánh (Gốc ↔ Lớp phủ):"
+CHK_CORROBORATED_FUSION = "Xác nhận chéo Keypoint (giảm báo nhầm)"
+BTN_BATCH_FOLDER = "Quét thư mục…"
+A11Y_BATCH_FOLDER = "Mở hộp thoại quét hàng loạt thư mục ảnh"
 
 STATUS_ENHANCE_CANCELLED = "Đã hủy tăng cường."
 STATUS_ANALYZE_CANCELLING = "Đang dừng phân tích…"
@@ -389,7 +388,6 @@ VIDEO_COL_SCORES = "Điểm theo bộ dò"
 VIDEO_COL_WARNING = "Cảnh báo dấu hiệu"
 VIDEO_EXPORT_JSON = "Xuất báo cáo (JSON)"
 VIDEO_SUMMARY_FMT = "{susp}/{n} khung có dấu hiệu ({pct}) — {verdict}"
-VIDEO_STATUS_FMT = "Khung {i}/{n} ({t}s)"
 VIDEO_STATUS_DONE = "Quét xong {n} khung trong {ms}s"
 VIDEO_SELECT_FILE_FIRST = "Chưa chọn file video."
 VIDEO_MODEL_MISSING = (
