@@ -89,17 +89,10 @@ def _intra_op_threads() -> int:
 
 @lru_cache(maxsize=1)
 def _session() -> Any:
-    """Load ONNX session CPU deterministic (lru_cache: load một lần/process)."""
-    import onnxruntime as ort
+    """Load ONNX session deterministic (lru_cache: load một lần/process; ưu tiên CUDA nếu có)."""
+    from imageguard.forensics.ml.ort_runtime import create_onnx_session
 
-    options = ort.SessionOptions()
-    options.log_severity_level = 3
-    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    options.intra_op_num_threads = _intra_op_threads()
-    options.inter_op_num_threads = 1
-    return ort.InferenceSession(
-        str(MODEL_PATH), sess_options=options, providers=["CPUExecutionProvider"]
-    )
+    return create_onnx_session(MODEL_PATH, env_var="IMAGEGUARD_ML_PROVIDER")
 
 
 def preprocess_crop(crop_bgr: np.ndarray) -> np.ndarray:
@@ -144,8 +137,13 @@ def aligned_face_crop(
     pts = np.asarray(landmarks, dtype=np.float64)
     if pts.shape != (5, 2) or not np.isfinite(pts).all():
         return None
-    mat, _ = cv2.estimateAffinePartial2D(pts, _ARC_TEMPLATE * (size / 112.0))
-    if mat is None or mat.shape != (2, 3) or not np.isfinite(mat).all():
+    from imageguard.evaluation.neural_swap import umeyama_similarity
+
+    try:
+        mat = umeyama_similarity(pts, _ARC_TEMPLATE * (size / 112.0))
+    except ValueError:
+        return None
+    if mat.shape != (2, 3) or not np.isfinite(mat).all():
         return None
     return cv2.warpAffine(bgr, mat, (size, size), flags=cv2.INTER_LINEAR)
 

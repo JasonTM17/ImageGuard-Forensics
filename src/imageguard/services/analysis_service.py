@@ -465,6 +465,8 @@ _SPEC_TO_METHOD: dict[str, MethodName] = {
     "deepfake_physics": MethodName.DEEPFAKE_PHYSICS,
     "deepfake_multicam": MethodName.DEEPFAKE_MULTICAM,
     "deepfake_ensemble": MethodName.DEEPFAKE_ENSEMBLE,
+    "deepfake_sbi": MethodName.DEEPFAKE_SBI,
+    "deepfake_effort": MethodName.DEEPFAKE_EFFORT,
     "exif": MethodName.EXIF_AUDIT,
 }
 

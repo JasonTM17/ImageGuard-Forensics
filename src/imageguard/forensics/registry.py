@@ -24,6 +24,8 @@ METHOD_SPECS = {
     "deepfake_physics": "imageguard.forensics.ml.deepfake_physics:DeepfakePhysics",
     "deepfake_multicam": "imageguard.forensics.ml.multi_camera_forensics:DeepfakeMultiCam",
     "deepfake_ensemble": "imageguard.forensics.ml.deepfake_ensemble:DeepfakeEnsemble",
+    "deepfake_sbi": "imageguard.forensics.ml.deepfake_sbi:DeepfakeSBI",
+    "deepfake_effort": "imageguard.forensics.ml.deepfake_effort:DeepfakeEffort",
     "aigen_cues": "imageguard.forensics.auxiliary.aigen_cues:AigenCues",
 }
 

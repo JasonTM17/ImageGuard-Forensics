@@ -21,7 +21,6 @@ phi thương mại/nghiên cứu.
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from functools import lru_cache
@@ -73,16 +72,9 @@ def model_integrity_error() -> str | None:
 
 @lru_cache(maxsize=1)
 def _session() -> Any:
-    import onnxruntime as ort
+    from imageguard.forensics.ml.ort_runtime import create_onnx_session
 
-    options = ort.SessionOptions()
-    options.log_severity_level = 3
-    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    options.intra_op_num_threads = max(1, min(8, (os.cpu_count() or 1) // 2))
-    options.inter_op_num_threads = 1
-    return ort.InferenceSession(
-        str(MODEL_PATH), sess_options=options, providers=["CPUExecutionProvider"]
-    )
+    return create_onnx_session(MODEL_PATH, env_var="IMAGEGUARD_ML_PROVIDER")
 
 
 def _alignment_destination(size: int) -> np.ndarray:
@@ -115,8 +107,13 @@ def align_face_coc(bgr: np.ndarray, landmarks: np.ndarray, size: int = INPUT_SIZ
     pts = np.asarray(landmarks, dtype=np.float64)
     if pts.shape != (5, 2) or not np.isfinite(pts).all():
         return None
-    matrix, _inliers = cv2.estimateAffinePartial2D(pts, _alignment_destination(size))
-    if matrix is None or matrix.shape != (2, 3) or not np.isfinite(matrix).all():
+    from imageguard.evaluation.neural_swap import umeyama_similarity
+
+    try:
+        matrix = umeyama_similarity(pts, _alignment_destination(size))
+    except ValueError:
+        return None
+    if matrix.shape != (2, 3) or not np.isfinite(matrix).all():
         return None
     return cv2.warpAffine(bgr, matrix, (size, size), flags=cv2.INTER_LINEAR)
 

@@ -466,11 +466,13 @@ def _triplet_shimmer_420(
         ARC128_DST,
         bisenet_available,
         predict_bisenet_classes,
+        umeyama_similarity,
     )
 
     pts5 = np.asarray(det[2], dtype=np.float32).reshape(5, 2)
-    mat, _ = cv2.estimateAffinePartial2D(pts5, ARC128_DST * 2.0, method=cv2.RANSAC)
-    if mat is None:
+    try:
+        mat = umeyama_similarity(pts5, ARC128_DST * 2.0)
+    except ValueError:
         return None
     c_m1 = cv2.warpAffine(
         f_m1, mat, (256, 256), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
@@ -669,6 +671,15 @@ def _read_sharp_target_frame(
     return True, cur, frame, sharpness, picked_index
 
 
+_VIDEO_MEMBER_CACHE_KEY: dict[str, str] = {
+    "deepfake": "deepfake_cues",
+    "deepfake_cues": "deepfake_cues",
+    "deepfake_ml": "deepfake_ml",
+    "deepfake_screen": "deepfake_screen",
+    "deepfake_physics": "deepfake_physics",
+}
+
+
 def _evaluate_single_method_on_frame(
     spec: str,
     method: Any,
@@ -677,10 +688,22 @@ def _evaluate_single_method_on_frame(
     ts_str: str,
     cfg: ThresholdSet,
     cancel: threading.Event | None,
+    *,
+    member_cache: dict[str, AlgorithmResult] | None = None,
+    run_member: Callable[[str, Any], AlgorithmResult] | None = None,
 ) -> tuple[MethodOutcome, str | None, Verdict]:
-    """Chạy 1 bộ dò trên khung; cô lập lỗi và chuẩn hóa warning."""
+    """Chạy 1 bộ dò trên khung; cô lập lỗi, chia sẻ cache thành viên cho ensemble và chuẩn hóa warning."""
     try:
-        res = method.analyze(doc, cfg, cancel)
+        if spec == "deepfake_ensemble" and run_member is not None:
+            res = method.analyze(doc, cfg, cancel, run_member=run_member)
+        else:
+            cache_key = _VIDEO_MEMBER_CACHE_KEY.get(spec)
+            if member_cache is not None and cache_key is not None and cache_key in member_cache:
+                res = member_cache[cache_key]
+            else:
+                res = method.analyze(doc, cfg, cancel)
+                if member_cache is not None and cache_key is not None:
+                    member_cache[cache_key] = res
     except Exception as exc:  # noqa: BLE001 - cô lập lỗi theo method
         return _outcome_from_exception(spec, exc), None, Verdict.INCONCLUSIVE
 
@@ -719,18 +742,36 @@ def _evaluate_frame_methods(
     cfg: ThresholdSet,
     cancel: threading.Event | None,
 ) -> tuple[list[MethodOutcome], list[str], Verdict, bool, bool, bool, bool]:
-    """Chạy toàn bộ bộ dò trên 1 khung và hậu kiểm cùng ``deepfake_physics``."""
+    """Chạy toàn bộ bộ dò trên 1 khung (tái dùng cache thành viên cho ensemble) và hậu kiểm cùng ``deepfake_physics``."""
     outcomes: list[MethodOutcome] = []
     warnings: list[str] = []
     frame_verdict = Verdict.NO_INDICATION
     saw_cancel = False
+    member_cache: dict[str, AlgorithmResult] = {}
+
+    def _run_member(member_spec: str, member_obj: Any) -> AlgorithmResult:
+        ck = _VIDEO_MEMBER_CACHE_KEY.get(member_spec)
+        if ck is not None and ck in member_cache:
+            return member_cache[ck]
+        res_m = member_obj.analyze(doc, cfg, cancel)
+        if ck is not None:
+            member_cache[ck] = res_m
+        return res_m
 
     for spec, method in method_instances:
         if cancelled(cancel):
             saw_cancel = True
             break
         outcome, warn, m_verdict = _evaluate_single_method_on_frame(
-            spec, method, doc, picked_index, ts_str, cfg, cancel
+            spec,
+            method,
+            doc,
+            picked_index,
+            ts_str,
+            cfg,
+            cancel,
+            member_cache=member_cache,
+            run_member=_run_member,
         )
         outcomes.append(outcome)
         if warn is not None:
@@ -949,6 +990,37 @@ def _evaluate_c420_temporal_video(
 
     strong_hp = mean_hp is not None and mean_hp >= hp_lo + 0.12
     strong_pulse = pulse_jit is not None and pulse_jit >= pulse_lo + 0.10
+    # Nếu deepfake_effort (CLIP ViT-L/14 SVD, Video AUC=1,0000) cùng chạy và xác
+    # nhận toàn bộ khung sạch (<= real_thresh), phủ quyết tín hiệu pulse-only
+    # đơn lẻ (nhiễu phơi sáng/đèn huỳnh quang của webcam giá rẻ khi không có
+    # shimmer không gian mạnh) để tránh báo nhầm trên video thật.
+    eff_scores = [
+        float(o.score)
+        for fr_item in report.frame_results
+        for o in fr_item.outcomes
+        if o.spec == "deepfake_effort"
+        and o.score is not None
+        and o.verdict not in {Verdict.ERROR, Verdict.NOT_APPLICABLE}
+    ]
+    eff_real_t = (
+        float(cfg.value("deepfake_effort", "real_thresh"))
+        if "deepfake_effort" in cfg.raw
+        else 0.55
+    )
+    eff_fake_t = (
+        float(cfg.value("deepfake_effort", "fake_thresh"))
+        if "deepfake_effort" in cfg.raw
+        else 0.78
+    )
+    effort_all_clean = (
+        bool(eff_scores)
+        and float(np.mean(eff_scores)) <= eff_real_t
+        and max(eff_scores) < eff_fake_t
+    )
+    if strong_pulse and not strong_hp and effort_all_clean:
+        strong_pulse = False
+        meta["c420_pulse_vetoed_by_effort"] = True
+
     if strong_hp or strong_pulse:
         _promote_c420_temporal_frames(
             report,

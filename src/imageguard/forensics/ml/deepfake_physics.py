@@ -64,13 +64,14 @@ _K_KV = (
 )
 
 # Template 5 điểm chuẩn ArcFace (phóng cho 384/512) định hướng BiSeNet + FFT.
+# Sửa [4, 1] từ 0.73734470 -> 0.72034453 (92.2041 / 128.0) khớp ARC_DST + [8, 0].
 _ARC_REF_512 = np.array(
     [
         [0.36167656, 0.40387734],
         [0.63696719, 0.40235469],
         [0.50019687, 0.56044219],
         [0.38710391, 0.72160547],
-        [0.61507734, 0.73734470],
+        [0.61507734, 0.72034453],
     ],
     dtype=np.float32,
 ) * 320.0 + np.array([96.0, 96.0], dtype=np.float32)
@@ -291,18 +292,21 @@ def _semantic_skin_and_ring(
     x0, y0, x1, y1 = roi_bounds
     rh, rw = y1 - y0, x1 - x0
     bx, by, bw, bh = bbox
-    h_img, w_img = bgr.shape[:2]
 
     bisenet_used = False
     try:
         from imageguard.evaluation.neural_swap import (
             bisenet_available,
             predict_bisenet_classes,
+            umeyama_similarity,
         )
 
         if bisenet_available():
             src = np.asarray(pts5, dtype=np.float32).reshape(5, 2)
-            mat, _ = cv2.estimateAffinePartial2D(src, _ARC_REF_512, method=cv2.RANSAC)
+            try:
+                mat = umeyama_similarity(src, _ARC_REF_512)
+            except ValueError:
+                mat = None
             if mat is not None:
                 crop512 = cv2.warpAffine(
                     bgr,
@@ -312,11 +316,16 @@ def _semantic_skin_and_ring(
                     borderMode=cv2.BORDER_REFLECT_101,
                 )
                 cls512 = predict_bisenet_classes(crop512)
-                inv = cv2.invertAffineTransform(mat)
-                cls_full = cv2.warpAffine(
-                    cls512, inv, (w_img, h_img), flags=cv2.INTER_NEAREST, borderValue=0
+                inv_roi = cv2.invertAffineTransform(mat)
+                inv_roi[0, 2] -= float(x0)
+                inv_roi[1, 2] -= float(y0)
+                cls = cv2.warpAffine(
+                    cls512,
+                    inv_roi,
+                    (x1 - x0, y1 - y0),
+                    flags=cv2.INTER_NEAREST,
+                    borderValue=0,
                 )
-                cls = cls_full[y0:y1, x0:x1]
                 skin = cls == 1
                 face_all = np.isin(cls, _BISENET_FACE_MASK_CLASSES)
                 r_dil = max(15, int(max(bw, bh) * 0.14)) | 1
@@ -424,12 +433,14 @@ def _compute_xray_seam_gap(
 
 def _compute_fft_slope_delta(bgr: np.ndarray, pts5: np.ndarray) -> float:
     """Chênh lệch độ dốc phổ radial FFT giữa vùng mặt chuẩn hóa và khung nền."""
-    mat_al, _ = cv2.estimateAffinePartial2D(
-        np.asarray(pts5, dtype=np.float32).reshape(5, 2),
-        _ARC_REF_512 * (256.0 / 512.0),
-        method=cv2.RANSAC,
-    )
-    if mat_al is None:
+    from imageguard.evaluation.neural_swap import umeyama_similarity
+
+    try:
+        mat_al = umeyama_similarity(
+            np.asarray(pts5, dtype=np.float32).reshape(5, 2),
+            _ARC_REF_512 * (256.0 / 512.0),
+        )
+    except ValueError:
         return 0.0
     al_y = cv2.warpAffine(
         cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY),

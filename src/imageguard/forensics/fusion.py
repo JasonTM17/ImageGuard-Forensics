@@ -39,6 +39,8 @@ DEEPFAKE_METHODS = {
     MethodName.DEEPFAKE_PHYSICS,
     MethodName.DEEPFAKE_MULTICAM,
     MethodName.DEEPFAKE_ENSEMBLE,
+    MethodName.DEEPFAKE_SBI,
+    MethodName.DEEPFAKE_EFFORT,
 }
 
 
@@ -78,6 +80,8 @@ def deepfake_screening_detail(results: list[AlgorithmResult]) -> str:
             MethodName.DEEPFAKE_SCREEN_COC,
             MethodName.DEEPFAKE_PHYSICS,
             MethodName.DEEPFAKE_MULTICAM,
+            MethodName.DEEPFAKE_SBI,
+            MethodName.DEEPFAKE_EFFORT,
         }
         ml_members = {"deepfake_ml", "deepfake_screen"}
         if not any(r.method in ml_methods for r in scored) and not any(

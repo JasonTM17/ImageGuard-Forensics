@@ -157,3 +157,35 @@ def test_420_resampling_wavelet_cues_zero_fpr_on_real_jpegs() -> None:
         assert res_420.verdict is not Verdict.SUSPICIOUS_INDICATION, (
             f"FP on capture #{idx}"
         )
+
+
+def test_arc_ref_512_matches_arc128_dst_without_mouth_skew() -> None:
+    """Template _ARC_REF_512 phải khớp ARC128_DST (không lệch +5.44px ở khoé miệng phải)."""
+    from imageguard.evaluation.neural_swap import ARC128_DST
+    from imageguard.forensics.ml.deepfake_physics import _ARC_REF_512
+
+    expected = (ARC128_DST / 128.0) * 320.0 + np.array([96.0, 96.0], dtype=np.float32)
+    assert np.allclose(_ARC_REF_512, expected, atol=1e-3)
+
+
+def test_detector_landmark_alignment_is_deterministic_and_rejects_degenerate() -> None:
+    """aligned_face_crop (GenConViT) và align_face_coc (CoC) phải xác định tuyệt đối."""
+    from imageguard.forensics.ml.deepfake_genconvit import aligned_face_crop
+    from imageguard.forensics.ml.deepfake_screen_coc import align_face_coc
+
+    rng = np.random.default_rng(7)
+    img = rng.integers(0, 256, (300, 300, 3), dtype=np.uint8)
+    pts = np.array(
+        [[110.0, 120.0], [190.0, 121.0], [150.0, 155.0], [120.0, 195.0], [180.0, 194.0]],
+        dtype=np.float64,
+    )
+    g1 = aligned_face_crop(img, pts)
+    g2 = aligned_face_crop(img, pts)
+    assert g1 is not None and g2 is not None and np.array_equal(g1, g2)
+    c1 = align_face_coc(img, pts)
+    c2 = align_face_coc(img, pts)
+    assert c1 is not None and c2 is not None and np.array_equal(c1, c2)
+
+    degenerate = np.full((5, 2), 100.0, dtype=np.float64)
+    assert aligned_face_crop(img, degenerate) is None
+    assert align_face_coc(img, degenerate) is None

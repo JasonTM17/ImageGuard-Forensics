@@ -619,3 +619,70 @@ def test_mp4_420_spatiotemporal_control_catches_fake_and_clears_real(
     assert real_rep.temporal_summary.get("c420_temporal_active") is True
     assert fake_rep.overall_screening is Verdict.SUSPICIOUS_INDICATION
     assert fake_rep.temporal_summary.get("c420_temporal_active") is True
+
+
+def test_video_frame_evaluation_reuses_member_cache_for_ensemble() -> None:
+    """``_evaluate_frame_methods`` không chạy lặp lại detector thành viên khi có ``deepfake_ensemble``."""
+    from imageguard.core.enums import MethodName
+    from imageguard.core.models import AlgorithmResult, ImageDocument
+    from imageguard.forensics.video.scan import _evaluate_frame_methods
+
+    calls = {"ml": 0, "screen": 0, "ensemble": 0}
+
+    class _StubMember:
+        def __init__(self, key: str, method: MethodName) -> None:
+            self._key = key
+            self._method = method
+
+        def analyze(self, _doc, _cfg, _cancel=None):
+            calls[self._key] += 1
+            return AlgorithmResult(
+                method=self._method,
+                verdict=Verdict.NO_INDICATION,
+                score=0.12,
+                score_definition="stub score",
+            )
+
+    ml_stub = _StubMember("ml", MethodName.DEEPFAKE_ML)
+    screen_stub = _StubMember("screen", MethodName.DEEPFAKE_SCREEN_COC)
+
+    class _StubEnsemble:
+        def analyze(self, _doc, _cfg, _cancel=None, *, run_member=None):
+            calls["ensemble"] += 1
+            assert run_member is not None
+            r1 = run_member("deepfake_ml", ml_stub)
+            r2 = run_member("deepfake_screen", screen_stub)
+            assert r1.score == pytest.approx(0.12)
+            assert r2.score == pytest.approx(0.12)
+            return AlgorithmResult(
+                method=MethodName.DEEPFAKE_ENSEMBLE,
+                verdict=Verdict.NO_INDICATION,
+                score=0.12,
+                score_definition="stub ensemble score",
+            )
+
+    arr = np.zeros((64, 64, 3), dtype=np.uint8)
+    doc = ImageDocument(
+        array=arr,
+        width=64,
+        height=64,
+        channels=3,
+        image_format="png",
+        sha256="0" * 64,
+        file_bytes=arr.size,
+        file_name="f.png",
+    )
+    outcomes, _w, _v, *_ = _evaluate_frame_methods(
+        doc,
+        0,
+        "0.00",
+        [
+            ("deepfake_ml", ml_stub),
+            ("deepfake_screen", screen_stub),
+            ("deepfake_ensemble", _StubEnsemble()),
+        ],
+        load_thresholds(),
+        None,
+    )
+    assert len(outcomes) == 3
+    assert calls == {"ml": 1, "screen": 1, "ensemble": 1}

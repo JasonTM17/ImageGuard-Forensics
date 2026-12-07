@@ -31,4 +31,6 @@ class MethodName(str, Enum):
     DEEPFAKE_PHYSICS = "deepfake_physics"
     DEEPFAKE_MULTICAM = "deepfake_multicam"
     DEEPFAKE_ENSEMBLE = "deepfake_ensemble"
+    DEEPFAKE_SBI = "deepfake_sbi"
+    DEEPFAKE_EFFORT = "deepfake_effort"
     AIGEN_CUES = "aigen_cues"
