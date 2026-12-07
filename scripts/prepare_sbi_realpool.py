@@ -42,9 +42,9 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from imageguard.evaluation.deepfake_metrics import assert_disjoint_splits  # noqa: E402
-from imageguard.evaluation.neural_swap import ARC_DST  # noqa: E402
-from imageguard.forensics.ml.face_detect import (  # noqa: E402
+from imageguard.evaluation.deepfake_metrics import assert_disjoint_splits
+from imageguard.evaluation.neural_swap import ARC_DST
+from imageguard.forensics.ml.face_detect import (
     detect_primary_face_details,
 )
 
@@ -177,7 +177,7 @@ def process_one(
     # Chuẩn hoá kích thước: cạnh dài bbox = BBOX_SIDE.
     scale = BBOX_SIDE / max(bbox[2] - bbox[0], bbox[3] - bbox[1])
     if scale < 1.0:
-        nw, nh = max(32, int(round(crop.shape[1] * scale))), max(32, int(round(crop.shape[0] * scale)))
+        nw, nh = max(32, round(crop.shape[1] * scale)), max(32, round(crop.shape[0] * scale))
         crop = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
         lm = lm * scale
         bbox = tuple(v * scale for v in bbox)  # type: ignore[assignment]
@@ -346,8 +346,8 @@ def stage_split(
     rng = np.random.default_rng(seed + 1)
     big = np.where(sizes >= 2)[0]
     rng.shuffle(big)
-    n_test = max(1, int(round(test_frac * n)))
-    n_val = max(1, int(round(val_frac * n)))
+    n_test = max(1, round(test_frac * n))
+    n_val = max(1, round(val_frac * n))
     test_c, val_c, acc_t, acc_v = [], [], 0, 0
     for c in big:
         if acc_t < n_test:
@@ -393,7 +393,7 @@ def stage_split(
         return best
 
     def _n_clusters_of(s: int) -> int:
-        return int(len(np.unique(assign[split == s])))
+        return len(np.unique(assign[split == s]))
 
     report = {
         "n_images": int(n),

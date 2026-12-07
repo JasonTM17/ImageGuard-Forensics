@@ -68,8 +68,8 @@ def pool_targets(split: dict[str, Any], meta: Any, n: int) -> list[dict[str, Any
         by_cluster.setdefault(int(cluster[name]), []).append(name)
     lm = meta["landmarks"]
     name_to_idx = {str(v): i for i, v in enumerate(meta["names"])}
-    for c in by_cluster:
-        by_cluster[c].sort(
+    for items in by_cluster.values():
+        items.sort(
             key=lambda nm: -float(np.ptp(lm[name_to_idx[nm], :, 0]) * np.ptp(lm[name_to_idx[nm], :, 1]))
         )
     order = sorted(by_cluster, key=lambda c: (-len(by_cluster[c]), c))

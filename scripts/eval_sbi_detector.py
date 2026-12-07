@@ -34,12 +34,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "scripts"))
 
-from imageguard.forensics.ml.face_detect import detect_primary_face_details  # noqa: E402
-from imageguard.forensics.ml.sbi_crop import (  # noqa: E402
-    crop_sbi_input,
-    face_box_from_landmarks68,
-)
-from imageguard.evaluation.deepfake_metrics import (  # noqa: E402
+from imageguard.evaluation.deepfake_metrics import (
     apply_temperature,
     auc_rank,
     average_precision,
@@ -47,6 +42,11 @@ from imageguard.evaluation.deepfake_metrics import (  # noqa: E402
     expected_calibration_error,
     fit_temperature,
     tpr_at_fpr,
+)
+from imageguard.forensics.ml.face_detect import detect_primary_face_details
+from imageguard.forensics.ml.sbi_crop import (
+    crop_sbi_input,
+    face_box_from_landmarks68,
 )
 
 DATA = REPO / "data" / "sbi_real"
@@ -114,7 +114,7 @@ class Landmarker:
         det = detect_primary_face_details(bgr, 1280)
         if det is None:
             return None
-        (bx, by, bw, bh), conf, pts5 = det
+        (bx, by, bw, bh), _conf, _pts5 = det
         if min(bw, bh) < 32:
             return None
         return det, self._landmarks68(bgr, (bx, by, bw, bh))
@@ -311,19 +311,19 @@ def summarize(
     sc_a, lb_a, cl_a = np.asarray(sc, np.float64), np.asarray(lb), np.asarray(cl)
     r, f = sc_a[lb_a == 0], sc_a[lb_a == 1]
     out: dict[str, Any] = {
-        "n_real": int(len(r)),
-        "n_fake": int(len(f)),
+        "n_real": len(r),
+        "n_fake": len(f),
         "n_unscored_real": n_none_real,
         "n_unscored_fake": n_none_fake,
         "auc": round(auc_rank(sc_a, lb_a), 4) if len(sc_a) else float("nan"),
         "real_mean": round(float(r.mean()), 4) if len(r) else None,
         "fake_mean": round(float(f.mean()), 4) if len(f) else None,
         "at_threshold": {},
-        "n_identities": int(len(set(cl_a))) if len(cl_a) else 0,
+        "n_identities": len(set(cl_a)) if len(cl_a) else 0,
         "level": level,
         "ece_n_bins": ECE_N_BINS,
         "n_videos": (
-            int(len({videos[nm] for nm in scored if nm in videos}))
+            len({videos[nm] for nm in scored if nm in videos})
             if videos is not None
             else None
         ),
@@ -389,8 +389,8 @@ def summarize(
         out["ap"] = round(float(_dm.average_precision(sc_a, lb_a)), 4)
         out["eer"] = round(float(_dm.eer(sc_a, lb_a)), 4)
         out["tpr_at_fpr1_oracle"] = round(float(_dm.tpr_at_fpr(sc_a, lb_a, 0.01)), 4)
-    except Exception:  # noqa: BLE001 - module metric tuỳ chọn
-        pass
+    except Exception as exc:  # noqa: BLE001 - module metric tuỳ chọn
+        _log(f"optional deepfake metrics skipped: {exc}")
     uniq = sorted(set(cl_a))
     if len(uniq) >= 3:
         groups = {u: np.where(cl_a == u)[0] for u in uniq}

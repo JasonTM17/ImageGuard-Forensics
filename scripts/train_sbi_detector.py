@@ -58,22 +58,22 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-import albumentations as alb  # noqa: E402
-import torch  # noqa: E402
-from torch import nn  # noqa: E402
-from torch.nn import functional as F  # noqa: E402
+import albumentations as alb
+import torch
+from torch import nn
+from torch.nn import functional as F
 
-from imageguard.forensics.ml.sbi_crop import (  # noqa: E402
-    face_box_from_landmarks68,
-    sbi_crop_bounds,
-)
-from imageguard.evaluation.sbi_synthesis import (  # noqa: E402
+from imageguard.evaluation.sbi_synthesis import (
     crop_face_bbox,
     crop_margins,
     dynamic_blend,
     hflip68,
     random_get_hull,
     rgb_to_input,
+)
+from imageguard.forensics.ml.sbi_crop import (
+    face_box_from_landmarks68,
+    sbi_crop_bounds,
 )
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -291,8 +291,8 @@ def _boost_priority() -> None:
         kernel32.GetCurrentProcess.restype = ctypes.c_void_p
         kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00008000)
-    except Exception:  # noqa: BLE001 - không bắt buộc
-        pass
+    except Exception as exc:  # noqa: BLE001 - không bắt buộc
+        _log(f"boost priority skipped: {exc}")
 
 
 def seed_worker(_worker_id: int) -> None:
@@ -482,7 +482,8 @@ def build_val_arrays(
         try:
             real, fake = syn.pair(rgb, meta["landmarks"][i], train=False)
             left, top, right, bottom = sbi_crop_bounds(box, rgb.shape[1], rgb.shape[0])
-        except Exception:  # noqa: BLE001 - một ảnh val hỏng không làm gãy train
+        except Exception as exc:  # noqa: BLE001 - một ảnh val hỏng không làm gãy train
+            _log(f"val sample {name} skipped: {exc}")
             continue
         xs.append(rgb_to_input(real[top:bottom, left:right], size))
         ys.append(0)
@@ -649,7 +650,6 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.time()
     loss_sum_gpu = torch.zeros((), device=device)
     loss_n = 0
-    skipped = 0
     decay_start = int(0.75 * args.steps)
     start_step = 0
     prog_path = out_dir / "progress.json"
@@ -798,9 +798,9 @@ def main(argv: list[str] | None = None) -> int:
         "sam_rho": 0.0 if args.no_sam else args.sam_rho,
         "amp": not args.no_amp,
         "seed": args.seed,
-        "n_train_images": int(len(tr_idx)),
+        "n_train_images": len(tr_idx),
         "n_train_identities": len(cluster_size),
-        "n_val_images": int(len(vy)),
+        "n_val_images": len(vy),
         "final_step": final[1],
         "final_val_auc": round(final_auc, 4),
         "val_temperature": round(val_temp, 4),

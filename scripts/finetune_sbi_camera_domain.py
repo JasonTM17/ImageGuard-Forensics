@@ -32,10 +32,10 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "scripts"))
 
-from imageguard.evaluation.deepfake_metrics import (  # noqa: E402
+from imageguard.evaluation.deepfake_metrics import (
     apply_temperature,
-    average_precision,
     auc_rank,
+    average_precision,
     cluster_bootstrap_ci,
     eer,
     expected_calibration_error,
@@ -59,7 +59,7 @@ def list_sequences(root: Path, split: str, label: int) -> list[dict]:
             continue
         frames = sorted(seq.glob("*.jpg")) + sorted(seq.glob("*.png"))
         if frames:
-            out.append(dict(video=seq.name, label=label, frames=[str(f) for f in frames]))
+            out.append({"video": seq.name, "label": label, "frames": [str(f) for f in frames]})
     return out
 
 
@@ -67,7 +67,7 @@ def build_split(seqs: list[dict], val_frac: float, seed: int) -> dict:
     """Chia theo VIDEO (không theo frame) để không rò rỉ frame giữa train/val/test."""
     rng = np.random.default_rng(seed)
     idx = rng.permutation(len(seqs))
-    n_val = max(1, int(round(val_frac * len(seqs))))
+    n_val = max(1, round(val_frac * len(seqs)))
     val_idx, train_idx = idx[:n_val], idx[n_val:]
     return {
         "train": [seqs[i] for i in train_idx],
@@ -95,8 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     import cv2
     import torch
     from torch import nn
-
-    from train_sbi_detector import SbiNet  # noqa: E402  (kiến trúc B0 + NPR tuỳ chọn)
+    from train_sbi_detector import SbiNet
 
     real_tr = list_sequences(args.data_root, "train", 0)
     fake_tr = list_sequences(args.data_root, "train", 1)
@@ -163,9 +162,11 @@ def main(argv: list[str] | None = None) -> int:
             x, y = load_batch([s], rng)
             xt = torch.from_numpy(x).permute(0, 3, 1, 2).to(device)
             logits = net(xt).float().cpu().numpy()
-            per_video[s["video"]] = dict(label=int(s["label"]),
-                                         mean_logit=float(logits[:, 1].mean() - logits[:, 0].mean()),
-                                         max_logit=float((logits[:, 1] - logits[:, 0]).max()))
+            per_video[s["video"]] = {
+                "label": int(s["label"]),
+                "mean_logit": float(logits[:, 1].mean() - logits[:, 0].mean()),
+                "max_logit": float((logits[:, 1] - logits[:, 0]).max()),
+            }
     # temperature fit trên VAL (không in-sample)
     vx, vy = load_batch(split["val"], np.random.default_rng(args.seed + 2))
     with torch.no_grad():
@@ -178,17 +179,19 @@ def main(argv: list[str] | None = None) -> int:
     cal = apply_temperature(scores, T)
     clusters = np.array(list(per_video.keys()))
     lo, hi = cluster_bootstrap_ci(probs, labels, clusters, auc_rank, n=1000, seed=args.seed)
-    report = dict(
-        n_videos=len(per_video), n_real=int((labels == 0).sum()), n_fake=int((labels == 1).sum()),
-        auc=round(float(auc_rank(probs, labels)), 4),
-        ap=round(float(average_precision(probs, labels)), 4),
-        tpr_at_fpr_1pct=round(float(tpr_at_fpr(probs, labels, 0.01)), 4),
-        eer=round(float(eer(probs, labels)), 4),
-        ece_raw=round(float(expected_calibration_error(probs, labels)), 4),
-        temperature_val=round(float(T), 4),
-        ece_calibrated=round(float(expected_calibration_error(cal, labels)), 4),
-        auc_ci95=[round(float(lo), 4), round(float(hi), 4)],
-    )
+    report = {
+        "n_videos": len(per_video),
+        "n_real": int((labels == 0).sum()),
+        "n_fake": int((labels == 1).sum()),
+        "auc": round(float(auc_rank(probs, labels)), 4),
+        "ap": round(float(average_precision(probs, labels)), 4),
+        "tpr_at_fpr_1pct": round(float(tpr_at_fpr(probs, labels, 0.01)), 4),
+        "eer": round(float(eer(probs, labels)), 4),
+        "ece_raw": round(float(expected_calibration_error(probs, labels)), 4),
+        "temperature_val": round(float(T), 4),
+        "ece_calibrated": round(float(expected_calibration_error(cal, labels)), 4),
+        "auc_ci95": [round(float(lo), 4), round(float(hi), 4)],
+    }
     _log(json.dumps(report, indent=1))
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "eval_camera_domain.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
