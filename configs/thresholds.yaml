@@ -96,6 +96,7 @@ deepfake_ensemble:
   weight_learned_dip: { value: 2.0, source: "default — trọng số mô hình DIP học từ dữ liệu có nhãn của nhóm; chưa hiệu chuẩn ngoài dev", range: [0.0, 10.0] }
   weight_deepfake_ml: { value: 2.0, source: "default — trọng số GenConViT-ED; chưa hiệu chuẩn ngoài domain train", range: [0.0, 10.0] }
   weight_deepfake_screen: { value: 1.5, source: "default — trọng số CoC Xception (chỉ đúng domain screen-recapture); chưa hiệu chuẩn", range: [0.0, 10.0] }
+  weight_deepfake_effort: { value: 2.0, source: "default — Effort CLIP ViT-L/14 (ADR-048); 0 to disable", range: [0.0, 10.0] }
   promotion_ml_thresh: { value: 0.90, source: "calibrated:fusion-dev-v2 — ngưỡng tối thiểu để GenConViT tự promote khi CoC không xác nhận; giữ FPR <= 5% trên dev", range: [0.5, 1.01] }
   screen_clear_veto: { value: 0.50, source: "calibrated:fusion-dev-v2 — khi CoC Xception khả dụng và <= ngưỡng này, chặn promote đơn lẻ từ GenConViT do nhiễu quay màn hình", range: [0.0, 0.7] }
   # Nhánh xác nhận chéo physics↔GenConViT cho ảnh ĐƠN nén 4:2:0 (cue CFA bị nén

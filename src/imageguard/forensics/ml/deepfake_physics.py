@@ -750,22 +750,27 @@ def _merge_face_overlays(
     shape_hw: tuple[int, int],
     evaluated: list[dict[str, Any]],
     verdict: Verdict,
-    score: float,
+    score: float = 0.0,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Ghép mask & heatmap cục bộ từ các khuôn mặt nghi vấn lên tọa độ ảnh gốc."""
-    if verdict not in {Verdict.SUSPICIOUS_INDICATION, Verdict.INCONCLUSIVE}:
+    _ = score
+    if verdict is not Verdict.SUSPICIOUS_INDICATION:
+        return None, None
+    suspicious = [
+        item for item in evaluated if item["verdict"] is Verdict.SUSPICIOUS_INDICATION
+    ]
+    if not suspicious:
         return None, None
     mask = np.zeros(shape_hw, dtype=np.uint8)
     heatmap = np.zeros(shape_hw, dtype=np.float32)
-    for item in evaluated:
-        if item["verdict"] is verdict or item["score"] >= score * 0.9:
-            ix0, iy0, ix1, iy1 = item["roi_bounds"]
-            mask[iy0:iy1, ix0:ix1][item["face_mask_local"]] = 255
-            hm_loc = item.get("heatmap_local")
-            if hm_loc is not None:
-                heatmap[iy0:iy1, ix0:ix1] = np.maximum(
-                    heatmap[iy0:iy1, ix0:ix1], hm_loc
-                )
+    for item in suspicious:
+        ix0, iy0, ix1, iy1 = item["roi_bounds"]
+        mask[iy0:iy1, ix0:ix1][item["face_mask_local"]] = 255
+        hm_loc = item.get("heatmap_local")
+        if hm_loc is not None:
+            heatmap[iy0:iy1, ix0:ix1] = np.maximum(
+                heatmap[iy0:iy1, ix0:ix1], hm_loc
+            )
     return mask, heatmap
 
 

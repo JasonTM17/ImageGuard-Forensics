@@ -39,7 +39,14 @@ from imageguard.storage.repository import AnalysisRepository, ImageRepository
 
 DEFAULT_METHODS = ["keypoint", "block", "ela"]
 ProgressCB = Callable[[float, str], None] | None
-_ONNX_DEEPFAKE_SPECS = {"deepfake_ml", "deepfake_screen", "deepfake_physics"}
+_ONNX_DEEPFAKE_SPECS = {
+    "deepfake_ml",
+    "deepfake_screen",
+    "deepfake_physics",
+    "deepfake_effort",
+    "deepfake_sbi",
+    "splicing_trufor",
+}
 _CUES_CACHE_SPECS = {"deepfake", "deepfake_cues", "learned_dip"}
 
 
@@ -99,6 +106,9 @@ def _corroborate_deepfake_ml(results: list[AlgorithmResult]) -> list[AlgorithmRe
             MethodName.DEEPFAKE_SCREEN_COC,
             MethodName.DEEPFAKE_ENSEMBLE,
             MethodName.DEEPFAKE_MULTICAM,
+            MethodName.DEEPFAKE_EFFORT,
+            MethodName.DEEPFAKE_SBI,
+            MethodName.SPLICING_TRUFOR,
             MethodName.COPY_MOVE_KEYPOINT,
             MethodName.COPY_MOVE_BLOCK,
         }

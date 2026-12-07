@@ -189,3 +189,44 @@ def test_detector_landmark_alignment_is_deterministic_and_rejects_degenerate() -
     degenerate = np.full((5, 2), 100.0, dtype=np.float64)
     assert aligned_face_crop(img, degenerate) is None
     assert align_face_coc(img, degenerate) is None
+
+
+def test_merge_face_overlays_excludes_inconclusive_faces() -> None:
+    """Mask/heatmap chỉ được phủ lên khuôn mặt SUSPICIOUS_INDICATION, không lem sang INCONCLUSIVE."""
+    from imageguard.forensics.ml.deepfake_physics import _merge_face_overlays
+
+    susp_local = np.ones((20, 20), dtype=bool)
+    inc_local = np.ones((20, 20), dtype=bool)
+    hm_susp = np.full((20, 20), 0.75, dtype=np.float32)
+    hm_inc = np.full((20, 20), 0.58, dtype=np.float32)
+
+    evaluated = [
+        {
+            "verdict": Verdict.SUSPICIOUS_INDICATION,
+            "score": 0.62,
+            "roi_bounds": (10, 10, 30, 30),
+            "face_mask_local": susp_local,
+            "heatmap_local": hm_susp,
+        },
+        {
+            "verdict": Verdict.INCONCLUSIVE,
+            "score": 0.58,  # >= 0.62 * 0.9 nhưng verdict là INCONCLUSIVE -> phải bỏ qua
+            "roi_bounds": (50, 50, 70, 70),
+            "face_mask_local": inc_local,
+            "heatmap_local": hm_inc,
+        },
+    ]
+
+    mask, heatmap = _merge_face_overlays((90, 90), evaluated, Verdict.SUSPICIOUS_INDICATION, 0.62)
+    assert mask is not None and heatmap is not None
+    assert np.all(mask[10:30, 10:30] == 255)
+    assert np.all(mask[50:70, 50:70] == 0)
+    assert float(heatmap[10:30, 10:30].min()) == pytest.approx(0.75)
+    assert float(heatmap[50:70, 50:70].max()) == 0.0
+
+    # Khi toàn bộ khuôn mặt là INCONCLUSIVE hoặc NO_INDICATION -> không phát sinh mask/heatmap
+    mask_inc, hm_only_inc = _merge_face_overlays((90, 90), [evaluated[1]], Verdict.INCONCLUSIVE, 0.58)
+    assert mask_inc is None and hm_only_inc is None
+
+    mask_clean, hm_clean = _merge_face_overlays((90, 90), evaluated, Verdict.NO_INDICATION, 0.1)
+    assert mask_clean is None and hm_clean is None

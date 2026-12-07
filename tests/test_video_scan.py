@@ -686,3 +686,55 @@ def test_video_frame_evaluation_reuses_member_cache_for_ensemble() -> None:
     )
     assert len(outcomes) == 3
     assert calls == {"ml": 1, "screen": 1, "ensemble": 1}
+
+
+def test_effort_not_demoted_by_physics_corroboration_and_preserves_face_summary() -> None:
+    """Rules A/B không được hạ/xoá deepfake_effort; _outcome_from_result giữ per_face_scores."""
+    from imageguard.core.enums import MethodName
+    from imageguard.core.models import AlgorithmResult
+    from imageguard.forensics.video.scan import (
+        DEFAULT_VIDEO_METHODS,
+        MethodOutcome,
+        _apply_physics_corroboration,
+        _outcome_from_result,
+    )
+
+    assert "deepfake_effort" in DEFAULT_VIDEO_METHODS
+    assert "deepfake_physics" in DEFAULT_VIDEO_METHODS
+
+    per_face = [
+        {"face_index": 0, "roi_rect": [10, 10, 40, 40], "fake_prob": 0.91, "verdict": "suspicious_indication"},
+        {"face_index": 1, "roi_rect": [80, 10, 40, 40], "fake_prob": 0.12, "verdict": "no_indication"},
+    ]
+    eff_res = AlgorithmResult(
+        method=MethodName.DEEPFAKE_EFFORT,
+        verdict=Verdict.SUSPICIOUS_INDICATION,
+        score=0.91,
+        score_definition="effort score",
+        evidence={"per_face_scores": per_face, "suspicious_face_count": 1},
+    )
+    eff_out = _outcome_from_result("deepfake_effort", eff_res)
+    assert eff_out.evidence_summary["per_face_scores"] == per_face
+    assert eff_out.evidence_summary["suspicious_face_count"] == 1
+
+    phys_clean = MethodOutcome(
+        spec="deepfake_physics",
+        verdict=Verdict.NO_INDICATION,
+        score=0.02,
+        evidence_summary={"sensor_intact": True, "chroma_420_detected": False},
+    )
+    v_eff, dem_eff, clr_eff = _apply_physics_corroboration(
+        [phys_clean, eff_out], Verdict.SUSPICIOUS_INDICATION
+    )
+    assert v_eff is Verdict.SUSPICIOUS_INDICATION
+    assert dem_eff == [] and clr_eff is False
+
+    sbi_out = MethodOutcome(
+        spec="deepfake_sbi", verdict=Verdict.SUSPICIOUS_INDICATION, score=0.85
+    )
+    v_sbi, dem_sbi, clr_sbi = _apply_physics_corroboration(
+        [phys_clean, sbi_out], Verdict.SUSPICIOUS_INDICATION
+    )
+    assert v_sbi is Verdict.NO_INDICATION
+    assert dem_sbi == [("deepfake_sbi", 0.85)]
+    assert clr_sbi is True

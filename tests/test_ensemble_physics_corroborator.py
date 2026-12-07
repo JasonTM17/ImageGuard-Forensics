@@ -34,6 +34,9 @@ def _members(ml_score: float):
         "DeepfakeScreenCoC": _FakeMember(
             _result(0.0, Verdict.NO_INDICATION, method=MethodName.DEEPFAKE_SCREEN_COC)
         ),
+        "DeepfakeEffort": _FakeMember(
+            _result(None, Verdict.NOT_APPLICABLE, method=MethodName.DEEPFAKE_EFFORT)
+        ),
     }
 
 
@@ -74,6 +77,10 @@ def test_physics_suspicious_promotes_despite_coc_gate(monkeypatch) -> None:
     assert res.verdict is Verdict.SUSPICIOUS_INDICATION
     assert res.evidence["promoted_from_member"] == "deepfake_physics"
     assert res.evidence["physics_corroborator"]["score"] == 0.97
+    assert res.score == pytest.approx(0.97)
+    assert res.evidence["raw_combined_score"] == pytest.approx(
+        (0.1 * 1.0 + 0.88 * 2.0 + 0.0 * 1.5) / 4.5, abs=1e-5
+    )
 
 
 def test_physics_suspicious_promotes_even_if_genconvit_misses(monkeypatch) -> None:
@@ -89,6 +96,7 @@ def test_physics_suspicious_promotes_even_if_genconvit_misses(monkeypatch) -> No
     )
     assert res.verdict is Verdict.SUSPICIOUS_INDICATION
     assert res.evidence["promoted_from_member"] == "deepfake_physics"
+    assert res.score == pytest.approx(0.975)
 
 
 def test_physics_clean_does_not_promote_on_its_own(monkeypatch) -> None:
@@ -125,6 +133,7 @@ def test_physics_corroborated_ml_thresh_on_catches_compressed_swap(monkeypatch) 
     )
     assert res.verdict is Verdict.SUSPICIOUS_INDICATION
     assert res.evidence["promoted_from_member"] == "deepfake_ml+physics_clean"
+    assert res.score == pytest.approx(0.82)
 
 
 def test_physics_corroborated_ml_thresh_on_spares_real_below_threshold(
@@ -157,6 +166,7 @@ def test_physics_corroborated_aligned_crop_catches_when_tight_misses(
     )
     assert res.verdict is Verdict.SUSPICIOUS_INDICATION
     assert res.evidence["promoted_from_member"] == "deepfake_ml+physics_clean"
+    assert res.score == pytest.approx(0.71)
 
 
 def test_physics_corroborated_aligned_crop_alone_never_promotes_when_off(
@@ -237,6 +247,9 @@ def test_physics_never_lowers_a_verdict(monkeypatch) -> None:
                 method=MethodName.DEEPFAKE_SCREEN_COC,
             )
         ),
+        "DeepfakeEffort": _FakeMember(
+            _result(None, Verdict.NOT_APPLICABLE, method=MethodName.DEEPFAKE_EFFORT)
+        ),
     }.items():
         monkeypatch.setattr(mod, cls, lambda _m=member: _m)
     monkeypatch.setattr(
@@ -295,7 +308,7 @@ def test_contract_three_members_unchanged(monkeypatch) -> None:
         "deepfake_ml",
         "deepfake_screen",
     }
-    # combined vẫn là trung bình 3 member cũ, không có physics
-    assert res.score == pytest.approx(
-        (0.1 * 1.0 + 0.88 * 2.0 + 0.0 * 1.5) / 4.5, abs=1e-3
-    )
+    # combined thô giữ trong raw_combined_score; score phản ánh promotion từ physics
+    expected_raw = (0.1 * 1.0 + 0.88 * 2.0 + 0.0 * 1.5) / 4.5
+    assert res.evidence["raw_combined_score"] == pytest.approx(expected_raw, abs=1e-5)
+    assert res.score == pytest.approx(0.97)

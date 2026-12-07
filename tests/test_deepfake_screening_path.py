@@ -57,6 +57,7 @@ needs_screening = pytest.mark.skipif(
 def test_camera_ai_preset_includes_suspicious_capable_detector() -> None:
     assert _SCREENING & set(CAMERA_AI_METHODS)
     assert set(DEEPFAKE_SCREENING_METHODS) <= set(CAMERA_AI_METHODS)
+    assert "deepfake_effort" in DEEPFAKE_SCREENING_METHODS
     assert "deepfake" in CAMERA_AI_METHODS
     assert set(CAMERA_AI_METHODS) <= set(ALL_ANALYZE_METHODS)
     assert "noise" in ALL_ANALYZE_METHODS
@@ -69,6 +70,7 @@ def test_demo_deepfake_sample_recommends_screening_methods() -> None:
 
     methods = set(_DEMO_SPECS["deepfake"][1])
     assert methods >= _SCREENING
+    assert {"deepfake_effort", "deepfake_sbi"} <= methods
     assert "deepfake" in methods
     assert "block" not in methods
 
@@ -171,6 +173,7 @@ def test_analysis_service_flags_local_fake_and_clears_real() -> None:
         in {
             MethodName.DEEPFAKE_ML.value,
             MethodName.DEEPFAKE_SCREEN_COC.value,
+            MethodName.DEEPFAKE_EFFORT.value,
             MethodName.DEEPFAKE_ENSEMBLE.value,
         }
         and r.verdict is Verdict.SUSPICIOUS_INDICATION
@@ -235,6 +238,7 @@ def test_gui_face_open_method_set_flags_fake_and_clears_real(qtbot) -> None:
         in {
             MethodName.DEEPFAKE_ML.value,
             MethodName.DEEPFAKE_SCREEN_COC.value,
+            MethodName.DEEPFAKE_EFFORT.value,
             MethodName.DEEPFAKE_ENSEMBLE.value,
         }
         and r.verdict is Verdict.SUSPICIOUS_INDICATION
@@ -259,6 +263,7 @@ def test_gui_face_open_method_set_flags_fake_and_clears_real(qtbot) -> None:
         in {
             MethodName.DEEPFAKE_ML.value,
             MethodName.DEEPFAKE_SCREEN_COC.value,
+            MethodName.DEEPFAKE_EFFORT.value,
             MethodName.DEEPFAKE_ENSEMBLE.value,
         }
         and r.verdict is Verdict.SUSPICIOUS_INDICATION

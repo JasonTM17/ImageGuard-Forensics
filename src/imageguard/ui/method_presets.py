@@ -24,12 +24,15 @@ CAMERA_AI_METHODS: tuple[str, ...] = (
     "noise_local",
     "freq",
     "splicing",
+    "splicing_trufor",
     "deepfake",
     "deepfake_physics",
     "deepfake_ml",
     "deepfake_screen",
     "deepfake_multicam",
     "deepfake_ensemble",
+    "deepfake_sbi",
+    "deepfake_effort",
     "aigen_cues",
 )
 
@@ -37,6 +40,7 @@ DEEPFAKE_SCREENING_METHODS: tuple[str, ...] = (
     "deepfake_physics",
     "deepfake_ml",
     "deepfake_screen",
+    "deepfake_effort",
     "deepfake_ensemble",
 )
 
@@ -48,6 +52,8 @@ DEMO_DEEPFAKE_METHODS: tuple[str, ...] = (
     "deepfake_physics",
     "deepfake_ml",
     "deepfake_screen",
+    "deepfake_sbi",
+    "deepfake_effort",
     "deepfake_ensemble",
 )
 
@@ -58,6 +64,7 @@ DEMO_SPLICING_METHODS: tuple[str, ...] = (
     "noise",
     "noise_local",
     "splicing",
+    "splicing_trufor",
 )
 
 DEMO_COPYMOVE_METHODS: tuple[str, ...] = (

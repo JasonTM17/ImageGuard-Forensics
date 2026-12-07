@@ -153,10 +153,17 @@ def test_fusion_promotes_ensemble_suspicious() -> None:
     assert signals == ["deepfake_ensemble"]
 
 
-def _patch_members(monkeypatch, cues=None, ml=None, screen=None) -> None:
+def _patch_members(
+    monkeypatch, cues=None, ml=None, screen=None, effort=None
+) -> None:
     monkeypatch.setattr(ens, "DeepfakeCues", lambda: cues)
     monkeypatch.setattr(ens, "DeepfakeGenConViT", lambda: ml)
     monkeypatch.setattr(ens, "DeepfakeScreenCoC", lambda: screen)
+    if effort is None:
+        effort = _FakeMember(
+            _result(None, Verdict.NOT_APPLICABLE, method=MethodName.DEEPFAKE_EFFORT)
+        )
+    monkeypatch.setattr(ens, "DeepfakeEffort", lambda: effort)
 
 
 def test_analyze_combines_available_members(monkeypatch) -> None:
@@ -417,6 +424,13 @@ def test_analyze_with_learned_model_uses_dip_weight(monkeypatch) -> None:
         "DeepfakeScreenCoC",
         lambda: _FakeMember(
             _result(0.2, Verdict.NO_INDICATION, method=MethodName.DEEPFAKE_SCREEN_COC)
+        ),
+    )
+    monkeypatch.setattr(
+        ens,
+        "DeepfakeEffort",
+        lambda: _FakeMember(
+            _result(None, Verdict.NOT_APPLICABLE, method=MethodName.DEEPFAKE_EFFORT)
         ),
     )
     model = {"model_sha256": "a" * 64}
@@ -804,6 +818,10 @@ def test_ensemble_allows_genconvit_promotion_when_screen_unavailable_and_above_g
     assert res.evidence["promoted_from_member"] == "deepfake_ml"
     assert res.evidence["promotion_blocked_by_screen_veto"] is False
     assert res.evidence["promotion_blocked_reason"] is None
+    assert res.score == pytest.approx(0.95)
+    assert res.evidence["raw_combined_score"] == pytest.approx(
+        (0.15 * 1.0 + 0.95 * 2.0) / 3.0, abs=1e-5
+    )
 
 
 def test_ensemble_blocks_low_confidence_genconvit_promotion_even_without_screen(monkeypatch) -> None:
@@ -849,6 +867,13 @@ def test_service_caches_deepfake_cues_across_standalone_and_ensemble(
         "analyze",
         count_call(MethodName.DEEPFAKE_SCREEN_COC, 0.1, Verdict.NO_INDICATION),
     )
+    from imageguard.forensics.ml.deepfake_effort import DeepfakeEffort
+
+    monkeypatch.setattr(
+        DeepfakeEffort,
+        "analyze",
+        count_call(MethodName.DEEPFAKE_EFFORT, None, Verdict.NOT_APPLICABLE),
+    )
     path = tmp_path / "face.png"
     assert cv2.imwrite(str(path), _synthetic_face_frame())
     rep = AnalysisService().analyze(
@@ -856,3 +881,73 @@ def test_service_caches_deepfake_cues_across_standalone_and_ensemble(
     )
     assert calls[MethodName.DEEPFAKE_CUES] == 1
     assert rep.overall_verdict is Verdict.NO_INDICATION
+
+
+def test_analyze_combines_four_members_including_effort(monkeypatch) -> None:
+    effort_mask = np.full((8, 8), 255, dtype=np.uint8)
+    _patch_members(
+        monkeypatch,
+        cues=_FakeMember(_result(0.9, Verdict.INCONCLUSIVE)),
+        ml=_FakeMember(
+            _result(0.8, Verdict.SUSPICIOUS_INDICATION, method=MethodName.DEEPFAKE_ML)
+        ),
+        screen=_FakeMember(
+            _result(0.85, Verdict.SUSPICIOUS_INDICATION, method=MethodName.DEEPFAKE_SCREEN_COC)
+        ),
+        effort=_FakeMember(
+            _result(
+                0.92,
+                Verdict.SUSPICIOUS_INDICATION,
+                method=MethodName.DEEPFAKE_EFFORT,
+                mask=effort_mask,
+            )
+        ),
+    )
+    cfg = load_thresholds()
+    res = DeepfakeEnsemble().analyze(_doc(_synthetic_face_frame()), cfg)
+    assert res.verdict is Verdict.SUSPICIOUS_INDICATION
+    expected = (0.9 * 1.0 + 0.8 * 2.0 + 0.85 * 1.5 + 0.92 * 2.0) / 6.5
+    assert res.score == pytest.approx(expected, abs=1e-4)
+    ev = res.evidence
+    assert ev["members_available"] == 4
+    assert ev["members"]["deepfake_effort"]["available"] is True
+    assert ev["members"]["deepfake_effort"]["weight"] == pytest.approx(2.0)
+    assert ev["mask_from"] == "deepfake_effort"
+    assert res.mask is effort_mask
+
+
+def test_analyze_with_learned_model_includes_effort_member(monkeypatch) -> None:
+    monkeypatch.setattr(
+        ens,
+        "LearnedDeepfakeCues",
+        lambda model: _FakeMember(_result(0.9, Verdict.INCONCLUSIVE)),
+    )
+    monkeypatch.setattr(
+        ens,
+        "DeepfakeGenConViT",
+        lambda: _FakeMember(
+            _result(0.2, Verdict.NO_INDICATION, method=MethodName.DEEPFAKE_ML)
+        ),
+    )
+    monkeypatch.setattr(
+        ens,
+        "DeepfakeScreenCoC",
+        lambda: _FakeMember(
+            _result(0.2, Verdict.NO_INDICATION, method=MethodName.DEEPFAKE_SCREEN_COC)
+        ),
+    )
+    monkeypatch.setattr(
+        ens,
+        "DeepfakeEffort",
+        lambda: _FakeMember(
+            _result(0.9, Verdict.SUSPICIOUS_INDICATION, method=MethodName.DEEPFAKE_EFFORT)
+        ),
+    )
+    res = DeepfakeEnsemble({"model_sha256": "b" * 64}).analyze(
+        _doc(_synthetic_face_frame()), load_thresholds()
+    )
+    assert res.evidence["members_available"] == 4
+    assert "learned_dip" in res.evidence["members"]
+    assert "deepfake_effort" in res.evidence["members"]
+    expected = (0.9 * 2.0 + 0.2 * 2.0 + 0.2 * 1.5 + 0.9 * 2.0) / 7.5
+    assert res.score == pytest.approx(expected, abs=1e-4)

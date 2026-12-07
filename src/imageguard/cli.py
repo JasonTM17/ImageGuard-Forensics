@@ -14,7 +14,9 @@ from imageguard.services.analysis_service import DEFAULT_METHODS
 
 _DIRECT_CMDS = {"eval", "gui", "analyze", "ingest", "video"}
 _METHODS_DEFAULT_STR = ",".join(DEFAULT_METHODS)
-_VIDEO_METHODS_DEFAULT_STR = "deepfake,deepfake_ml,deepfake_screen"
+_VIDEO_METHODS_DEFAULT_STR = (
+    "deepfake_physics,deepfake,deepfake_ml,deepfake_effort,deepfake_screen"
+)
 
 
 def main() -> None:

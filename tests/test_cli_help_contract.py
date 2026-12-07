@@ -32,6 +32,16 @@ _HELP_CASES: list[tuple[Sequence[str], tuple[str, ...]]] = [
         ["analyze"],
         ("file", "--methods", "--no-persist", "--deepfake-model", "--config", "keypoint,block,ela"),
     ),
+    (
+        ["video"],
+        (
+            "file",
+            "--methods",
+            "--max-frames",
+            "--calibration",
+            "deepfake_physics,deepfake,deepfake_ml,deepfake_effort,deepfake_screen",
+        ),
+    ),
     (["ingest"], ("watch", "once")),
     (["ingest", "once"], ("directory", "--config")),
     (["ingest", "watch"], ("directory", "--config")),
@@ -96,6 +106,7 @@ def _stderr_error_lines(stderr: str) -> list[str]:
         "eval",
         "gui",
         "analyze",
+        "video",
         "ingest",
         "ingest-once",
         "ingest-watch",
@@ -109,9 +120,16 @@ def test_subcommand_help_exits_zero_and_lists_options(
     res = _run_cli(tmp_path, *argv, "--help")
     assert res.returncode == 0, res.stderr
     _assert_no_traceback(res)
-    out = _combined_output(res).lower()
+    out_spaced = " ".join(_combined_output(res).split()).lower()
+    out_compact = re.sub(r"\s+", "", out_spaced)
     for needle in needles:
-        assert needle.lower() in out, f"missing {needle!r} in help for {argv!r}"
+        target = needle.lower()
+        found = (
+            target in out_spaced
+            if " " in target
+            else (target in out_spaced or target in out_compact)
+        )
+        assert found, f"missing {needle!r} in help for {argv!r}"
 
 
 @pytest.mark.parametrize("argv,required_token", _MISSING_REQUIRED_CASES)

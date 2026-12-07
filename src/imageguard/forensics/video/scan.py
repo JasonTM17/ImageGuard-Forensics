@@ -55,6 +55,7 @@ DEFAULT_VIDEO_METHODS: tuple[str, ...] = (
     "deepfake_physics",
     "deepfake",
     "deepfake_ml",
+    "deepfake_effort",
     "deepfake_screen",
 )
 MAX_FRAMES_DEFAULT = 48
@@ -234,6 +235,9 @@ def _err(code: ErrorCode, message: str, **detail: object) -> ErrorResult:
 _ONNX_AVAILABILITY = {
     "deepfake_ml": "imageguard.forensics.ml.deepfake_genconvit",
     "deepfake_screen": "imageguard.forensics.ml.deepfake_screen_coc",
+    "deepfake_effort": "imageguard.forensics.ml.deepfake_effort",
+    "deepfake_sbi": "imageguard.forensics.ml.deepfake_sbi",
+    "splicing_trufor": "imageguard.forensics.ml.splicing_trufor",
 }
 
 
@@ -310,6 +314,8 @@ def _outcome_from_result(spec: str, res: AlgorithmResult) -> MethodOutcome:
                 "spectral_peaks",
                 "chroma_420_detected",
                 "sensor_intact",
+                "per_face_scores",
+                "suspicious_face_count",
             )
             if k in res.evidence
         },
@@ -332,7 +338,7 @@ def _frame_sharpness(bgr: np.ndarray) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-_CLASSIFIER_SPECS = frozenset({"deepfake_ml"})
+_CLASSIFIER_SPECS = frozenset({"deepfake_ml", "deepfake_sbi"})
 
 
 def _apply_physics_corroboration(
@@ -677,6 +683,8 @@ _VIDEO_MEMBER_CACHE_KEY: dict[str, str] = {
     "deepfake_ml": "deepfake_ml",
     "deepfake_screen": "deepfake_screen",
     "deepfake_physics": "deepfake_physics",
+    "deepfake_effort": "deepfake_effort",
+    "deepfake_sbi": "deepfake_sbi",
 }
 
 

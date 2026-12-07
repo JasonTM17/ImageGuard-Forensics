@@ -25,6 +25,7 @@ _COPYMOVE = {MethodName.COPY_MOVE_KEYPOINT.value, MethodName.COPY_MOVE_BLOCK.val
 _DEEPFAKE_ML = {
     MethodName.DEEPFAKE_ML.value,
     MethodName.DEEPFAKE_SCREEN_COC.value,
+    MethodName.DEEPFAKE_EFFORT.value,
     MethodName.DEEPFAKE_ENSEMBLE.value,
 }
 
@@ -60,14 +61,17 @@ def test_camera_ai_method_set_includes_copy_move_and_deepfake_detectors() -> Non
     specs = set(CAMERA_AI_METHODS)
     assert {"keypoint", "block"} & specs
     assert set(DEEPFAKE_SCREENING_METHODS) <= specs
+    assert {"splicing_trufor", "deepfake_sbi", "deepfake_effort"} <= specs
 
 
 def test_demo_methods_keep_deepfake_off_block_and_splicing_on_copy_move() -> None:
     deepfake = set(_DEMO_SPECS["deepfake"][1])
     splicing = set(_DEMO_SPECS["splicing"][1])
     assert set(DEEPFAKE_SCREENING_METHODS) <= deepfake
+    assert {"deepfake_effort", "deepfake_sbi"} <= deepfake
     assert "block" not in deepfake
     assert {"keypoint", "block"} & splicing
+    assert "splicing_trufor" in splicing
 
 
 def _finite_suspicious(results, names: set[str]):

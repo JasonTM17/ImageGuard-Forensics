@@ -33,13 +33,14 @@ from imageguard.core.models import AlgorithmResult, ImageDocument
 from imageguard.forensics.auxiliary.deepfake_cues import DeepfakeCues
 from imageguard.forensics.auxiliary.learned_deepfake import LearnedDeepfakeCues
 from imageguard.forensics.base import Method, cancelled
+from imageguard.forensics.ml.deepfake_effort import DeepfakeEffort
 from imageguard.forensics.ml.deepfake_genconvit import DeepfakeGenConViT
 from imageguard.forensics.ml.deepfake_screen_coc import DeepfakeScreenCoC
 
 SCORE_DEF = (
     "trung bình có trọng số các điểm fake [0,1] của các detector deepfake khả dụng "
-    "(cues/DIP học, GenConViT-ED, CoC Xception) — chỉ số heuristic tổng hợp, "
-    "không phải xác suất đã hiệu chuẩn"
+    "(cues/DIP học, GenConViT-ED, CoC Xception, Effort CLIP ViT-L/14) — "
+    "chỉ số heuristic tổng hợp, không phải xác suất đã hiệu chuẩn"
 )
 
 # key evidence → (weight key trong thresholds, factory member)
@@ -47,6 +48,7 @@ MEMBER_SPECS: tuple[tuple[str, str, str], ...] = (
     ("deepfake_cues", "weight_deepfake_cues", "cues"),
     ("deepfake_ml", "weight_deepfake_ml", "ml"),
     ("deepfake_screen", "weight_deepfake_screen", "screen"),
+    ("deepfake_effort", "weight_deepfake_effort", "effort"),
 )
 
 
@@ -194,12 +196,14 @@ class DeepfakeEnsemble:
             "cues": cues,
             "ml": DeepfakeGenConViT(),
             "screen": DeepfakeScreenCoC(),
+            "effort": DeepfakeEffort(),
         }
         if self.model is not None:
             return [
                 ("learned_dip", "weight_learned_dip", factories["cues"]),
                 ("deepfake_ml", "weight_deepfake_ml", factories["ml"]),
                 ("deepfake_screen", "weight_deepfake_screen", factories["screen"]),
+                ("deepfake_effort", "weight_deepfake_effort", factories["effort"]),
             ]
         return [(key, wkey, factories[factory]) for key, wkey, factory in MEMBER_SPECS]
 
@@ -249,10 +253,13 @@ class DeepfakeEnsemble:
         }
         # Crop ALIGNED của GenConViT (5 landmark, không phải tight bbox): đo
         # 03/12 cho worst fake_frac trên ảnh thật 0,40 (tight: 0,85) nên là
-        # chế độ xem thứ hai an toàn hơn khi tight miss. Chỉ tính khi cần —
-        # physics im (ảnh nén) — để không tốn thêm suy luận trên ảnh lossless.
+        # chế độ xem thứ hai an toàn hơn khi tight miss. Chỉ tính khi nhánh
+        # physics_corroborated_ml_thresh được bật (<= 1.0) và physics im (ảnh nén)
+        # để không tốn thêm suy luận phụ khi mặc định > 1.0 = TẮT.
+        corr_ml_thresh = self._read_physics_corroborated_ml_thresh(cfg)
         if (
-            r.verdict is Verdict.NO_INDICATION
+            corr_ml_thresh <= 1.0
+            and r.verdict is Verdict.NO_INDICATION
             and r.score is not None
             and float(r.score) < 0.30
         ):
@@ -270,15 +277,28 @@ class DeepfakeEnsemble:
         return detail
 
     @staticmethod
+    def _read_physics_corroborated_ml_thresh(cfg: ThresholdSet) -> float:
+        ens_raw = cfg.raw.get("deepfake_ensemble", {})
+        return (
+            float(cfg.value("deepfake_ensemble", "physics_corroborated_ml_thresh"))
+            if "physics_corroborated_ml_thresh" in ens_raw
+            else 1.01
+        )
+
+    @staticmethod
     def _load_config(cfg: ThresholdSet) -> dict[str, Any]:
+        ens_raw = cfg.raw.get("deepfake_ensemble", {})
         weights = {
-            wkey: float(cfg.value("deepfake_ensemble", wkey))
+            wkey: (
+                2.0
+                if wkey == "weight_deepfake_effort" and wkey not in ens_raw
+                else float(cfg.value("deepfake_ensemble", wkey))
+            )
             for _, wkey, _ in MEMBER_SPECS
         }
         weights["weight_learned_dip"] = float(
             cfg.value("deepfake_ensemble", "weight_learned_dip")
         )
-        ens_raw = cfg.raw.get("deepfake_ensemble", {})
         return {
             "weights": weights,
             "min_members": int(cfg.value("deepfake_ensemble", "min_members")),
@@ -297,9 +317,7 @@ class DeepfakeEnsemble:
             # Ngưỡng GenConViT cho nhánh "physics sạch + GenConViT cao" (ảnh nén):
             # mặc định tắt (= 1.01) để giữ đúng hành vi C6 đã hiệu chuẩn.
             "physics_corroborated_ml_thresh": (
-                float(cfg.value("deepfake_ensemble", "physics_corroborated_ml_thresh"))
-                if "physics_corroborated_ml_thresh" in ens_raw
-                else 1.01
+                DeepfakeEnsemble._read_physics_corroborated_ml_thresh(cfg)
             ),
         }
 
@@ -457,6 +475,35 @@ class DeepfakeEnsemble:
         return verdict, None, blocked, reason, ml_val, screen_val
 
     @staticmethod
+    def _promoted_score(
+        base_score: float,
+        promoted_from: str,
+        members_detail: dict[str, Any],
+        physics_detail: dict[str, Any] | None,
+    ) -> float:
+        """Cập nhật score nhất quán với nhánh promote (giữ nguyên deepfake_screen)."""
+        if promoted_from == "deepfake_physics":
+            phys_sc = physics_detail.get("score") if physics_detail else None
+            if isinstance(phys_sc, (int, float)) and not isinstance(phys_sc, bool):
+                return max(base_score, float(phys_sc))
+            return base_score
+        if promoted_from == "deepfake_ml+physics_clean":
+            candidates = [base_score]
+            ml_sc = _ml_score(members_detail)
+            if ml_sc is not None:
+                candidates.append(ml_sc)
+            aligned = physics_detail.get("aligned_fake_frac") if physics_detail else None
+            if isinstance(aligned, (int, float)) and not isinstance(aligned, bool):
+                candidates.append(float(aligned))
+            return max(candidates)
+        if promoted_from == "deepfake_ml":
+            ml_sc = _ml_score(members_detail)
+            if ml_sc is not None:
+                return max(base_score, ml_sc)
+            return base_score
+        return base_score
+
+    @staticmethod
     def _select_overlay(
         verdict: Verdict,
         promoted_from: str | None,
@@ -465,14 +512,12 @@ class DeepfakeEnsemble:
     ) -> tuple[str | None, np.ndarray | None, np.ndarray | None]:
         if verdict is Verdict.NO_INDICATION:
             return None, None, None
+        ml_mask_order = ("deepfake_ml", "deepfake_screen", "deepfake_effort")
         if promoted_from == "deepfake_physics":
             mask_from = (
                 "deepfake_physics"
                 if "deepfake_physics" in masks
-                else next(
-                    (k for k in ("deepfake_ml", "deepfake_screen") if k in masks),
-                    None,
-                )
+                else next((k for k in ml_mask_order if k in masks), None)
             )
             return mask_from, masks.get(mask_from) if mask_from else None, phys_heatmap
         if promoted_from == "deepfake_ml+physics_clean":
@@ -481,7 +526,7 @@ class DeepfakeEnsemble:
         if promoted_from is not None:
             return promoted_from, masks.get(promoted_from), None
         mask_from = next(
-            (k for k in ("deepfake_ml", "deepfake_screen") if k in masks),
+            (k for k in ml_mask_order if k in masks),
             next(iter(masks), None),
         )
         return mask_from, masks.get(mask_from) if mask_from else None, None
@@ -598,8 +643,9 @@ class DeepfakeEnsemble:
             fake_thresh=cfg_vals["fake_thresh"],
             real_thresh=cfg_vals["real_thresh"],
         )
+        raw_combined = combined["combined"]
         verdict = combined["verdict"]
-        score = combined["combined"]
+        score = raw_combined
         promoted_from: str | None = None
         promotion_blocked = False
         promotion_blocked_reason: str | None = None
@@ -633,6 +679,11 @@ class DeepfakeEnsemble:
             ) = self._resolve_promotion(
                 verdict, members_detail, physics_detail, cfg_vals
             )
+            if promoted_from is not None and raw_combined is not None:
+                evidence["raw_combined_score"] = round(float(raw_combined), 6)
+                score = self._promoted_score(
+                    float(raw_combined), promoted_from, members_detail, physics_detail
+                )
 
         mask_from, mask, heatmap = self._select_overlay(
             verdict, promoted_from, masks, phys_heatmap

@@ -28,8 +28,10 @@ COMOFOD_ORIG = Path("data/comofod_examples/028_O.png")
 def test_default_and_camera_presets_include_conclusive_edit_detectors() -> None:
     assert DEFAULT_ANALYZE_METHODS == ("keypoint", "block", "ela")
     assert {"keypoint", "block"} <= set(CAMERA_AI_METHODS)
+    assert "splicing_trufor" in CAMERA_AI_METHODS
     assert set(DEEPFAKE_SCREENING_METHODS) <= set(CAMERA_AI_METHODS)
     assert {"keypoint", "block"} <= set(DEMO_SPLICING_METHODS)
+    assert "splicing_trufor" in DEMO_SPLICING_METHODS
     assert set(CAMERA_AI_METHODS) | set(DEFAULT_ANALYZE_METHODS) <= set(ALL_ANALYZE_METHODS)
     assert len(ALL_ANALYZE_METHODS) == len(set(ALL_ANALYZE_METHODS))
 
