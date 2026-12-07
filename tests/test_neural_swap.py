@@ -235,13 +235,13 @@ def _composite_fixtures():
 def test_finish_swap_composite_blend_modes() -> None:
     """seamless (MIXED_CLONE) phải chạy và CHO KẾT QUẢ KHÁC đường laplacian."""
     sw, target, aligned, face, mat, maskf = _composite_fixtures()
-    common = dict(
-        local_shading=False,
-        detail_transfer=0.0,
-        enhance=False,
-        micrograin=False,
-        preserve_glasses=False,
-    )
+    common = {
+        "local_shading": False,
+        "detail_transfer": 0.0,
+        "enhance": False,
+        "micrograin": False,
+        "preserve_glasses": False,
+    }
     args = (
         target,
         aligned,
@@ -275,13 +275,13 @@ def test_finish_swap_composite_blend_modes() -> None:
 
 def test_finish_swap_composite_rejects_invalid_blend_mode() -> None:
     sw, target, aligned, face, mat, maskf = _composite_fixtures()
-    common = dict(
-        local_shading=False,
-        detail_transfer=0.0,
-        enhance=False,
-        micrograin=False,
-        preserve_glasses=False,
-    )
+    common = {
+        "local_shading": False,
+        "detail_transfer": 0.0,
+        "enhance": False,
+        "micrograin": False,
+        "preserve_glasses": False,
+    }
     args = (
         target,
         aligned,

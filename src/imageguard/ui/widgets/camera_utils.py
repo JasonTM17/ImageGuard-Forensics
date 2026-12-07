@@ -47,8 +47,10 @@ def save_preferred_camera(index: int) -> None:
     """Lưu lựa chọn camera để lần mở sau giữ nguyên nguồn."""
     try:
         _settings().setValue("live/camera_index", int(index))
-    except Exception:  # noqa: BLE001 - không lưu được thì bỏ qua, không crash
-        pass
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).debug("save_preferred_camera skipped", exc_info=True)
 
 
 def resolve_camera_index(preferred: int, available: list[int]) -> tuple[int, bool]:

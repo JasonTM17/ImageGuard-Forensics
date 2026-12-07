@@ -74,7 +74,7 @@ def test_resize_square_uses_area_only_when_downscaling(monkeypatch) -> None:
     seen: list[int] = []
     real_resize = cv2.resize
 
-    def _spy(img, size, interpolation=0):  # noqa: ANN001
+    def _spy(img, size, interpolation=0):
         seen.append(interpolation)
         return real_resize(img, size, interpolation=interpolation)
 

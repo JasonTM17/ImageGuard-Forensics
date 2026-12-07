@@ -112,6 +112,12 @@ def test_analyze_suspicious_and_no_indication_with_stub(monkeypatch) -> None:
     assert res_fake.evidence["model_available"] is True
     assert res_fake.evidence["localization"] in {"bisenet_face_contour", "face_oval"}
 
+    monkeypatch.setattr(dfe, "infer_fake_prob", lambda _t: 0.62)
+    res_gray = DeepfakeEffort().analyze(_doc(img), cfg)
+    assert res_gray.verdict is Verdict.INCONCLUSIVE
+    assert res_gray.mask is None
+    assert res_gray.heatmap is None
+
     monkeypatch.setattr(dfe, "infer_fake_prob", lambda _t: 0.42)
     res_real = DeepfakeEffort().analyze(_doc(img), cfg)
     assert res_real.verdict is Verdict.NO_INDICATION

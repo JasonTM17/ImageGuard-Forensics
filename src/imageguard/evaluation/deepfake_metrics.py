@@ -102,7 +102,7 @@ def _as_finite_scalar(value: object, name: str) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
     ):
-        raise ValueError(f"{name} must be a real number, got {type(value).__name__}")
+        raise ValueError(f"{name} must be a real number, got {type(value).__name__}")  # noqa: TRY004
     out = float(value)
     if not math.isfinite(out):
         raise ValueError(f"{name} must be finite, got {out}")
@@ -218,7 +218,7 @@ def tpr_at_fpr(
     real, fake = s[y == 0], s[y == 1]
     if real.size == 0 or fake.size == 0:
         return float("nan")
-    budget = int(math.floor(target * real.size))
+    budget = math.floor(target * real.size)
     real_desc = np.sort(real)[::-1]
     if budget >= real_desc.size:
         return 1.0
@@ -268,7 +268,7 @@ def expected_calibration_error(
     p = _as_probabilities(probs, "probs")
     y = _as_labels(labels, len(p))
     if isinstance(n_bins, (bool, np.bool_)) or not isinstance(n_bins, (int, np.integer)):
-        raise ValueError(f"n_bins must be a positive int, got {type(n_bins).__name__}")
+        raise ValueError(f"n_bins must be a positive int, got {type(n_bins).__name__}")  # noqa: TRY004
     if int(n_bins) < 1:
         raise ValueError(f"n_bins must be >= 1, got {n_bins}")
     bins = int(n_bins)
@@ -407,9 +407,9 @@ def cluster_bootstrap_ci(
     if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or int(n) <= 0:
         raise ValueError(f"n must be a positive int, got {n!r}")
     if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
-        raise ValueError(f"seed must be an int, got {type(seed).__name__}")
+        raise ValueError(f"seed must be an int, got {type(seed).__name__}")  # noqa: TRY004
     if not callable(metric_fn):
-        raise ValueError("metric_fn must be callable")
+        raise ValueError("metric_fn must be callable")  # noqa: TRY004
     groups: dict[Hashable, list[int]] = {}
     for idx, cluster in enumerate(cluster_list):
         if isinstance(cluster, (float, np.floating)) and not math.isfinite(float(cluster)):
@@ -432,7 +432,7 @@ def cluster_bootstrap_ci(
             continue
         try:
             value = float(metric_fn(s[idx], resampled))
-        except Exception:  # noqa: BLE001 - a degenerate resample must not abort the CI
+        except Exception:  # noqa: BLE001, S112 - a degenerate resample must not abort the CI
             continue
         if math.isfinite(value):
             values.append(value)
@@ -512,7 +512,7 @@ def summarize_second_opinion(
     numeric scores raise ``ValueError``.
     """
     if not isinstance(primary, Mapping) or not isinstance(secondary, Mapping):
-        raise ValueError("primary and secondary must be mappings name -> score")
+        raise ValueError("primary and secondary must be mappings name -> score")  # noqa: TRY004
     common = set(primary) & set(secondary)
     diffs: list[float] = []
     disagreements: list[str] = []

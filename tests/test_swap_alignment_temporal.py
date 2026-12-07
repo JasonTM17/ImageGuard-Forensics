@@ -26,7 +26,6 @@ from imageguard.evaluation.realtime_swap import (
     GATE_MIN_FACE_SIDE,
     GATE_OCCLUSION,
     GATE_YAW_DEG,
-    MAX_REUSE_STREAK,
     IouFaceTracker,
     TemporalSwapState,
     _bbox_iou,
@@ -135,7 +134,7 @@ def test_align_face_gated_three_branches() -> None:
     # Méo dạng giãn trục y (không phải similarity) → sai số tái chiếu > 3 px.
     bad = ARC128_DST.astype(np.float32).copy()
     bad[:, 1] *= 1.6
-    _a2, m2, meta2 = align_face_gated(img, bad, ARC128_DST, 128)
+    _a2, _m2, meta2 = align_face_gated(img, bad, ARC128_DST, 128)
     assert meta2["alignment_error_px"] > ALIGN_MAX_REPROJ_PX
     assert meta2["alignment_fallback"] is True
     assert meta2["alignment_used_prev"] is False
@@ -245,7 +244,7 @@ def test_frame_gate_accepts_bbox_local_mask() -> None:
 def test_frame_gate_yaw_and_occlusion_combined_reason() -> None:
     h, w = 200, 320
     mask = np.zeros((h, w), dtype=np.float32)
-    ok, yaw, occ, reason = frame_gate(_profile_pts5(), (110, 50, 140, 140), mask)
+    ok, _yaw, _occ, reason = frame_gate(_profile_pts5(), (110, 50, 140, 140), mask)
     assert ok is False
     assert reason == "yaw+occlusion"
 
@@ -470,11 +469,11 @@ def test_jitter_hf_matches_white_noise_theory_and_ignores_acceleration() -> None
 
 def test_frame_gate_abstains_on_small_face() -> None:
     """Advisor #4: mặt quá nhỏ → abstention, không phóng to ảnh đoán."""
-    ok, yaw, occ, reason = frame_gate(_FRONTAL_PTS, (10, 10, 60, 70))
+    ok, _yaw, _occ, reason = frame_gate(_FRONTAL_PTS, (10, 10, 60, 70))
     assert ok is False and reason == "small_face"
     assert min(60, 70) < GATE_MIN_FACE_SIDE
     # ngay trên ngưỡng thì không bị loại vì kích thước
-    ok2, _y2, _o2, reason2 = frame_gate(_FRONTAL_PTS, (10, 10, 120, 130))
+    _ok2, _y2, _o2, reason2 = frame_gate(_FRONTAL_PTS, (10, 10, 120, 130))
     assert reason2 != "small_face"
 
 

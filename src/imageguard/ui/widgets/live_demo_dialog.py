@@ -243,6 +243,15 @@ def _extract_primary_mask(
     )
     for key in keys:
         res = by_m.get(key)
+        if (
+            res is not None
+            and res.verdict.value == "suspicious_indication"
+            and res.mask is not None
+            and bool(np.any(res.mask))
+        ):
+            return res.mask
+    for key in keys:
+        res = by_m.get(key)
         if res is not None and res.mask is not None and bool(np.any(res.mask)):
             return res.mask
     return None

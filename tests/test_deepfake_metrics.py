@@ -265,7 +265,7 @@ def test_temperature_fallback_without_scipy(monkeypatch: pytest.MonkeyPatch) -> 
     fake_opt = types.ModuleType("scipy.optimize")
     calls: list[int] = []
 
-    def _boom(*_args, **_kwargs):  # noqa: ANN002, ANN003
+    def _boom(*_args, **_kwargs):
         calls.append(1)
         raise RuntimeError("scipy disabled for this test")
 

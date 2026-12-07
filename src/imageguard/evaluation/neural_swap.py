@@ -318,7 +318,7 @@ def _session_providers() -> list[str]:
             continue
     try:
         ort.preload_dlls()
-    except Exception:  # noqa: BLE001 - best-effort; cổng thật là kiểm tra provider
+    except Exception:
         logging.getLogger(__name__).debug("ort.preload_dlls() skipped", exc_info=True)
     return ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
@@ -1246,7 +1246,7 @@ def _match_boundary_detail(
     inside = m > 0.5
     if not np.any(inside) or np.all(inside):
         return swapped_bgr
-    k = 2 * int(math.ceil(max(1.0, float(feather_sigma)))) + 1
+    k = 2 * math.ceil(max(1.0, float(feather_sigma))) + 1
     k = max(3, k | 1)
     ellipse = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     band = inside & ~(cv2.erode(inside.astype(np.uint8), ellipse) > 0)
@@ -1411,7 +1411,7 @@ def _seamless_mixed_clone(
         ys.min() < 3 or xs.min() < 3 or ys.max() >= h - 3 or xs.max() >= w - 3
     ):
         return _laplacian_pyramid_blend(target_bgr, warped_bgr, maskf, levels=4)
-    center = (int(round(float(xs.mean()))), int(round(float(ys.mean()))))
+    center = (round(float(xs.mean())), round(float(ys.mean())))
     try:
         return cv2.seamlessClone(warped_bgr, target_bgr, bin_m, center, cv2.MIXED_CLONE)
     except cv2.error:

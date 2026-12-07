@@ -11,7 +11,11 @@ import pytest
 import imageguard.forensics.ml.deepfake_sbi as dsb
 from imageguard.core.config import load_thresholds
 from imageguard.core.enums import MethodName, Verdict
-from imageguard.forensics.fusion import AUX_METHODS, DEEPFAKE_METHODS, deepfake_screening_detail
+from imageguard.forensics.fusion import (
+    AUX_METHODS,
+    DEEPFAKE_METHODS,
+    deepfake_screening_detail,
+)
 from imageguard.forensics.ml.deepfake_sbi import (
     DeepfakeSBI,
     face_box_sbi,
@@ -36,7 +40,7 @@ _RECT = (48, 60, 160, 170)
 class _StubSession:
     """Logit giả [0, 2] → softmax = [0.119, 0.881]."""
 
-    def run(self, outputs, inputs):  # noqa: ANN001, ANN201
+    def run(self, outputs, inputs):
         assert outputs == ["logits"]
         tensor = inputs["image"]
         assert tensor.shape == (1, 3, 256, 256) and tensor.dtype == np.float32
@@ -84,7 +88,7 @@ def test_infer_fake_prob_softmax_and_invalid_output(monkeypatch) -> None:
     assert prob == pytest.approx(np.exp(2.0) / (1.0 + np.exp(2.0)), abs=1e-6)
 
     class BadSession:
-        def run(self, _outputs, _inputs):  # noqa: ANN001, ANN202
+        def run(self, _outputs, _inputs):
             return (np.array([[np.nan, 0.0]], dtype=np.float32),)
 
     monkeypatch.setattr(dsb, "_session", lambda: BadSession())
@@ -193,7 +197,7 @@ def test_analyze_scores_face_and_maps_verdict(monkeypatch) -> None:
     class _LowSession:
         """Logit đảo [2, 0] → softmax = [0.881, 0.119]."""
 
-        def run(self, _outputs, _inputs):  # noqa: ANN001, ANN202
+        def run(self, _outputs, _inputs):
             return (np.array([[2.0, 0.0]], dtype=np.float32),)
 
     monkeypatch.setattr(dsb, "_session", lambda: _LowSession())

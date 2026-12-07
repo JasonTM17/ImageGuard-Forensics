@@ -41,7 +41,6 @@ import numpy as np
 
 from imageguard.evaluation.face_swap_demo import laplacian_pyramid_blend
 from imageguard.evaluation.neural_swap import (
-    ARC128_DST,
     NeuralFaceSwapper,
     OneEuroLandmarkFilter,
     _align_face,
@@ -430,10 +429,10 @@ class TemporalSwapState:
         corners = np.asarray([[x, y], [x + w, y + h]], dtype=np.float32)
         sm = self._bbox_lm.filter(corners)
         return (
-            int(round(float(sm[0, 0]))),
-            int(round(float(sm[0, 1]))),
-            max(1, int(round(float(sm[1, 0] - sm[0, 0])))),
-            max(1, int(round(float(sm[1, 1] - sm[0, 1])))),
+            round(float(sm[0, 0])),
+            round(float(sm[0, 1])),
+            max(1, round(float(sm[1, 0] - sm[0, 0]))),
+            max(1, round(float(sm[1, 1] - sm[0, 1]))),
         )
 
     def smooth_mask(self, maskf: np.ndarray) -> np.ndarray:

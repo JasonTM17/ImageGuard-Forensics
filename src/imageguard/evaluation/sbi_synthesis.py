@@ -120,7 +120,7 @@ def get_blend_mask(mask: np.ndarray) -> np.ndarray:
     mask_blured = cv2.GaussianBlur(mask_blured, (kernel_2, kernel_2), np.random.randint(5, 46))
     mask_blured = normalize_mask(mask_blured)
     mask_blured = cv2.resize(mask_blured, (w, h))
-    return np.ascontiguousarray(mask_blured.reshape((mask_blured.shape + (1,))))
+    return np.ascontiguousarray(mask_blured.reshape(mask_blured.shape + (1,)))
 
 
 def dynamic_blend(

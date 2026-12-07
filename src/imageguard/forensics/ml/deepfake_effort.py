@@ -400,7 +400,7 @@ class DeepfakeEffort:
         mask: np.ndarray | None = None
         heatmap: np.ndarray | None = None
         loc_mode = "none"
-        if verdict is not Verdict.NO_INDICATION:
+        if verdict is Verdict.SUSPICIOUS_INDICATION:
             mask, heatmap, loc_mode = _build_effort_localization(
                 doc.array, rect, pts5, fake_prob
             )
