@@ -6,7 +6,7 @@
 
 Báo cáo cuối kỳ chính thức: [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx).
 
-### Nâng cấp chuyên sâu SOTA 2025–2026 (12/2026 — ADR-040 → ADR-052)
+### Nâng cấp chuyên sâu SOTA 2025–2026 (12/2026 — ADR-040 → ADR-053)
 
 Hệ thống Pháp y ảnh mù 4 tầng & Đối chứng Face-Swap khép kín đã được kiểm toán thực nghiệm trên phần cứng thật (RTX 3060 Laptop 6GB + CPU `.venv`) và nâng cấp toàn diện:
 
@@ -235,7 +235,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/evaluation-methodology.md`](docs/evaluation-methodology.md) | Metric R1–R5, runner |
 | [`docs/deepfake-evaluation.md`](docs/deepfake-evaluation.md) | Manifest, huấn luyện DIP, grouped CV, test, coverage và chống rò rỉ dữ liệu |
 | [`docs/third-party-models.md`](docs/third-party-models.md) | Danh mục đầy đủ model ONNX/PyTorch (Effort ICML 2025, SBI, GenConViT, CoC, HyperSwap 1c, FaceDancer, LivePortrait), SHA-256 & licence |
-| [`docs/decisions.md`](docs/decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-052) kèm số liệu đo thực nghiệm |
+| [`docs/decisions.md`](docs/decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-053) kèm số liệu đo thực nghiệm |
 | [`docs/deepfake-generalization-research.md`](docs/deepfake-generalization-research.md) | Nghiên cứu tổng quát hóa Deepfake (SBI, Effort, domain shift & Promotion Gate) |
 | [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md) | Quét Deepfake từng khung trên video: CLI/GUI, contract JSON, luật verdict |
 | [`docs/aigen-calibration.md`](docs/aigen-calibration.md) | Hiệu chuẩn `aigen_cues` trên bộ ảnh thật/sinh có nhãn: AUC, Youden, operating point; không tự sửa YAML |

@@ -5,6 +5,13 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
 
 ## [Unreleased]
 
+### Hoàn thiện Xuất JSON UI, TruFor Tiled 1:1, Video `k-of-N`, Corroborated Fusion & Đồng bộ Tài liệu (ADR-053) — 2026-12-07
+
+- **Xuất JSON đầy đủ cho tab Phân tích & Lịch sử (`ReportService.export_json`):** Thêm `export_json()` kèm kiểm tra an toàn đường dẫn và nút xuất `.json` trực tiếp trên `AnalyzeScreen`, `HistoryScreen` và `AnalysisDetailDialog`.
+- **`TruFor` lưới ô 1:1 giữ chi tiết nhỏ (`splicing_trufor.py`):** Bổ sung `compute_tile_grid()` + cửa sổ cosine chồng lấn `512×512` (`tile_stride=384, max_tiles=9`) cho ảnh vượt `512px`; giữ **0/3 FPR** trên khung `1280×720` camera thật và kéo ca cắt ghép nhỏ `140×140` Q85 từ bỏ sót (`0,1719`) lên bắt trúng (`1,0000`).
+- **Tổng hợp Video `k-of-N` (`ADR-016`) & Corroborated Fusion + `fuse_masks` UI:** `VideoDeepfakeScanner._aggregate()` yêu cầu `min_suspicious_frames=2` khi video có `>= 6` khung mẫu; `fusion.combine(..., policy="corroborated")` hạ cảnh báo đơn độc từ `copy_move_keypoint`; `AnalyzeScreen` tích hợp `fuse_masks()` tạo lớp phủ Union/Intersection khi ≥ 2 bộ dò xuất mask.
+- **Đồng bộ hồ sơ & kiểm chứng:** Cập nhật `docs/packaging.md`, `docs/user-guide.md`, báo cáo DOCX/PDF và Slide PPTX/PDF khớp **172 tệp / 50.450 LOC**, **`2.769 passed, 17 skipped`** (`pytest tests/`), **`ruff check src tests scripts` = 0 lỗi**.
+
 ### Hoàn thiện nối mạch SOTA, Cache SHA-256, Ổn định Qt/Swap, Bảo mật & Siết Cổng CI (ADR-052) — 2026-12-07
 
 - **Nối mạch đồng bộ `deepfake_effort`, `deepfake_sbi`, `splicing_trufor` (R1):**

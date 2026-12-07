@@ -1475,3 +1475,20 @@ Sau kiểm toán đa tác nhân toàn kho mã nguồn (forensics/ML, swap/runtim
    - `calibrate_video_deepfake.py`: bổ sung `deepfake_effort`, ánh xạ `deepfake_screen_coc` đúng biên `Threshold.range`.
    - `ingest/config.py` đồng bộ động `frozenset(METHOD_SPECS)`; mở rộng `OPTIONAL_MODEL_SPECS` (`download_models.py`) và `hyperswap_1c`/`facedancer_*` (`download_neural_swap.py`); thêm `onnx>=1.16,<2` vào `pyproject.toml`; thêm nhánh `FROZEN` cho `paths.model_root()`; gỡ `continue-on-error: true` khỏi `test-py313` và `package-smoke` trong `.github/workflows/ci.yml`.
    - Bảo mật & tối ưu trung bình (R6): truyền `neutralize_donor`/`sync_expression` và đóng `cap` an toàn ở `video_deepfake_demo.py`; giữ `_prev_mask_full`, đồng bộ `pure_skin` và tái dùng `aligned_lab` trong `realtime_swap.py`/`neural_swap.py`; chặn path traversal / image bomb ở `modelbench.py`, `face_swap_demo.py`, `robustness.py`, `comofod.py`; thêm `RLock` + `try/except OSError` cho `_MutedProcessStderr` (`ingest/camera.py`).
+
+---
+
+## ADR-053: Xuất JSON từ UI/ReportService, TruFor Tiled 1:1, Video `k-of-N` (ADR-016) & Corroborated Fusion + `fuse_masks`
+
+**Ngày:** 2026-12-07 | **Trạng thái:** Đã triển khai & kiểm chứng (`2.769 passed, 17 skipped`, Ruff 0 lỗi)
+
+1. **Xuất JSON đầy đủ cho Phân tích ảnh (`ReportService.export_json`, `AnalyzeScreen`, `HistoryScreen`):**
+   - Bổ sung `ReportService.export_json()` tái dùng `_guard_export_destination` & `_write_external` bảo vệ artifact và thư mục `data_root`, kèm nút *Xuất báo cáo (JSON)…* trên `AnalyzeScreen` và *Xuất JSON* trên `HistoryScreen` / `AnalysisDetailDialog`.
+2. **TruFor độ phân giải gốc qua lưới ô trượt chồng lấn (`splicing_trufor.py` + `configs/thresholds.yaml`):**
+   - Với ảnh lớn hơn `max_side = 512`, `SplicingTruFor` bổ sung lưới ô 1:1 `512×512` chồng lấn `stride = 384` (tối đa `max_tiles = 9` ô với cửa sổ cosine 2D mượt mép, hỗ trợ hủy giữa chừng và `max_tiles = 0` để tắt).
+   - Thực đo trên `1280×720` với `models/splicing_trufor.onnx`: giữ **0/3 FPR** trên khung camera thật (`max = 0,4785`), đồng thời bắt trúng vùng cắt ghép nhỏ `140×140` nén JPEG Q85 từ **`0,1719 (no_indication)`** (khi chỉ chạy global 512px) lên **`1,0000 (suspicious_indication)`** với 6 ô.
+3. **Tổng hợp video `k-of-N` theo ADR-016 (`video/scan.py` + `configs/thresholds.yaml`):**
+   - Với video lấy mẫu ≥ `min_frames_for_k_of_n = 6` khung, `VideoDeepfakeScanner._aggregate()` yêu cầu tối thiểu `min_suspicious_frames = 2` khung `SUSPICIOUS_INDICATION` mới kết luận tổng `SUSPICIOUS_INDICATION`; ca chỉ 1 khung nhiễu lẻ bị hạ về `INCONCLUSIVE` kèm giải trình minh bạch và giữ nguyên `suspicious_frame_indices` để hậu kiểm. Video ngắn `< 6` khung giữ `k = 1` tránh bỏ sót.
+4. **Fusion có xác nhận chéo (`fusion.py`) & Hợp nhất mặt nạ UI (`analyze.py`):**
+   - Giữ mặc định `combine(results, policy="any")` bảo toàn contract, bổ sung `policy="corroborated"` / `combine_corroborated()` hạ cảnh báo đơn độc của `copy_move_keypoint` (vốn có ~21,36% FPR đơn lẻ trên CASIA) về `INCONCLUSIVE` khi không có detector khác đồng thuận.
+   - Gọi `fuse_masks()` (`mode="any"` & `mode="all"`) trong `AnalyzeScreen._populate_result_overlays()` để tạo trực tiếp lớp phủ *Mặt nạ hợp nhất (Union)* và *Mặt nạ đồng thuận (Intersection)* khi ≥ 2 bộ dò cùng xuất mask.

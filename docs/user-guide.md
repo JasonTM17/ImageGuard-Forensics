@@ -77,16 +77,13 @@ Model phải khớp bộ trích đặc trưng và cấu hình đã dùng khi fit
      *Không thấy dấu hiệu* (xám), *Không đủ bằng chứng* (vàng trung tính).
    - Cards từng method: verdict + thời gian chạy (ms) + score + định nghĩa score + chỉ số evidence + limitations.
    - **Công cụ hỗ trợ thuyết trình & kiểm thử ngay trên GUI:**
-     - *Tạo kịch bản ảnh mẫu…*: sinh nhanh 4 kịch bản tổng hợp (`Copy-Move`, `Splicing`, `Deepfake / AI`, `Ảnh đối chứng sạch`) và tự động chọn nhóm method phù hợp.
+     - *Tạo kịch bản ảnh mẫu…*: sinh nhanh **6 kịch bản** tổng hợp (`Copy-Move`, `Splicing`, `Deepfake / AI`, `Ảnh đối chứng sạch`, `Copy-Move trên ảnh thật`, `Face-Swap đối chứng`) và tự động chọn nhóm method phù hợp.
      - Các nút chọn nhanh (*Mặc định (3)*, *Chế độ Camera / AI*, *Tất cả*) và nút *Đưa sang Tăng cường / Siêu phân giải →* chuyển ảnh gốc sang tab Tăng cường.
-   - Dropdown overlay: mask đỏ / heatmap trên ảnh gốc (zoom: lăn chuột,
-     pan: kéo).
+   - Dropdown overlay: mask đỏ / heatmap trên ảnh gốc (`TruFor` giữ thang xác suất `[0, 1]`), plus mặt nạ hợp nhất **`Union` / `Intersection`** (`fuse_masks`) tự tạo khi ≥ 2 bộ dò cùng xuất mask (zoom: lăn chuột, pan: kéo).
    - Kết quả là *dấu hiệu*, không phải kết luận; câu lưu ý nằm trong báo cáo xuất ra.
-   - **Xuất Markdown:** sau khi có báo cáo, nút *Xuất báo cáo (Markdown)*
-     lưu file `.md` (qua `ReportService.export_markdown`): disclaimer, metadata
-     ảnh, hash ngưỡng, bảng từng method — không xác suất “ảnh giả”.
+   - **Xuất Markdown & JSON:** sau khi có báo cáo, nút *Xuất báo cáo (Markdown)* lưu file `.md` (`ReportService.export_markdown`) và nút *Xuất báo cáo (JSON)…* lưu `report.json` sạch (`ReportService.export_json`): disclaimer, metadata ảnh, hash ngưỡng, bảng từng method — không xác suất “ảnh giả”.
 6. **Lịch sử** — tab "Lịch sử" liệt kê phân tích đã lưu (SQLite); xóa sẽ
-   xóa cả artifacts. Chọn một dòng → *Xuất báo cáo* (cùng định dạng Markdown).
+   xóa cả artifacts. Chọn một dòng → *Xuất báo cáo* (Markdown) hoặc *Xuất JSON* (hỗ trợ cả trong hộp thoại *Xem chi tiết*).
    Tab "Thống kê" tổng hợp phiên làm việc.
 
 Nếu lưu lịch sử/artifact thất bại, kết quả tính toán vẫn được trả về kèm
