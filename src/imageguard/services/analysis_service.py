@@ -459,6 +459,7 @@ _SPEC_TO_METHOD: dict[str, MethodName] = {
     "noise_local": MethodName.NOISE_LOCAL,
     "freq": MethodName.FREQUENCY_ANALYSIS,
     "splicing": MethodName.SPLICING_CUES,
+    "splicing_trufor": MethodName.SPLICING_TRUFOR,
     "deepfake": MethodName.DEEPFAKE_CUES,
     "deepfake_ml": MethodName.DEEPFAKE_ML,
     "deepfake_screen": MethodName.DEEPFAKE_SCREEN_COC,

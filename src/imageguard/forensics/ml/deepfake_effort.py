@@ -42,11 +42,14 @@ from imageguard.core.models import AlgorithmResult, ImageDocument
 from imageguard.core.paths import model_root
 from imageguard.forensics.base import cancelled
 from imageguard.forensics.ml.face_detect import (
+    detect_faces_details,
     detect_primary_face_details,
     sha256_file,
     yunet_integrity_error,
 )
 from imageguard.forensics.ml.ort_runtime import create_onnx_session
+
+_ORIG_DETECT_PRIMARY = detect_primary_face_details
 
 MODEL_PATH = model_root() / "models" / "deepfake_effort_clip_l14.onnx"
 MODEL_BYTES = 606_827_883
@@ -353,8 +356,13 @@ class DeepfakeEffort:
 
         detect_max = int(cfg.value("deepfake_effort", "detect_max_side"))
         crop_scale = float(cfg.value("deepfake_effort", "crop_scale"))
-        det = detect_primary_face_details(doc.array, detect_max)
-        if det is None:
+        max_faces = int(cfg.value("deepfake_effort", "max_faces"))
+        if detect_primary_face_details is not _ORIG_DETECT_PRIMARY:
+            primary = detect_primary_face_details(doc.array, detect_max)
+            faces = [primary] if primary is not None else []
+        else:
+            faces = detect_faces_details(doc.array, detect_max, max_faces=max_faces)
+        if not faces:
             return self._done(
                 Verdict.NOT_APPLICABLE,
                 None,
@@ -365,17 +373,45 @@ class DeepfakeEffort:
                 ],
                 {**evidence, "face_detected": False, "unavailable_reason": "no_face"},
             )
-        if cancelled(cancel):
-            return self._done(
-                Verdict.INCONCLUSIVE,
-                None,
-                t0,
-                ["cancelled", *lim],
-                {**evidence, "unavailable_reason": "cancelled"},
+
+        fake_thresh = float(cfg.value("deepfake_effort", "fake_thresh"))
+        real_thresh = float(cfg.value("deepfake_effort", "real_thresh"))
+
+        evaluated: list[dict[str, Any]] = []
+        for face_idx, (rect, det_conf, pts5) in enumerate(faces):
+            if cancelled(cancel):
+                return self._done(
+                    Verdict.INCONCLUSIVE,
+                    None,
+                    t0,
+                    ["cancelled", *lim],
+                    {**evidence, "unavailable_reason": "cancelled"},
+                )
+            tensor = preprocess(doc.array, rect, scale=crop_scale, size=INPUT_SIZE)
+            if tensor is None:
+                continue
+            try:
+                prob = infer_fake_prob(tensor)
+            except Exception as exc:  # noqa: BLE001 - inference boundary: hide backend details
+                return self._done(
+                    Verdict.ERROR,
+                    None,
+                    t0,
+                    ["detector Effort không trả được đầu ra hợp lệ", *lim],
+                    {**evidence, "error_stage": "inference", "error_type": type(exc).__name__},
+                )
+            evaluated.append(
+                {
+                    "face_index": face_idx,
+                    "rect": rect,
+                    "det_conf": float(det_conf),
+                    "pts5": pts5,
+                    "fake_prob": float(prob),
+                    "verdict": verdict_for_score(prob, fake_thresh, real_thresh),
+                }
             )
-        rect, det_conf, pts5 = det
-        tensor = preprocess(doc.array, rect, scale=crop_scale, size=INPUT_SIZE)
-        if tensor is None:
+
+        if not evaluated:
             return self._done(
                 Verdict.NOT_APPLICABLE,
                 None,
@@ -383,36 +419,62 @@ class DeepfakeEffort:
                 ["crop vùng mặt không hợp lệ", *lim],
                 evidence,
             )
-        try:
-            fake_prob = infer_fake_prob(tensor)
-        except Exception as exc:  # noqa: BLE001 - inference boundary: hide backend details
-            return self._done(
-                Verdict.ERROR,
-                None,
-                t0,
-                ["detector Effort không trả được đầu ra hợp lệ", *lim],
-                {**evidence, "error_stage": "inference", "error_type": type(exc).__name__},
-            )
 
-        fake_thresh = float(cfg.value("deepfake_effort", "fake_thresh"))
-        real_thresh = float(cfg.value("deepfake_effort", "real_thresh"))
-        verdict = verdict_for_score(fake_prob, fake_thresh, real_thresh)
+        worst = max(evaluated, key=lambda item: float(item["fake_prob"]))
+        fake_prob = float(worst["fake_prob"])
+        verdict = worst["verdict"]
+        rect = worst["rect"]
+        det_conf = float(worst["det_conf"])
+
         mask: np.ndarray | None = None
         heatmap: np.ndarray | None = None
         loc_mode = "none"
-        if verdict is Verdict.SUSPICIOUS_INDICATION:
-            mask, heatmap, loc_mode = _build_effort_localization(
-                doc.array, rect, pts5, fake_prob
+        suspicious_faces = [
+            item for item in evaluated if item["verdict"] is Verdict.SUSPICIOUS_INDICATION
+        ]
+        if suspicious_faces:
+            ih, iw = doc.array.shape[:2]
+            comp_mask = np.zeros((ih, iw), dtype=np.uint8)
+            comp_heat = np.zeros((ih, iw), dtype=np.float32)
+            loc_modes: list[str] = []
+            for item in suspicious_faces:
+                f_mask, f_heat, f_mode = _build_effort_localization(
+                    doc.array, item["rect"], item["pts5"], float(item["fake_prob"])
+                )
+                comp_mask = np.maximum(comp_mask, f_mask)
+                comp_heat = np.maximum(comp_heat, f_heat)
+                loc_modes.append(f_mode)
+            mask = comp_mask
+            heatmap = comp_heat
+            loc_mode = (
+                loc_modes[0]
+                if len(set(loc_modes)) == 1
+                else "+".join(sorted(set(loc_modes)))
             )
+
+        per_face_evidence = [
+            {
+                "face_index": int(item["face_index"]),
+                "roi_rect": [int(v) for v in item["rect"]],
+                "detector_confidence": round(float(item["det_conf"]), 4),
+                "fake_prob": round(float(item["fake_prob"]), 6),
+                "verdict": item["verdict"].value,
+            }
+            for item in evaluated
+        ]
         evidence.update(
             {
                 "model_available": True,
                 "face_detected": True,
+                "faces_evaluated": len(evaluated),
+                "max_faces": max_faces,
+                "suspicious_face_count": len(suspicious_faces),
+                "per_face_scores": per_face_evidence,
                 "roi_rect": [int(v) for v in rect],
                 "crop_scale": round(crop_scale, 3),
                 "preprocess": PREPROCESS_VARIANT,
                 "detector": "yunet_2023mar",
-                "detector_confidence": round(float(det_conf), 4),
+                "detector_confidence": round(det_conf, 4),
                 "localization": loc_mode,
                 "fake_prob": fake_prob,
                 "model_sha256_16": MODEL_SHA256[:16],
@@ -421,9 +483,14 @@ class DeepfakeEffort:
             }
         )
         if verdict is Verdict.SUSPICIOUS_INDICATION:
+            face_note = (
+                f" ({len(suspicious_faces)}/{len(evaluated)} khuôn mặt nghi vấn)"
+                if len(evaluated) > 1
+                else ""
+            )
             lim.insert(
                 0,
-                f"detector Effort CLIP ViT-L/14 ghi nhận dấu hiệu deepfake trên vùng mặt "
+                f"detector Effort CLIP ViT-L/14 ghi nhận dấu hiệu deepfake trên vùng mặt{face_note} "
                 f"(fake_prob={fake_prob:.2f} ≥ {fake_thresh:.2f}) — cần đối chiếu chuyên gia",
             )
         elif verdict is Verdict.INCONCLUSIVE:

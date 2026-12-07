@@ -383,7 +383,7 @@ def _deepfake_sbi_context_lines(evidence: dict | None) -> list[str]:
 
 
 def _deepfake_effort_context_lines(evidence: dict | None) -> list[str]:
-    """Diễn giải detector Effort CLIP ViT-L/14 (ICML 2025): điểm và ngưỡng vận hành."""
+    """Diễn giải detector Effort CLIP ViT-L/14 (ICML 2025): điểm, số mặt và ngưỡng."""
     if not evidence or evidence.get("face_detected") is False:
         return []
     prob = evidence.get("fake_prob")
@@ -391,7 +391,28 @@ def _deepfake_effort_context_lines(evidence: dict | None) -> list[str]:
         return []
     thr = evidence.get("fake_thresh")
     thr_txt = f" ≥ {float(thr):.2f}" if isinstance(thr, (int, float)) else ""
-    return [f"Effort CLIP ViT-L/14 fake_prob = {float(prob):.3f}{thr_txt} · 4:2:0/swap SVD"]
+    faces = evidence.get("faces_evaluated")
+    susp = evidence.get("suspicious_face_count")
+    face_txt = (
+        f" · {int(susp)}/{int(faces)} mặt nghi vấn"
+        if isinstance(faces, int) and faces > 1 and isinstance(susp, int)
+        else ""
+    )
+    return [f"Effort CLIP ViT-L/14 fake_prob = {float(prob):.3f}{thr_txt}{face_txt} · 4:2:0/swap SVD"]
+
+
+def _splicing_trufor_context_lines(evidence: dict | None) -> list[str]:
+    """Diễn giải TruFor (CVPR 2023): det_score, đỉnh xác suất pixel và tỷ lệ vùng nghi vấn."""
+    if not evidence or not evidence.get("model_available"):
+        return []
+    det = evidence.get("det_score")
+    if not isinstance(det, (int, float)):
+        return []
+    thr = evidence.get("fake_thresh")
+    thr_txt = f" ≥ {float(thr):.2f}" if isinstance(thr, (int, float)) else ""
+    area = evidence.get("tampered_area_frac")
+    area_txt = f" · vùng nghi vấn {float(area) * 100:.1f}%" if isinstance(area, (int, float)) and area > 0 else ""
+    return [f"TruFor (RGB + Noiseprint++) det_score = {float(det):.3f}{thr_txt}{area_txt}"]
 
 
 def _method_context_lines(result: AlgorithmResult) -> list[str]:
@@ -402,6 +423,7 @@ def _method_context_lines(result: AlgorithmResult) -> list[str]:
         MethodName.DEEPFAKE_MULTICAM: _deepfake_multicam_context_lines,
         MethodName.DEEPFAKE_SBI: _deepfake_sbi_context_lines,
         MethodName.DEEPFAKE_EFFORT: _deepfake_effort_context_lines,
+        MethodName.SPLICING_TRUFOR: _splicing_trufor_context_lines,
     }
     fn = builders.get(result.method)
     return fn(result.evidence) if fn is not None else []

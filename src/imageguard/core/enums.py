@@ -25,6 +25,7 @@ class MethodName(str, Enum):
     NOISE_LOCAL = "noise_local"
     FREQUENCY_ANALYSIS = "frequency_analysis"
     SPLICING_CUES = "splicing_cues"
+    SPLICING_TRUFOR = "splicing_trufor"
     DEEPFAKE_CUES = "deepfake_cues"
     DEEPFAKE_ML = "deepfake_ml"
     DEEPFAKE_SCREEN_COC = "deepfake_screen_coc"

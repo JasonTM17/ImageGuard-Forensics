@@ -125,6 +125,42 @@ def test_analyze_suspicious_and_no_indication_with_stub(monkeypatch) -> None:
     assert res_real.heatmap is None
 
 
+def test_multiface_detects_smaller_swapped_face_and_masks_only_suspicious(monkeypatch) -> None:
+    """Ảnh nhóm 2 người: mặt #0 lớn là THẬT (0.22), mặt #1 nhỏ hơn là DEEPFAKE (0.91).
+
+    Effort phải bắt được mặt #1 (score=0.91, SUSPICIOUS_INDICATION) và chỉ khoanh
+    vùng đúng mặt #1 — không tô đỏ lên mặt thật #0.
+    """
+    cfg = load_thresholds()
+    img = np.full((320, 480, 3), 130, dtype=np.uint8)
+    face_real = ((30, 50, 150, 160), 0.99, np.zeros((5, 2), np.float32))
+    face_fake = ((300, 90, 100, 110), 0.95, np.zeros((5, 2), np.float32))
+
+    monkeypatch.setattr(dfe, "model_integrity_error", lambda: None)
+    monkeypatch.setattr(dfe, "yunet_integrity_error", lambda: None)
+    monkeypatch.setattr(
+        dfe,
+        "detect_faces_details",
+        lambda _bgr, _max, max_faces=4: [face_real, face_fake][:max_faces],
+    )
+    scores = iter([0.22, 0.91])
+    monkeypatch.setattr(dfe, "infer_fake_prob", lambda _t: next(scores))
+
+    res = DeepfakeEffort().analyze(_doc(img), cfg)
+    assert res.verdict is Verdict.SUSPICIOUS_INDICATION
+    assert res.score == pytest.approx(0.91)
+    assert res.evidence["faces_evaluated"] == 2
+    assert res.evidence["suspicious_face_count"] == 1
+    assert res.evidence["roi_rect"] == [300, 90, 100, 110]
+    assert len(res.evidence["per_face_scores"]) == 2
+    assert res.mask is not None and res.heatmap is not None
+    # Mặt thật #0 (x=30..180, y=50..210) phải hoàn toàn sạch (mask==0)
+    assert int(res.mask[50:210, 30:180].max()) == 0
+    # Tâm mặt giả #1 (x=350, y=145) phải được tô đỏ (>0)
+    assert int(res.mask[145, 350]) == 255
+    assert float(res.heatmap[145, 350]) > 0.4
+
+
 @pytest.mark.skipif(
     dfe.model_integrity_error() is not None
     or not Path("data/clips/real_camera_cam1_20261205T192705.mp4").is_file()

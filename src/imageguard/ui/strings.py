@@ -42,6 +42,7 @@ METHOD_LABEL = {
     "noise_local": "Noise local-MAD (vùng lạ cục bộ)",
     "frequency_analysis": "Frequency-domain cues",
     "splicing_cues": "Splicing cues (noise×ELA)",
+    "splicing_trufor": "Định vị cắt ghép — TruFor (SegFormer + Noiseprint++)",
     "deepfake_cues": "Dấu hiệu Deepfake / AI (biên khuôn mặt & phổ)",
     "deepfake_ml": "Deepfake ML — GenConViT (model học sâu)",
     "deepfake_screen_coc": "Deepfake qua màn hình — CoC Xception",

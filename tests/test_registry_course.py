@@ -23,6 +23,7 @@ _LOCKED_SPECS = [
     "noise",
     "noise_local",
     "splicing",
+    "splicing_trufor",
 ]
 
 

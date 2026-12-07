@@ -23,6 +23,7 @@ from imageguard.forensics.ml import (
     deepfake_sbi,
     deepfake_screen_coc,
     face_detect,
+    splicing_trufor,
 )
 from imageguard.ingest.camera import (
     capture_device_frame,
@@ -95,6 +96,13 @@ def _check_environment_and_models() -> bool:
         "PASS" if eff_err is None else "WARN",
         "Effort CLIP ViT-L/14 (effort)",
         "Hợp lệ (SHA-256 khớp)" if eff_err is None else f"Tùy chọn: {eff_err}",
+    )
+
+    tru_err = splicing_trufor.model_integrity_error()
+    _print_row(
+        "PASS" if tru_err is None else "WARN",
+        "TruFor Splicing (splicing_trufor)",
+        "Hợp lệ (SHA-256 khớp)" if tru_err is None else f"Tùy chọn: {tru_err}",
     )
 
     naf = model_root() / "models" / "deblurring_nafnet_2025may.onnx"

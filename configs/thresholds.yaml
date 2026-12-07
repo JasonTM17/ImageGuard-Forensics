@@ -82,6 +82,7 @@ deepfake_effort:
   real_thresh: { value: 0.55, source: "calibrated — mọi clip webcam thật <=0,50 (ADR-048)", range: [0.1, 0.7] }
   crop_scale: { value: 1.15, source: "calibrated — crop vuông 1,15x đạt Video AUC=1,0000 (ADR-048)", range: [1.0, 1.5] }
   detect_max_side: { value: 1280, unit: px, source: "default — cap cỡ ảnh cho YuNet detection; crop vẫn từ pixel gốc" }
+  max_faces: { value: 4, unit: faces, source: "default — số khuôn mặt tối đa chấm điểm độc lập & khoanh vùng chọn lọc (đồng bộ deepfake_physics)", range: [1, 16] }
 
 # Ensemble nhận diện deepfake: trung bình có trọng số các điểm fake [0,1] của
 # các detector khả dụng (cues hoặc DIP đã học, GenConViT-ED, CoC Xception).
@@ -112,6 +113,12 @@ deepfake_ensemble:
 
 splicing:
   overlap_frac: { value: 0.15, unit: frac, source: "default — (noise_outlier ∩ ELA_hot)/ELA_hot ≥ ngưỡng → corroboration" }
+
+splicing_trufor:
+  fake_thresh: { value: 0.65, source: "calibrated — 0/24 FPR ảnh thật (max 0,5996), 20/20 TPR splicing JPEG Q85 (AUC=1,0000, Pixel F1=0,9910) (ADR-050)", range: [0.4, 0.95] }
+  real_thresh: { value: 0.35, source: "calibrated — ranh giới dưới vùng xám của TruFor det_score (ADR-050)", range: [0.05, 0.6] }
+  mask_thresh: { value: 0.50, source: "calibrated — ngưỡng nhị phân hóa bản đồ xác suất pixel đạt Mean Pixel F1=0,9910 (ADR-050)", range: [0.2, 0.85] }
+  max_side: { value: 512, unit: px, source: "default — cạnh bucket cố định (512×512 / 384×512 / 512×384) giữ tốc độ CPU ~1,7s và tránh CUDA JIT lặp lại", range: [256, 1024] }
 
 # Heuristic exploration only. These defaults have NOT been calibrated on a
 # labeled real/deepfake dataset; changing them does not establish accuracy.

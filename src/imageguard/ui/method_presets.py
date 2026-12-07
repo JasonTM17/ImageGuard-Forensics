@@ -74,6 +74,7 @@ ALL_ANALYZE_METHODS: tuple[str, ...] = (
     "noise_local",
     "freq",
     "splicing",
+    "splicing_trufor",
     "deepfake",
     "deepfake_physics",
     "deepfake_ml",

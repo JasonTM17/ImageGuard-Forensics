@@ -18,6 +18,7 @@ METHOD_SPECS = {
     "noise_local": "imageguard.forensics.auxiliary.noise_local:NoiseLocal",
     "freq": "imageguard.forensics.auxiliary.freq_view:FreqView",
     "splicing": "imageguard.forensics.auxiliary.splicing:SplicingCues",
+    "splicing_trufor": "imageguard.forensics.ml.splicing_trufor:SplicingTruFor",
     "deepfake": "imageguard.forensics.auxiliary.deepfake_cues:DeepfakeCues",
     "deepfake_ml": "imageguard.forensics.ml.deepfake_genconvit:DeepfakeGenConViT",
     "deepfake_screen": "imageguard.forensics.ml.deepfake_screen_coc:DeepfakeScreenCoC",

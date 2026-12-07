@@ -101,7 +101,7 @@ def test_cli_analyze_no_persist_all_methods_json_schema_and_repeatability(tmp_pa
     assert ok
     jpg.write_bytes(buf.tobytes())
 
-    all_specs = "keypoint,block,ela,noise,noise_local,freq,splicing,deepfake,deepfake_physics,deepfake_ml,deepfake_screen,deepfake_multicam,deepfake_ensemble,deepfake_sbi,deepfake_effort,aigen_cues"
+    all_specs = "keypoint,block,ela,noise,noise_local,freq,splicing,splicing_trufor,deepfake,deepfake_physics,deepfake_ml,deepfake_screen,deepfake_multicam,deepfake_ensemble,deepfake_sbi,deepfake_effort,aigen_cues"
     res1 = _run_cli(["analyze", str(jpg), "--methods", all_specs, "--no-persist"], cwd=tmp_path)
     assert res1.returncode == 0
     assert "Traceback" not in res1.stderr

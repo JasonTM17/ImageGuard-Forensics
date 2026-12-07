@@ -169,6 +169,8 @@ class AnalyzeScreen(QWidget):
         self.chk_nloc = QCheckBox(strings.METHOD_LABEL["noise_local"])
         self.chk_freq = QCheckBox(strings.METHOD_LABEL["frequency_analysis"])
         self.chk_spl = QCheckBox(strings.METHOD_LABEL["splicing_cues"])
+        self.chk_trufor = QCheckBox(strings.METHOD_LABEL["splicing_trufor"])
+        self.chk_trufor.setChecked(False)
         self.chk_df = QCheckBox(strings.METHOD_LABEL["deepfake_cues"])
         self.chk_df.setChecked(False)
         self.chk_dfphys = QCheckBox(strings.METHOD_LABEL["deepfake_physics"])
@@ -211,6 +213,7 @@ class AnalyzeScreen(QWidget):
             ("noise_local", self.chk_nloc),
             ("frequency_analysis", self.chk_freq),
             ("splicing_cues", self.chk_spl),
+            ("splicing_trufor", self.chk_trufor),
             ("deepfake_cues", self.chk_df),
             ("deepfake_physics", self.chk_dfphys),
             ("deepfake_ml", self.chk_dfml),
@@ -491,6 +494,7 @@ class AnalyzeScreen(QWidget):
             "noise_local": self.chk_nloc,
             "freq": self.chk_freq,
             "splicing": self.chk_spl,
+            "splicing_trufor": self.chk_trufor,
             "deepfake": self.chk_df,
             "deepfake_multicam": self.chk_dfmc,
             "deepfake_sbi": self.chk_dfsbi,
@@ -666,6 +670,7 @@ class AnalyzeScreen(QWidget):
         ("chk_nloc", "noise_local"),
         ("chk_freq", "freq"),
         ("chk_spl", "splicing"),
+        ("chk_trufor", "splicing_trufor"),
         ("chk_df", "deepfake"),
         ("chk_dfphys", "deepfake_physics"),
         ("chk_dfml", "deepfake_ml"),
@@ -742,6 +747,7 @@ class AnalyzeScreen(QWidget):
             "deepfake_screen_coc": 2,
             "deepfake_ml": 3,
             "deepfake_effort": 2,
+            "splicing_trufor": 1,
             "deepfake_sbi": 4,
         }
         best_mask_idx: int | None = None
