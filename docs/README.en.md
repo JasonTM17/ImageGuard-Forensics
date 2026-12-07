@@ -37,7 +37,7 @@ Commands copied verbatim from [`README.md`](../README.md) (Quick start section):
 ```powershell
 cd <thư-mục-repo>
 python -m venv .venv
-.\.venv\Scripts\pip install -e ".[dev]"
+.\.venv\Scripts\pip install -e ".[dev,lama]"
 
 # Chạy GUI (khuyến nghị)
 .\.venv\Scripts\python.exe -m imageguard

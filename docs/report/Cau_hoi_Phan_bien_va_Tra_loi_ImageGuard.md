@@ -101,7 +101,7 @@ Tổng hợp **18 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 
 ### Câu 15. `deepfake_physics` promote `DeepfakeEnsemble` như thế nào, và JPEG thì sao?
 **Trả lời:**
-- Physics là bên xác nhận, không vào trung bình có trọng số của 3 member đã hiệu chuẩn. Swap lossless webcam: GenConViT `0,88` / physics `0,97` từ `inconclusive` thành `suspicious`. USB lossless: Gen `0,38` / physics `0,975` từ `no_indication` thành `suspicious`.
+- Physics là bên xác nhận, không trực tiếp gộp vào trung bình có trọng số của **4 thành viên ensemble** (`deepfake_cues`/`learned_dip`, `GenConViT-ED`, `CoC Xception` và `Effort CLIP ViT-L/14` mới bổ sung ở ADR-051/052; khi thiếu model Effort trên CI thì ensemble tự hạ sạch về 3 thành viên khả dụng). Swap lossless webcam: GenConViT `0,88` / physics `0,97` từ `inconclusive` thành `suspicious`. USB lossless: Gen `0,38` / physics `0,975` từ `no_indication` thành `suspicious`.
 - JPEG q92 và q80 trên dev0 (Gen `0,75` / `0,82`) được promote khi physics sạch cộng Gen ≥ `0,70`. 20 khung thật × q92/q80: **`0/40` cờ**.
 - Không nới thêm: swap nén **q≤70** và swap USB đã nén (Gen chỉ `0,15–0,19`) vẫn miss. `deepfake_physics` đọc pixel gốc; JPEG/MP4 **4:2:0** mạnh san vết Bayer CFA nên trần verdict bị hạ. Đó là giới hạn dữ liệu, không phải ngưỡng bị nới cho đẹp số.
 

@@ -50,16 +50,11 @@ chỉ merge/push sau khi gate pass trên nhánh feature tương ứng.
 
 ## CI (GitHub Actions)
 
-Trên `pull_request` và `push` vào `main`, workflow `ci` chạy trên
-`windows-latest`: job bắt buộc tên `test` (Python 3.14) cài `ruff`, `pytest`,
-`pytest-qt`, cài editable package, rồi `ruff check src tests scripts` và
-`pytest -q` với `QT_QPA_PLATFORM=offscreen`. Job song song `test-py313` lặp
-cùng bước trên Python 3.13 (không thay job `test` làm required check).
-
-Job `test-linux` chạy Python 3.13 trên `ubuntu-24.04`, cài thư viện Qt hệ thống
-rồi chạy Ruff và toàn bộ pytest với `QT_QPA_PLATFORM=offscreen`. Job này không
-dùng `continue-on-error`; xem [kiểm tra cloud 2026-11-27](cloud_stability_2026-11-27.md)
-về hồi quy đường dẫn Windows trên Linux, model JSON và vòng đời Qt worker.
+Trên `pull_request` và `push` vào `main`, workflow `ci` chạy song song 4 job không dùng `continue-on-error` (đều là gate bắt buộc khi chạy CI):
+- `test`: `windows-latest`, Python 3.14, cài `.[dev,lama]`, chạy `ruff check src tests scripts` và `pytest -q` với `QT_QPA_PLATFORM=offscreen`.
+- `test-py313`: `windows-latest`, Python 3.13, chạy full `pytest -q` với `QT_QPA_PLATFORM=offscreen`.
+- `package-smoke`: `windows-latest`, Python 3.13, đóng gói PyInstaller (`scripts/build_app.ps1`) và smoke test khởi chạy `ImageGuard.exe` ở chế độ `offscreen`.
+- `test-linux`: `ubuntu-24.04`, Python 3.13, cài thư viện Qt hệ thống, chạy Ruff và toàn bộ `pytest -q` với `QT_QPA_PLATFORM=offscreen`. Xem thêm [kiểm tra cloud 2026-11-27](cloud_stability_2026-11-27.md) về hồi quy đường dẫn Windows trên Linux, model JSON và vòng đời Qt worker.
 
 ## Độ phủ kiểm thử (đo ngày 2026-11-24, CI trên commit `c034a92`)
 

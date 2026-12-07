@@ -6,7 +6,7 @@
 
 Báo cáo cuối kỳ chính thức: [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx).
 
-### Nâng cấp chuyên sâu SOTA 2025–2026 (12/2026 — ADR-040 → ADR-051)
+### Nâng cấp chuyên sâu SOTA 2025–2026 (12/2026 — ADR-040 → ADR-052)
 
 Hệ thống Pháp y ảnh mù 4 tầng & Đối chứng Face-Swap khép kín đã được kiểm toán thực nghiệm trên phần cứng thật (RTX 3060 Laptop 6GB + CPU `.venv`) và nâng cấp toàn diện:
 
@@ -161,7 +161,7 @@ hãy phân tích từng khung riêng để dùng hai model này.
 ```powershell
 cd <thư-mục-repo>
 python -m venv .venv
-.\.venv\Scripts\pip install -e ".[dev]"
+.\.venv\Scripts\pip install -e ".[dev,lama]"
 
 # Chạy GUI (khuyến nghị)
 .\.venv\Scripts\python.exe -m imageguard
@@ -199,9 +199,9 @@ Yêu cầu: Python ≥ 3.13 (phát triển trên 3.14). Không cần kích hoạ
 .\.venv\Scripts\python.exe -m imageguard analyze <đường-dẫn-ảnh> `
   [--methods keypoint,block,ela] [--no-persist]
 
-# Quét Deepfake từng khung trên file video (JSON ra stdout, không lưu DB)
+# Quét Deepfake từng khung trên file video (JSON ra stdout, không lưu DB; mặc định 5 bộ dò gồm deepfake_effort)
 .\.venv\Scripts\python.exe -m imageguard video <đường-dẫn-video> `
-  --methods deepfake,deepfake_ml,deepfake_screen --max-frames 48
+  --methods deepfake_physics,deepfake,deepfake_ml,deepfake_effort,deepfake_screen --max-frames 48
 
 # Sàng lọc cue ảnh sinh bởi AI trên một ảnh
 .\.venv\Scripts\python.exe -m imageguard analyze <ảnh> --methods aigen_cues --no-persist
@@ -235,7 +235,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/evaluation-methodology.md`](docs/evaluation-methodology.md) | Metric R1–R5, runner |
 | [`docs/deepfake-evaluation.md`](docs/deepfake-evaluation.md) | Manifest, huấn luyện DIP, grouped CV, test, coverage và chống rò rỉ dữ liệu |
 | [`docs/third-party-models.md`](docs/third-party-models.md) | Danh mục đầy đủ model ONNX/PyTorch (Effort ICML 2025, SBI, GenConViT, CoC, HyperSwap 1c, FaceDancer, LivePortrait), SHA-256 & licence |
-| [`docs/decisions.md`](docs/decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-049) kèm số liệu đo thực nghiệm |
+| [`docs/decisions.md`](docs/decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-052) kèm số liệu đo thực nghiệm |
 | [`docs/deepfake-generalization-research.md`](docs/deepfake-generalization-research.md) | Nghiên cứu tổng quát hóa Deepfake (SBI, Effort, domain shift & Promotion Gate) |
 | [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md) | Quét Deepfake từng khung trên video: CLI/GUI, contract JSON, luật verdict |
 | [`docs/aigen-calibration.md`](docs/aigen-calibration.md) | Hiệu chuẩn `aigen_cues` trên bộ ảnh thật/sinh có nhãn: AUC, Youden, operating point; không tự sửa YAML |
@@ -256,7 +256,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.pdf`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.pdf) | Bản PDF xuất đồng bộ từ file Word báo cáo cuối kỳ |
 | [`docs/report/Slide_Bao_cao_ImageGuard_Forensics.pptx`](docs/report/Slide_Bao_cao_ImageGuard_Forensics.pptx) | Bộ slide thuyết trình bảo vệ đồ án |
 | [`docs/report/Kich_ban_Demo_5_phut_ImageGuard.md`](docs/report/Kich_ban_Demo_5_phut_ImageGuard.md) | Kịch bản trình diễn trực tiếp 5 phút (Camera USB & Deepfake) |
-| [`docs/report/Cau_hoi_Phan_bien_va_Tra_loi_ImageGuard.md`](docs/report/Cau_hoi_Phan_bien_va_Tra_loi_ImageGuard.md) | Bộ 12 câu hỏi phản biện chuyên sâu & trả lời chuẩn số liệu |
+| [`docs/report/Cau_hoi_Phan_bien_va_Tra_loi_ImageGuard.md`](docs/report/Cau_hoi_Phan_bien_va_Tra_loi_ImageGuard.md) | Bộ 20 câu hỏi phản biện chuyên sâu & trả lời chuẩn số liệu |
 | [`docs/demo-script.md`](docs/demo-script.md) | Kịch bản demo trực tiếp và Q&A hội đồng |
 | [`docs/glossary.md`](docs/glossary.md) | Thuật ngữ và vị trí trong mã nguồn |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | Khắc phục sự cố trên Windows |

@@ -1428,7 +1428,7 @@ chỉ `0.6548`), có viền mờ quanh gọng kính và tốc độ 720p chậm 
   - **Giới hạn đã đo và ghi nhận trung thực (không che giấu):**
     1. *Copy-Move cùng ảnh (`CoMoFoD 20 cặp`):* cùng cảm biến & Noiseprint++ nên TruFor chỉ đạt `AUC = 0,575` (`0/20 FPR` ở `0,65`, `Mean Pixel F1 = 0,1967`) — phải phối hợp `copy_move_keypoint` / `copy_move_block` (`Block-DCT Macro IoU = 0,7074`).
     2. *Xóa vật thể AI nội suy `LaMa` cùng ảnh (15 cặp composited trên CoMoFoD):* TruFor trả `0/15` ở `0,65` (`mean = 0,1314`) — phải phối hợp `noise_local` (`IoU = 0,665, bF1@8 = 0,888`).
-- **Tích hợp & Kiểm thử:** `MethodName.SPLICING_TRUFOR = "splicing_trufor"` (nhóm detector chính thức, không thuộc `AUX_METHODS`, mặt nạ & bản đồ nhiệt chỉ xuất khi `SUSPICIOUS_INDICATION`), `src/imageguard/forensics/ml/splicing_trufor.py`, `registry.py`, `configs/thresholds.yaml`, `AnalyzeScreen`, `VerdictPanel`, `demo_preflight.py`, `tests/test_splicing_trufor.py` (kèm test ONNX thật trên CPU).
+- **Tích hợp & Kiểm thử:** `MethodName.SPLICING_TRUFOR = "splicing_trufor"` (nhóm detector chính thức, không thuộc `AUX_METHODS`; mặt nạ nhị phân xuất khi `SUSPICIOUS_INDICATION`, bản đồ nhiệt thang xác suất `[0, 1]` xuất cả ở `INCONCLUSIVE` — cập nhật ADR-052), `src/imageguard/forensics/ml/splicing_trufor.py`, `registry.py`, `configs/thresholds.yaml`, `AnalyzeScreen`, `VerdictPanel`, `demo_preflight.py`, `tests/test_splicing_trufor.py` (kèm test ONNX thật trên CPU).
 
 ---
 
@@ -1448,3 +1448,30 @@ chỉ `0.6548`), có viền mờ quanh gọng kính và tốc độ 720p chậm 
    - *Ranh giới dữ liệu có bản quyền:* repo không phân phối hay vượt cổng bản quyền `FaceForensics++` / `DFDC` / `WildDeepfake`; người dùng có quyền truy cập hợp pháp chỉ cần chạy 1 lệnh `python scripts/eval_forensics_benchmark.py --method deepfake_effort --dataset <đường-dẫn>` để xuất báo cáo Gates C/E chuẩn mực.
 4. **Sửa triệt để lỗi CI GitHub Actions (`.github/workflows/ci.yml`):**
    - Xử lý toàn bộ **40 lỗi lint Ruff** tồn đọng trên 5 script huấn luyện SBI (`build_generator_benchmark.py`, `eval_sbi_detector.py`, `finetune_sbi_camera_domain.py`, `prepare_sbi_realpool.py`, `train_sbi_detector.py`) khiến job `Ruff` trên CI đỏ từ ngày 04/12; đưa `python -m ruff check src tests scripts` về **0 lỗi**.
+
+---
+
+## ADR-052: Hoàn thiện Nối mạch SOTA (R1–R6), Cache SHA-256, Ổn định Luồng Qt/Swap, Hiệu chuẩn Out-of-Sample & Siết Cổng CI
+
+**Ngày:** 2026-12-07 | **Trạng thái:** Đã triển khai & kiểm chứng (`2.763 passed, 17 skipped`, Ruff 0 lỗi)
+
+Sau kiểm toán đa tác nhân toàn kho mã nguồn (forensics/ML, swap/runtime/security, UI/packaging + adversarial verifier), hệ thống đã xử lý dứt điểm 6 nhóm kỹ thuật:
+
+1. **Nối mạch đồng bộ `deepfake_effort`, `deepfake_sbi`, `splicing_trufor` (R1):**
+   - Mở rộng `_ONNX_DEEPFAKE_SPECS` & `other_conclusive_susp` (`analysis_service.py`), các preset `CAMERA_AI_METHODS` / `DEEPFAKE_SCREENING_METHODS` / `DEMO_DEEPFAKE_METHODS` / `DEMO_SPLICING_METHODS` (`method_presets.py`, giữ nguyên mặc định đơn ảnh `keypoint,block,ela`), `DEFAULT_VIDEO_METHODS` & `_VIDEO_MEMBER_CACHE_KEY` (`scan.py`), `_VIDEO_METHODS_DEFAULT_STR` (`cli.py`), `live_demo_dialog.py`, `video_deepfake_demo.py`.
+   - Tích hợp `deepfake_effort` (`weight_deepfake_effort = 2.0`) vào `DeepfakeEnsemble`, đồng bộ `score` khi promote (`_promoted_score`, lưu `raw_combined_score`), bỏ chạy thừa `fake_frac_aligned()` khi `physics_corroborated_ml_thresh > 1.0`, và khóa `_merge_face_overlays` của `deepfake_physics` chỉ phủ lên khuôn mặt `SUSPICIOUS_INDICATION`.
+2. **Cache SHA-256 theo `(path, size, mtime_ns)` & Giải phóng luồng GUI Qt (R2):**
+   - Bổ sung `cached_sha256_file` / `peek_cached_sha256` (`RLock` an toàn đa luồng) trong `face_detect.py` dùng chung cho 5 detector ONNX (`effort`, `trufor`, `genconvit`, `coc`, `sbi`) và `yunet`.
+   - Tách xác minh SHA-256 nặng khỏi luồng Qt ở `AnalyzeScreen` (`_effort_fast_availability` + `_IntegrityProbeWorker`) và `VideoDeepfakeDialog` (pool riêng `_verify_pool` tách biệt khỏi `_pool` `maxThreadCount=1`).
+3. **Sửa vòng đời luồng `AsyncRealtimeSwapper` & Qt UI (R3):**
+   - Sửa `AsyncRealtimeSwapper._loop()` reset `out`/`meta` từng khung, bắt ngoại lệ không ghi đè `_latest_frame` bởi biến cũ, đặt `_stop = True` ở `finally`, và `flush()` thoát sớm khi worker đã dừng.
+   - Khóa đầy đủ `chk_trufor`, `chk_dfsbi`, `chk_dfeffort`, `btn_video` trong `AnalyzeScreen._set_running()`; giữ nguyên trạng thái zoom/pan khi resize `ImageCanvas` (`_user_transformed`); chuyển `LiveDemoStudioDialog` sang `QThreadPool(self)` + `threading.Event` `_live_running` + shutdown wait sạch ở `done()`/`reject()`/`closeEvent()` (tương tự `VideoDeepfakeDialog` và `AnalyzeScreen`).
+4. **Thang xác suất `[0, 1]` cho `TruFor`, `per_face_scores` & Đồng bộ Slide 18 (R4):**
+   - Thêm `normalize: bool = True` cho `render_heatmap()`/`overlay_heatmap()`/`heat_to_qpixmap()` (`normalize=False` giữ thang `[0, 1]` của `splicing_trufor` và xuất `heatmap` cả ở `INCONCLUSIVE`).
+   - Hiển thị `per_face_scores` từng khuôn mặt trong `VerdictPanel` và khoanh vùng chọn lọc từng mặt nghi vấn trong `VideoDeepfakeDialog`; bọc `sanitize_exception_text(e)` ở toàn bộ lỗi `HistoryScreen`; đồng bộ câu chữ xuất báo cáo trên Slide 18 (`Slide_Bao_cao_ImageGuard_Forensics.pptx`/`.pdf`) khớp 100% với `ReportService.export_markdown` (`report.md`).
+5. **Hiệu chuẩn Out-of-Sample (`ADR-014`), Ingest, Paths & Siết CI (R5–R6):**
+   - `benchmark_calibration.py`: tách rõ out-of-sample `temperature` với `*_insample*` (`ADR-014`), thêm giới hạn byte/row & kiểm tra path traversal `is_relative_to`.
+   - `eval_forensics_benchmark.py`: ánh xạ chuẩn 15 ngưỡng YAML (`noise.local_min_frac`, `deepfake_screen_coc`, ...), chuẩn hóa `keypoint`, tính FN mask = `0.0` F1/IoU, đọc khung video tuần tự bằng `grab()`/`retrieve()`.
+   - `calibrate_video_deepfake.py`: bổ sung `deepfake_effort`, ánh xạ `deepfake_screen_coc` đúng biên `Threshold.range`.
+   - `ingest/config.py` đồng bộ động `frozenset(METHOD_SPECS)`; mở rộng `OPTIONAL_MODEL_SPECS` (`download_models.py`) và `hyperswap_1c`/`facedancer_*` (`download_neural_swap.py`); thêm `onnx>=1.16,<2` vào `pyproject.toml`; thêm nhánh `FROZEN` cho `paths.model_root()`; gỡ `continue-on-error: true` khỏi `test-py313` và `package-smoke` trong `.github/workflows/ci.yml`.
+   - Bảo mật & tối ưu trung bình (R6): truyền `neutralize_donor`/`sync_expression` và đóng `cap` an toàn ở `video_deepfake_demo.py`; giữ `_prev_mask_full`, đồng bộ `pure_skin` và tái dùng `aligned_lab` trong `realtime_swap.py`/`neural_swap.py`; chặn path traversal / image bomb ở `modelbench.py`, `face_swap_demo.py`, `robustness.py`, `comofod.py`; thêm `RLock` + `try/except OSError` cho `_MutedProcessStderr` (`ingest/camera.py`).

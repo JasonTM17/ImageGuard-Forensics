@@ -5,6 +5,22 @@ Dự án tuân [Semantic Versioning](https://semver.org/spec/v2.0.0.html) khi c�
 
 ## [Unreleased]
 
+### Hoàn thiện nối mạch SOTA, Cache SHA-256, Ổn định Qt/Swap, Bảo mật & Siết Cổng CI (ADR-052) — 2026-12-07
+
+- **Nối mạch đồng bộ `deepfake_effort`, `deepfake_sbi`, `splicing_trufor` (R1):**
+  - Mở rộng `_ONNX_DEEPFAKE_SPECS` / `_corroborate_deepfake_ml` (`analysis_service.py`), preset Camera/AI & Demo (`method_presets.py`, giữ nguyên mặc định đơn ảnh `keypoint,block,ela`), mặc định quét video (`scan.py`, `cli.py`, `live_demo_dialog.py`, `video_deepfake_demo.py`).
+  - Tích hợp `deepfake_effort` (`weight_deepfake_effort = 2.0`) vào `DeepfakeEnsemble`, đồng bộ `score` khi promote (`raw_combined_score`), tránh chạy thừa `fake_frac_aligned()` khi tắt ngưỡng corroboration, và khóa `deepfake_physics` không phủ mask sang khuôn mặt `INCONCLUSIVE`.
+- **Cache SHA-256 & Ổn định đa luồng Qt / Realtime Swap (R2–R3):**
+  - Thêm `cached_sha256_file` theo `(path, size, mtime_ns)` dùng chung cho 5 detector ML + YuNet; loại bỏ băm đồng bộ trên luồng giao diện Qt tại `AnalyzeScreen` và `VideoDeepfakeDialog` (`_verify_pool` riêng).
+  - Sửa lỗi vòng đời/treo `flush()` ở `AsyncRealtimeSwapper._loop()`; khóa đầy đủ checkbox + `btn_video` khi chạy, giữ zoom/pan khi resize `ImageCanvas`, và chờ đóng luồng sạch ở `LiveDemoStudioDialog`, `VideoDeepfakeDialog`, `AnalyzeScreen`.
+- **Hiển thị `TruFor` `[0, 1]`, `per_face_scores`, Sanitize lỗi & Slide 18 (R4):**
+  - Thêm `normalize=False` giữ thang xác suất `[0, 1]` cho heatmap `TruFor` (xuất heatmap cả ở `INCONCLUSIVE`); hiển thị `per_face_scores` trong `VerdictPanel` và khoanh chọn lọc từng mặt nghi vấn trên video; bọc `sanitize_exception_text(e)` ở `HistoryScreen`; đồng bộ Slide 18 (`.pptx`/`.pdf`) khớp xuất Markdown `report.md`.
+- **Hiệu chuẩn Out-of-Sample, Hardening & Cổng CI bắt buộc (R5–R6):**
+  - Tách out-of-sample vs in-sample Temperature Scaling (`ADR-014`), sửa ánh xạ 15 ngưỡng YAML + tính FN mask + đọc video `grab/retrieve` ở `eval_forensics_benchmark.py`, sửa ánh xạ `deepfake_screen_coc` ở `calibrate_video_deepfake.py`, đồng bộ `ingest/config.py` từ `METHOD_SPECS`.
+  - Bổ sung `OPTIONAL_MODEL_SPECS` (`download_models.py`), `hyperswap_1c`/`facedancer_*` (`download_neural_swap.py`), `onnx>=1.16,<2` (`pyproject.toml`), nhánh `FROZEN` cho `paths.model_root()`, và gỡ `continue-on-error: true` khỏi `test-py313` & `package-smoke` trên `.github/workflows/ci.yml`.
+  - Hardening đường dẫn/kích thước ảnh (`benchmark_calibration.py`, `modelbench.py`, `face_swap_demo.py`, `robustness.py`, `comofod.py`), khóa `RLock` cho `_MutedProcessStderr` (`ingest/camera.py`), và tối ưu `aligned_lab` / `pure_skin` / `cap.release()` ở nhánh face-swap.
+- **Kiểm chứng toàn cục:** **`2.763 passed, 17 skipped`** (`pytest tests/`), **`ruff check src tests scripts` = 0 lỗi**.
+
 ### Nâng cấp chuyên sâu SOTA, Định vị Splicing TruFor, Đa khuôn mặt Effort & Xanh hóa CI — 2026-12-06 → 2026-12-07
 
 - **Định vị cắt ghép ảnh tổng quát mức pixel `splicing_trufor` (TruFor CVPR 2023 — ADR-050):**

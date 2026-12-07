@@ -66,7 +66,8 @@ src/imageguard/
                            deepfake_effort.py deepfake_sbi.py sbi_crop.py
                            deepfake_physics.py deepfake_genconvit.py
                            deepfake_screen_coc.py deepfake_ensemble.py
-                           multi_camera_forensics.py liveportrait/engine.py
+                           splicing_trufor.py multi_camera_forensics.py
+                           liveportrait/engine.py
                video/      scan.py (quét khung + cache thành viên ensemble + temporal 4:2:0)
                localize/   fusion_masks.py heatmap.py
   enhancement/ derive.py nafnet.py
@@ -81,8 +82,9 @@ src/imageguard/
   storage/     db.py artifacts.py repository.py models.py
   evaluation/  synthforge.py metrics.py runner.py comofod.py datasets.py
                robustness.py modelforge.py modelbench.py
-               neural_swap.py realtime_swap.py expression_sync.py swap_goals.py
-               face_swap_demo.py video_deepfake_demo.py tracker_compositor.py
+               benchmark_calibration.py neural_swap.py realtime_swap.py
+               expression_sync.py swap_goals.py face_swap_demo.py
+               video_deepfake_demo.py tracker_compositor.py
                deepfake_metrics.py sbi_synthesis.py …
   ui/          app.py main_window.py workers.py strings.py method_presets.py a11y.py
                screens/  analyze.py enhance.py history.py stats.py settings.py
