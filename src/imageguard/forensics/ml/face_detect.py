@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
+import weakref
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -48,6 +51,97 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+_ORIG_SHA256_FILE = sha256_file
+_SHA256_CACHE_LOCK = threading.RLock()
+_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_CUSTOM_SHA256_CACHE: weakref.WeakKeyDictionary[
+    Any, dict[tuple[str, int, int], str]
+] = weakref.WeakKeyDictionary()
+_SHA256_INFLIGHT_LOCKS: weakref.WeakValueDictionary[
+    tuple[Any, tuple[str, int, int]], threading.RLock
+] = weakref.WeakValueDictionary()
+
+
+def _stat_cache_key(path: Path) -> tuple[str, int, int]:
+    resolved = path.resolve()
+    st = resolved.stat()
+    return (os.fspath(resolved), int(st.st_size), int(st.st_mtime_ns))
+
+
+def peek_cached_sha256(path: Path) -> str | None:
+    """Trả SHA-256 đã cache cho ``path`` nếu trùng (resolved, size, mtime_ns); không đọc đĩa."""
+    try:
+        key = _stat_cache_key(path)
+    except OSError:
+        return None
+    with _SHA256_CACHE_LOCK:
+        return _SHA256_CACHE.get(key)
+
+
+def _lookup_cached_digest(
+    key: tuple[str, int, int], effective_fn: Callable[[Path], str]
+) -> str | None:
+    if effective_fn is _ORIG_SHA256_FILE:
+        return _SHA256_CACHE.get(key)
+    try:
+        fn_cache = _CUSTOM_SHA256_CACHE.get(effective_fn)
+    except TypeError:
+        return None
+    return fn_cache.get(key) if fn_cache is not None else None
+
+
+def _store_cached_digest(
+    key: tuple[str, int, int], effective_fn: Callable[[Path], str], digest: str
+) -> None:
+    if effective_fn is _ORIG_SHA256_FILE:
+        _SHA256_CACHE[key] = digest
+        return
+    try:
+        fn_cache = _CUSTOM_SHA256_CACHE.get(effective_fn)
+        if fn_cache is None:
+            fn_cache = {}
+            _CUSTOM_SHA256_CACHE[effective_fn] = fn_cache
+        fn_cache[key] = digest
+    except TypeError:
+        pass
+
+
+def cached_sha256_file(
+    path: Path,
+    *,
+    hash_fn: Callable[[Path], str] = sha256_file,
+) -> str:
+    """SHA-256 của ``path`` có cache an toàn đa luồng theo ``(resolved, size, mtime_ns)``."""
+    effective_fn = sha256_file if hash_fn is _ORIG_SHA256_FILE else hash_fn
+    key = _stat_cache_key(path)
+    fn_token: Any = _ORIG_SHA256_FILE if effective_fn is _ORIG_SHA256_FILE else id(effective_fn)
+    inflight_key = (fn_token, key)
+
+    with _SHA256_CACHE_LOCK:
+        cached = _lookup_cached_digest(key, effective_fn)
+        if cached is not None:
+            return cached
+        key_lock = _SHA256_INFLIGHT_LOCKS.get(inflight_key)
+        if key_lock is None:
+            key_lock = threading.RLock()
+            _SHA256_INFLIGHT_LOCKS[inflight_key] = key_lock
+
+    with key_lock:
+        with _SHA256_CACHE_LOCK:
+            cached = _lookup_cached_digest(key, effective_fn)
+            if cached is not None:
+                return cached
+        digest = effective_fn(path)
+        try:
+            post_key = _stat_cache_key(path)
+        except OSError:
+            return digest
+        if post_key == key:
+            with _SHA256_CACHE_LOCK:
+                _store_cached_digest(key, effective_fn, digest)
+        return digest
+
+
 def yunet_integrity_error() -> str | None:
     """None nếu model YuNet hợp lệ; chuỗi mô tả ngắn nếu thiếu/sai integrity."""
     path = Path(YUNET_MODEL_PATH)
@@ -55,7 +149,7 @@ def yunet_integrity_error() -> str | None:
         return "missing"
     if path.stat().st_size != YUNET_MODEL_BYTES:
         return "size-mismatch"
-    if sha256_file(path) != YUNET_MODEL_SHA256:
+    if cached_sha256_file(path, hash_fn=sha256_file) != YUNET_MODEL_SHA256:
         return "sha256-mismatch"
     return None
 

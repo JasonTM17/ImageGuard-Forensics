@@ -39,7 +39,7 @@ from imageguard.core.enums import MethodName, Verdict
 from imageguard.core.models import AlgorithmResult, ImageDocument
 from imageguard.core.paths import model_root
 from imageguard.forensics.base import cancelled
-from imageguard.forensics.ml.face_detect import sha256_file
+from imageguard.forensics.ml.face_detect import cached_sha256_file, sha256_file
 from imageguard.forensics.ml.ort_runtime import create_onnx_session
 
 MODEL_PATH = model_root() / "models" / "splicing_trufor.onnx"
@@ -68,7 +68,7 @@ def model_integrity_error() -> str | None:
         return "missing"
     if path.stat().st_size != MODEL_BYTES:
         return "size-mismatch"
-    if sha256_file(path) != MODEL_SHA256:
+    if cached_sha256_file(path, hash_fn=sha256_file) != MODEL_SHA256:
         return "sha256-mismatch"
     return None
 
@@ -310,6 +310,8 @@ class SplicingTruFor:
             mask = _build_pixel_mask(prob_full, mask_thresh)
             heatmap = prob_full
             tampered_area_frac = float(np.mean(mask > 0))
+        elif verdict is Verdict.INCONCLUSIVE:
+            heatmap = prob_full
 
         evidence.update(
             {
@@ -318,6 +320,7 @@ class SplicingTruFor:
                 "max_pixel_prob": round(float(prob_full.max()), 4),
                 "mean_confidence": round(float(conf_full.mean()), 4),
                 "tampered_area_frac": round(tampered_area_frac, 6),
+                "heatmap_scale": "probability_0_1",
                 "bucket_hw": [int(tensor.shape[2]), int(tensor.shape[3])],
                 "model_sha256_16": MODEL_SHA256[:16],
                 "fake_thresh": fake_thresh,

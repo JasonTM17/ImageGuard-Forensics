@@ -7,9 +7,10 @@ metadata, methods, progress, verdict banner + method cards khi xong).
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, QRunnable, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -59,6 +60,36 @@ from imageguard.ui.widgets.verdict_panel import MethodCard, VerdictBanner
 from imageguard.ui.workers import AnalysisWorker, make_pool
 
 
+class _ProbeSignals(QObject):
+    finished = Signal(int, object)  # (gen, error_or_none)
+
+
+class _IntegrityProbeWorker(QRunnable):
+    """Kiểm tra SHA-256 model lạnh ở thread nền; không chạm QWidget."""
+
+    def __init__(
+        self,
+        gen: int,
+        probe_fn: Callable[[], str | None],
+        cancel: threading.Event,
+    ) -> None:
+        super().__init__()
+        self._gen = gen
+        self._probe_fn = probe_fn
+        self._cancel = cancel
+        self.signals = _ProbeSignals()
+
+    def run(self) -> None:
+        if self._cancel.is_set():
+            return
+        try:
+            err = self._probe_fn()
+        except Exception as exc:  # noqa: BLE001 - worker boundary
+            err = type(exc).__name__
+        if not self._cancel.is_set():
+            self.signals.finished.emit(self._gen, err)
+
+
 class AnalyzeScreen(QWidget):
     send_to_enhance = Signal(Path)
 
@@ -68,6 +99,9 @@ class AnalyzeScreen(QWidget):
         self._pool = make_pool()
         self._worker: AnalysisWorker | None = None
         self._cancel_event: threading.Event | None = None
+        self._probe_gen: int = 0
+        self._probe_cancel: threading.Event | None = None
+        self._closed: bool = False
         self._path: Path | None = None
         self._report: ForensicReport | None = None
         self._doc = None
@@ -194,10 +228,10 @@ class AnalyzeScreen(QWidget):
             "deepfake_ml": self.chk_dfml,
             "deepfake_screen": self.chk_dfscreen,
             "deepfake_ensemble": self.chk_dfens,
+            "deepfake_effort": self.chk_dfeffort,
         }
         for check in (
             *self._deepfake_screening_checks.values(),
-            self.chk_dfeffort,
             self.chk_dfmc,
         ):
             check.toggled.connect(
@@ -498,12 +532,58 @@ class AnalyzeScreen(QWidget):
             "deepfake": self.chk_df,
             "deepfake_multicam": self.chk_dfmc,
             "deepfake_sbi": self.chk_dfsbi,
-            "deepfake_effort": self.chk_dfeffort,
             "aigen_cues": self.chk_aigen,
             **self._deepfake_screening_checks,
         }
         for spec, chk in mapping.items():
             chk.setChecked(spec in selected)
+
+    def _effort_fast_availability(self) -> tuple[bool, bool]:
+        """Kiểm tra nhanh model Effort (stat + cache); không hash 600+ MB trên GUI thread."""
+        from imageguard.forensics.ml import deepfake_effort as _dfe
+        from imageguard.forensics.ml import face_detect as _fd
+
+        if _dfe.model_integrity_error is not _dfe._ORIG_MODEL_INTEGRITY_ERROR:
+            return (_dfe.model_integrity_error() is None, False)
+        if (
+            _dfe.sha256_file is not _fd._ORIG_SHA256_FILE
+            or _fd.sha256_file is not _fd._ORIG_SHA256_FILE
+        ):
+            return (_dfe.model_integrity_error() is None, False)
+        path = Path(_dfe.MODEL_PATH)
+        if not path.is_file():
+            return (False, False)
+        try:
+            st_size = int(path.stat().st_size)
+        except OSError:
+            return (False, False)
+        if st_size != _dfe.MODEL_BYTES:
+            return (False, False)
+        cached = _fd.peek_cached_sha256(path)
+        if cached is not None:
+            return (cached == _dfe.MODEL_SHA256, False)
+        return (True, True)
+
+    def _start_effort_integrity_probe(self, gen: int) -> None:
+        from imageguard.forensics.ml import deepfake_effort as _dfe
+
+        cancel = threading.Event()
+        self._probe_cancel = cancel
+        probe = _IntegrityProbeWorker(gen, _dfe.model_integrity_error, cancel)
+        probe.signals.finished.connect(self._on_effort_probe_done)
+        self._pool.start(probe)
+
+    def _on_effort_probe_done(self, gen: int, err: object) -> None:
+        if self._closed or gen != self._probe_gen or self._worker is not None:
+            return
+        if err is not None and self.chk_dfeffort in self._automatic_deepfake_checks:
+            self.chk_dfeffort.setChecked(False)
+            self._automatic_deepfake_checks.discard(self.chk_dfeffort)
+            if (
+                not self._automatic_deepfake_checks
+                and self.lbl_status.text() == strings.DEEPFAKE_AUTO_ENABLED
+            ):
+                self.lbl_status.setText("")
 
     def _enable_screening_if_face(self, doc: ImageDocument) -> None:
         """Làm mới các bộ dò tự chọn cho ảnh, giữ nguyên lựa chọn chủ động."""
@@ -511,6 +591,10 @@ class AnalyzeScreen(QWidget):
             detect_primary_face,
             yunet_integrity_error,
         )
+
+        self._probe_gen += 1
+        if self._probe_cancel is not None:
+            self._probe_cancel.set()
 
         while self._automatic_deepfake_checks:
             self._automatic_deepfake_checks.pop().setChecked(False)
@@ -530,26 +614,36 @@ class AnalyzeScreen(QWidget):
         except Exception:  # noqa: BLE001 - YuNet/OpenCV inference boundary
             self.lbl_status.setText(strings.DEEPFAKE_AUTO_FAILED)
             return
+
+        specs_to_enable = list(DEEPFAKE_SCREENING_METHODS)
+        if "deepfake_effort" not in specs_to_enable:
+            specs_to_enable.append("deepfake_effort")
         enabled_any = False
-        for spec in DEEPFAKE_SCREENING_METHODS:
+        needs_effort_probe = False
+        for spec in specs_to_enable:
             check = self._deepfake_screening_checks[spec]
+            if spec == "deepfake_effort":
+                try:
+                    effort_ok, cold_probe = self._effort_fast_availability()
+                except Exception:
+                    import logging
+
+                    logging.getLogger(__name__).debug(
+                        "Effort auto-enable skipped", exc_info=True
+                    )
+                    continue
+                if not effort_ok:
+                    continue
+                if not check.isChecked():
+                    needs_effort_probe = cold_probe
             if not check.isChecked():
                 check.setChecked(True)
                 self._automatic_deepfake_checks.add(check)
                 enabled_any = True
-        try:
-            from imageguard.forensics.ml import deepfake_effort as _dfe
-
-            if _dfe.model_integrity_error() is None and not self.chk_dfeffort.isChecked():
-                self.chk_dfeffort.setChecked(True)
-                self._automatic_deepfake_checks.add(self.chk_dfeffort)
-                enabled_any = True
-        except Exception:
-            import logging
-
-            logging.getLogger(__name__).debug("Effort auto-enable skipped", exc_info=True)
         if enabled_any:
             self.lbl_status.setText(strings.DEEPFAKE_AUTO_ENABLED)
+        if needs_effort_probe:
+            self._start_effort_integrity_probe(self._probe_gen)
 
     def _emit_send_to_enhance(self) -> None:
         if self._path is not None and self._worker is None:
@@ -591,6 +685,7 @@ class AnalyzeScreen(QWidget):
     def _set_running(self, running: bool) -> None:
         self.btn_open.setEnabled(not running)
         self.btn_camera.setEnabled(not running)
+        self.btn_video.setEnabled(not running)
         self.btn_demo_sample.setEnabled(not running)
         self.btn_live_demo.setEnabled(not running)
         self.btn_preset_default.setEnabled(not running)
@@ -606,23 +701,8 @@ class AnalyzeScreen(QWidget):
         self._refresh_ref_status()
         if not running:
             self.progress.setFormat("%p%")
-        for c in (
-            self.chk_kp,
-            self.chk_bl,
-            self.chk_ela,
-            self.chk_noise,
-            self.chk_nloc,
-            self.chk_freq,
-            self.chk_spl,
-            self.chk_df,
-            self.chk_dfphys,
-            self.chk_dfml,
-            self.chk_dfscreen,
-            self.chk_dfmc,
-            self.chk_dfens,
-            self.chk_aigen,
-        ):
-            c.setEnabled(not running)
+        for attr, _spec in self._METHOD_CHECKBOXES:
+            getattr(self, attr).setEnabled(not running)
 
     def load_path(self, path: Path) -> None:
         if self._worker is not None:  # đang phân tích: bỏ qua, tránh lệch ảnh/kết quả
@@ -697,6 +777,9 @@ class AnalyzeScreen(QWidget):
         if not methods:
             self.lbl_err.setText(strings.ERR_SELECT_METHOD)
             return
+        self._probe_gen += 1
+        if self._probe_cancel is not None:
+            self._probe_cancel.set()
         self._clear_results()  # ẩn banner/export/cards cũ trước khi run mới
         self.lbl_err.setText("")
         self.lbl_status.setText("")
@@ -719,10 +802,26 @@ class AnalyzeScreen(QWidget):
         self._pool.start(self._worker)
 
     def _cancel(self) -> None:
+        self._probe_gen += 1
+        if self._probe_cancel is not None:
+            self._probe_cancel.set()
         if self._worker is not None:
             self._worker.cancel()
             self.btn_cancel.setEnabled(False)
             self.lbl_status.setText(strings.STATUS_ANALYZE_CANCELLING)
+
+    def closeEvent(self, event) -> None:
+        self._closed = True
+        self._probe_gen += 1
+        if self._probe_cancel is not None:
+            self._probe_cancel.set()
+        cancel_fn = getattr(self._worker, "cancel", None)
+        if callable(cancel_fn):
+            cancel_fn()
+        wait_fn = getattr(self._pool, "waitForDone", None)
+        if callable(wait_fn):
+            wait_fn(3000)
+        super().closeEvent(event)
 
     def _on_progress(self, frac: float, stage: str) -> None:
         self.progress.setValue(int(frac * 100))
@@ -881,7 +980,19 @@ class AnalyzeScreen(QWidget):
             )
             if not valid:
                 return None, "heatmap", arr.shape
-            return (heat_to_qpixmap(arr, shape), 0.55), "heatmap", arr.shape
+            method_val = getattr(
+                getattr(m, "method", None), "value", getattr(m, "method", None)
+            )
+            ev = getattr(m, "evidence", None) or {}
+            use_normalize = not (
+                method_val == "splicing_trufor"
+                or ev.get("heatmap_scale") == "probability_0_1"
+            )
+            return (
+                (heat_to_qpixmap(arr, shape, normalize=use_normalize), 0.55),
+                "heatmap",
+                arr.shape,
+            )
         if kind == "pairs" and m.evidence.get("pairs_image") is not None:
             arr = m.evidence["pairs_image"]
             valid = arr.shape[:2] == shape and (

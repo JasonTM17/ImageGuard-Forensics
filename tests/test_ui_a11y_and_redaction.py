@@ -29,6 +29,9 @@ _METHOD_CHECKBOXES = (
     ("chk_nloc", "noise_local"),
     ("chk_freq", "frequency_analysis"),
     ("chk_spl", "splicing_cues"),
+    ("chk_trufor", "splicing_trufor"),
+    ("chk_dfsbi", "deepfake_sbi"),
+    ("chk_dfeffort", "deepfake_effort"),
 )
 
 
@@ -154,3 +157,76 @@ def test_redact_preserves_slash_prose_while_redacting_posix_paths():
 
     out = redact_paths_in_message("open/read/write failed on /home/alice/secret/frame.png")
     assert out == "open/read/write failed on frame.png"
+
+
+def test_history_screen_and_detail_sanitize_exceptions(qtbot, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from imageguard.ui.screens.history import AnalysisDetailDialog, HistoryScreen
+
+    secret_err = RuntimeError(
+        r"failed at C:\Users\Jane Doe\secret\db.sqlite via http://alice:pw@10.0.0.5/api"
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, msg: warnings.append(msg))
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *_a: QMessageBox.StandardButton.Yes
+    )
+    monkeypatch.setattr(
+        QFileDialog,
+        "getSaveFileName",
+        lambda *_a: (str(tmp_path / "out.md"), "Markdown"),
+    )
+
+    class _BadSvc:
+        store = SimpleNamespace(read=lambda _rel: (_ for _ in ()).throw(secret_err))
+
+        def list(self):
+            raise secret_err
+
+        def delete(self, _aid):
+            raise secret_err
+
+        def get(self, _aid):
+            raise secret_err
+
+    h = HistoryScreen(_BadSvc())  # type: ignore[arg-type]
+    qtbot.addWidget(h)
+    assert len(warnings) == 1
+    assert "Jane Doe" not in warnings[0] and "alice:pw" not in warnings[0]
+
+    monkeypatch.setattr(h, "_need_selection", lambda: True)
+    monkeypatch.setattr(h, "_selected_id", lambda: "id-12345678")
+    h._delete()
+    h._reopen()
+
+    monkeypatch.setattr(
+        "imageguard.services.report_service.ReportService.export_markdown",
+        lambda *_a: (_ for _ in ()).throw(secret_err),
+    )
+    h._export()
+
+    detail = {
+        "id": "id-12345678",
+        "image_name": "a.png",
+        "created_at": "2026-12-07T08:00:00",
+        "verdict": "inconclusive",
+        "duration_ms": 10,
+        "config_hash": "cfg",
+        "methods": [],
+        "artifacts": [{"kind": "mask", "method": "ela", "rel_path": "mask.png"}],
+    }
+    dlg = AnalysisDetailDialog(detail, _BadSvc())  # type: ignore[arg-type]
+    qtbot.addWidget(dlg)
+    dlg.combo.setCurrentIndex(1)
+    assert "Jane Doe" not in dlg.lbl_art_err.text()
+    assert "alice:pw" not in dlg.lbl_art_err.text()
+    dlg._export()
+
+    assert len(warnings) == 5
+    for msg in warnings:
+        assert "Jane Doe" not in msg
+        assert "alice:pw" not in msg
+        assert "10.0.0.5" not in msg

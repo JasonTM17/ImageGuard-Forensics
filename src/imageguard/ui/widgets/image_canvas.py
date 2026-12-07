@@ -10,13 +10,14 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import (
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
     QImage,
     QKeyEvent,
+    QMouseEvent,
     QPixmap,
     QWheelEvent,
 )
@@ -62,13 +63,17 @@ def ndarray_to_qpixmap(bgr: np.ndarray) -> QPixmap:
     return QPixmap.fromImage(img)
 
 
-def heat_to_qpixmap(heat: np.ndarray, base_shape: tuple[int, int]) -> QPixmap:
+def heat_to_qpixmap(
+    heat: np.ndarray,
+    base_shape: tuple[int, int],
+    normalize: bool = True,
+) -> QPixmap:
     from imageguard.forensics.localize.heatmap import render_heatmap
 
     target_h, target_w = int(base_shape[0]), int(base_shape[1])
     if target_h <= 0 or target_w <= 0:
         return QPixmap()
-    hm = render_heatmap(heat)
+    hm = render_heatmap(heat, normalize=normalize)
     if hm.size == 0:
         return QPixmap()
     if hm.shape[:2] != (target_h, target_w):
@@ -85,6 +90,8 @@ class ImageCanvas(QGraphicsView):
         self.setScene(self._scene)
         self._base: QGraphicsPixmapItem | None = None
         self._overlay: QGraphicsPixmapItem | None = None
+        self._user_transformed: bool = False
+        self._pan_press_pos: QPoint | None = None
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setAcceptDrops(True)
@@ -96,6 +103,8 @@ class ImageCanvas(QGraphicsView):
         self._scene.clear()
         self._base = None
         self._overlay = None
+        self._user_transformed = False
+        self._pan_press_pos = None
         self.resetTransform()
         text_item = self._scene.addText(strings.CANVAS_PLACEHOLDER)
         text_item.setDefaultTextColor(Qt.GlobalColor.darkGray)
@@ -120,14 +129,17 @@ class ImageCanvas(QGraphicsView):
         self._scene.clear()
         self._base = self._scene.addPixmap(pm)
         self._overlay = None
+        self._user_transformed = False
+        self._pan_press_pos = None
+        self.resetTransform()
         self.setSceneRect(self._base.boundingRect())
         self.fitInView(self._base, Qt.AspectRatioMode.KeepAspectRatio)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         # fitInView lúc set_image có thể chạy TRƯỚC khi viewport có kích thước
-        # cuối → ảnh zoom sai. Re-fit khi widget thay đổi kích thước.
-        if self._base is not None:
+        # cuối → ảnh zoom sai. Re-fit khi widget thay đổi kích thước (trừ khi user đã zoom/pan).
+        if self._base is not None and not self._user_transformed:
             self.fitInView(self._base, Qt.AspectRatioMode.KeepAspectRatio)
 
     def set_overlay(self, pixmap: QPixmap | None, alpha: float = 0.45) -> None:
@@ -141,17 +153,46 @@ class ImageCanvas(QGraphicsView):
     def _zoom_step(self, zoom_in: bool) -> None:
         if self._base is None:
             return
+        self._user_transformed = True
         factor = 1.25 if zoom_in else 0.8
         self.scale(factor, factor)
 
     def _pan_step(self, dx: int, dy: int) -> None:
+        if self._base is not None:
+            self._user_transformed = True
         self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - dx)
         self.verticalScrollBar().setValue(self.verticalScrollBar().value() - dy)
 
     def _reset_view(self) -> None:
         if self._base is not None:
+            self._user_transformed = False
+            self._pan_press_pos = None
             self.resetTransform()
             self.fitInView(self._base, Qt.AspectRatioMode.KeepAspectRatio)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if (
+            self._base is not None
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.dragMode() == QGraphicsView.DragMode.ScrollHandDrag
+        ):
+            self._pan_press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if (
+            self._base is not None
+            and self._pan_press_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and event.position().toPoint() != self._pan_press_pos
+        ):
+            self._user_transformed = True
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pan_press_pos = None
+        super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         dy = event.angleDelta().y()

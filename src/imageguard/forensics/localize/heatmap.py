@@ -63,18 +63,36 @@ def _ensure_bgr3(img: np.ndarray) -> np.ndarray:
     raise ValueError(f"Expected 2D or 3/4-channel image, got shape {a.shape}")
 
 
-def render_heatmap(heat: np.ndarray, colormap: int = cv2.COLORMAP_JET) -> np.ndarray:
+def _prepare_unit_map(evidence: np.ndarray, *, normalize: bool) -> np.ndarray:
+    """Chuẩn hóa [0,1] theo max hoặc kẹp trực tiếp [0,1] khi ``normalize=False``."""
+    map2d = _to_2d(evidence)
+    if normalize:
+        return normalize_map(map2d)
+    e = np.nan_to_num(map2d.astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+    return np.clip(e, 0.0, 1.0)
+
+
+def render_heatmap(
+    heat: np.ndarray,
+    colormap: int = cv2.COLORMAP_JET,
+    normalize: bool = True,
+) -> np.ndarray:
     """float [0,1] → BGR uint8 colormap."""
-    norm = normalize_map(_to_2d(heat))
+    norm = _prepare_unit_map(heat, normalize=normalize)
     if norm.size == 0:
         return np.zeros((norm.shape[0], norm.shape[1], 3), dtype=np.uint8)
     return cv2.applyColorMap((norm * 255).astype(np.uint8), colormap)
 
 
-def overlay_heatmap(bgr: np.ndarray, heat: np.ndarray, alpha: float = 0.45) -> np.ndarray:
+def overlay_heatmap(
+    bgr: np.ndarray,
+    heat: np.ndarray,
+    alpha: float = 0.45,
+    normalize: bool = True,
+) -> np.ndarray:
     """Blend colormap lên ảnh gốc; chỉ vùng heat>0 được tô."""
     base = _ensure_bgr3(bgr)
-    norm = normalize_map(_to_2d(heat))
+    norm = _prepare_unit_map(heat, normalize=normalize)
     if base.size == 0 or norm.size == 0:
         return base.copy()
     if norm.shape[:2] != base.shape[:2]:

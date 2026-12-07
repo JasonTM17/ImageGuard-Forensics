@@ -42,6 +42,7 @@ from imageguard.core.models import AlgorithmResult, ImageDocument
 from imageguard.core.paths import model_root
 from imageguard.forensics.base import cancelled
 from imageguard.forensics.ml.face_detect import (
+    cached_sha256_file,
     crop_face,
     detect_faces_details,
     detect_primary_face,
@@ -78,7 +79,7 @@ def model_integrity_error() -> str | None:
         return "missing"
     if path.stat().st_size != MODEL_BYTES:
         return "size-mismatch"
-    if sha256_file(path) != MODEL_SHA256:
+    if cached_sha256_file(path, hash_fn=sha256_file) != MODEL_SHA256:
         return "sha256-mismatch"
     return None
 

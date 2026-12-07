@@ -100,16 +100,20 @@ def test_analyze_masks_only_suspicious_with_stub(monkeypatch: pytest.MonkeyPatch
     assert int(res_fake.mask[100, 120]) == 255
     assert int(res_fake.mask[10, 10]) == 0
     assert res_fake.heatmap is not None and res_fake.heatmap.shape == (256, 256)
+    assert res_fake.evidence["heatmap_scale"] == "probability_0_1"
 
     monkeypatch.setattr(tru, "infer_trufor", _stub(0.48))
     res_gray = SplicingTruFor().analyze(_doc(img), cfg)
     assert res_gray.verdict is Verdict.INCONCLUSIVE
-    assert res_gray.mask is None and res_gray.heatmap is None
+    assert res_gray.mask is None
+    assert res_gray.heatmap is not None and res_gray.heatmap.shape == (256, 256)
+    assert res_gray.evidence["heatmap_scale"] == "probability_0_1"
 
     monkeypatch.setattr(tru, "infer_trufor", _stub(0.12))
     res_real = SplicingTruFor().analyze(_doc(img), cfg)
     assert res_real.verdict is Verdict.NO_INDICATION
     assert res_real.mask is None and res_real.heatmap is None
+    assert res_real.evidence["heatmap_scale"] == "probability_0_1"
 
 
 @pytest.mark.skipif(

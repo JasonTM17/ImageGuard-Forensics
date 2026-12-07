@@ -195,6 +195,9 @@ _PRIORITY_EVIDENCE_KEYS = (
     "fake_prob",
     "faces_evaluated",
     "faces_suspicious",
+    "suspicious_face_count",
+    "per_face_scores",
+    "roi_rect",
     "members_available",
     "agreement_fake_frac",
     "promoted_from_member",
@@ -382,6 +385,29 @@ def _deepfake_sbi_context_lines(evidence: dict | None) -> list[str]:
     return [f"SBI fake_prob = {float(prob):.3f}{thr_txt} · crop 68 mốc, nề 1/8"]
 
 
+def _format_per_face_scores(per_face: object) -> list[str]:
+    if not isinstance(per_face, list) or not per_face:
+        return []
+    parts: list[str] = []
+    for pos, item in enumerate(per_face):
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("face_index", pos)
+        prob = item.get("fake_prob")
+        prob_txt = f"{float(prob):.3f}" if isinstance(prob, (int, float)) else "—"
+        verdict_key = str(item.get("verdict", ""))
+        verdict_txt = strings.VERDICT_LABEL.get(verdict_key, verdict_key)
+        roi = item.get("roi_rect")
+        roi_txt = (
+            f" ROI={list(roi)}"
+            if isinstance(roi, (list, tuple)) and len(roi) == 4
+            else ""
+        )
+        v_part = f" ({verdict_txt})" if verdict_txt else ""
+        parts.append(f"Mặt #{idx}: {prob_txt}{v_part}{roi_txt}")
+    return parts
+
+
 def _deepfake_effort_context_lines(evidence: dict | None) -> list[str]:
     """Diễn giải detector Effort CLIP ViT-L/14 (ICML 2025): điểm, số mặt và ngưỡng."""
     if not evidence or evidence.get("face_detected") is False:
@@ -398,7 +424,13 @@ def _deepfake_effort_context_lines(evidence: dict | None) -> list[str]:
         if isinstance(faces, int) and faces > 1 and isinstance(susp, int)
         else ""
     )
-    return [f"Effort CLIP ViT-L/14 fake_prob = {float(prob):.3f}{thr_txt}{face_txt} · 4:2:0/swap SVD"]
+    lines = [
+        f"Effort CLIP ViT-L/14 fake_prob = {float(prob):.3f}{thr_txt}{face_txt} · 4:2:0/swap SVD"
+    ]
+    face_parts = _format_per_face_scores(evidence.get("per_face_scores"))
+    if face_parts:
+        lines.append("Từng khuôn mặt: " + " | ".join(face_parts))
+    return lines
 
 
 def _splicing_trufor_context_lines(evidence: dict | None) -> list[str]:
@@ -454,6 +486,13 @@ def _format_evidence_summary(evidence: dict | None) -> str:
     parts: list[str] = []
     for k in ordered_keys:
         if k in skip_keys:
+            continue
+        if k == "per_face_scores":
+            face_parts = _format_per_face_scores(evidence[k])
+            if face_parts:
+                parts.append(f"per_face_scores=[{'; '.join(face_parts)}]")
+            if len(parts) >= 6:
+                break
             continue
         formatted = _format_scalar_evidence(k, evidence[k])
         if formatted is not None:

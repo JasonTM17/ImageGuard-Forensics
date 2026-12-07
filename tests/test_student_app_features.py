@@ -124,12 +124,14 @@ def test_analyze_presets_and_send_to_enhance(qtbot, services, valid_png: Path) -
     assert set(a._methods()) == set(ALL_ANALYZE_METHODS)
 
     a.btn_preset_camera.click()
-    assert set(a._methods()) == {
-        "keypoint", "block", "ela", "noise_local", "freq", "splicing",
-        "deepfake", "deepfake_physics", "deepfake_ml", "deepfake_screen",
-        "deepfake_multicam", "deepfake_ensemble", "aigen_cues",
-    }
+    from imageguard.ui.method_presets import CAMERA_AI_METHODS
+
+    assert set(a._methods()) == set(CAMERA_AI_METHODS)
     a._set_running(True)
+    assert not a.btn_video.isEnabled()
+    assert not a.chk_trufor.isEnabled()
+    assert not a.chk_dfsbi.isEnabled()
+    assert not a.chk_dfeffort.isEnabled()
     assert not a.chk_dfml.isEnabled()
     assert not a.chk_dfscreen.isEnabled()
     assert not a.chk_dfens.isEnabled()
@@ -139,6 +141,10 @@ def test_analyze_presets_and_send_to_enhance(qtbot, services, valid_png: Path) -
     if hasattr(a, "chk_dfmc"):
         assert not a.chk_dfmc.isEnabled()
     a._set_running(False)
+    assert a.btn_video.isEnabled()
+    assert a.chk_trufor.isEnabled()
+    assert a.chk_dfsbi.isEnabled()
+    assert a.chk_dfeffort.isEnabled()
     assert a.chk_dfml.isEnabled()
     assert a.chk_dfscreen.isEnabled()
     assert a.chk_dfens.isEnabled()
@@ -189,7 +195,16 @@ def test_opening_face_image_enables_deepfake_screening(qtbot, services) -> None:
     a.load_path(Path("data/deepfake-coc-pilot/case-03.png"))
     methods = set(a._methods())
     assert {"keypoint", "block", "ela"} <= methods
-    assert set(DEEPFAKE_SCREENING_METHODS) <= methods
+    from imageguard.forensics.ml import deepfake_effort as _dfe
+
+    expected_screening = set(DEEPFAKE_SCREENING_METHODS)
+    if (
+        not Path(_dfe.MODEL_PATH).is_file()
+        or Path(_dfe.MODEL_PATH).stat().st_size != _dfe.MODEL_BYTES
+    ):
+        expected_screening.discard("deepfake_effort")
+    assert expected_screening <= methods
+    qtbot.waitUntil(lambda: a._pool.activeThreadCount() == 0, timeout=10000)
 
 
 def test_enhance_displays_quality_metrics(qtbot, services, valid_png: Path) -> None:
