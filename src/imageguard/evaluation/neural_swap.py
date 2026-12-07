@@ -253,6 +253,7 @@ def _ort_options() -> Any:
 
     options = ort.SessionOptions()
     options.log_severity_level = 3
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     return options
 
@@ -280,28 +281,9 @@ def _cuda_dll_dirs() -> list[str]:
     return out
 
 
-def _session_providers() -> list[str]:
-    """Provider cho mọi session ONNX của pipeline swap; mặc định CPU.
-
-    ``IMAGEGUARD_SWAP_PROVIDER=cuda`` chọn CUDA **tường minh**. Không có CUDA EP
-    trong bản ORT thì raise — KHÔNG tự hạ xuống CPU (tránh báo cáo FPS GPU giả).
-    Session tạo xong phải được ``_make_session`` kiểm tra provider thật sự đăng ký.
-    """
+def _preload_cuda_runtime(ort_mod: Any) -> None:
     import os
 
-    import onnxruntime as ort
-
-    choice = os.environ.get(SWAP_PROVIDER_ENV, "cpu").strip().lower()
-    if choice not in {"cpu", "cuda"}:
-        raise ValueError(
-            f"{SWAP_PROVIDER_ENV} phải là 'cpu' hoặc 'cuda', nhận {choice!r}"
-        )
-    if choice == "cpu":
-        return ["CPUExecutionProvider"]
-    if "CUDAExecutionProvider" not in ort.get_available_providers():
-        raise RuntimeError(
-            "CUDAExecutionProvider không có trong bản onnxruntime đang cài"
-        )
     dll_dirs = _cuda_dll_dirs()
     if dll_dirs:
         cur_path = os.environ.get("PATH", "")
@@ -317,9 +299,85 @@ def _session_providers() -> list[str]:
         except (OSError, AttributeError):  # pragma: no cover - nền không Windows
             continue
     try:
-        ort.preload_dlls()
+        ort_mod.preload_dlls()
     except Exception:
         logging.getLogger(__name__).debug("ort.preload_dlls() skipped", exc_info=True)
+
+
+def _session_providers() -> list[Any]:
+    """Provider cho mọi session ONNX của pipeline swap; mặc định CPU.
+
+    Hỗ trợ:
+    - ``cpu`` (mặc định): chạy CPU xác định.
+    - ``cuda`` / ``dml`` / ``directml`` / ``tensorrt`` / ``trt`` / ``coreml``:
+      chọn tường minh và **fail-closed** nếu EP không có (không tự hạ xuống CPU).
+    - ``auto``: ưu tiên CUDA → DirectML → CoreML → CPU.
+    """
+    import os
+
+    import onnxruntime as ort
+
+    from imageguard.forensics.ml.ort_runtime import tensorrt_cache_dir
+
+    choice = os.environ.get(SWAP_PROVIDER_ENV, "cpu").strip().lower()
+    valid = {"cpu", "cuda", "dml", "directml", "tensorrt", "trt", "coreml", "auto"}
+    if choice not in valid:
+        raise ValueError(
+            f"{SWAP_PROVIDER_ENV} phải thuộc {sorted(valid)}, nhận {choice!r}"
+        )
+    if choice == "cpu":
+        return ["CPUExecutionProvider"]
+
+    avail = set(ort.get_available_providers())
+    if choice == "auto":
+        if "CUDAExecutionProvider" in avail:
+            _preload_cuda_runtime(ort)
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if "DmlExecutionProvider" in avail:
+            return ["DmlExecutionProvider", "CPUExecutionProvider"]
+        if "CoreMLExecutionProvider" in avail:
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        return ["CPUExecutionProvider"]
+
+    if choice in {"tensorrt", "trt"}:
+        if "TensorrtExecutionProvider" not in avail:
+            raise RuntimeError(
+                "TensorrtExecutionProvider không có trong bản onnxruntime đang cài"
+            )
+        _preload_cuda_runtime(ort)
+        trt_entry = (
+            "TensorrtExecutionProvider",
+            {
+                "trt_fp16_enable": True,
+                "trt_engine_cache_enable": True,
+                "trt_engine_cache_path": str(tensorrt_cache_dir()),
+            },
+        )
+        chain: list[Any] = [trt_entry]
+        if "CUDAExecutionProvider" in avail:
+            chain.append("CUDAExecutionProvider")
+        chain.append("CPUExecutionProvider")
+        return chain
+
+    if choice in {"dml", "directml"}:
+        if "DmlExecutionProvider" not in avail:
+            raise RuntimeError(
+                "DmlExecutionProvider (DirectML) không có trong bản onnxruntime đang cài"
+            )
+        return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    if choice == "coreml":
+        if "CoreMLExecutionProvider" not in avail:
+            raise RuntimeError(
+                "CoreMLExecutionProvider không có trong bản onnxruntime đang cài"
+            )
+        return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+
+    if "CUDAExecutionProvider" not in avail:
+        raise RuntimeError(
+            "CUDAExecutionProvider không có trong bản onnxruntime đang cài"
+        )
+    _preload_cuda_runtime(ort)
     return ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
@@ -327,13 +385,16 @@ def _make_session(path: Any) -> Any:
     """Tạo session ONNX và **fail-closed** khi provider yêu cầu không đăng ký được."""
     import onnxruntime as ort
 
+    from imageguard.forensics.ml.ort_runtime import provider_name
+
     providers = _session_providers()
     session = ort.InferenceSession(
         str(path), sess_options=_ort_options(), providers=providers
     )
-    if session.get_providers()[0] != providers[0]:
+    req_name = provider_name(providers[0])
+    if session.get_providers()[0] != req_name:
         raise RuntimeError(
-            f"Provider yêu cầu {providers[0]!r} không đăng ký được; "
+            f"Provider yêu cầu {req_name!r} không đăng ký được; "
             f"thực tế {session.get_providers()!r} — không tự hạ xuống CPU"
         )
     return session

@@ -24,9 +24,55 @@ def test_default_provider_is_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_invalid_provider_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(ns.SWAP_PROVIDER_ENV, "tensorrt")
+    monkeypatch.setenv(ns.SWAP_PROVIDER_ENV, "invalid_ep")
     with pytest.raises(ValueError):
         ns._session_providers()
+
+
+def test_directml_and_tensorrt_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import onnxruntime as ort
+
+    from imageguard.forensics.ml.ort_runtime import (
+        preferred_ort_providers,
+        provider_name,
+    )
+
+    # Fail-closed khi thiếu DirectML
+    monkeypatch.setenv(ns.SWAP_PROVIDER_ENV, "dml")
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
+    with pytest.raises(RuntimeError):
+        ns._session_providers()
+
+    # Chọn DirectML khi sẵn có (Windows AMD/Intel GPU)
+    monkeypatch.setattr(
+        ort,
+        "get_available_providers",
+        lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
+    )
+    assert ns._session_providers() == ["DmlExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setenv("IMAGEGUARD_ML_PROVIDER", "auto")
+    assert preferred_ort_providers() == ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    # TensorRT FP16 với engine cache
+    monkeypatch.setenv(ns.SWAP_PROVIDER_ENV, "tensorrt")
+    monkeypatch.setattr(
+        ort,
+        "get_available_providers",
+        lambda: [
+            "TensorrtExecutionProvider",
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ],
+    )
+    monkeypatch.setattr(ort, "preload_dlls", lambda: None, raising=False)
+    trt_providers = ns._session_providers()
+    assert provider_name(trt_providers[0]) == "TensorrtExecutionProvider"
+    assert trt_providers[0][1]["trt_fp16_enable"] is True
+    assert trt_providers[0][1]["trt_engine_cache_enable"] is True
+
+    # Auto mode chọn CUDA trước DirectML/CPU
+    monkeypatch.setenv(ns.SWAP_PROVIDER_ENV, "auto")
+    assert ns._session_providers()[0] == "CUDAExecutionProvider"
 
 
 def test_cuda_unavailable_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:

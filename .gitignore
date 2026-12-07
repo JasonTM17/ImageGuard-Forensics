@@ -31,6 +31,7 @@ modelforge_*/
 .devin/
 
 # Tooling caches
+.cache/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
