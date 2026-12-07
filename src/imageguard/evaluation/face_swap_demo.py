@@ -382,13 +382,17 @@ def synthesize_face_swap_prepared(
 
     source_bgr = prepared.bgr
     source_bbox = prepared.bbox
-    mat, _ = cv2.estimateAffinePartial2D(
-        np.asarray(prepared.landmarks, dtype=np.float32),
-        np.asarray(dst_pts, dtype=np.float32),
-        method=cv2.LMEDS,
-    )
-    if mat is None:
-        raise ValueError("Không ước lượng được phép biến đổi hình học 5 mốc khuôn mặt.")
+    from imageguard.evaluation.neural_swap import umeyama_similarity
+
+    try:
+        mat = umeyama_similarity(
+            np.asarray(prepared.landmarks, dtype=np.float32),
+            np.asarray(dst_pts, dtype=np.float32),
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "Không ước lượng được phép biến đổi hình học 5 mốc khuôn mặt."
+        ) from exc
 
     warped = cv2.warpAffine(
         source_bgr,

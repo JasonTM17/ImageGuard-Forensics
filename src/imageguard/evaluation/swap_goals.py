@@ -31,7 +31,34 @@ import numpy as np
 SWAP_PRESETS: dict[str, tuple[str, int]] = {
     "identity": ("inswapper", 2),  # cos_src cao nhất, phủ toàn mặt rộng nhất
     "reconstruction": ("hyperswap", 2),  # self-swap SSIM cao (tái tạo trung thành)
+    "expression": ("facedancer", 1),  # giữ biểu cảm & biên mượt nhất (ADR-042)
 }
+
+# Nguồn chân lý duy nhất cho các tham số ghép mặt thực tế cao (ADR-040/043/045),
+# dùng chung giữa swap_for_identity, video_deepfake_demo và Live Demo UI.
+DEFAULT_NEURAL_SWAP_KWARGS: dict[str, Any] = {
+    "nonrigid_align": False,
+    "color_alpha_override": 0.96,
+    "alignment_gate": True,
+    "neck_taper": 2.5,
+    "boundary_detail": 0.5,
+    "enhance_blend": 0.45,
+}
+
+IDENTITY_GATE_THRESHOLD = 0.5
+
+
+def identity_ok(
+    cos_src: float | None, threshold: float = IDENTITY_GATE_THRESHOLD
+) -> bool | None:
+    """Cổng danh tính nguồn (W1 12/2026): ``True`` khi ``cos_src >= threshold``.
+
+    ``None`` khi ``cos_src`` là ``None`` (không đo được) — KHÔNG giấu cosine
+    thấp: caller luôn nhận giá trị đo được trong meta kèm theo cổng này.
+    """
+    if cos_src is None:
+        return None
+    return bool(float(cos_src) >= float(threshold))
 
 
 def build_swapper(goal: str = "identity") -> tuple[Any, int]:
@@ -47,7 +74,9 @@ def build_swapper(goal: str = "identity") -> tuple[Any, int]:
     )
 
     if goal not in SWAP_PRESETS:
-        raise ValueError(f"goal không hỗ trợ: {goal!r} (identity|reconstruction)")
+        raise ValueError(
+            f"goal không hỗ trợ: {goal!r} (identity|reconstruction|expression)"
+        )
     model, boost = SWAP_PRESETS[goal]
     if neural_swap_error(model) is not None:
         # fallback: engine còn lại
@@ -76,11 +105,31 @@ def swap_for_identity(
     này không cần (đôi khi làm mắt giảm nét: p2 419→318) — với engine
     InSwapper nên truyền ``eye_detail=0``; mặc định giữ 0,5 để tương thích
     hành vi trước đó. ``swap_kwargs`` truyền cho ``NeuralFaceSwapper.swap``.
+
+    W1 (12/2026): khi ``measure_identity`` chạy được, meta thêm ``cos_src``,
+    ``cos_tgt``, ``identity_ok`` (cổng ``identity_ok``) — cosine thấp được báo
+    rõ, không bị che.
     """
     swapper, boost = build_swapper("identity")
     prepared = swapper.prepare_source(donor_bgr)
     swap_kwargs.setdefault("boost", boost)
+    # Nguồn chân lý duy nhất DEFAULT_NEURAL_SWAP_KWARGS (ADR-040/043/045);
+    # caller vẫn override được từng khóa qua swap_kwargs.
+    for key, val in DEFAULT_NEURAL_SWAP_KWARGS.items():
+        swap_kwargs.setdefault(key, val)
     swapped, meta = swapper.swap(target_bgr, prepared, **swap_kwargs)
+    try:
+        ident = measure_identity(swapped, donor_bgr, target_bgr)
+    except Exception:  # noqa: BLE001 - đo thêm, không làm gãy swap chính
+        ident = None
+    if ident is not None:
+        meta = {
+            **meta,
+            "cos_src": ident["cos_src"],
+            "cos_tgt": ident["cos_tgt"],
+            "identity_ok": identity_ok(ident["cos_src"]),
+            "identity_threshold": IDENTITY_GATE_THRESHOLD,
+        }
     if eye_detail > 0.0:
         from imageguard.evaluation.eye_detail import transfer_eye_detail
 
@@ -152,6 +201,8 @@ def compute_facefit_metrics(
     out: dict[str, Any] = {
         "cos_src": None,
         "cos_tgt": None,
+        "identity_ok": None,
+        "identity_threshold": IDENTITY_GATE_THRESHOLD,
         "drift_px": None,
         "drift_pct": None,
         "ssim": _frame_ssim_gray(target_bgr, swapped_bgr),
@@ -160,6 +211,9 @@ def compute_facefit_metrics(
         for k in (
             "engine",
             "boost",
+            "blend_mode",
+            "alignment_error_px",
+            "alignment_fallback",
             "mask_area_frac",
             "semantic_mask",
             "landmarks_68_used",
@@ -191,6 +245,7 @@ def compute_facefit_metrics(
             ident = measure_identity(swapped_bgr, donor_bgr, target_bgr)
             out["cos_src"] = ident["cos_src"]
             out["cos_tgt"] = ident["cos_tgt"]
+            out["identity_ok"] = identity_ok(ident["cos_src"])
     except Exception:  # noqa: BLE001 - metric đo bổ sung không làm hỏng pipeline
         return out
     return out

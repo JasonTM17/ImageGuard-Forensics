@@ -18,35 +18,438 @@ Chiến lược của lớp này (mỗi lựa chọn đều có số đo ở ``s
 5. **Detect trên frame thu nhỏ** (YuNet 640px ≈ 20 ms thay vì 68 ms), crop vẫn
    lấy pixel gốc.
 
+W1 (12/2026) bổ sung lớp ổn định đo được (tất cả có test synthetic riêng):
+cổng khung ``frame_gate`` (yaw solvePnP + che khuất) từ chối khung méo,
+``IouFaceTracker`` giữ id mặt ổn định, ``TemporalSwapState`` làm mượt
+mask/bbox/màu LAB theo thời gian và ``align_face_gated`` (Umeyama + cổng sai
+số tái chiếu 3 px) thay ma trận khi mốc méo đột ngột.
+
 Kết quả: ~0,45–0,5 s/lần trên CPU (so với 5,4 s) tức ~2 fps cập nhật mặt;
 phần nền hiển thị full fps do caller (live demo) vẽ đè mặt đã swap.
 """
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Self
 
 import cv2
 import numpy as np
 
+from imageguard.evaluation.face_swap_demo import laplacian_pyramid_blend
 from imageguard.evaluation.neural_swap import (
     ARC128_DST,
     NeuralFaceSwapper,
     OneEuroLandmarkFilter,
     _align_face,
+    _facedancer_session,
+    _generator_template,
     _hyper_session,
+    _inswapper_session,
     _match_local_shading,
     _match_pure_skin_lab,
     _restore_eyeglass_glare,
+    _run_facedancer,
     _run_hyperswap,
+    _run_inswapper,
+    _warp_crop_roi_bounds,
+    align_face_gated,
+    facedancer_available,
     hyperswap_available,
+    neural_swap_error,
 )
 from imageguard.forensics.ml.face_detect import detect_primary_face_details
 
 DETECT_MAX_SIDE = 640
+
+# ---------------------------------------------------------------------------
+# W1 (12/2026): frame gate / IoU tracking / làm mượt theo thời gian.
+# Không thêm phụ thuộc ngoài (chỉ cv2 + numpy) và không đổi hành vi caller cũ
+# không chọn đường mới.
+# ---------------------------------------------------------------------------
+
+# Ngưỡng cổng khung (frame gate).
+GATE_YAW_DEG = 60.0
+GATE_OCCLUSION = 0.40
+# Advisor 12/2026: mặt nhỏ hơn ngưỡng này không đủ chi tiết cho generator 128/256
+# → abstention thay vì phóng to ảnh đoán. Ngưỡng 96 px là UNVERIFIED policy,
+# đo thật trên vật liệu hiện có: bbox nhỏ nhất 115 px nên không loại oan ca nào.
+GATE_MIN_FACE_SIDE = 96.0
+# W4 (12/2026): tái dùng ma trận tốt khung trước quá nhiều lần liên tiếp sẽ áp
+# một ma trận cũ lên mặt đã dịch/quay → crop sai mà trông vẫn "hợp lý". Giới hạn
+# số lần reuse liên tiếp; hết lượt thì dùng best-fit và gắn cờ cho caller biết.
+MAX_REUSE_STREAK = 3
+
+
+def _translate_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    """Dịch mask theo tịnh tiến bbox để BÙ CHUYỂN ĐỘNG giữa hai khung.
+
+    Không bù thì proxy occlusion đo cả độ lệch bbox do mặt/người camera dịch
+    chuyển, chứ không phải che khuất thật (advisor 12/2026). Phần dịch ra ngoài
+    khung được lấp 0 (coi như không có mask ở đó).
+    """
+    m = np.asarray(mask, dtype=np.float32)
+    if m.ndim == 3:
+        m = m[:, :, 0]
+    h, w = m.shape[:2]
+    mat = np.array([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)]], dtype=np.float32)
+    return cv2.warpAffine(
+        m, mat, (w, h), flags=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
+    )
+
+# Mô hình 3D "generic face" 5 điểm (đơn vị mm) cho cv2.solvePnP: gốc tại đỉnh
+# mũi, x sang phải theo ảnh, y hướng XUỐNG theo ảnh, z lùi INTO mặt (mũi gần
+# camera nhất → z nhỏ; mắt sâu hơn → z lớn). Thứ tự khớp mốc YuNet đã sắp xếp
+# theo x: mắt-trái-ảnh, mắt-phải-ảnh, mũi, khóe miệng-trái-ảnh, khóe phải.
+POSE_MODEL_3D_5 = np.array(
+    [
+        [-34.0, -38.0, 26.0],
+        [34.0, -38.0, 26.0],
+        [0.0, 0.0, 0.0],
+        [-26.0, 52.0, 10.0],
+        [26.0, 52.0, 10.0],
+    ],
+    dtype=np.float64,
+)
+# Tiêu cự ước lượng cho solvePnP khi không biết nội tham camera (khung live
+# không có K): tiêu cự ≈ hệ số × cạnh lớn bbox mặt. Hệ số 1,5 cân bằng giữa
+# độ nhạy với nghiêng đầu và độ ổn định trên webcam thường.
+POSE_FOCAL_FACTOR = 1.5
+
+
+def _yaw_solvepnp(pts5: np.ndarray, bbox: tuple[int, int, int, int]) -> float | None:
+    """Yaw (độ) qua cv2.solvePnP trên mô hình 3D 5 điểm; ``None`` nếu không giải được."""
+    x, y, w, h = (float(v) for v in bbox)
+    if min(w, h) <= 1.0:
+        return None
+    f = max(w, h) * POSE_FOCAL_FACTOR
+    k_mat = np.array(
+        [
+            [f, 0.0, x + w / 2.0],
+            [0.0, f, y + h / 2.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    try:
+        ok, r_vec, _t = cv2.solvePnP(
+            POSE_MODEL_3D_5,
+            np.asarray(pts5, dtype=np.float64).reshape(5, 2),
+            k_mat,
+            np.zeros((4, 1), dtype=np.float64),
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if not ok:
+            return None
+        rot = np.asarray(cv2.Rodrigues(r_vec)[0], dtype=np.float64)
+    except cv2.error:
+        return None
+    # R = Rz(roll)·Ry(yaw)·Rx(pitch) → yaw từ hàng thứ 3 của R.
+    return math.degrees(math.atan2(-rot[2, 0], math.hypot(rot[2, 1], rot[2, 2])))
+
+
+def _yaw_geometric_proxy(pts5: np.ndarray) -> float:
+    """Proxy hình học khi solvePnP không khả dụng (thiếu/bị lỗi/gãy).
+
+    Lệch ngang của mũi so với trung điểm hai mắt, chuẩn hoá theo khoảng cách
+    hai mắt (hệ số 0,62 đo trên template arcface_128) → ``asin ∈ [-90°, 90°]``.
+    Xấp xỉ thô, chỉ dùng làm phương án dự phòng — đã tài liệu hoá ở đây.
+    """
+    pts = np.asarray(pts5, dtype=np.float64).reshape(5, 2)
+    eye_mid = (pts[0] + pts[1]) / 2.0
+    d_eyes = max(float(np.linalg.norm(pts[1] - pts[0])), 1e-6)
+    asym = (float(pts[2, 0]) - float(eye_mid[0])) / (0.62 * d_eyes)
+    return math.degrees(math.asin(float(np.clip(asym, -1.0, 1.0))))
+
+
+def frame_gate(
+    pts5: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    semantic_mask: np.ndarray | None = None,
+) -> tuple[bool, float, float, str]:
+    """Cổng khung cho realtime swap (W1 12/2026; sửa theo advisor 12/2026).
+
+    Trả ``(ok, yaw_deg, occlusion_frac, reason)``:
+
+    - ``yaw_deg``: ``cv2.solvePnP`` trên mô hình 3D generic 5 điểm
+      (``POSE_MODEL_3D_5``); solvePnP không khả dụng → proxy hình học
+      ``_yaw_geometric_proxy`` (đã tài liệu hoá).
+    - ``occlusion_frac``: **QUALITY PROXY, không phải tỉ lệ che khuất đã hiệu
+      chuẩn.** Nó đo phần bbox mặt không được ``semantic_mask`` che phủ, nên lẫn
+      cả hình dạng mặt, tịnh tiến giữa hai khung và lỗi tracking. Đo thật trên 6
+      khung camera mà mặt KHÔNG bị che vẫn cho 0,252–0,281 (nền ≈ 0,26), nên
+      ngưỡng 0,40 chỉ hơn nền ~1,5×. Caller phải bù chuyển động cho mask khung
+      trước (xem ``_translate_mask``) và không được diễn giải con số này như
+      "40% mặt bị che". ``semantic_mask`` nhận mask nguyên khung (crop theo bbox)
+      hoặc mask đúng cỡ bbox; không truyền → 0.0 với reason ``"no_mask"``.
+    - Từ chối khi ``min(w, h) < GATE_MIN_FACE_SIDE`` (96 px — mặt quá nhỏ để
+      generator 128/256 tạo chi tiết thật), ``|yaw| > GATE_YAW_DEG`` (60°) hoặc
+      ``occlusion > GATE_OCCLUSION`` (0,40). Chuỗi reason ổn định:
+      ``"ok" | "no_mask" | "small_face" | "yaw" | "occlusion" | "yaw+occlusion"
+      | "degenerate"``.
+    """
+    x, y, w, h = (float(v) for v in bbox)
+    has_mask = semantic_mask is not None
+    occ = 0.0
+    if has_mask:
+        m_arr = np.asarray(semantic_mask)
+        if m_arr.ndim == 3:
+            m_arr = m_arr[:, :, 0]
+        mh, mw = int(m_arr.shape[0]), int(m_arr.shape[1])
+        if (mh, mw) == (max(1, int(h)), max(1, int(w))):
+            sub = m_arr.astype(np.float32)
+        else:
+            x0, y0 = max(0, int(x)), max(0, int(y))
+            x1, y1 = min(mw, int(x + w)), min(mh, int(y + h))
+            sub = (
+                m_arr[y0:y1, x0:x1].astype(np.float32)
+                if (x1 > x0 and y1 > y0)
+                else None
+            )
+        if sub is not None and sub.size > 0:
+            occ = 1.0 - float(np.mean(sub > 0.5))
+        else:
+            occ = 1.0  # bbox nằm ngoài mask: coi như toàn bộ bị che
+
+    pts = np.asarray(pts5, dtype=np.float64).reshape(-1, 2)
+    d_eyes = (
+        float(np.linalg.norm(pts[1] - pts[0]))
+        if pts.shape[0] >= 2 and np.isfinite(pts[:2]).all()
+        else 0.0
+    )
+    if (
+        pts.shape[0] < 5
+        or not np.isfinite(pts).all()
+        or w <= 1.0
+        or h <= 1.0
+        or d_eyes < 1.0  # mặt "sụp" — không ước lượng yaw được
+    ):
+        return False, 0.0, float(occ), "degenerate"
+    # Mặt quá nhỏ: abstention (ưu tiên SAU degenerate — dữ liệu hỏng phải báo trước).
+    if min(w, h) < GATE_MIN_FACE_SIDE:
+        return False, 0.0, float(occ), "small_face"
+    yaw = _yaw_solvepnp(pts, bbox)
+    if yaw is None:
+        yaw = _yaw_geometric_proxy(pts)
+    bad_yaw = abs(float(yaw)) > GATE_YAW_DEG
+    bad_occ = has_mask and float(occ) > GATE_OCCLUSION
+    if bad_yaw and bad_occ:
+        return False, float(yaw), float(occ), "yaw+occlusion"
+    if bad_yaw:
+        return False, float(yaw), float(occ), "yaw"
+    if bad_occ:
+        return False, float(yaw), float(occ), "occlusion"
+    return True, float(yaw), float(occ), ("no_mask" if not has_mask else "ok")
+
+
+def _bbox_iou(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    """IoU của hai bbox (x, y, w, h); 0.0 nếu bbox suy biến."""
+    ax, ay, aw, ah = (float(v) for v in a)
+    bx, by, bw, bh = (float(v) for v in b)
+    if min(aw, ah, bw, bh) <= 0.0:
+        return 0.0
+    iw = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+    ih = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    inter = iw * ih
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+class IouFaceTracker:
+    """Gán id nguyên ổn định cho các bbox mặt qua các khung (W1 12/2026).
+
+    Không phụ thuộc ngoài. Luật:
+
+    - Giữ nguyên id khi IoU với track hiện tại ``>= iou_keep`` (0,3).
+    - Đổi id CHỈ khi IoU ``< iou_keep`` VÀ khoảng cách tâm tới track gần nhất
+      ``> 0.5 × max(rộng, cao)`` của bbox MỚI — mặt lướt nhanh nhưng tâm còn
+      gần thì vẫn giữ id.
+    - ``face_id_hint``: caller đã biết đây là mặt nào (vd. sau khi mất dấu rồi
+      tìm lại) thì ép dùng id đó, đăng ký nếu chưa có.
+    """
+
+    def __init__(self, *, iou_keep: float = 0.3, switch_dist_frac: float = 0.5):
+        self.iou_keep = float(iou_keep)
+        self.switch_dist_frac = float(switch_dist_frac)
+        self._tracks: dict[int, tuple[float, float, float, float]] = {}
+        self._next_id = 1
+
+    def update(
+        self, bbox: tuple[int, int, int, int], face_id_hint: int | None = None
+    ) -> int:
+        """Cập nhật track với bbox khung hiện tại; trả id ổn định."""
+        cur = tuple(float(v) for v in bbox)
+        if face_id_hint is not None:
+            track_id = int(face_id_hint)
+            self._tracks[track_id] = cur
+            if track_id >= self._next_id:
+                self._next_id = track_id + 1
+            return track_id
+        best_id: int | None = None
+        best_iou = 0.0
+        for tid, tb in self._tracks.items():
+            iou = _bbox_iou(cur, tb)
+            if iou > best_iou:
+                best_id, best_iou = tid, iou
+        if best_id is not None and best_iou >= self.iou_keep:
+            self._tracks[best_id] = cur
+            return best_id
+        cx, cy = cur[0] + cur[2] / 2.0, cur[1] + cur[3] / 2.0
+        near_id: int | None = None
+        near_d = math.inf
+        for tid, tb in self._tracks.items():
+            d = math.hypot(cx - (tb[0] + tb[2] / 2.0), cy - (tb[1] + tb[3] / 2.0))
+            if d < near_d:
+                near_id, near_d = tid, d
+        if near_id is not None and near_d <= self.switch_dist_frac * max(
+            cur[2], cur[3]
+        ):
+            self._tracks[near_id] = cur
+            return near_id
+        new_id = self._next_id
+        self._next_id += 1
+        self._tracks[new_id] = cur
+        return new_id
+
+    def reset(self) -> None:
+        self._tracks.clear()
+        self._next_id = 1
+
+
+def ema_update(prev: np.ndarray | None, cur: np.ndarray, alpha: float) -> np.ndarray:
+    """EMA thuần: ``prev`` là None → trả bản sao ``cur``; ngược lại
+    ``alpha·cur + (1 − alpha)·prev``. Shape khác nhau → khởi động lại từ ``cur``."""
+    c = np.asarray(cur, dtype=np.float32)
+    if prev is None or np.shape(prev) != c.shape:
+        return c.copy()
+    a = float(np.clip(alpha, 0.0, 1.0))
+    return (a * c + (1.0 - a) * np.asarray(prev, dtype=np.float32)).astype(np.float32)
+
+
+def lab_color_stats(face_bgr: np.ndarray, maskf: np.ndarray) -> np.ndarray:
+    """Thống kê màu LAB bên trong mask: mảng ``(3, 2)`` = [mean, std] mỗi kênh.
+
+    Mask rỗng → lấy toàn crop (đã tài liệu hoá: crop mặt gần như luôn có da).
+    """
+    m = np.asarray(maskf, dtype=np.float32)
+    if m.ndim == 3:
+        m = m[:, :, 0]
+    sel = m > 0.5
+    if not np.any(sel):
+        sel = np.ones(m.shape, dtype=bool)
+    lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    out = np.zeros((3, 2), dtype=np.float32)
+    for ch in range(3):
+        vals = lab[:, :, ch][sel]
+        out[ch] = (float(vals.mean()), float(vals.std()))
+    return out
+
+
+def jitter_std(points_seq: np.ndarray) -> float:
+    """Độ rung của chuỗi mốc (px): trung bình std theo trục thời gian.
+
+    ``points_seq`` shape ``(F, N, 2)``; trả mean của std từng toạ độ của từng
+    điểm qua ``F`` khung — càng thấp chuỗi càng ổn.
+
+    **Giới hạn (đo 12/2026):** chỉ số này gộp cả CHUYỂN ĐỘNG THẬT của mặt. Với
+    chuỗi tịnh tiến 12 px/khung, ``jitter_std`` của mốc thô lên tới 104,9 px dù
+    nhiễu chỉ 2 px, nên phần trăm "giảm rung" gần như không đổi khi bật lọc.
+    Chỉ dùng cho cảnh tĩnh; với mặt chuyển động phải dùng ``jitter_hf``.
+    """
+    arr = np.asarray(points_seq, dtype=np.float64)
+    if arr.ndim != 3 or arr.shape[0] < 2 or arr.shape[-1] != 2:
+        raise ValueError("points_seq phải có shape (F, N, 2) với F >= 2.")
+    return float(np.mean(np.std(arr, axis=0)))
+
+
+def jitter_hf(points_seq: np.ndarray) -> float:
+    """Độ rung TẦN SỐ CAO (px): std của sai phân bậc hai theo thời gian.
+
+    ``x[t+1] - 2·x[t] + x[t-1]`` triệt tiêu chuyển động đều và nhanh dần đều,
+    nên chỉ còn nhiễu giữa các khung — đúng đại lượng bộ lọc One-Euro phải dập.
+    Đây là chỉ số dùng để nghiệm thu "giảm jitter ≥ 30 %" trên video có chuyển
+    động thật (``jitter_std`` không dùng được cho trường hợp đó).
+
+    Với nhiễu trắng σ, ``jitter_hf ≈ σ·sqrt(6)`` — hệ số cố định nên việc so sánh
+    before/after vẫn đúng tỉ lệ.
+    """
+    arr = np.asarray(points_seq, dtype=np.float64)
+    if arr.ndim != 3 or arr.shape[0] < 3 or arr.shape[-1] != 2:
+        raise ValueError("points_seq phải có shape (F, N, 2) với F >= 3.")
+    d2 = arr[2:] - 2.0 * arr[1:-1] + arr[:-2]
+    return float(np.mean(np.std(d2, axis=0)))
+
+
+class TemporalSwapState:
+    """Trạng thái làm mượt theo thời gian cho realtime swap (W1 12/2026).
+
+    - ``smooth_landmarks`` / ``smooth_bbox``: One-Euro (tái dùng semantics
+      ``OneEuroLandmarkFilter`` — lọc mạnh khi đứng yên, bám nhanh khi chuyển).
+    - ``smooth_mask`` / ``smooth_color_stats``: EMA (``ema_update``).
+
+    Tất cả state là nội bộ; ``reset()`` đưa về trắng.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_cutoff: float = 1.2,
+        beta: float = 0.04,
+        d_cutoff: float = 1.0,
+        fps: float = 24.0,
+        mask_alpha: float = 0.7,
+        color_alpha: float = 0.6,
+    ) -> None:
+        self._lm = OneEuroLandmarkFilter(
+            min_cutoff=min_cutoff,
+            beta=beta,
+            d_cutoff=d_cutoff,
+            fps=fps,
+        )
+        self._bbox_lm = OneEuroLandmarkFilter(
+            min_cutoff=min_cutoff,
+            beta=beta,
+            d_cutoff=d_cutoff,
+            fps=fps,
+        )
+        self.mask_alpha = float(mask_alpha)
+        self.color_alpha = float(color_alpha)
+        self._mask_ema: np.ndarray | None = None
+        self._lab_ema: np.ndarray | None = None
+
+    def smooth_landmarks(self, pts: np.ndarray) -> np.ndarray:
+        return self._lm.filter(np.asarray(pts, dtype=np.float32))
+
+    def smooth_bbox(self, bbox: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        """One-Euro trên 2 góc bbox → trả bbox int ổn định (w/h >= 1)."""
+        x, y, w, h = (float(v) for v in bbox)
+        corners = np.asarray([[x, y], [x + w, y + h]], dtype=np.float32)
+        sm = self._bbox_lm.filter(corners)
+        return (
+            int(round(float(sm[0, 0]))),
+            int(round(float(sm[0, 1]))),
+            max(1, int(round(float(sm[1, 0] - sm[0, 0])))),
+            max(1, int(round(float(sm[1, 1] - sm[0, 1])))),
+        )
+
+    def smooth_mask(self, maskf: np.ndarray) -> np.ndarray:
+        self._mask_ema = ema_update(self._mask_ema, maskf, self.mask_alpha)
+        return self._mask_ema.copy()
+
+    def smooth_color_stats(self, face_bgr: np.ndarray, maskf: np.ndarray) -> np.ndarray:
+        cur = lab_color_stats(face_bgr, maskf)
+        self._lab_ema = ema_update(self._lab_ema, cur, self.color_alpha)
+        return self._lab_ema.copy()
+
+    def reset(self) -> None:
+        self._lm.reset()
+        self._bbox_lm.reset()
+        self._mask_ema = None
+        self._lab_ema = None
 
 
 @dataclass
@@ -74,20 +477,49 @@ class RealtimeStats:
 
 
 class RealtimeFaceSwapper:
-    """Gắn mặt nguồn vào khung camera với nhịp cập nhật nhanh nhất có thể trên CPU."""
+    """Gắn mặt nguồn vào khung camera với nhịp cập nhật nhanh nhất có thể trên CPU.
+
+    W1 (12/2026) thêm: cổng khung ``frame_gate`` (yaw + che khuất), tracker
+    ``IouFaceTracker``, làm mượt ``TemporalSwapState`` và căn chỉnh Umeyama có
+    cổng sai số tái chiếu (``align_face_gated``). Khung bị cổng từ chối trả
+    ``(None, meta)`` — caller giữ nguyên khung gốc, không swap mặt méo.
+    """
 
     def __init__(
         self,
         source_bgr: np.ndarray,
         *,
-        mask_every: int = 4,
+        mask_every: int = 8,
         jump_frac: float = 0.08,
+        alignment_gate: bool = True,
+        model: str = "hyperswap",
+        boost: int = 1,
+        use_xseg: bool = False,
+        use_laplacian: bool = True,
+        detect_max_side: int = DETECT_MAX_SIDE,
     ) -> None:
-        if not hyperswap_available():
+        if model not in {"hyperswap", "inswapper", "facedancer"}:
+            raise ValueError(f"model không hỗ trợ: {model!r}")
+        if model == "hyperswap":
+            if not hyperswap_available():
+                raise ValueError(
+                    "thiếu hyperswap_1a_256.onnx — chạy scripts/download_neural_swap.py"
+                )
+        elif model == "facedancer":
+            if not facedancer_available():
+                raise ValueError(
+                    "thiếu facedancer_c_hq.onnx / facedancer_arcface_r50.onnx"
+                )
+        elif neural_swap_error("inswapper") is not None:
             raise ValueError(
-                "thiếu hyperswap_1a_256.onnx — chạy scripts/download_neural_swap.py"
+                "thiếu inswapper_128.onnx / emap — chạy scripts/download_neural_swap.py"
             )
-        base = NeuralFaceSwapper(model="hyperswap")
+        base = NeuralFaceSwapper(model=model)
+        self._model = model
+        self._boost = max(1, min(int(boost), 2))
+        self._use_xseg = bool(use_xseg)
+        self._use_laplacian = bool(use_laplacian)
+        self._detect_max_side = max(256, int(detect_max_side))
         self._prepared = base.prepare_source(source_bgr)
         self._embedding = self._prepared["embedding"]
         self._filter = OneEuroLandmarkFilter(min_cutoff=1.4, beta=0.05)
@@ -96,6 +528,14 @@ class RealtimeFaceSwapper:
         self._mask_cache: dict[str, Any] | None = None
         self._frames_since_mask = 0
         self._prev_pts: np.ndarray | None = None
+        # --- W1: gate / tracking / temporal / alignment state ---
+        self.alignment_gate = bool(alignment_gate)
+        self._tracker = IouFaceTracker()
+        self._temporal = TemporalSwapState(min_cutoff=1.4, beta=0.05)
+        self._prev_good_mat: np.ndarray | None = None
+        self._reuse_streak = 0
+        self._prev_mask_full: np.ndarray | None = None
+        self._prev_bbox: tuple[int, int, int, int] | None = None
         self.stats = RealtimeStats()
         self._lock = threading.Lock()
 
@@ -105,29 +545,156 @@ class RealtimeFaceSwapper:
         self._mask_cache = None
         self._frames_since_mask = 0
         self._prev_pts = None
+        self._tracker.reset()
+        self._temporal.reset()
+        self._prev_good_mat = None
+        self._reuse_streak = 0
+        self._prev_mask_full = None
+        self._prev_bbox = None
         self.stats = RealtimeStats()
 
+    def _reset_face_lost(self) -> None:
+        """Mất mặt: xoá state theo khung. Dùng ``getattr`` để an toàn với các
+        đối tượng dựng tay không qua ``__init__`` (back-compat với caller cũ)."""
+        tracker = getattr(self, "_tracker", None)
+        if tracker is not None:
+            tracker.reset()
+        temporal = getattr(self, "_temporal", None)
+        if temporal is not None:
+            temporal.reset()
+        self._prev_good_mat = None
+        self._reuse_streak = 0
+        self._prev_mask_full = None
+        self._prev_bbox = None
+
     def swap(self, frame_bgr: np.ndarray) -> tuple[np.ndarray | None, dict[str, Any]]:
-        """Trả ``(frame đã gắn mặt, meta)``; ``(None, meta)`` nếu không có mặt.
+        """Trả ``(frame đã gắn mặt, meta)``; ``(None, meta)`` nếu không có mặt
+        HOẶC khung bị cổng từ chối (yaw/che khuất — W1 12/2026).
 
         Không raise khi mất mặt — caller giữ frame gốc để hiển thị liên tục.
         """
         with self._lock:
             t0 = time.perf_counter()
             self.stats.frames += 1
-            det = self._detect(frame_bgr)
+            det_max = int(getattr(self, "_detect_max_side", DETECT_MAX_SIDE))
+            det = (
+                self._detect(frame_bgr)
+                if det_max == DETECT_MAX_SIDE
+                else self._detect(frame_bgr, detect_max_side=det_max)
+            )
             if det is None:
                 self._filter.reset()
                 self._mask_cache = None
+                self._reset_face_lost()
                 return None, {"face": False, "ms": 0.0}
             bbox, conf, pts = det
             pts_f = self._filter.filter(np.asarray(pts, dtype=np.float32))
             jumped = self._jumped(pts_f)
-            size = 256
-            aligned, mat = _align_face(frame_bgr, pts_f, ARC128_DST * 2.0, size)
-            face_bgr, model_mask = _run_hyperswap(
-                _hyper_session(), self._embedding, aligned
-            )
+            face_id = self._tracker.update(bbox)
+            bbox_s = self._temporal.smooth_bbox(bbox)
+            # Che khuất đo trên mask ngữ nghĩa KHUNG TRƯỚC (chỉ slice vùng bbox
+            # cũ tương ứng với bbox mới thay vì warpAffine cả khung 720p/1080p).
+            gate_mask = None
+            if (
+                self._prev_mask_full is not None
+                and self._prev_bbox is not None
+                and _bbox_iou(
+                    tuple(float(v) for v in bbox),
+                    tuple(float(v) for v in self._prev_bbox),
+                )
+                >= 0.3
+            ):
+                px, py, _pw, _ph = (int(v) for v in self._prev_bbox)
+                bw_i, bh_i = max(1, int(bbox[2])), max(1, int(bbox[3]))
+                mh_f, mw_f = self._prev_mask_full.shape[:2]
+                sub_m = np.zeros((bh_i, bw_i), dtype=np.float32)
+                sx0, sy0 = max(0, px), max(0, py)
+                sx1, sy1 = min(mw_f, px + bw_i), min(mh_f, py + bh_i)
+                if sx1 > sx0 and sy1 > sy0:
+                    dx0, dy0 = sx0 - px, sy0 - py
+                    sub_m[dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = (
+                        self._prev_mask_full[sy0:sy1, sx0:sx1]
+                    )
+                gate_mask = sub_m
+            gate_ok, yaw_deg, occ_frac, gate_reason = frame_gate(pts_f, bbox, gate_mask)
+            if not gate_ok:
+                # Từ chối có kiểm soát: không swap mặt méo/mờ; meta nói rõ lý do.
+                self._prev_mask_full = None
+                self._prev_bbox = None
+                ms = (time.perf_counter() - t0) * 1000.0
+                return None, {
+                    "face": True,
+                    "swapped": False,
+                    "gate_ok": False,
+                    "gate_reason": gate_reason,
+                    "yaw_deg": round(float(yaw_deg), 1),
+                    "occlusion_frac": round(float(occ_frac), 3),
+                    "face_id": face_id,
+                    "bbox": [int(v) for v in bbox],
+                    "ms": round(ms, 1),
+                }
+            model_name = getattr(self, "_model", "hyperswap")
+            boost = int(getattr(self, "_boost", 1))
+            use_xseg = bool(getattr(self, "_use_xseg", False))
+            is_hyper = model_name == "hyperswap"
+            is_fd = model_name == "facedancer"
+            size = (256 if (is_hyper or is_fd) else 128) * boost
+            dst_tpl = _generator_template(model_name, boost)
+            align_meta: dict[str, Any] = {}
+            if self.alignment_gate:
+                # W4: không tái dùng ma trận cũ quá MAX_REUSE_STREAK lần liên tiếp.
+                reuse_ok = self._reuse_streak < MAX_REUSE_STREAK
+                try:
+                    aligned, mat, align_meta = align_face_gated(
+                        frame_bgr,
+                        pts_f,
+                        dst_tpl,
+                        size,
+                        prev_matrix=self._prev_good_mat if reuse_ok else None,
+                    )
+                    if align_meta.get("alignment_used_prev"):
+                        self._reuse_streak += 1
+                    else:
+                        self._reuse_streak = 0
+                    if not align_meta["alignment_fallback"]:
+                        self._prev_good_mat = mat.copy()
+                    align_meta["alignment_reuse_streak"] = int(self._reuse_streak)
+                    align_meta["alignment_reuse_exhausted"] = bool(
+                        not reuse_ok and align_meta["alignment_fallback"]
+                    )
+                except ValueError:
+                    # mốc suy biến (trùng nhau/NaN): Umeyama không định nghĩa
+                    # được — đi đường ước lượng cũ, đánh dấu fallback.
+                    aligned, mat = _align_face(frame_bgr, pts_f, dst_tpl, size)
+                    align_meta = {
+                        "alignment_error_px": None,
+                        "alignment_fallback": True,
+                        "alignment_used_prev": False,
+                    }
+            else:
+                aligned, mat = _align_face(frame_bgr, pts_f, dst_tpl, size)
+
+            def _infer_tile(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+                if is_hyper:
+                    return _run_hyperswap(_hyper_session(), self._embedding, tile)
+                if is_fd:
+                    return _run_facedancer(_facedancer_session(), self._embedding, tile), None
+                return _run_inswapper(_inswapper_session(), self._embedding, tile), None
+
+            if boost == 1:
+                face_bgr, model_mask = _infer_tile(aligned)
+            else:
+                face_bgr = np.zeros((size, size, 3), np.uint8)
+                mask_buf = np.zeros((size, size), np.float32) if is_hyper else None
+                saw_mask = False
+                for ty in range(boost):
+                    for tx in range(boost):
+                        sub_bgr, sub_mask = _infer_tile(aligned[ty::boost, tx::boost])
+                        face_bgr[ty::boost, tx::boost] = sub_bgr
+                        if mask_buf is not None and sub_mask is not None:
+                            mask_buf[ty::boost, tx::boost] = sub_mask
+                            saw_mask = True
+                model_mask = mask_buf if saw_mask else None
 
             ones = np.ones((2, 1), dtype=np.float32)
             pts2_crop = np.hstack([pts_f[:2], ones]) @ mat.T
@@ -139,53 +706,76 @@ class RealtimeFaceSwapper:
                 size,
                 jumped,
                 eye_centers_512=eye_centers_512,
+                use_xseg=use_xseg,
             )
+            # EMA mask alpha: dập nhấp nháy biên mask giữa các lần refresh mask
+            # ngữ nghĩa (mask_every) — biên hoà mượt dần qua các khung.
+            maskf = self._temporal.smooth_mask(maskf)
+            lab_stats = self._temporal.smooth_color_stats(aligned, maskf)
             face_bgr = _match_pure_skin_lab(
                 face_bgr,
                 aligned,
                 pure_skin,
                 (maskf > 0.2).astype(np.uint8) * 255,
-                alpha=0.80,
+                alpha=0.80 if is_hyper else 0.90,
+                target_stats=lab_stats,
             )
             face_bgr = _match_local_shading(face_bgr, aligned, maskf, strength=0.60)
             face_bgr = _restore_eyeglass_glare(face_bgr, aligned, lens)
             has_rim = bool(rim is not None and float(np.max(rim)) > 0.05)
-            if has_rim and rim is not None:
-                maskf = np.clip(maskf - 0.95 * rim, 0.0, 1.0).astype(np.float32)
 
-            swapped, maskf_full = self._composite(frame_bgr, face_bgr, mat, bbox, maskf)
+            swapped, maskf_full = self._composite(
+                frame_bgr,
+                face_bgr,
+                mat,
+                bbox_s,
+                maskf,
+                rim_mask=rim if has_rim else None,
+                use_laplacian=bool(getattr(self, "_use_laplacian", True)),
+            )
+            self._prev_mask_full = maskf_full
+            self._prev_bbox = bbox
             ms = (time.perf_counter() - t0) * 1000.0
             self.stats.record(ms)
             self._prev_pts = pts_f
             return swapped, {
                 "face": True,
+                "swapped": True,
                 "conf": round(float(conf), 3),
                 "ms": round(ms, 1),
                 "fps": round(self.stats.fps, 2),
                 "bbox": [int(v) for v in bbox],
+                "bbox_smooth": [int(v) for v in bbox_s],
+                "face_id": face_id,
+                "gate_ok": True,
+                "gate_reason": gate_reason,
+                "yaw_deg": round(float(yaw_deg), 1),
+                "occlusion_frac": round(float(occ_frac), 3),
                 "landmarks": np.asarray(pts_f, dtype=np.float32).tolist(),
                 "maskf": maskf_full,
                 "glasses_rim": has_rim,
                 "mask_cached": self._mask_cache is not None,
+                **align_meta,
+                "lab_stats": [[round(float(v), 2) for v in row] for row in lab_stats],
             }
 
     # ---------------------------------------------------------------- internal
     @staticmethod
-    def _detect(frame_bgr: np.ndarray):
+    def _detect(frame_bgr: np.ndarray, *, detect_max_side: int = DETECT_MAX_SIDE):
         h, w = frame_bgr.shape[:2]
-        if max(h, w) > DETECT_MAX_SIDE:
-            s = DETECT_MAX_SIDE / max(h, w)
+        if max(h, w) > detect_max_side:
+            s = detect_max_side / max(h, w)
             small = cv2.resize(
                 frame_bgr, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA
             )
-            det = detect_primary_face_details(small, DETECT_MAX_SIDE)
+            det = detect_primary_face_details(small, detect_max_side)
             if det is None:
                 return None
             bbox, conf, pts = det
             inv = 1.0 / s
             bbox = tuple(round(v * inv) for v in bbox)  # type: ignore[assignment]
             return bbox, conf, np.asarray(pts, dtype=np.float64) * inv
-        return detect_primary_face_details(frame_bgr, DETECT_MAX_SIDE)
+        return detect_primary_face_details(frame_bgr, detect_max_side)
 
     def _jumped(self, pts: np.ndarray) -> bool:
         if self._prev_pts is None:
@@ -201,6 +791,8 @@ class RealtimeFaceSwapper:
         size: int,
         jumped: bool,
         eye_centers_512: tuple[np.ndarray, np.ndarray] | None = None,
+        *,
+        use_xseg: bool = False,
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """Mask ngữ nghĩa (BiSeNet) cache; fallback mask model/ellipse."""
         need = (
@@ -213,7 +805,10 @@ class RealtimeFaceSwapper:
                 from imageguard.evaluation.neural_swap import _parse_crop_semantics
 
                 sem, pure_skin, lens, rim = _parse_crop_semantics(
-                    aligned, pts68_crop=None, eye_centers_512=eye_centers_512
+                    aligned,
+                    pts68_crop=None,
+                    eye_centers_512=eye_centers_512,
+                    use_xseg=use_xseg,
                 )
                 if sem is not None:
                     self._mask_cache = {
@@ -256,22 +851,166 @@ class RealtimeFaceSwapper:
         return m.astype(np.float32) / 255.0, None, None, None
 
     @staticmethod
-    def _composite(frame_bgr, face_bgr, mat, bbox, maskf_crop):
+    def _composite(
+        frame_bgr,
+        face_bgr,
+        mat,
+        bbox,
+        maskf_crop,
+        *,
+        rim_mask: np.ndarray | None = None,
+        use_laplacian: bool = True,
+    ):
         inv = cv2.invertAffineTransform(mat)
         h, w = frame_bgr.shape[:2]
-        warped = cv2.warpAffine(
+        sigma = max(2.0, 0.015 * float(min(bbox[2], bbox[3])))
+        pad = max(24 if use_laplacian else 16, math.ceil(4.5 * sigma) + 4)
+        bounds = _warp_crop_roi_bounds(
+            maskf_crop.shape[0], maskf_crop.shape[1], inv, (h, w), pad
+        )
+        if bounds is None:
+            return frame_bgr.copy(), np.zeros((h, w), dtype=np.float32)
+        x0, y0, x1, y1 = bounds
+        rw, rh = x1 - x0, y1 - y0
+        inv_roi = inv.copy()
+        inv_roi[0, 2] -= float(x0)
+        inv_roi[1, 2] -= float(y0)
+        roi_frame = frame_bgr[y0:y1, x0:x1]
+        warp_flag = cv2.INTER_CUBIC if use_laplacian else cv2.INTER_LINEAR
+        warped_roi = cv2.warpAffine(
             face_bgr,
-            inv,
-            (w, h),
-            flags=cv2.INTER_CUBIC,
+            inv_roi,
+            (rw, rh),
+            flags=warp_flag,
             borderMode=cv2.BORDER_REFLECT_101,
         )
-        maskf = cv2.warpAffine(maskf_crop, inv, (w, h), flags=cv2.INTER_LINEAR)
-        sigma = max(2.0, 0.015 * float(min(bbox[2], bbox[3])))
-        maskf = cv2.GaussianBlur(maskf, (0, 0), sigma)
-        soft = maskf[:, :, None]
-        out = (
-            frame_bgr.astype(np.float32) * (1.0 - soft)
-            + warped.astype(np.float32) * soft
+        mask_roi = cv2.warpAffine(maskf_crop, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR)
+        if not use_laplacian and max(rw, rh) > 160 and sigma >= 2.5:
+            # Blur mask tần số thấp trên lưới 1/2 giúp tiết kiệm ~60% thời gian CPU.
+            mw, mh = max(16, rw // 2), max(16, rh // 2)
+            m_half = cv2.resize(mask_roi, (mw, mh), interpolation=cv2.INTER_AREA)
+            m_half = cv2.GaussianBlur(m_half, (0, 0), sigma * 0.5)
+            mask_roi = np.clip(
+                cv2.resize(m_half, (rw, rh), interpolation=cv2.INTER_LINEAR), 0.0, 1.0
+            )
+        else:
+            mask_roi = np.clip(cv2.GaussianBlur(mask_roi, (0, 0), sigma), 0.0, 1.0)
+        if use_laplacian:
+            blended_roi = laplacian_pyramid_blend(roi_frame, warped_roi, mask_roi, levels=2)
+            if rim_mask is not None:
+                warped_rim = cv2.warpAffine(rim_mask, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR)
+                soft_rim = np.clip(cv2.GaussianBlur(warped_rim, (0, 0), 0.85), 0.0, 1.0)
+                if float(np.max(soft_rim)) > 0.05:
+                    blended_roi = cv2.blendLinear(
+                        roi_frame, blended_roi, soft_rim, 1.0 - soft_rim
+                    )
+        else:
+            eff_mask = mask_roi
+            if rim_mask is not None:
+                warped_rim = cv2.warpAffine(rim_mask, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR)
+                soft_rim = np.clip(cv2.GaussianBlur(warped_rim, (0, 0), 0.85), 0.0, 1.0)
+                if float(np.max(soft_rim)) > 0.05:
+                    eff_mask = np.ascontiguousarray(mask_roi * (1.0 - soft_rim), dtype=np.float32)
+            blended_roi = cv2.blendLinear(
+                warped_roi, roi_frame, eff_mask, 1.0 - eff_mask
+            )
+        out = frame_bgr.copy()
+        out[y0:y1, x0:x1] = blended_roi
+        maskf = np.zeros((h, w), dtype=np.float32)
+        maskf[y0:y1, x0:x1] = mask_roi
+        return out, maskf
+
+
+class AsyncRealtimeSwapper:
+    """Pipeline 2 luồng bất đồng bộ (producer/consumer) bọc ``RealtimeFaceSwapper``.
+
+    Luồng chính (camera/UI) gọi ``submit(frame)`` không bị chặn (chỉ giữ khung
+    mới nhất để độ trễ luôn tối thiểu — không tích hàng đợi) và đọc kết quả mới
+    nhất qua ``latest()``. Luồng nền giữ GPU bão hòa liên tục.
+    """
+
+    def __init__(self, swapper: RealtimeFaceSwapper) -> None:
+        self._swapper = swapper
+        self._cond = threading.Condition()
+        self._pending: np.ndarray | None = None
+        self._latest_frame: np.ndarray | None = None
+        self._latest_meta: dict[str, Any] = {}
+        self._processed: int = 0
+        self._dropped: int = 0
+        self._busy: bool = False
+        self._stop = False
+        self._worker = threading.Thread(
+            target=self._loop, name="AsyncRealtimeSwapper", daemon=True
         )
-        return np.clip(np.rint(out), 0, 255).astype(np.uint8), maskf
+        self._worker.start()
+
+    def submit(self, frame_bgr: np.ndarray) -> None:
+        """Đưa khung mới vào khe chờ; nếu khung cũ chưa kịp chạy thì thay bằng khung mới."""
+        with self._cond:
+            if self._stop:
+                return
+            if self._pending is not None:
+                self._dropped += 1
+            self._pending = frame_bgr
+            self._cond.notify()
+
+    def latest(self) -> tuple[np.ndarray | None, dict[str, Any]]:
+        """Lấy khung đã ghép mới nhất cùng metadata (không chặn luồng hiển thị)."""
+        with self._cond:
+            return self._latest_frame, dict(self._latest_meta)
+
+    def flush(self, timeout: float = 5.0) -> tuple[np.ndarray | None, dict[str, Any]]:
+        """Chờ luồng nền xử lý xong khung đang chờ và khung đang chạy (dùng cho test/benchmark)."""
+        deadline = time.perf_counter() + float(timeout)
+        with self._cond:
+            while (self._pending is not None or self._busy) and not self._stop:
+                rem = deadline - time.perf_counter()
+                if rem <= 0.0:
+                    break
+                self._cond.wait(timeout=rem)
+            return self._latest_frame, dict(self._latest_meta)
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "processed": self._processed,
+                "dropped": self._dropped,
+                "avg_swap_ms": round(self._swapper.stats.avg_swap_ms, 2),
+                "fps": round(self._swapper.stats.fps, 2),
+            }
+
+    def close(self, timeout: float = 2.0) -> None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._cond.notify_all()
+        self._worker.join(timeout=timeout)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _loop(self) -> None:
+        while True:
+            with self._cond:
+                while self._pending is None and not self._stop:
+                    self._cond.wait()
+                if self._stop:
+                    return
+                frame = self._pending
+                self._pending = None
+                self._busy = True
+            try:
+                out, meta = self._swapper.swap(frame)
+            finally:
+                with self._cond:
+                    self._busy = False
+                    if "out" in locals() and out is not None:
+                        self._latest_frame = out
+                    if "meta" in locals():
+                        self._latest_meta = meta
+                    self._processed += 1
+                    self._cond.notify_all()

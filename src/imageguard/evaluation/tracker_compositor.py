@@ -23,6 +23,11 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from imageguard.evaluation.neural_swap import (
+    _warp_crop_roi_bounds,
+    umeyama_similarity,
+)
+
 
 @dataclass
 class _Patched:
@@ -90,15 +95,32 @@ class FaceTrackerCompositor:
         if jump > self.max_jump * eye:
             self.stats["held_back"] += 1
             return frame_bgr, "held"
-        mat, _ = cv2.estimateAffinePartial2D(p.pts, cur, method=cv2.LMEDS)
-        if mat is None or not np.isfinite(mat).all():
+        try:
+            mat = umeyama_similarity(p.pts, cur)
+        except ValueError:
+            self.stats["held_back"] += 1
+            return frame_bgr, "held"
+        if not np.isfinite(mat).all():
             self.stats["held_back"] += 1
             return frame_bgr, "held"
         h, w = frame_bgr.shape[:2]
-        warped = cv2.warpAffine(
+        sigma = max(1.5, eye * 0.04)
+        pad = max(16, int(np.ceil(4.5 * sigma)) + 4)
+        bounds = _warp_crop_roi_bounds(
+            p.face_rgb.shape[0], p.face_rgb.shape[1], mat, (h, w), pad
+        )
+        if bounds is None:
+            self.stats["held_back"] += 1
+            return frame_bgr, "held"
+        x0, y0, x1, y1 = bounds
+        rw, rh = x1 - x0, y1 - y0
+        mat_roi = mat.copy()
+        mat_roi[0, 2] -= float(x0)
+        mat_roi[1, 2] -= float(y0)
+        warped_roi = cv2.warpAffine(
             p.face_rgb,
-            mat,
-            (w, h),
+            mat_roi,
+            (rw, rh),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_REFLECT_101,
         )
@@ -118,12 +140,15 @@ class FaceTrackerCompositor:
                 -1,
             )
             m_src = m_u8.astype(np.float32) / 255.0
-        m = np.clip(
-            cv2.warpAffine(m_src, mat, (w, h), flags=cv2.INTER_LINEAR),
+        m_roi = np.clip(
+            cv2.warpAffine(m_src, mat_roi, (rw, rh), flags=cv2.INTER_LINEAR),
             0.0,
             1.0,
         )
-        m = cv2.GaussianBlur(m, (0, 0), max(1.5, eye * 0.04))[:, :, None]
-        out = frame_bgr.astype(np.float32) * (1 - m) + warped.astype(np.float32) * m
+        m_roi = cv2.GaussianBlur(m_roi, (0, 0), sigma)[:, :, None]
+        roi_frame = frame_bgr[y0:y1, x0:x1].astype(np.float32)
+        blended_roi = roi_frame * (1.0 - m_roi) + warped_roi.astype(np.float32) * m_roi
+        out = frame_bgr.copy()
+        out[y0:y1, x0:x1] = np.clip(np.rint(blended_roi), 0, 255).astype(np.uint8)
         self.stats["pasted"] += 1
-        return np.clip(np.rint(out), 0, 255).astype(np.uint8), "pasted"
+        return out, "pasted"

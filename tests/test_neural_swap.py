@@ -206,3 +206,335 @@ def test_tps_warp_crop_identity_and_translation() -> None:
     warped = _tps_warp_crop(img, pts, dst, grid_step=8, reg=12.0)
     ys, xs = np.where(warped[:, :, 0] > 180)
     assert ys.size > 50 and float(np.mean(xs)) > 49.5
+
+
+# ---------------------------------------------------------------------------
+# W1 (12/2026) — additive: blend mode seamless (MIXED_CLONE) cho đường swap
+# đơn ảnh, chạy synthetic qua ``_finish_swap_composite`` (không cần model).
+# ---------------------------------------------------------------------------
+
+
+def _composite_fixtures():
+    """(swapper, target, aligned, face, mat, maskf) — kích thước khớp nhau."""
+    from imageguard.evaluation.neural_swap import NeuralFaceSwapper as _Sw
+
+    sw = _Sw.__new__(_Sw)
+    sw.model = "hyperswap"
+    target = np.zeros((256, 256, 3), np.uint8)
+    cv2.circle(target, (128, 128), 60, (120, 130, 140), -1)
+    aligned = cv2.resize(target, (128, 128))
+    face = np.full((128, 128, 3), 200, np.uint8)
+    # mat: crop(x, y) = target(x + 64, y + 64) — đúng chiều như _align_face
+    # (ma trận ánh xạ toạ độ ảnh → toạ độ crop), mặt dán về tâm khung.
+    mat = np.array([[1.0, 0.0, -64.0], [0.0, 1.0, -64.0]], np.float32)
+    maskf = np.zeros((128, 128), np.float32)
+    cv2.circle(maskf, (64, 64), 40, 1.0, -1)
+    return sw, target, aligned, face, mat, maskf
+
+
+def test_finish_swap_composite_blend_modes() -> None:
+    """seamless (MIXED_CLONE) phải chạy và CHO KẾT QUẢ KHÁC đường laplacian."""
+    sw, target, aligned, face, mat, maskf = _composite_fixtures()
+    common = dict(
+        local_shading=False,
+        detail_transfer=0.0,
+        enhance=False,
+        micrograin=False,
+        preserve_glasses=False,
+    )
+    args = (
+        target,
+        aligned,
+        face,
+        mat,
+        (68, 68, 120, 120),
+        np.zeros((5, 2), np.float32),
+        maskf,
+        None,
+        None,
+        None,
+        1,
+    )
+    out_lap = sw._finish_swap_composite(*args, blend_mode="laplacian", **common)[0]
+    out_mix = sw._finish_swap_composite(*args, blend_mode="seamless", **common)[0]
+    assert out_lap.shape == target.shape and out_lap.dtype == np.uint8
+    assert out_mix.shape == target.shape and out_mix.dtype == np.uint8
+    assert not np.array_equal(out_lap, out_mix)
+    # mask trong vùng blend thực sự được thay đổi so với khung gốc
+    ys, xs = np.nonzero(maskf > 0.5)
+    cx = int(xs.mean()) + 64
+    cy = int(ys.mean()) + 64
+    changed_lap = float(
+        np.abs(
+            out_lap[cy - 5 : cy + 5, cx - 5 : cx + 5].astype(int)
+            - target[cy - 5 : cy + 5, cx - 5 : cx + 5].astype(int)
+        ).mean()
+    )
+    assert changed_lap > 4.0
+
+
+def test_finish_swap_composite_rejects_invalid_blend_mode() -> None:
+    sw, target, aligned, face, mat, maskf = _composite_fixtures()
+    common = dict(
+        local_shading=False,
+        detail_transfer=0.0,
+        enhance=False,
+        micrograin=False,
+        preserve_glasses=False,
+    )
+    args = (
+        target,
+        aligned,
+        face,
+        mat,
+        (68, 68, 120, 120),
+        np.zeros((5, 2), np.float32),
+        maskf,
+        None,
+        None,
+        None,
+        1,
+    )
+    with pytest.raises(ValueError, match="blend_mode"):
+        sw._finish_swap_composite(*args, blend_mode="bogus", **common)
+
+
+def test_swap_blend_mode_validated_before_any_work() -> None:
+    """swap(blend_mode=...) sai tên phải raise ngay, không chờ model/detect."""
+    from imageguard.evaluation.neural_swap import NeuralFaceSwapper as _Sw
+
+    sw = _Sw.__new__(_Sw)
+    sw.model = "hyperswap"
+    with pytest.raises(ValueError, match="blend_mode"):
+        sw.swap(
+            np.zeros((64, 64, 3), np.uint8),
+            {"embedding": np.zeros((1, 512), np.float32)},
+            blend_mode="bogus",
+        )
+
+
+def test_finish_swap_composite_preserves_outside_roi_bit_identical() -> None:
+    """ROI compositing không làm đổi bất kỳ pixel nào ngoài vùng mặt + lề."""
+    sw, _target, aligned, face, _mat, maskf = _composite_fixtures()
+    rng = np.random.default_rng(77)
+    big_target = rng.integers(0, 256, (512, 512, 3), dtype=np.uint8)
+    # Dịch mặt vào tâm (256, 256) của khung 512×512.
+    big_mat = np.array([[1.0, 0.0, -192.0], [0.0, 1.0, -192.0]], np.float32)
+    out, out_mask, _enh, _gl = sw._finish_swap_composite(
+        big_target,
+        aligned,
+        face,
+        big_mat,
+        (196, 196, 120, 120),
+        np.zeros((5, 2), np.float32),
+        maskf,
+        None,
+        None,
+        None,
+        1,
+        local_shading=False,
+        detail_transfer=0.0,
+        enhance=False,
+        micrograin=False,
+        preserve_glasses=False,
+    )
+    assert float(out_mask[:80].max()) == 0.0
+    assert np.array_equal(out[:80], big_target[:80])
+    assert np.array_equal(out[-80:], big_target[-80:])
+    assert np.array_equal(out[:, :80], big_target[:, :80])
+    assert np.array_equal(out[:, -80:], big_target[:, -80:])
+
+
+def test_parse_crop_semantics_restores_clear_glasses_eyes_and_keeps_dark_sunglasses_occluded(
+    monkeypatch,
+) -> None:
+    """Kính trong không bị XSeg khoét mất mắt; kính râm tối vẫn bị loại trừ."""
+    monkeypatch.setattr(neural_swap, "bisenet_available", lambda: True)
+    monkeypatch.setattr(neural_swap, "xseg_available", lambda: True)
+    cls = np.ones((512, 512), dtype=np.uint8)
+    le = neural_swap.ARC128_DST[0] * 4.0
+    re = neural_swap.ARC128_DST[1] * 4.0
+    for c in (le, re):
+        cv2.rectangle(
+            cls,
+            (int(c[0] - 58), int(c[1] - 42)),
+            (int(c[0] + 58), int(c[1] + 42)),
+            6,
+            -1,
+        )
+    monkeypatch.setattr(neural_swap, "predict_bisenet_classes", lambda _crop: cls)
+    # Giả lập XSeg tô đen vùng hai mắt/kính.
+    x_fake = np.ones((256, 256), dtype=np.float32)
+    x_fake[60:150, 40:216] = 0.0
+    monkeypatch.setattr(neural_swap, "_parse_xseg_layer", lambda _c, _s: x_fake.copy())
+
+    # Trường hợp 1: kính trong (tròng sáng, gọng tối) -> vùng mắt được phục hồi (>0.7).
+    clear_crop = np.full((256, 256, 3), 180, dtype=np.uint8)
+    for c in (le / 2.0, re / 2.0):
+        cv2.rectangle(
+            clear_crop,
+            (int(c[0] - 28), int(c[1] - 20)),
+            (int(c[0] + 28), int(c[1] + 20)),
+            (20, 20, 20),
+            3,
+        )
+    sem_clear, _ps, _lens, rim_clear = neural_swap._parse_crop_semantics(clear_crop)
+    assert sem_clear is not None and rim_clear is not None
+    assert float(sem_clear[int(le[1] / 2.0), int(le[0] / 2.0)]) > 0.7
+
+    # Trường hợp 2: kính râm tối (tròng đen <45) -> XSeg vẫn che mắt.
+    dark_crop = np.full((256, 256, 3), 180, dtype=np.uint8)
+    for c in (le / 2.0, re / 2.0):
+        cv2.rectangle(
+            dark_crop,
+            (int(c[0] - 28), int(c[1] - 20)),
+            (int(c[0] + 28), int(c[1] + 20)),
+            (15, 15, 15),
+            -1,
+        )
+    sem_dark, *_ = neural_swap._parse_crop_semantics(dark_crop)
+    assert sem_dark is not None
+    assert float(sem_dark[int(le[1] / 2.0), int(le[0] / 2.0)]) < 0.25
+
+
+def test_facedancer_template_and_roundtrip_preprocessing() -> None:
+    """FaceDancer dùng template ARC_DST*(256/112) và I/O NHWC RGB [-1, 1]."""
+    tpl = neural_swap._generator_template("facedancer", 1)
+    assert np.allclose(tpl, neural_swap.ARC_DST * (256.0 / 112.0), atol=1e-5)
+
+    class _DummyIn:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _IdentitySession:
+        def get_inputs(self) -> list[_DummyIn]:
+            return [_DummyIn("input_0"), _DummyIn("input_1")]
+
+        def run(self, _out: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            assert feed["input_0"].shape == (1, 256, 256, 3)
+            assert feed["input_1"].shape == (1, 512)
+            assert float(feed["input_0"].min()) >= -1.01
+            assert float(feed["input_0"].max()) <= 1.01
+            return [feed["input_0"]]
+
+    rng = np.random.default_rng(123)
+    crop = rng.integers(0, 256, (256, 256, 3), dtype=np.uint8)
+    emb = np.ones((1, 512), dtype=np.float32)
+    out = neural_swap._run_facedancer(_IdentitySession(), emb, crop)
+    assert out.shape == crop.shape and out.dtype == np.uint8
+    assert int(np.max(np.abs(out.astype(np.int16) - crop.astype(np.int16)))) <= 1
+
+
+def test_neural_swap_error_reports_missing_facedancer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(neural_swap, "FACEDANCER_PATH", tmp_path / "missing_fd.onnx")
+    monkeypatch.setattr(
+        neural_swap, "FACEDANCER_ARCFACE_PATH", tmp_path / "missing_arc.onnx"
+    )
+    err = neural_swap.neural_swap_error("facedancer")
+    assert err is not None
+    assert "facedancer_c_hq.onnx" in err
+    assert "facedancer_arcface_r50.onnx" in err
+
+
+def test_preserve_glasses_runs_after_enhance_face(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gọng kính gốc phải được khôi phục SAU enhance_face để GFPGAN không làm nhòe."""
+    sw, target, aligned, face, mat, maskf = _composite_fixtures()
+    rim = np.zeros_like(maskf, dtype=np.float32)
+    rim[56:72, 48:80] = 1.0
+
+    def _fake_enhance(
+        frame: np.ndarray,
+        _pts: np.ndarray,
+        *,
+        blend: float = 0.65,
+        target_ref_bgr: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, bool]:
+        assert blend == pytest.approx(0.45)
+        assert target_ref_bgr is not None
+        # Giả lập GFPGAN tô trắng toàn khung; nếu preserve_glasses chạy sau thì vùng rim vẫn giữ target.
+        return np.full_like(frame, 250), True
+
+    monkeypatch.setattr(neural_swap, "enhance_face", _fake_enhance)
+    out, _m, enhanced, gl = sw._finish_swap_composite(
+        target,
+        aligned,
+        face,
+        mat,
+        (24, 24, 80, 80),
+        np.zeros((5, 2), np.float32),
+        maskf,
+        None,
+        None,
+        rim,
+        1,
+        local_shading=False,
+        detail_transfer=0.0,
+        enhance=True,
+        enhance_blend=0.45,
+        micrograin=False,
+        preserve_glasses=True,
+    )
+    assert enhanced is True and gl is True
+    # Crop (64, 64) ánh xạ tới (128, 128) trên target (mat dịch -64): phải khớp target thay vì bị GFPGAN tô 250.
+    assert int(np.max(np.abs(out[128, 128].astype(int) - target[128, 128].astype(int)))) <= 2
+
+
+def test_enhance_face_preserves_outside_roi_bit_identical(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """enhance_face dùng ROI compositing: pixel ngoài vùng mặt giữ bit-identical."""
+    rng = np.random.default_rng(2026)
+    frame = rng.integers(50, 220, (720, 1280, 3), dtype=np.uint8)
+    pts = np.array(
+        [
+            [600.0, 320.0],
+            [680.0, 320.0],
+            [640.0, 360.0],
+            [610.0, 400.0],
+            [670.0, 400.0],
+        ],
+        dtype=np.float32,
+    )
+
+    class _DummyIn:
+        name = "input"
+
+    class _DummyGFPGAN:
+        def get_inputs(self) -> list[_DummyIn]:
+            return [_DummyIn()]
+
+        def run(self, _out: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            # Trả về ảnh hơi sáng hơn trong miền [-1, 1].
+            return [np.clip(feed["input"] + 0.15, -1.0, 1.0)]
+
+    monkeypatch.setattr(neural_swap, "gfpgan_available", lambda: True)
+    monkeypatch.setattr(neural_swap, "_gfpgan_session", lambda: _DummyGFPGAN())
+    monkeypatch.setattr(
+        neural_swap, "_parse_crop_semantics", lambda *_a, **_kw: (None, None, None, None)
+    )
+
+    out, ok = neural_swap.enhance_face(frame, pts, blend=0.45, target_ref_bgr=frame)
+    assert ok is True
+    assert out.shape == frame.shape
+    # Các góc ngoài ROI mặt phải giữ nguyên bit-identical.
+    assert np.array_equal(out[:80, :200], frame[:80, :200])
+    assert np.array_equal(out[-80:, -200:], frame[-80:, -200:])
+    assert not np.array_equal(out[260:460, 540:740], frame[260:460, 540:740])
+
+
+def test_hyperswap_path_prefers_1c_over_1a(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    p1a = tmp_path / "hyperswap_1a_256.onnx"
+    p1c = tmp_path / "hyperswap_1c_256.onnx"
+    p1a.write_bytes(b"a" * 32)
+    monkeypatch.setattr(neural_swap, "HYPER_MIN_BYTES", 16)
+    monkeypatch.setattr(neural_swap, "HYPER_PATH", p1a)
+    monkeypatch.setattr(neural_swap, "HYPER_1C_PATH", p1c)
+    assert neural_swap.hyperswap_path() == p1a
+    p1c.write_bytes(b"c" * 32)
+    assert neural_swap.hyperswap_path() == p1c

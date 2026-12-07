@@ -32,9 +32,19 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 from live_gpu_swap import _gpu_session
 
+from imageguard.evaluation.face_swap_demo import (
+    laplacian_pyramid_blend,
+)
 from imageguard.evaluation.neural_swap import (
+    _BISENET_FACE_CLASSES,
     BISENET_MIN_BYTES,
     BISENET_PATH,
+    _extract_glasses_rim_512,
+    _eye_exclusion_mask_512,
+    _match_local_shading,
+    _match_pure_skin_lab,
+    _restore_eyeglass_glare,
+    _transfer_sensor_micrograin,
 )
 from imageguard.forensics.ml.face_detect import (
     detect_primary_face_details,
@@ -278,11 +288,12 @@ class LivePortraitReenactor:
     """Animate ảnh nguồn theo camera (relative motion, ảnh nguồn tĩnh)."""
 
     def __init__(
-        self, source_bgr: np.ndarray, *, expression_mode: str = "relative"
+        self, source_bgr: np.ndarray, *, expression_mode: str = "absolute"
     ) -> None:
-        """expression_mode: 'relative' = nguồn GIỮ biểu cảm nền của ảnh chọn,
-        camera thêm/bớt biểu cảm quanh nền đó; 'absolute' = deepfake NHÁY/CƯỜI
-        theo camera ngay lập tức (branch flag_relative_motion=False chính thức)."""
+        """expression_mode: 'absolute' (MẶC ĐỊNH, đổi 04/12 sau phản hồi plate
+        'quá tệ') = deepfake NHÁY/CƯỜI theo camera tức thì — người camera trung
+        tính thì mặt ghép trung tính, nhất quán với cơ thể/cảnh; 'relative' =
+        giữ biểu cảm nền của ảnh chọn, camera thêm/bớt quanh nền đó."""
         if expression_mode not in ("relative", "absolute"):
             raise ValueError(f"expression_mode không hỗ trợ: {expression_mode!r}")
         self.expression_mode = expression_mode
@@ -442,9 +453,37 @@ class LivePortraitReenactor:
         g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
         return g - cv2.GaussianBlur(g, (0, 0), 2.0)
 
-    def _roi_semantics(self, img_bgr: np.ndarray, bbox):
-        """(ROI box, skin, neck) mask theo đúng định nghĩa chỉ số texture ratio
-        (pad 0,9·max, BiSeNet 512, erode 9×9) — như live_gpu_swap._detail_semantics."""
+    @staticmethod
+    def _anchors_5pt(pts203: np.ndarray) -> np.ndarray:
+        """5 điểm neo cứng (2 mắt, chóp mũi, 2 khóe miệng) từ 203-kp."""
+        le = np.mean(pts203[[0, 6, 12, 18]], axis=0)
+        re = np.mean(pts203[[24, 30, 36, 42]], axis=0)
+        nose = pts203[201]
+        ml = pts203[48]
+        mr = pts203[66]
+        return np.stack([le, re, nose, ml, mr], axis=0).astype(np.float32)
+
+    def _parse_bisenet_512(self, img_rgb_512: np.ndarray) -> np.ndarray | None:
+        """Chạy BiSeNet-19 trên ảnh RGB 512×512 (đúng thứ tự kênh RGB)."""
+        if self._bisenet is None:
+            return None
+        inp = np.ascontiguousarray(
+            (
+                (img_rgb_512.astype(np.float32) / 255.0 - _IMAGENET_MEAN)
+                / _IMAGENET_STD
+            ).transpose(2, 0, 1)[None]
+        )
+        in_name = self._bisenet.get_inputs()[0].name
+        try:
+            logits = np.asarray(self._bisenet.run(["output"], {in_name: inp})[0])[0]
+        except Exception:  # noqa: BLE001 - bản export dùng tên output dạng số
+            logits = np.asarray(self._bisenet.run(None, {in_name: inp})[0])[0]
+        return logits.argmax(axis=0).astype(np.uint8)
+
+    def _roi_semantics(
+        self, img_bgr: np.ndarray, bbox, lmk_frame: np.ndarray | None = None
+    ):
+        """Phân tách ngữ nghĩa ROI camera (skin, neck, hair, glasses rim & lens)."""
         if self._bisenet is None:
             return None
         fh, fw = img_bgr.shape[:2]
@@ -453,58 +492,82 @@ class LivePortraitReenactor:
         x0, y0 = max(0, x - pad), max(0, y - pad)
         x1, y1 = min(fw, x + w + pad), min(fh, y + h + pad)
         roi = img_bgr[y0:y1, x0:x1]
-        c512 = cv2.resize(roi, (512, 512), interpolation=cv2.INTER_LINEAR)[:, :, ::-1]
-        inp = np.ascontiguousarray(
-            (
-                (c512.astype(np.float32) / 255.0 - _IMAGENET_MEAN) / _IMAGENET_STD
-            ).transpose(2, 0, 1)[None]
-        )
-        in_name = self._bisenet.get_inputs()[0].name
-        try:
-            logits = np.asarray(self._bisenet.run(["output"], {in_name: inp})[0])[0]
-        except Exception:  # noqa: BLE001 - bản export dùng tên output dạng số
-            logits = np.asarray(self._bisenet.run(None, {in_name: inp})[0])[0]
-        cls = logits.argmax(axis=0).astype(np.uint8)
-        if cls.shape[:2] != roi.shape[:2]:
-            cls = cv2.resize(
-                cls.astype(np.float32),
-                (roi.shape[1], roi.shape[0]),
-                interpolation=cv2.INTER_NEAREST,
+        rh, rw = roi.shape[:2]
+        if rh < 16 or rw < 16:
+            return None
+        c512_bgr = cv2.resize(roi, (512, 512), interpolation=cv2.INTER_LINEAR)
+        cls512 = self._parse_bisenet_512(c512_bgr[:, :, ::-1])
+        if cls512 is None:
+            return None
+
+        eye_excl = None
+        if lmk_frame is not None and lmk_frame.shape[0] == 203:
+            le_f = np.mean(lmk_frame[[0, 6, 12, 18]], axis=0)
+            re_f = np.mean(lmk_frame[[24, 30, 36, 42]], axis=0)
+            sx, sy = 512.0 / float(rw), 512.0 / float(rh)
+            le_512 = np.array([(le_f[0] - x0) * sx, (le_f[1] - y0) * sy], np.float32)
+            re_512 = np.array([(re_f[0] - x0) * sx, (re_f[1] - y0) * sy], np.float32)
+            eye_excl = _eye_exclusion_mask_512(
+                cls512, 512, eye_centers_512=(le_512, re_512)
             )
-        k = np.ones((9, 9), np.uint8)
+        rim_512 = _extract_glasses_rim_512(c512_bgr, cls512, eye_excl)
+        if rim_512 is None or float(rim_512.max()) < 0.05:
+            # ROI rộng (pad 0.9) khiến mặt nhỏ trong 512×512; fallback trích
+            # gọng tối trực tiếp trong vùng cls==6 (đã loại trừ hình học 2 mắt).
+            g_mask = (cls512 == 6).astype(np.uint8)
+            if int(g_mask.sum()) >= 50:
+                g_band = cv2.dilate(
+                    g_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+                )
+                gray = cv2.cvtColor(c512_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                skin_px = gray[cls512 == 1]
+                skin_med = (
+                    float(np.median(skin_px))
+                    if skin_px.size >= 50
+                    else float(np.median(gray))
+                )
+                dark = np.clip((skin_med - 22.0 - gray) / 45.0, 0.0, 1.0)
+                rim_raw = dark * g_band.astype(np.float32)
+                if eye_excl is not None:
+                    rim_raw[eye_excl] = 0.0
+                rim_512 = cv2.GaussianBlur(rim_raw, (0, 0), 1.0).astype(np.float32)
+            else:
+                rim_512 = np.zeros((512, 512), dtype=np.float32)
+        lens_512 = ((cls512 == 6).astype(np.float32) * (1.0 - rim_512)).astype(
+            np.float32
+        )
+
+        cls = cv2.resize(
+            cls512.astype(np.float32), (rw, rh), interpolation=cv2.INTER_NEAREST
+        ).astype(np.uint8)
+        rim = cv2.resize(rim_512, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        lens = cv2.resize(lens_512, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        k = np.ones((7, 7), np.uint8)
         skin = cv2.erode((cls == 1).astype(np.uint8), k) > 0
         neck = cv2.erode(((cls == 14) | (cls == 15)).astype(np.uint8), k) > 0
-        # Vùng KÍNH (cls 6) nới 9% mặt — để xóa trọn kính của người camera khi
-        # dán (plate 04/12: mask chỉ phủ vùng mặt nên gọng bị cắt nửa, "kính
-        # lơ lửng" nhìn rất giả).
-        gk = max(5, int(0.09 * max(w, h)) | 1)
-        glasses = (
-            cv2.dilate(
-                (cls == 6).astype(np.uint8),
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gk, gk)),
-            )
-            > 0
-        )
-        # Neck CHỈ texture-matcher cần (ROI crop sát có thể không chứa cổ —
-        # đo 04/12: dev1 ROI 480x389 không đủ cổ, return None làm BỎ QUA cả
-        # pasteback, reenact trả nguyên văn ảnh gốc). Trả None chỉ khi không
-        # có cả skin lẫn glasses.
-        if int(skin.sum()) < 200 and not glasses.any():
+        hair = (cls == 17).astype(np.float32)
+        if int(skin.sum()) < 150 and float(rim.max()) < 0.05:
             return None
-        return (x0, y0, x1, y1), skin, neck, glasses
+        return (x0, y0, x1, y1), skin, neck, hair, rim, lens
 
     def _match_texture(
         self,
         res: np.ndarray,
         frame: np.ndarray,
-        sem: tuple[tuple[int, int, int, int], np.ndarray, np.ndarray, np.ndarray],
+        sem: tuple[
+            tuple[int, int, int, int],
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+        ],
         m: np.ndarray,
     ) -> np.ndarray:
-        """Ảnh nguồn nét hơn webcam → mặt ghép 'quá sắc' so với cảnh (đo 04/12:
-        texture 2,6–2,8 so với thật 1,6–1,8). Match TỈ LỆ cao-tần mặt/cổ của
-        khung kết quả về khung gốc — cùng cơ chế _match_face_detail_frame của
-        inswapper, gain cho phép < 1 (giảm cao-tần)."""
-        (x0, y0, x1, y1), skin, neck, _glasses = sem
+        """Khớp tỉ lệ cao-tần mặt/cổ về khung gốc khi ROI có đủ vùng cổ."""
+        (x0, y0, x1, y1), skin, neck, _hair, _rim, _lens = sem
+        if int(skin.sum()) < 200 or int(neck.sum()) < 200:
+            return res
         roi_o = frame[y0:y1, x0:x1]
         hp_o = self._hp(roi_o)
         tgt = float(hp_o[skin].std()) / (float(hp_o[neck].std()) + 1e-6)
@@ -514,10 +577,6 @@ class LivePortraitReenactor:
             ..., None
         ]
         res = res.copy()
-        # Lặp ≤5 lượt: áp img+(g-1)*hp MỘT lượt chỉ giảm cao-tần cỡ 0,9 (blur
-        # thứ hai trong phép đo tác động lên ảnh đã sửa + requantize uint8 nạp
-        # lại nhiễu lượng tử — đo 04/12: gain 0,686/lượt chỉ xuống ~7%/lượt).
-        # Mỗi lượt đo lại nên hội tụ dần về tgt; 5 lượt đạt ±0,2 với ~40 ms.
         for _ in range(5):
             roi_r = res[y0:y1, x0:x1]
             hp_r = self._hp(roi_r)
@@ -533,6 +592,26 @@ class LivePortraitReenactor:
                 np.uint8
             )
         return res
+
+    def _crop_face_mask(
+        self, crop_rgb_u8: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Mask mặt (da/mày/mắt/mũi/miệng — tuyệt đối không tóc/kính) và skin thuần."""
+        cls = self._parse_bisenet_512(crop_rgb_u8)
+        if cls is None:
+            return None
+        face = np.isin(cls, [c for c in _BISENET_FACE_CLASSES if c != 6]).astype(
+            np.uint8
+        )
+        if int(face.sum()) < 2000:
+            return None
+        span = float(max(np.ptp(np.nonzero(face)[0]), np.ptp(np.nonzero(face)[1])))
+        # Erode nhẹ (~2%) để cắt sạch viền tóc mảnh ở thái dương/má ảnh nguồn
+        ek = max(3, int(span * 0.02) | 1)
+        face = cv2.erode(face, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek, ek)))
+        maskf = cv2.GaussianBlur(face.astype(np.float32), (0, 0), max(3.0, span * 0.03))
+        skin_bin = (cls == 1).astype(np.uint8)
+        return maskf, skin_bin
 
     def reenact(
         self, frame_bgr: np.ndarray
@@ -566,7 +645,7 @@ class LivePortraitReenactor:
                 lmin, lmax = lmk.min(axis=0), lmk.max(axis=0)
                 face_bbox = (lmin[0], lmin[1], lmax[0] - lmin[0], lmax[1] - lmin[1])
         self.src_lmk_pre = lmk
-        sem = self._roi_semantics(frame_bgr, face_bbox)
+        sem = self._roi_semantics(frame_bgr, face_bbox, lmk_frame=lmk)
         bbox = parse_bbox_from_landmark(lmk, scale=DRI_SCALE, vy_ratio=DRI_VY)
         # như pipeline gốc: [left, top, right, bot] từ 4 góc bbox_rot
         global_bbox = [bbox[0, 0], bbox[0, 1], bbox[2, 0], bbox[2, 1]]
@@ -579,10 +658,8 @@ class LivePortraitReenactor:
         R_d_0, x_d_0 = self.R_d_0, self.x_d_0_info
         s = self._src
 
-        # relative motion (faster_live_portrait_pipeline._run, animation_region=all)
-        # hoặc TUYỆT ĐỐI (nhánh flag_relative_motion=False của pipeline chính
-        # thức): biểu cảm/pose của camera áp thẳng lên đầu nguồn — deepfake
-        # nháy/cười THEO người camera thay vì giữ biểu cảm nền của ảnh chọn.
+        # absolute (mặc định): biểu cảm/pose của camera áp thẳng lên đầu nguồn
+        # để miệng/mắt/góc mặt khớp ngay cả trên khung tĩnh.
         if self.expression_mode == "absolute":
             R_new = R_d_i
             delta_new = d["exp"]
@@ -596,82 +673,147 @@ class LivePortraitReenactor:
         t_new = t_new.copy()
         t_new[..., 2] = 0
         x_d = scale_new * (s["x_c_s"] @ R_new + delta_new) + t_new
-        if s["lip_delta"] is not None:
+        if self.expression_mode == "relative" and s["lip_delta"] is not None:
             x_d = self._stitching(s["x_s"], x_d) + s["lip_delta"].reshape(-1, 21, 3)
         else:
             x_d = self._stitching(s["x_s"], x_d)
 
         # W+G torch CUDA: trả 512x512x3 RGB 0..255, ở KHÔNG GIAN CROP NGUỒN
         out_img = self._wd.decode(s["f_s"], s["x_s"], x_d.astype(np.float32))
-
-        # Mặt nạ DÁN = bao 203-kp của CHÍNH ảnh output (chạy landmark model trên
-        # crop 512) + dilate/feather — vì mask_template.png chính thức gần trắng
-        # toàn crop (93,5% >128, đo 04/12: dán nguyên khối chữ nhật nền nguồn).
-        # Mask bám theo đầu khi chuyển động và GIỮ đường viền mặt nguồn — đúng
-        # mục tiêu reenactment (hình khuôn mặt của người được chọn).
         out_u8 = np.clip(out_img, 0, 255).astype(np.uint8)
         lmk_out = self._landmark(out_u8, s["P_s"])
-        span = float(np.max(lmk_out.max(axis=0) - lmk_out.min(axis=0)))
-        hull = cv2.convexHull(np.rint(lmk_out).astype(np.int32))
-        face_m = np.zeros(out_u8.shape[:2], np.float32)
-        cv2.fillConvexPoly(face_m, hull, 1.0)
-        k = (max(3, int(span * 0.10)) | 1, max(3, int(span * 0.10)) | 1)
-        face_m = cv2.dilate(face_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, k))
-        face_m = cv2.GaussianBlur(face_m, (0, 0), max(2.0, span * 0.02))
-
-        # DÁN VÀO KHUNG CAMERA: output ở không gian crop NGUỒN, khung ở không
-        # gian crop DRIVING — nối similarity transform T (203-kp source-crop →
-        # 203-kp driving-crop) với M_c2o driving.
-        # relative: T NEO khung đầu (motion trong crop đã là delta so với khung
-        # đó → đầu dịch đúng theo người camera, không nhân đôi).
-        # absolute: crop tự bám mặt mỗi khung nên T cập nhật theo khung — đầu
-        # đứng đúng chỗ người camera đang đứng.
-        if self.expression_mode == "absolute":
-            T, _inl = cv2.estimateAffinePartial2D(
-                s["P_s"].astype(np.float32), lmk_crop.astype(np.float32)
-            )
-            if T is None:
-                T = np.array([[1.0, 0, 0], [0, 1.0, 0]], np.float32)
+        parsed = self._crop_face_mask(out_u8)
+        if parsed is not None:
+            face_m, src_skin_512 = parsed
         else:
-            if self._T_fixed is None:
-                T, _inliers = cv2.estimateAffinePartial2D(
-                    s["P_s"].astype(np.float32), lmk_crop.astype(np.float32)
-                )
-                if T is None:
-                    T = np.array([[1.0, 0, 0], [0, 1.0, 0]], np.float32)
-                self._T_fixed = T.astype(np.float32)
-            T = self._T_fixed
+            span = float(np.max(lmk_out.max(axis=0) - lmk_out.min(axis=0)))
+            hull = cv2.convexHull(np.rint(lmk_out).astype(np.int32))
+            face_m = np.zeros(out_u8.shape[:2], np.float32)
+            cv2.fillConvexPoly(face_m, hull, 1.0)
+            face_m = cv2.GaussianBlur(face_m, (0, 0), max(3.0, span * 0.03))
+            src_skin_512 = (face_m > 0.5).astype(np.uint8)
+
+        # Canh chỉnh trực tiếp lmk_out (mốc thực của ảnh đã animate) → lmk_crop
+        # bằng 5 điểm neo cứng (2 mắt, chóp mũi, 2 khóe miệng) để khóa chặt trục
+        # mắt–mũi–miệng và triệt tiêu lỗi tụt mặt / hai trán.
+        T, _inl = cv2.estimateAffinePartial2D(
+            self._anchors_5pt(lmk_out), self._anchors_5pt(lmk_crop), method=cv2.LMEDS
+        )
+        if T is None:
+            T = np.array([[1.0, 0, 0], [0, 1.0, 0]], np.float32)
         T_h = np.vstack([T.astype(np.float32), np.array([0, 0, 1], np.float32)])
         M_full = (M_c2o @ T_h)[:2]
         fh, fw = img_rgb.shape[:2]
-        back = cv2.warpAffine(
-            out_img.astype(np.float32),
+        back_bgr = cv2.warpAffine(
+            out_u8[:, :, ::-1],
             M_full,
             (fw, fh),
             flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
         )
         m = cv2.warpAffine(face_m, M_full, (fw, fh), flags=cv2.INTER_LINEAR)
-        # Xóa TRỌN kính của người camera: union mask với vùng kính (cls 6, đã
-        # nới 6% mặt) trong ROI khung — plate 04/12 để lộ "kính lơ lửng" vì mask
-        # mặt cắt ngang gọng. Vùng đó nhận da mặt/thái dương của nguồn.
+        src_skin_full = cv2.warpAffine(
+            src_skin_512 * 255, M_full, (fw, fh), flags=cv2.INTER_NEAREST
+        )
+
+        # Trừ tóc mái và gọng kính thật của người camera khỏi mask dán để tóc
+        # mái phủ tự nhiên lên trán và gọng kính sắc nét không bị lem màu.
+        has_rim = False
+        rim_full = None
+        lens_full = None
         if sem is not None:
-            (gx0, gy0, gx1, gy1), _sk, _nk, glasses = sem
-            if glasses.any():
-                gm = np.zeros((fh, fw), np.float32)
-                gm[gy0:gy1, gx0:gx1] = glasses.astype(np.float32)
-                gm = cv2.GaussianBlur(gm, (0, 0), 2.5)
-                m = np.clip(np.maximum(m, gm), 0.0, 1.0)
-        res_rgb = np.clip(
-            m[..., None] * back + (1 - m[..., None]) * img_rgb.astype(np.float32),
-            0,
-            255,
-        ).astype(np.uint8)
-        res = cv2.cvtColor(res_rgb, cv2.COLOR_RGB2BGR)
-        res = self._match_scene_tone(res, frame_bgr, m)
+            (gx0, gy0, gx1, gy1), _sk, _nk, hair_roi, rim_roi, lens_roi = sem
+            hair_soft = cv2.GaussianBlur(hair_roi, (0, 0), 2.0)
+            m[gy0:gy1, gx0:gx1] *= 1.0 - 0.90 * hair_soft
+            if float(rim_roi.max()) > 0.05:
+                has_rim = True
+                rim_full = np.zeros((fh, fw), np.float32)
+                rim_full[gy0:gy1, gx0:gx1] = rim_roi
+                m = np.clip(m - 0.95 * rim_full, 0.0, 1.0)
+            if float(lens_roi.max()) > 0.05:
+                lens_full = np.zeros((fh, fw), np.float32)
+                lens_full[gy0:gy1, gx0:gx1] = lens_roi
+
+        ys, xs = np.where(m > 0.01)
+        if ys.size < 64:
+            return frame_bgr.copy(), {
+                "face": True,
+                "engine": "liveportrait",
+                "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+        pad_roi = 24
+        ry0 = max(0, int(ys.min()) - pad_roi)
+        ry1 = min(fh, int(ys.max()) + pad_roi)
+        rx0 = max(0, int(xs.min()) - pad_roi)
+        rx1 = min(fw, int(xs.max()) + pad_roi)
+        orig_roi = frame_bgr[ry0:ry1, rx0:rx1]
+        swap_roi = back_bgr[ry0:ry1, rx0:rx1]
+        m_roi = np.clip(m[ry0:ry1, rx0:rx1], 0.0, 1.0).astype(np.float32)
+
+        # Khớp màu da thuần (CIELab) + ánh sáng tần số thấp + nâng mức đen
+        # (veiling glare) theo sương mờ webcam TRƯỚC khi hòa trộn Laplacian.
+        pure_skin_roi = (src_skin_full[ry0:ry1, rx0:rx1] > 127).astype(np.uint8) * 255
+        if sem is not None:
+            (gx0, gy0, gx1, gy1), sk_roi, _nk, _hr, _rm, _ln = sem
+            tgt_skin_full = np.zeros((fh, fw), np.uint8)
+            tgt_skin_full[gy0:gy1, gx0:gx1] = sk_roi.astype(np.uint8) * 255
+            pure_skin_roi = cv2.bitwise_and(
+                pure_skin_roi, tgt_skin_full[ry0:ry1, rx0:rx1]
+            )
+        swap_roi = _match_pure_skin_lab(
+            swap_roi,
+            orig_roi,
+            pure_skin_roi,
+            (m_roi > 0.25).astype(np.uint8) * 255,
+            alpha=0.82,
+        )
+        # Đồng bộ mức đen (veiling glare) trên camera có sương mờ (dev0) để
+        # lông mày/mắt/môi không bị quá đen & tương phản gắt hơn cảnh thật.
+        valid_px = m_roi > 0.35
+        if int(valid_px.sum()) > 200:
+            blk_o = float(np.percentile(orig_roi[valid_px], 5))
+            blk_s = float(np.percentile(swap_roi[valid_px], 5))
+            if blk_o > blk_s + 8.0:
+                lift = float(np.clip((blk_o - blk_s) / 255.0, 0.0, 0.28))
+                sf = swap_roi.astype(np.float32)
+                swap_roi = np.clip(sf * (1.0 - lift) + blk_o * lift, 0.0, 255.0).astype(
+                    np.uint8
+                )
+        swap_roi = _match_local_shading(swap_roi, orig_roi, m_roi, strength=0.60)
+        if lens_full is not None:
+            swap_roi = _restore_eyeglass_glare(
+                swap_roi, orig_roi, lens_full[ry0:ry1, rx0:rx1]
+            )
+        m_roi = cv2.GaussianBlur(
+            m_roi, (0, 0), max(1.5, 0.012 * min(rx1 - rx0, ry1 - ry0))
+        )
+        blended_roi = laplacian_pyramid_blend(orig_roi, swap_roi, m_roi, levels=3)
+        blended_roi = _transfer_sensor_micrograin(
+            blended_roi, orig_roi, m_roi, strength=0.45
+        )
+        # Đặt lại viền gọng kính thật (đã loại trừ hai mắt) lên trên sau
+        # Laplacian để gọng đen sắc nét, không bị bạc trắng bởi tầng tần số thấp.
+        if rim_full is not None:
+            rim_roi_c = cv2.GaussianBlur(
+                np.clip(rim_full[ry0:ry1, rx0:rx1], 0.0, 1.0), (0, 0), 0.7
+            )[..., None]
+            blended_roi = np.clip(
+                blended_roi.astype(np.float32) * (1.0 - 0.95 * rim_roi_c)
+                + orig_roi.astype(np.float32) * (0.95 * rim_roi_c),
+                0.0,
+                255.0,
+            ).astype(np.uint8)
+        res = frame_bgr.copy()
+        res[ry0:ry1, rx0:rx1] = blended_roi
         if sem is not None:
             res = self._match_texture(res, frame_bgr, sem, m)
         ms = (time.perf_counter() - t0) * 1000.0
-        return res, {"face": True, "engine": "liveportrait", "ms": round(ms, 1)}
+        return res, {
+            "face": True,
+            "engine": "liveportrait",
+            "glasses_rim": has_rim,
+            "ms": round(ms, 1),
+        }
 
 
 def _run_live(rp: LivePortraitReenactor) -> int:
@@ -722,9 +864,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--expression",
         choices=("relative", "absolute"),
-        default="relative",
-        help="relative: giữ biểu cảm nền của ảnh chọn (cười->cười), camera thêm "
-        "biểu cảm quanh nền đó. absolute: deepfake nháy/cười theo camera tức thì.",
+        default="absolute",
+        help="absolute (mặc định): deepfake nháy/cười theo camera tức thì. "
+        "relative: giữ biểu cảm nền của ảnh chọn, camera thêm/bớt quanh nền đó.",
     )
     ap.add_argument(
         "--static",

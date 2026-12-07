@@ -189,6 +189,7 @@ def _init_video_swap_engine(
     fps: float | None = None,
     *,
     swap_goal: str = "identity",
+    neutralize_donor: bool = False,
 ) -> tuple[Any, Any, Any, Any, int]:
     """Khởi tạo swapper/source theo engine ``neural`` hoặc ``poisson``."""
     if engine == "neural":
@@ -196,7 +197,11 @@ def _init_video_swap_engine(
         from imageguard.evaluation.swap_goals import build_swapper
 
         swapper, default_boost = build_swapper(swap_goal)
-        neural_src = swapper.prepare_source(source_bgr)
+        neural_src = (
+            swapper.prepare_source(source_bgr, neutralize_donor=True)
+            if neutralize_donor
+            else swapper.prepare_source(source_bgr)
+        )
         euro = OneEuroLandmarkFilter(fps=fps) if fps is not None else None
         return swapper, neural_src, euro, None, default_boost
     return (
@@ -221,16 +226,24 @@ def _swap_single_video_frame(
     enhance_realism: bool,
     boost: int,
     enhance: bool,
+    prev_matrix: np.ndarray | None = None,
+    sync_expression: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any] | None]:
     """Ghép mặt cho 1 khung video; trả ``(khung gốc, None)`` nếu không bám được mặt."""
     try:
         if neural_swapper is not None:
+            from imageguard.evaluation.swap_goals import DEFAULT_NEURAL_SWAP_KWARGS
+
+            extra_kw = {"sync_expression": True} if sync_expression else {}
             return neural_swapper.swap(
                 frame,
                 neural_source,
                 boost=boost,
                 landmark_filter=euro_filter,
                 enhance=enhance,
+                prev_matrix=prev_matrix,
+                **DEFAULT_NEURAL_SWAP_KWARGS,
+                **extra_kw,
             )
         return synthesize_face_swap_prepared(
             frame,
@@ -280,6 +293,7 @@ def _swap_video_stream(
     max_synth_frames: int | None,
     progress_cb: ProgressCB,
     cancel: threading.Event | None,
+    sync_expression: bool = False,
 ) -> dict[str, Any]:
     """Chạy vòng lặp gắn mặt từng khung từ ``cap`` và ghi ra ``writer``."""
     total = with_face = swapped_count = 0
@@ -299,6 +313,7 @@ def _swap_video_stream(
         else (cap_limit or total_est)
     )
     prog_step = 2 if neural_swapper is not None else 10
+    prev_matrix: np.ndarray | None = None
     try:
         while True:
             if cancel is not None and cancel.is_set():
@@ -316,22 +331,42 @@ def _swap_video_stream(
             if not ok:
                 break
             total += 1
-            out_frame, fmeta = _swap_single_video_frame(
-                frame,
-                neural_swapper,
-                neural_source,
-                euro_filter,
-                prepared,
-                blend_mode=blend_mode,
-                smooth_skin=smooth_skin,
-                detect_max_side=detect_max_side,
-                enhance_realism=enhance_realism,
-                boost=boost,
-                enhance=enhance,
-            )
+            if neural_swapper is not None and prev_matrix is not None:
+                out_frame, fmeta = _swap_single_video_frame(
+                    frame,
+                    neural_swapper,
+                    neural_source,
+                    euro_filter,
+                    prepared,
+                    blend_mode=blend_mode,
+                    smooth_skin=smooth_skin,
+                    detect_max_side=detect_max_side,
+                    enhance_realism=enhance_realism,
+                    boost=boost,
+                    enhance=enhance,
+                    prev_matrix=prev_matrix,
+                    sync_expression=sync_expression,
+                )
+            else:
+                out_frame, fmeta = _swap_single_video_frame(
+                    frame,
+                    neural_swapper,
+                    neural_source,
+                    euro_filter,
+                    prepared,
+                    blend_mode=blend_mode,
+                    smooth_skin=smooth_skin,
+                    detect_max_side=detect_max_side,
+                    enhance_realism=enhance_realism,
+                    boost=boost,
+                    enhance=enhance,
+                    sync_expression=sync_expression,
+                )
             if fmeta is not None:
                 with_face += 1
                 swapped_count += 1
+                if not fmeta.get("alignment_fallback") and fmeta.get("alignment_matrix"):
+                    prev_matrix = np.asarray(fmeta["alignment_matrix"], dtype=np.float32)
                 if sample_orig is None:
                     sample_orig = frame
                     sample_swapped = out_frame
@@ -369,6 +404,8 @@ def synthesize_face_swap_video(
     swap_goal: str = "identity",
     boost: int | None = None,
     enhance: bool = False,
+    neutralize_donor: bool = False,
+    sync_expression: bool = False,
     lossless: bool = False,
     max_synth_frames: int | None = None,
     progress_cb: ProgressCB = None,
@@ -392,7 +429,13 @@ def synthesize_face_swap_video(
         raise ValueError("Không đọc được kích thước khung video.")
 
     neural_swapper, neural_source, euro_filter, prepared, def_boost = (
-        _init_video_swap_engine(source_bgr, engine, fps=fps, swap_goal=swap_goal)
+        _init_video_swap_engine(
+            source_bgr,
+            engine,
+            fps=fps,
+            swap_goal=swap_goal,
+            neutralize_donor=neutralize_donor,
+        )
     )
     eff_boost = def_boost if boost is None else int(boost)
     out_req = Path(video_out)
@@ -423,6 +466,7 @@ def synthesize_face_swap_video(
         max_synth_frames=max_synth_frames,
         progress_cb=progress_cb,
         cancel=cancel,
+        sync_expression=sync_expression,
     )
     return {
         **stream_res,
@@ -518,6 +562,16 @@ def _markdown_report(
             f"trôi mốc={_fmt_score(fit.get('drift_px'))} px · "
             f"SSIM nền={_fmt_score(fit.get('ssim'))}"
         )
+        ident_gate = fit.get("identity_ok")
+        if ident_gate is not None:
+            thr = _fmt_score(fit.get("identity_threshold"))
+            gate_txt = (
+                "ĐẠT" if ident_gate else "THẤP — danh tính nguồn không chuyển giao đủ"
+            )
+            lines.append(
+                f"- Cổng danh tính nguồn: {gate_txt} "
+                f"(cos_src {cs_s} so với ngưỡng {thr})"
+            )
     lines.append(
         f"- Bộ dò: {', '.join(payload['methods'])} · "
         f"{payload['max_frames']} khung lấy mẫu"
@@ -742,6 +796,8 @@ def run_video_deepfake_control(
     swap_goal: str = "identity",
     boost: int | None = None,
     enhance: bool = False,
+    neutralize_donor: bool = False,
+    sync_expression: bool = False,
     lossless: bool = False,
     max_synth_frames: int | None = None,
     progress_cb: ProgressCB = None,

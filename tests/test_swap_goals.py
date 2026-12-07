@@ -74,3 +74,36 @@ def test_identity_preset_beats_default_on_live_capture() -> None:
         "preset identity phải khớp nguồn hơn mặc định"
     )
     assert m_i["cos_src"] > 0.70
+
+
+def test_identity_preset_defaults_tps_off(monkeypatch) -> None:
+    """Preset identity mặc định tắt TPS kéo-jaw (đo 64 ca: median 0.7184->0.7844).
+
+    Spy trên swap để bắt kwargs; không cần model thật.
+    """
+    import numpy as np
+
+    import imageguard.evaluation.swap_goals as sgmod
+
+    captured = {}
+
+    class _Stub:
+        def prepare_source(self, donor):
+            return {"embedding": np.zeros((1, 512), np.float32)}
+
+        def swap(self, target, prepared, **kw):
+            captured.update(kw)
+            return target.copy(), {}
+
+    monkeypatch.setattr(sgmod, "build_swapper", lambda goal: (_Stub(), 2))
+    monkeypatch.setattr(sgmod, "measure_identity", lambda *a, **k: None)
+    img = np.zeros((64, 64, 3), np.uint8)
+    sgmod.swap_for_identity(img, img)
+    assert captured.get("nonrigid_align") is False
+    assert captured.get("boost") == 2
+    for key, val in sgmod.DEFAULT_NEURAL_SWAP_KWARGS.items():
+        assert captured.get(key) == val
+    # caller vẫn override được
+    captured.clear()
+    sgmod.swap_for_identity(img, img, nonrigid_align=True)
+    assert captured.get("nonrigid_align") is True
