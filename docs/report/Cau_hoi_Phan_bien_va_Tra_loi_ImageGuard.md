@@ -1,6 +1,6 @@
 # Bộ Câu hỏi Phản biện & Trả lời Chuẩn Xác — Đồ án ImageGuard Forensics
 
-Tổng hợp **18 câu hỏi chuyên sâu** thường gặp trong buổi bảo vệ tiểu luận môn **Xử lý ảnh (PGS.TS. Hoàng Văn Dũng)** kèm câu trả lời ngắn gọn, bám sát công thức toán học và số liệu thực nghiệm đã đo đạc trong báo cáo.
+Tổng hợp **20 câu hỏi chuyên sâu** thường gặp trong buổi bảo vệ tiểu luận môn **Xử lý ảnh (PGS.TS. Hoàng Văn Dũng)** kèm câu trả lời ngắn gọn, bám sát công thức toán học và số liệu thực nghiệm đã đo đạc trong báo cáo.
 
 ---
 
@@ -72,7 +72,7 @@ Tổng hợp **18 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 ### Câu 10. Hợp đồng 5 trạng thái (`Verdict`) trong `fusion.combine()` hoạt động như thế nào và có bao giờ trả kết luận "Thật 100%" không?
 **Trả lời:**
 - Tuyệt đối không. Hợp đồng đầu ra quy định cứng 5 trạng thái: `NOT_APPLICABLE`, `ERROR`, `NO_INDICATION`, `INCONCLUSIVE`, `SUSPICIOUS_INDICATION`.
-- Chỉ nhóm **Detector chính thức** (`copy_move_keypoint`, `copy_move_block`, `deepfake_ml`, `deepfake_screen_coc`, `deepfake_ensemble`) mới được quyền trả `SUSPICIOUS_INDICATION`. Các bộ dò khám phá `AUX_METHODS` (`ela` — gồm cả JPEG Ghost, `exif_audit` — gồm kiểm toán thumbnail/DQT/marker C2PA không chữ ký, `noise_inconsistency`, `noise_local`, `frequency_analysis`, `splicing_cues`, `deepfake_cues`) tối đa chỉ trả `INCONCLUSIVE`. Khi bật tùy chọn xác nhận chéo (`--fusion-policy corroborated` / checkbox GUI), cảnh báo đơn độc từ `copy_move_keypoint` cũng được hạ về `INCONCLUSIVE`. Kết quả `NO_INDICATION` chỉ có nghĩa *chưa thấy dấu hiệu bất thường theo bộ dò đã chọn*, không chứng minh ảnh nguyên bản.
+- Chỉ nhóm **Detector chính thức** (`copy_move_keypoint`, `copy_move_block`, `deepfake_physics`, `deepfake_ml`, `deepfake_screen_coc`, `deepfake_effort`, `deepfake_ensemble`, `splicing_trufor`) mới được quyền trả `SUSPICIOUS_INDICATION`. Các bộ dò khám phá `AUX_METHODS` (`ela` — gồm cả JPEG Ghost, `exif_audit` — gồm kiểm toán thumbnail/DQT/marker C2PA không chữ ký, `noise_inconsistency`, `noise_local`, `frequency_analysis`, `splicing_cues`, `deepfake_cues`) tối đa chỉ trả `INCONCLUSIVE`. Khi bật tùy chọn xác nhận chéo (`--fusion-policy corroborated` / checkbox GUI), cảnh báo đơn độc từ `copy_move_keypoint` cũng được hạ về `INCONCLUSIVE`. Kết quả `NO_INDICATION` chỉ có nghĩa *chưa thấy dấu hiệu bất thường theo bộ dò đã chọn*, không chứng minh ảnh nguyên bản.
 
 ---
 
@@ -89,10 +89,10 @@ Tổng hợp **18 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 
 ---
 
-### Câu 13. Vì sao preset mặc định trên sân khấu là InSwapper-128 (`identity`) chứ không phải HyperSwap-256 (`reconstruction`)?
+### Câu 13. Vì sao trên benchmark chuẩn dùng InSwapper-128 (`identity`), còn đối chứng ảnh/video người dùng cuối trong báo cáo (`ADR-054`) lại chọn `HyperSwap-256 + portrait_p15`?
 **Trả lời:**
-- Cùng 6 cặp (3 mặt nguồn CoC × webcam `dev0` và USB `dev1`), InSwapper-128 boost=2 có `cos_src` cao hơn ở **6/6** ca. Khoảng đã đo: HyperSwap `0,487–0,721`, InSwapper `0,607–0,760` (Δ `+0,039` đến `+0,212`). Phủ mặt rộng hơn (`77–78%`) trong khi nền ngoài mặt chỉ đổi `1–2%`.
-- HyperSwap-256 vẫn nằm ở preset `reconstruction` khi câu hỏi là độ tái tạo self-swap, không phải khớp danh tính nguồn. Self-swap SSIM từng được dùng để chọn HyperSwap; mục tiêu "khớp mặt nguồn" thì số liệu identity thắng.
+- Cùng 6 cặp (3 mặt nguồn CoC × webcam `dev0` và USB `dev1`), `InSwapper-128` boost=2 có `cos_src` cao hơn ở **6/6** ca (`0,607–0,760` so với `HyperSwap` `0,487–0,721`, Δ `+0,039` đến `+0,212`). Do đó khi cần tối đa hóa độ khớp danh tính thô trên benchmark cross-swap, nhóm dùng preset `identity` (`InSwapper-128`).
+- Ngược lại, ở bộ đối chứng người dùng cuối (`Hình 4.4`, `4.7`, `4.8`, `4.9` — `ADR-054`), nhóm dùng **`HyperSwap-256` (`reconstruction`) kết hợp chân dung nam tự nhiên `portrait_p15`** (`cos_src = 0,728–0,740`, `SSIM = 0,991–0,993`) vì cho độ tự nhiên bề mặt da/màu và độ chân thật mắt nhìn cao nhất, đồng thời vẫn bị cả `deepfake_physics` (`0,963–1,000`) và `deepfake_effort` (`0,921–0,995`) bắt trúng **100%** (webcam/USB `6/6` và `4/4`, video MKV `10/10`, MP4 `9/10`).
 
 ### Câu 14. Người đeo kính thì gọng có bị xóa không?
 **Trả lời:**
@@ -135,9 +135,10 @@ Tổng hợp **18 câu hỏi chuyên sâu** thường gặp trong buổi bảo v
 
 ---
 
-### Câu 20. Bản nâng cấp cuối (`ADR-048 → ADR-051`) đã giải quyết lỗ hổng video nén 4:2:0, đa khuôn mặt và cắt ghép ảnh tổng quát (splicing) như thế nào?
+### Câu 20. Đợt nâng cấp SOTA cuối (`ADR-048 → ADR-054`) đã giải quyết lỗ hổng video nén 4:2:0, đa khuôn mặt, cắt ghép tổng quát (`splicing`) và độ tin cậy hệ thống như thế nào?
 **Trả lời:**
-- **Lấp lỗ hổng video 4:2:0 & nén mạng xã hội (`deepfake_effort` — Effort ICML 2025 Spotlight):** Tích hợp ONNX FP16 `models/deepfake_effort_clip_l14.onnx` (CLIP ViT-L/14 SVD trực giao hạng 1, chống răng cưa `INTER_AREA`, quét độc lập tối đa **4 khuôn mặt** và chỉ tô mặt nạ giải phẫu **BiSeNet-19 + heatmap INFERNO** đúng khuôn mặt nghi vấn). Đo thực tế: **Video AUC = `1,0000`** trên 12 clip 4:2:0 webcam, **`JPEG Q60 AUC = 0,9864` (`17/21`)**, và **0/39 FPR (0,00%)** xuyên suốt 4 benchmark; phối hợp phủ quyết chéo cùng `deepfake_physics` trên `VideoDeepfakeScanner` đạt **5/5 video giả, 0/5 video thật báo nhầm**.
-- **Định vị cắt ghép phi khuôn mặt mức pixel (`splicing_trufor` — TruFor CVPR 2023):** Xuất bản ONNX FP16 `models/splicing_trufor.onnx` (CMX SegFormer-B2 + Noiseprint++), đạt **Image AUC = `1,0000`**, **20/20 TPR**, **0/24 FPR** (`fake_thresh = 0,65`) và **Mean Pixel F1 = `0,9910`** trên cắt ghép liên ảnh nén JPEG Q85; đồng thời ghi nhận trung thực giới hạn trên Copy-Move cùng cảm biến (dùng `keypoint`/`block`) và xóa AI LaMa cùng ảnh (dùng `noise_local`).
-- **Tăng tốc đa Execution Provider & Đồng bộ khẩu hình MAR:** `ort_runtime.py` + `neural_swap.py` hỗ trợ **TensorRT FP16 (kèm engine cache)**, **CUDA (`HEURISTIC`)**, **DirectML** (GPU AMD/Intel Windows), **CoreML** và **CPU**; `FaceDancer HQ` đạt `17,15–19,77 FPS`, `HyperSwap 1c` đạt `16,68–16,85 FPS` 720p trên RTX 3060; `expression_sync.py` giảm **`MAR MAE` `-48,7%` (CPU+GPU)** và **`-67,7%` (LivePortrait donor neutralization)**.
+- **Lấp lỗ hổng video 4:2:0 & nén mạng xã hội (`deepfake_effort` — Effort ICML 2025 Spotlight):** Tích hợp ONNX FP16 `models/deepfake_effort_clip_l14.onnx` (CLIP ViT-L/14 SVD trực giao hạng 1, chống răng cưa `INTER_AREA`, quét độc lập tối đa **4 khuôn mặt** và chỉ tô mặt nạ giải phẫu **BiSeNet-19 + heatmap INFERNO** đúng khuôn mặt nghi vấn). Đo thực tế: **Video AUC = `1,0000`** trên 12 clip 4:2:0 webcam, **`JPEG Q60 AUC = 0,9864` (`17/21`)**, và **0/39 FPR (0,00%)** xuyên suốt 4 benchmark; phối hợp phủ quyết chéo cùng `deepfake_physics` trên `VideoDeepfakeScanner` đạt **5/5 video giả, 0/5 video thật báo nhầm**, cùng trích mẫu video `k-of-N` (`ADR-016`) tránh suy diễn từ 1 khung cực trị.
+- **Định vị cắt ghép phi khuôn mặt mức pixel (`splicing_trufor` — TruFor CVPR 2023):** Xuất bản ONNX FP16 `models/splicing_trufor.onnx` (CMX SegFormer-B2 + Noiseprint++, bổ sung chế độ quét `tiled 1:1` giữ nguyên cấu trúc nhiễu cảm biến trên ảnh lớn), đạt **Image AUC = `1,0000`**, **20/20 TPR**, **0/24 FPR** (`fake_thresh = 0,65`) và **Mean Pixel F1 = `0,9910`** (`0,995` trên mẫu đối chứng Hình 4.6/4.11) trên cắt ghép liên ảnh nén JPEG Q85; đồng thời ghi nhận trung thực giới hạn trên Copy-Move cùng cảm biến (dùng `keypoint`/`block`) và xóa AI LaMa cùng ảnh (dùng `noise_local`).
+- **Tăng tốc đa Execution Provider & Đồng bộ khẩu hình MAR:** `ort_runtime.py` + `neural_swap.py` hỗ trợ **TensorRT FP16 (kèm engine cache)**, **CUDA (`HEURISTIC`)**, **DirectML** (GPU AMD/Intel Windows), **CoreML** và **CPU**, kèm `AsyncRealtimeSwapper` và tự động dọn VRAM khi đổi engine (`VRAM eviction`); `FaceDancer HQ` đạt `17,15–19,77 FPS`, `HyperSwap 1c` đạt `16,68–16,85 FPS` 720p trên RTX 3060; `expression_sync.py` giảm **`MAR MAE` `-48,7%` (CPU+GPU)** và **`-67,7%` (LivePortrait donor neutralization)**.
+- **Hoàn thiện Pháp y, Hợp đồng & Kiểm chứng (`ADR-052 → ADR-054`):** Bổ sung **`Corroborated Fusion`** + hợp nhất mặt nạ `fuse_masks()`, mở rộng `exif_audit` (kiểm toán thumbnail, bảng lượng tử DQT, marker C2PA không chữ ký) và **JPEG Ghost** trong `ela`, xuất báo cáo **Markdown và JSON (`ReportService.export_json()`)** từ GUI/CLI, chuẩn hóa bộ kiểm toán **54 ADR** (`2.774 passed, 17 skipped`, 0 lỗi Ruff) cùng bộ đối chứng khép kín chân thực nhất bằng **`HyperSwap-256 + portrait_p15`**.
 - **Hiệu chuẩn xác suất & Cổng thống kê Gates C/E:** `benchmark_calibration.py` và `scripts/eval_forensics_benchmark.py` tính đầy đủ **ECE, Brier Score, Temperature Scaling, Wilson 95% CI, Cluster Bootstrap 95% CI, Pixel F1/IoU** cùng bộ nạp chuẩn `FaceForensics++` / `DFDC` / `WildDeepfake` (giữ ranh giới tôn trọng bản quyền dữ liệu ngoài).
