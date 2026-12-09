@@ -2,7 +2,7 @@
 
 Tài liệu hướng dẫn **trình diễn trực tiếp trước hội đồng** trên **Windows** cho hệ thống **ImageGuard Forensics** (phiên bản hoàn thiện 2026-12-03), bao phủ trọn vẹn: tiền kiểm phần cứng/ONNX, Phòng trình diễn Camera trực tiếp (`LiveDemoStudioDialog`), Đối chứng Video khép kín (`VideoDeepfakeDialog`), Đối chiếu Đa Camera (`deepfake_multicam`), Phân tích pháp y ảnh tĩnh (Deepfake + Copy-Move + Splicing), Lịch sử/Báo cáo, Tab Tăng cường và bộ Q&A bám sát số liệu thực đo.
 
-> **Ranh giới khoa học bắt buộc nêu trước hội đồng:** Ứng dụng chỉ **sàng lọc dấu hiệu kỹ thuật** (`Có dấu hiệu nghi vấn` / `Không thấy dấu hiệu` / `Không đủ bằng chứng`), **không khẳng định ảnh giả** và **không chứng minh ảnh nguyên bản** ([`README.md`](../README.md), [`limitations.md`](limitations.md)). Các kịch bản gắn mặt Deepfake tích hợp sẵn dùng để **tạo đối chứng khép kín** kiểm chứng phản ứng bộ dò — không phải benchmark độ chính xác trên dataset ngoài.
+> Ứng dụng chỉ sàng lọc dấu hiệu kỹ thuật (`Có dấu hiệu nghi vấn` / `Không thấy dấu hiệu` / `Không đủ bằng chứng`), không khẳng định ảnh giả và không chứng minh ảnh nguyên bản ([`README.md`](../README.md), [`limitations.md`](limitations.md)). Các kịch bản gắn mặt Deepfake tích hợp sẵn chỉ dùng để kiểm tra phản ứng của bộ dò trên mẫu đối chứng.
 
 ---
 
@@ -136,7 +136,7 @@ Từ tab **Phân tích**, bấm nút **"Quét video Deepfake…"**.
 
 | Thời gian | Phần trình diễn |
 | --- | --- |
-| 0:00–1:00 | Mở đầu, ranh giới khoa học, kiến trúc đa tầng (`Chay_Demo_Bao_Ve.bat` đã mở sẵn) |
+| 0:00–1:00 | Mở đầu, cách đọc kết quả và kiến trúc đa tầng (`Chay_Demo_Bao_Ve.bat` đã mở sẵn) |
 | 1:00–5:00 | `LiveDemoStudioDialog`: `F8` viewfinder → `F5` Face-Swap (InSwapper-128 + giữ kính + heatmap/diff + Plate) → `F10` Đa Camera ArcFace |
 | 5:00–7:30 | `VideoDeepfakeDialog`: Quét video theo khung + Đối chứng khép kín cấp Video (giới hạn 36 khung, FFV1 lossless, Plate 3 cột) |
 | 7:30–9:30 | Tab Phân tích (`MethodCard` 8 chỉ số vật lý & Ensemble), Lịch sử/Thống kê/Xuất Markdown, Tab Tăng cường (tách khỏi verdict) |

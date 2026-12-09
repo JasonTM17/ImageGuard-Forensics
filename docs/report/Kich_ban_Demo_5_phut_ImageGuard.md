@@ -81,6 +81,31 @@ Nháy đúp **`Chay_Demo_Bao_Ve.bat`** ngay tại thư mục gốc `D:\ImageGuar
 
 ---
 
+## Demo bổ sung: Giám sát họp trực tuyến (khi thầy yêu cầu "ứng dụng meeting")
+
+Nếu hội đồng hỏi trực tiếp kịch bản "một người bật camera với mặt đã bị tráo, phía
+bên kia dùng app desktop để cảnh báo", chạy thêm 2–3 phút:
+
+1. Trước buổi demo, sinh bằng chứng và video mô phỏng:
+   `.\.venv\Scripts\python.exe scripts\demo_meeting_guard.py`
+   → `data/meeting_guard_demo/` (PASS/FAIL + `meeting_demo_deepfake.mp4`).
+2. Mở video `meeting_demo_deepfake.mp4` toàn màn hình (giả lập người tham gia).
+3. Trong ImageGuard: tab **Phân tích** → **Giám sát họp trực tuyến (Deepfake)…**
+   (`Ctrl+Shift+M`) → nguồn **Màn hình cuộc họp** → chọn màn hình → **Bắt đầu**.
+4. Chờ cảnh báo: banner cam, âm báo, bảng theo giây. Dừng → **Mở thư mục bằng chứng**
+   để chỉ JSON/Markdown/PNG.
+5. Nếu muốn mô phỏng đúng "bật camera": dùng OBS virtual camera phát video trên, rồi
+   chọn nguồn **Camera trực tiếp** trong app.
+
+Toàn bộ kịch bản 7 phút, 8 ứng dụng và bản đồ môn Xử lý ảnh:
+[`docs/ung-dung-thuc-tien.md`](../ung-dung-thuc-tien.md) mục 7.
+
+Nếu cần test **Google Meet thật** (bạn phát mặt deepfake qua OBS Virtual Camera,
+máy bên kia dùng app kiểm tra): xem
+[`Huong_dan_Test_Meet_That.md`](Huong_dan_Test_Meet_That.md).
+
+---
+
 ## Xử lý sự cố nhanh nếu xảy ra lúc demo
 
 | Tình huống | Cách xử lý ngay (≤ 5 giây) |

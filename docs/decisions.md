@@ -1428,3 +1428,83 @@ Sau khi nối mạch TruFor tiled và `k-of-N` (`ADR-053`), đợt nâng cấp c
    - Hỗ trợ `async_mask=True` trên `RealtimeFaceSwapper` làm mới `BiSeNet` trên luồng nền qua `_ensure_mask_lock()` (tương thích cả mock `__new__`) và `close(timeout=2.0)` dừng luồng sạch sẽ khi kết thúc.
 5. **Dọn dẹp tệp dư & mã chết:**
    - Xóa thư mục audit tạm `docs/reports/` (12 tệp markdown ngày 05/12), xóa `scripts/live_audit_test.py` không dùng, và gỡ 5 hằng số không tham chiếu (`ERR_TITLE`, `FMT_OVERLAY_MASK`, `FMT_OVERLAY_HEATMAP`, `FMT_OVERLAY_TWIN`, `VIDEO_STATUS_FMT`) trong `src/imageguard/ui/strings.py`.
+
+## ADR-055: Ứng dụng Giám sát họp trực tuyến (Meeting Guard), `FrameAnalyzer` một khung, Virtual Camera cho Meet & hồ sơ ứng dụng
+
+**Ngày:** 2026-12-08 | **Trạng thái:** Đã triển khai; kiểm chứng đích (`tests/test_meeting_guard.py` 9 passed, 15 test meeting/a11y passed, 31 test meeting/a11y/live-demo passed, 37 test video/a11y liên quan passed, Ruff 0 lỗi trên tệp thay đổi)
+
+**Bối cảnh.** Yêu cầu của giảng viên: đồ án phải thể hiện *ứng dụng*, không chỉ thuật toán — cụ thể là kịch bản một người bật camera trong cuộc họp với khuôn mặt đã bị tráo, phía bên kia dùng ứng dụng desktop để nhận cảnh báo dấu hiệu Deepfake. Trước ADR này, app có quét ảnh, quét video, camera trực tiếp và "quay màn hình qua USB", nhưng chưa có chế độ giám sát màn hình/camera cuộc họp liên tục kèm cảnh báo và evidence pack.
+
+**Quyết định.**
+
+1. **`FrameAnalyzer` trong `forensics/video/scan.py`:** tách phần chấm một khung BGR ra khỏi `VideoDeepfakeScanner`, tái dùng đúng `_evaluate_frame_methods`, `deepfake_physics` corroboration và `FrameScanResult`; validate method qua `_validate_specs` dùng chung. Qt-free, giữ method đã nạp để tái dùng qua nhiều khung.
+2. **`MeetingGuardDialog` (tab Phân tích, `Ctrl+Shift+M`):** hai nguồn — *Màn hình cuộc họp* (`QScreen.grabWindow(0)`) và *Camera trực tiếp* (`open_camera_capture`, ưu tiên `CAP_DSHOW`). Mỗi chu kỳ 3–60 giây chấm một khung; worker Qt không chạm widget; analyzer khởi tạo lười trong worker; cảnh báo banner + âm báo + taskbar flash; bảng theo giây; lưu khung nghi vấn/không kết luận + `meeting_guard.json` + `meeting_guard.md` dưới `data/meeting_guard/session-*`.
+3. **Ranh giới hiển thị & xác nhận 2/3:** giữ 5 trạng thái hiện có, không thêm "fake/real"; lần quét nghi vấn đầu chỉ hiện **cảnh báo sớm** (vàng), banner đỏ + âm báo chỉ khi **≥2 trong 3 lần quét gần nhất** vượt ngưỡng (k-of-N tinh thần ADR-016). Lý do: mô phỏng VP9 4:2:0 cho thấy feed thật 300 kbps có 1/8 khung nghi vấn, trong khi feed tráo mặt vẫn 8/8 ở 300–800 kbps. Banner nêu rõ "dấu hiệu cần xác minh qua kênh khác"; privacy note (chỉ chụp khi bật, lưu cục bộ, không ghi âm). JSON ghi `alert_scans` (đã xác nhận) và `suspicious_scans` (mọi khung nghi vấn).
+4. **Đối chứng tái lập `scripts/demo_meeting_guard.py`:** ghép ảnh gốc/ảnh tráo mặt vào khung họp 1280×720, chấm bằng engine thật, xuất plate + JSON/MD + video họp mô phỏng cho virtual camera; tiêu chí PASS = ảnh gốc không `SUSPICIOUS`, ảnh tráo mặt `SUSPICIOUS`.
+5. **Hồ sơ ứng dụng `docs/ung-dung-thuc-tien.md`:** 8 bối cảnh, bản đồ 14 chủ đề môn Xử lý ảnh → sản phẩm, quy trình trước–trong–sau cuộc họp, giới hạn/đạo đức, kịch bản demo 7 phút và Q&A. Kèm `docs/report/Huong_dan_Test_Meet_That.md` hướng dẫn test Google Meet thật bằng OBS Virtual Camera (2 máy/1 máy), README và mục lục tài liệu trỏ tới cả hai.
+6. **Virtual Camera cho Meet (`evaluation/virtual_camera.py`, `LiveDemoStudioDialog`, `scripts/send_deepfake_camera.py`):** `VirtualCameraSender` dùng `pyvirtualcam` phát khung BGR lên **OBS Virtual Camera** (letterbox, đóng sạch); studio có checkbox *Phát lên Virtual Camera cho Meet*, nút một-chạm *Bật Deepfake Camera cho Meet* và nút *Kiểm tra Deepfake bằng model* chấm chính khung đang phát. Script `send_deepfake_camera.py` phát clip deepfake lên virtual camera khi không mở webcam. Đây là phần "gắn" đầu ra của engine vào camera mà Meet nhìn thấy.
+
+**Hệ quả.**
+
+- **Độ trễ có chủ ý:** trên máy đo (CPU, khung 1280×720, Effort + Physics + CoC), lần chấm đầu ~7–8 giây do nạp model; các lần sau ~1,3–1,5 giây. Cảnh báo sớm xuất hiện ~1,5 giây sau khung; cảnh báo đỏ cần 2/3 lần gần nhất nên trễ thêm một chu kỳ (~9,5 giây với chu kỳ 8 giây; ~4,5 giây nếu đặt 3 giây). Đây là đánh đổi hợp lý cho cuộc họp, không phải realtime 30 fps.
+- **Phụ thuộc nền tảng:** `QScreen.grabWindow(0)` hiệu quả trên Windows; nếu ứng dụng họp giữ webcam, dùng nguồn màn hình/camera USB. Không truy cập luồng video gốc của Zoom/Meet/Teams.
+- **Riêng tư:** khuôn mặt là dữ liệu cá nhân; tổ chức triển khai phải có mục đích, thông báo/đồng ý, thời hạn lưu. Ứng dụng không gửi cloud, không nhận diện danh tính.
+- **Không thay thế kết luận:** mọi verdict vẫn là sàng lọc; cần xác minh thủ công và, nếu pháp lý, giám định độc lập.
+
+**Kiểm chứng.**
+
+- `pytest tests/test_meeting_guard.py tests/test_ui_a11y_strings.py -q` → **15 passed** (9 test Meeting Guard + 6 a11y); thêm `tests/test_live_demo_studio.py` → **31 passed**.
+- `pytest tests/test_video_scan.py tests/test_video_deepfake_ui.py tests/test_integrity_strings.py -q` → **37 passed** (không hồi quy do tách `_validate_specs`).
+- `scripts/demo_meeting_guard.py` → **PASS**: ảnh gốc `inconclusive` (Effort 0,5652; Physics 0,0302), ảnh tráo mặt `suspicious_indication` (Effort 0,9616; Physics 0,5500) trên khung họp mô phỏng; thời gian chấm **7,0 giây** (lần đầu, gồm nạp model) và **1,3 giây** (lần sau, analyzer tái dùng).
+- **Mô phỏng Meet/WebRTC bằng ffmpeg VP9 4:2:0 (1280×720):** clip tráo mặt **8/8 khung suspicious** ở 300 kbps và 800 kbps (Effort mean 0,995); clip camera thật **0/8** ở 800 kbps và 1500 kbps (Effort mean 0,45), 300 kbps có 1/8 khung nghi vấn (video `inconclusive`). Đây là mô phỏng nén, không phải đo trực tiếp trên Google Meet/Zoom.
+- **Virtual camera read-back:** phát clip deepfake lên OBS Virtual Camera, đọc lại đúng camera ảo bằng OpenCV (`VideoCapture`), chấm bằng `deepfake_effort` → **`suspicious_indication`, score 0,9943** (`data/meeting_guard_demo/vcam_selfcheck.json`); `tests/test_virtual_camera.py` + `tests/test_live_demo_studio.py` **18 passed**.
+
+## ADR-056: Nguồn "Cửa sổ cuộc họp (Google Meet)" — tự dò cửa sổ họp và chụp bằng PrintWindow(PW_RENDERFULLCONTENT)
+
+**Ngày:** 2026-12-08 | **Trạng thái:** Đã triển khai; kiểm chứng đích (`tests/test_meeting_guard.py` 15 passed, 22 test a11y/live-demo passed, xác thực thật trên cửa sổ Google Meet – Chrome đang mở, Ruff 0 lỗi trên tệp thay đổi)
+
+**Bối cảnh.** Meeting Guard (ADR-055) chỉ có *Màn hình cuộc họp* (chụp toàn màn hình) và *Camera trực tiếp*. Kịch bản trung tâm của đồ án — camera chính trên Google Meet đã bị gắn deepfake qua OBS Virtual Camera, app desktop phải nhận diện ngay trong lúc họp — cần chấm đúng cửa sổ Meet: chụp toàn màn hình buộc người dùng kéo cửa sổ ImageGuard tránh che ô video và dễ lẫn nội dung màn hình khác. Thử nghiệm trên máy thật cho thấy `QScreen.grabWindow(hwnd)` trả khung đen trên cửa sổ trình duyệt tăng tốc GPU (đo trên Chrome: mean 0,0).
+
+**Quyết định.**
+
+1. **`src/imageguard/ui/widgets/window_capture.py`:** dò cửa sổ top-level Windows bằng ctypes (`EnumWindows`, lọc visible/không thu nhỏ/cạnh ≥240px), gắn cờ cửa sổ họp theo tiêu đề ("google meet", "meet.google.com", "zoom meeting", "microsoft teams", "- meet", "meet -"), sắp xếp hai tầng ưu tiên — cửa sổ Meet mở trong trình duyệt (Chrome/Edge/Firefox/Brave/Opera/Vivaldi) trước các cờ yếu; `window_exists(hwnd)` chặn bắt đầu phiên khi cửa sổ đã đóng.
+2. **Chụp bằng `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)` + `GetDIBits` 32bpp top-down → BGR:** cách bắt được nội dung cửa sổ render GPU (đo trên Chrome thật: khung 1938×1158, mean 246,6, std 37,2), thay cho `QScreen.grabWindow` cho khung đen. Cửa sổ đóng/thu nhỏ giữa phiên → lần quét đó trả `None`, banner lỗi và thử lại sau 5 giây (giữ nhịp retry của ADR-055).
+3. **`MeetingGuardDialog` ba nguồn:** thêm *Cửa sổ cuộc họp (Google Meet)* giữa *Màn hình cuộc họp* và *Camera trực tiếp*; combo tự chọn sẵn cửa sổ họp sau khi sắp xếp, nút **↻ Làm mới** để dò lại sau khi vào phòng họp; hint riêng cho từng nguồn; JSON/Markdown phiên ghi thêm `window_title`; không áp mask cửa sổ mình vì chỉ chụp đúng cửa sổ đã chọn.
+4. **Tài liệu:** README và `docs/ung-dung-thuc-tien.md` chuyển "hai nguồn" → "ba nguồn" kèm bảng chọn; `docs/report/Huong_dan_Test_Meet_That.md` hướng dẫn máy B và kịch bản 1 laptop dùng nguồn cửa sổ (Ghim video của tôi cho self-view), thêm 2 dòng xử lý sự cố.
+
+**Hệ quả.**
+
+- Không cần quyền truy cập API của Meet/Zoom/Teams — đây là thu nhận đúng cái người dùng đang nhìn, sau nén của cuộc họp.
+- Phần dò/chụp cửa sổ chỉ chạy trên Windows (`sys.platform == "win32"`); nền khác trả danh sách rỗng/khung `None` và UI gợi ý nguồn màn hình/camera.
+- Cửa sổ chỉ được nhận diện khi tiêu đề chứa tên ứng dụng họp; các cửa sổ khác có chữ "meet" trong tiêu đề (ghi chú, tài liệu) vẫn được gắn cờ nhưng chỉ xếp sau cửa sổ trình duyệt thật nhờ mức ưu tiên hai tầng.
+- Vẫn giữ nguyên ranh giới ADR-055: sàng lọc dấu hiệu, không phán quyết; nguồn đã qua nén/hiển thị nên tín hiệu vật lý cảm biến có thể mất; cảnh báo phải được xác minh qua kênh khác.
+
+**Kiểm chứng.**
+
+- `pytest tests/test_meeting_guard.py -q` → **15 passed**, gồm 5 test mới: matching tiêu đề (Meet/Zoom/Teams/dương tính giả), sắp xếp ưu tiên cửa sổ trình duyệt, phiên nguồn cửa sổ (payload `window:…` + `window_title` + Markdown "Cửa sổ"), nút ↻ Làm mới, chặn bắt đầu khi không có cửa sổ. `pytest tests/test_ui_a11y_strings.py tests/test_live_demo_studio.py -q` → **22 passed**. Ruff 0 lỗi trên 4 tệp thay đổi.
+- **Xác thực thật trên Windows (platform thật, không offscreen):** máy đo đang mở cửa sổ `Google Meet - Google Chrome` → dò 8 cửa sổ, tự chọn đúng cửa sổ Meet (không chọn nhầm cửa sổ khác chứa chữ "Google Meet" nhờ ưu tiên trình duyệt); `PrintWindow(PW_RENDERFULLCONTENT)` chụp khung 1938×1158 không đen (mean 246,6, std 37,2; đối chứng `QScreen.grabWindow` mean 0,0; `PrintWindow` cổ điển flag 0 cũng mean 0,0); engine thật (`deepfake_effort + deepfake_physics + deepfake_screen`) nạp 2,7 giây và chấm khung đó 0,4 giây → `not_applicable`, 0 mặt (đúng vì đang ở trang chủ Meet, chưa vào phòng họp).
+
+## ADR-057: Chất lượng ghép mặt live (XSeg + Laplacian + GFPGAN theo nhịp) & retry dò mặt trên cửa sổ họp
+
+**Ngày:** 2026-12-08 | **Trạng thái:** Đã triển khai; kiểm chứng đích (64 test passed trên 4 file liên quan, Ruff 0 lỗi, đo thật CPU + E2E GUI trên cửa sổ thật)
+
+**Bối cảnh.** Counter-demo: người dùng than "gắn mặt tệ", ảnh chụp cho thấy mặt giả bị lệch/xám và viền cứng — luồng live (mặc định bật "Nhanh") tạo `RealtimeFaceSwapper` với `use_xseg=False, use_laplacian=False`, trong khi class mặc định `use_laplacian=True`; mask ngữ nghĩa XSeg và pha Laplacian (khép biên mượt) bị tắt đúng ở chế độ đang dùng để phát lên Meet. Đồng thời Meeting Guard quét cửa sổ Meet báo "0 mặt" nếu ô video nhỏ vì `detect_faces_details` downscale về cạnh 1280 trước khi dò.
+
+**Quyết định.**
+
+1. **Luồng live luôn bật XSeg + Laplacian:** `_get_realtime_swapper` nay truyền `use_xseg=True, use_laplacian=True`. Đo CPU (1280×720, HyperSwap-256, donor p15): hai cờ này gần như miễn phí (~0,7 s/swap, mask cache sẵn) — lệch bbox mặt sau ghép 0,5–2 px, LAB vùng mặt khớp (Δ≈0). Ảnh so sánh: `data/live_swap_compare/` (1=cũ, 4=mới).
+2. **GFPGAN 1.4 theo nhịp, không phải mỗi khung:** `RealtimeFaceSwapper` thêm `restore` + `restore_every` (mặc định 3 ở studio qua checkbox "Phục hồi mặt (GFPGAN)"); `_should_restore()` luôn phục hồi lần swap đầu rồi cách nhịp. Trên CPU GFPGAN ~3 s/lần nên chạy mỗi 3 lần → trung bình ~1,7 s/swap, tracker-compositor vẫn giữ hình mượt; meta có cờ `restored` (cả nhánh gate-reject). `_gfpgan_restore` fail-closed (thiếu model/lỗi → trả frame gốc).
+3. **Retry dò mặt khi quét cửa sổ họp:** `detect_faces_details(..., upscale_retry=True)` — lượt đầu không thấy mặt thì dò lại ở cap gấp đôi (tối đa 2560); `FrameAnalyzer` bật sẵn. Khi khung hoàn toàn không có mặt, thêm warning có hướng dẫn ("ghim/phóng to ô video hoặc kiểm tra đúng cửa sổ/nguồn") vào banner và cột Ghi chú; `MEETING_GUARD_NO_FACE` cũng nêu cách xử lý.
+
+**Hệ quả.**
+
+- Trên CPU, mặt ghép nay khít viền + khớp màu + được GFPGAN làm nét định kỳ; trên GPU (TensorRT/DirectML) các bước còn rẻ hơn nhiều.
+- Ảnh chụp F5/F9 và pipeline đầy đủ không đổi (vốn đã có enhance GFPGAN + expression sync).
+- Live view vẫn mượt nhờ compositor: nền full-fps camera, mặt warp theo mốc hiện tại; nếu đầu quay quá nhanh (jump > 0,45 × khoảng cách 2 mắt) thì giữ khung gốc thay vì dán sai — tránh "ma l cô" khi vật thể chuyển động nhanh.
+- Lưu ý triển khai: để tránh "ma kép" (ảnh của bạn), nên dùng checkbox **"Phát lên Virtual Camera cho Meet"** của app thay vì OBS Window Capture chụp cả cửa sổ app (có thể bắt cả preview đang chuyển tiếp).
+
+**Kiểm chứng.**
+
+- `pytest tests/test_realtime_swap.py tests/test_live_demo_studio.py tests/test_meeting_guard.py tests/test_ui_a11y_strings.py -q` → **64 passed**; Ruff 0 lỗi trên các tệp thay đổi.
+- Đo thật CPU: base 764 ms, xseg-only 624 ms, lap-only 719 ms, restore-only 3797 ms, xseg+lap 1579 ms; cấu hình live cuối (xseg+lap, restore mỗi 3 lần): [629, 4087, 785, 711, 4348, 675] ms.
+- E2E GUI thật (cửa sổ phát `webcam_face_deepfake.mp4` với tiêu đề dạng Meet): Meeting Guard tự chọn đúng cửa sổ, quét đầu chọn được mặt (Effort 0,9954, CoC 0,9594, verdict `suspicious_indication`, lưu evidence PNG); clip mẫu có mặt ở 10/10 khung.

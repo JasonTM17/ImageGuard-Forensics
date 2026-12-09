@@ -248,3 +248,37 @@ ingest; `ingest watch` lặp lại hạn mức đó ở mỗi lần quét.
 ## Kiểm chứng camera thật
 
 `PYTHONPATH=src python scripts/validate_camera_burst.py --device 0` chạy một live negative control và một frozen positive control trong thư mục tạm tự xoá. Output chỉ là JSON số/digest, không lưu ảnh hoặc database; kết quả dùng để kiểm tra pipeline, không phải accuracy cohort.
+
+## Gắn mặt Deepfake vào Meet (Virtual Camera)
+
+Mở **Phòng trình diễn trực tiếp** (`Ctrl+Shift+D`) → chọn **Khuôn mặt nguồn** →
+tick **Gắn Deepfake trực tiếp lên khung Camera** + **Phát lên Virtual Camera cho
+Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, chọn camera
+**OBS Virtual Camera**.
+
+- Nút **Kiểm tra Deepfake bằng model** chấm chính khung đang phát (`deepfake_effort
+  + deepfake_physics`) và hiện verdict/scores ngay trong studio.
+- Nếu chưa cài backend: `.\.venv\Scripts\pip install -e ".[virtualcam]"` và kiểm tra
+  bằng `python scripts\send_deepfake_camera.py --probe`.
+- Phát clip có sẵn (không cần webcam): `python scripts\send_deepfake_camera.py`.
+- Meet đang giữ **Integrated Webcam**? Đổi Meet sang **OBS Virtual Camera** trước,
+  rồi mới bật camera trực tiếp trong app.
+
+## Giám sát họp trực tuyến (Meeting Guard)
+
+Mở tab **Phân tích** → **Giám sát họp trực tuyến (Deepfake)…** (`Ctrl+Shift+M`).
+Chọn nguồn **Màn hình cuộc họp** (chụp cửa sổ Zoom/Meet/Teams) hoặc **Camera trực
+tiếp** (webcam/USB/virtual camera), chọn đúng màn hình/camera, đặt chu kỳ quét
+3–60 giây rồi bấm **Bắt đầu giám sát**.
+
+- Mỗi chu kỳ chấm một khung bằng `deepfake_effort + deepfake_physics +
+  deepfake_screen`; cảnh báo sớm (vàng) khi 1 khung nghi vấn, banner đỏ + âm báo khi
+  2/3 lần quét gần nhất vượt ngưỡng; bảng ghi từng lần quét.
+- Khi dừng, bằng chứng nằm trong `data/meeting_guard/session-*/` gồm
+  `meeting_guard.json`, `meeting_guard.md` và ảnh khung trong `frames/`.
+- Nếu ứng dụng họp đang giữ webcam, dùng nguồn **Màn hình cuộc họp** hoặc camera
+  USB/virtual camera. Cửa sổ giám sát luôn nổi trên cùng và tự che vùng của nó
+  trên ảnh đem chấm.
+- Kết quả chỉ là **dấu hiệu cần xác minh**, không khẳng định người trong cuộc họp
+  là AI. Quy trình xử lý khi có cảnh báo và kịch bản demo:
+  [`ung-dung-thuc-tien.md`](ung-dung-thuc-tien.md).

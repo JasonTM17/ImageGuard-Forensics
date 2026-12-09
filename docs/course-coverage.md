@@ -373,7 +373,7 @@ Registry method: `src/imageguard/forensics/registry.py`.
 ## Điểm cần nói thật khi trình bày
 
 1. **SIFT/ORB** lấy từ OpenCV (`detectors.py`); phần “đồ án IP” nằm ở matching, RANSAC, mask, luật verdict và block DCT tự viết — không nhầm với implement SIFT gốc.
-2. Công cụ chỉ báo **dấu hiệu nghi vấn**, không khẳng định ảnh giả / nguyên bản (README, phần ranh giới khoa học).
+2. Công cụ chỉ báo **dấu hiệu nghi vấn**, không khẳng định ảnh giả / nguyên bản (xem phần giới thiệu trong README).
 3. Số trên cohort **103 cặp CASIA đã sàng lọc** (README, *Giới hạn đã đo*):
    - **Keypoint:** ảnh chỉnh — 94 suspicious (9 FN); 9 INCONCLUSIVE trên ảnh chỉnh; ảnh gốc — 22 FP suspicious; **59 INCONCLUSIVE** (trong 81 hàng nonsuspicious theo confusion).
    - **Block:** ảnh chỉnh — 37 suspicious (66 không suspicious); 3 INCONCLUSIVE; ảnh gốc — **0 FP suspicious**; 0 INCONCLUSIVE.

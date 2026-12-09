@@ -2,9 +2,46 @@
 
 Ứng dụng **desktop** (Python + PySide6) phân tích **dấu hiệu nghi vấn** trên ảnh số, luồng thu nhận đa camera và **file video**. Trọng tâm: phát hiện copy-move (keypoint SIFT/ORB, block DCT), ELA cho JPEG, các tín hiệu phụ (noise/local-MAD, tần số, splicing), phát hiện dấu hiệu Deepfake/AI 6 trụ cột hỗ trợ Dual-Camera Cross-Sensor, **cue ảnh sinh bởi AI (phổ lưới upsampling, dốc phổ, nhiễu dư)**, **quét Deepfake từng khung trên video kèm cảnh báo mốc thời gian**, thu nhận trực tiếp từ Webcam/USB/IoT Camera kèm chẩn đoán quang học, module Khôi phục & Hiệu chuẩn Camera (Super-Resolution, Match Histogram, lọc tần số FFT), fusion verdict 5 trạng thái thận trọng và khung đánh giá có seed cố định.
 
-> **Ranh giới khoa học:** Công cụ chỉ báo *dấu hiệu có thể liên quan tới chỉnh sửa copy-move hoặc bất thường nén/metadata* — **không** khẳng định ảnh giả, **không** chứng minh ảnh nguyên bản. ELA/EXIF/noise là bằng chứng khám phá; khi không đủ tín hiệu, verdict là `INCONCLUSIVE`. Báo cáo tổng hợp mang tính *gợi ý điều tra*, không thay thế phân tích chuyên gia.
+> Công cụ chỉ báo *dấu hiệu có thể liên quan tới chỉnh sửa copy-move hoặc bất thường nén/metadata*, không khẳng định ảnh giả hay chứng minh ảnh nguyên bản. ELA/EXIF/noise là bằng chứng khám phá. Khi không đủ tín hiệu, kết quả là `INCONCLUSIVE`. Báo cáo tổng hợp mang tính *gợi ý điều tra*, không thay thế phân tích chuyên gia.
 
 Báo cáo cuối kỳ chính thức: [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx).
+
+### Ứng dụng thực tiễn: Giám sát họp trực tuyến (Meeting Guard — 12/2026)
+
+Kịch bản trung tâm của đồ án: một người tham gia cuộc họp bật camera với khuôn mặt
+đã bị tráo (face-swap); phía bên kia mở **Giám sát họp trực tuyến** trên ứng dụng
+desktop để nhận cảnh báo dấu hiệu Deepfake kèm bằng chứng. Cùng một engine, bốn bề
+mặt: ảnh tĩnh, file video, camera trực tiếp và màn hình cuộc họp.
+
+- **Ba nguồn:** **Cửa sổ cuộc họp (Google Meet)** — tự dò cửa sổ Google Meet/Zoom/Teams
+  theo tiêu đề, chọn sẵn cửa sổ họp và chỉ chụp đúng cửa sổ đó bằng
+  `PrintWindow(PW_RENDERFULLCONTENT)` (bắt được cả cửa sổ trình duyệt tăng tốc GPU,
+  nơi `QScreen.grabWindow` cho khung đen); *Màn hình cuộc họp* (chụp toàn màn hình
+  đang hiển thị cuộc họp); hoặc *Camera trực tiếp* (webcam/USB/virtual camera — OBS
+  Virtual Camera cho phép mở song song để tự kiểm tra luồng camera chính). Mỗi chu
+  kỳ 3–60 giây chấm một khung bằng `deepfake_effort + deepfake_physics +
+  deepfake_screen`; cảnh báo sớm khi 1 khung nghi vấn, cảnh báo đỏ + âm báo khi 2/3
+  lần quét gần nhất vượt ngưỡng; có bảng theo giây và evidence pack JSON/Markdown/PNG
+  trong `data/meeting_guard/`.
+- **Nút:** *Giám sát họp trực tuyến (Deepfake)…* trên tab Phân tích (`Ctrl+Shift+M`).
+- **Một click để trình diễn:** `Chay_Demo_Meeting.bat` tự sinh video mô phỏng, mở video
+  và mở GUI; sau đó bấm `Ctrl+Shift+M` → chọn nguồn → *Bắt đầu giám sát*.
+- **Đối chứng tái lập:** `python scripts\demo_meeting_guard.py` — ghép ảnh gốc/ảnh
+  tráo mặt vào khung họp mô phỏng, chấm bằng engine thật, in `PASS/FAIL` và xuất
+  `data/meeting_guard_demo/` (ảnh gốc: `inconclusive`, Effort 0,5652; ảnh tráo mặt:
+  `suspicious_indication`, Effort 0,9616).
+- **Test Google Meet thật (OBS Virtual Camera, 1–2 máy):**
+  [`docs/report/Huong_dan_Test_Meet_That.md`](docs/report/Huong_dan_Test_Meet_That.md).
+- **Gắn mặt Deepfake vào Meet:** `Ctrl+Shift+D` → chọn **Khuôn mặt nguồn** →
+  **Bật Deepfake Camera cho Meet** (tự phát lên OBS Virtual Camera) → trong Meet chọn
+  **OBS Virtual Camera** → **Kiểm tra Deepfake bằng model**. Hoặc phát clip có sẵn:
+  `python scripts\send_deepfake_camera.py`.
+- **Toàn bộ ứng dụng, 8 bối cảnh, bản đồ môn Xử lý ảnh và kịch bản demo 7 phút:**
+  [`docs/ung-dung-thuc-tien.md`](docs/ung-dung-thuc-tien.md).
+
+> Cảnh báo chỉ là **dấu hiệu kỹ thuật** trên một khung; không khẳng định người trong
+> cuộc họp là AI. Luôn xác minh qua kênh liên lạc khác trước khi chuyển tiền.
+
 
 ### Nâng cấp chuyên sâu SOTA 2025–2026 (12/2026 — ADR-040 → ADR-054)
 
@@ -181,6 +218,10 @@ python -m venv .venv
 
 # Kiểm tra phần cứng Camera USB/Webcam + ONNX & chạy GUI trình diễn một chạm
 .\Chay_Demo_Bao_Ve.bat
+# Một chạm cho kịch bản "bật camera trong meeting": mở video mô phỏng + GUI
+.\Chay_Demo_Meeting.bat
+# Một chạm: phát clip Deepfake 24 fps lên OBS Virtual Camera cho Meet
+.\Chay_Deepfake_Meet.bat
 # hoặc chạy smoke test khép kín camera thật trước khi lên trình bày:
 .\.venv\Scripts\python.exe scripts\demo_preflight.py --smoke-live --camera 0
 ```
@@ -218,6 +259,8 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | Tài liệu | Nội dung |
 | --- | --- |
 | [`docs/user-guide.md`](docs/user-guide.md) | Vận hành GUI/CLI, verdict, Enhance, ingest |
+| [`docs/ung-dung-thuc-tien.md`](docs/ung-dung-thuc-tien.md) | Ứng dụng thực tiễn, Giám sát họp trực tuyến, 8 bối cảnh, bản đồ môn Xử lý ảnh & kịch bản demo 7 phút |
+| [`docs/report/Huong_dan_Test_Meet_That.md`](docs/report/Huong_dan_Test_Meet_That.md) | Test Google Meet thật: một bên phát mặt Deepfake qua OBS Virtual Camera, bên kia dùng ImageGuard kiểm tra |
 | [`docs/camera-dialog.md`](docs/camera-dialog.md) | Luồng hộp thoại camera, worker và hủy thao tác |
 | [`docs/ui-design.md`](docs/ui-design.md) | Tab, worker, overlay, wording |
 | [`docs/architecture.md`](docs/architecture.md) | Layer, data flow, cây thư mục |
@@ -237,7 +280,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/evaluation-methodology.md`](docs/evaluation-methodology.md) | Metric R1–R5, runner |
 | [`docs/deepfake-evaluation.md`](docs/deepfake-evaluation.md) | Manifest, huấn luyện DIP, grouped CV, test, coverage và chống rò rỉ dữ liệu |
 | [`docs/third-party-models.md`](docs/third-party-models.md) | Danh mục đầy đủ model ONNX/PyTorch (Effort ICML 2025, SBI, GenConViT, CoC, HyperSwap 1c, FaceDancer, LivePortrait), SHA-256 & licence |
-| [`docs/decisions.md`](docs/decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-054) kèm số liệu đo thực nghiệm |
+| [`docs/decisions.md`](docs/decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-055) kèm số liệu đo thực nghiệm |
 | [`docs/deepfake-generalization-research.md`](docs/deepfake-generalization-research.md) | Nghiên cứu tổng quát hóa Deepfake (SBI, Effort, domain shift & Promotion Gate) |
 | [`docs/video-deepfake-scan.md`](docs/video-deepfake-scan.md) | Quét Deepfake từng khung trên video: CLI/GUI, contract JSON, luật verdict |
 | [`docs/aigen-calibration.md`](docs/aigen-calibration.md) | Hiệu chuẩn `aigen_cues` trên bộ ảnh thật/sinh có nhãn: AUC, Youden, operating point; không tự sửa YAML |
@@ -254,7 +297,7 @@ Chi tiết GUI, lịch sử, xuất Markdown: [`docs/user-guide.md`](docs/user-g
 | [`docs/keypoint-calibration-study.md`](docs/keypoint-calibration-study.md) | Nghiên cứu offline false-cue keypoint (không đổi ngưỡng shipped) |
 | [`docs/reading-list.md`](docs/reading-list.md) | Tài liệu tham khảo |
 | [`docs/course-coverage.md`](docs/course-coverage.md) | Bản đồ đối chiếu thuật toán → mã nguồn, kiểm thử |
-| [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx) | Báo cáo cuối kỳ hoàn chỉnh (35 trang, hệ Tiếng Việt HCMUTE) |
+| [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.docx) | Báo cáo cuối kỳ chính thức (tiếng Việt) |
 | [`docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.pdf`](docs/report/Bao_cao_cuoi_ky_ImageGuard_Forensics.pdf) | Bản PDF xuất đồng bộ từ file Word báo cáo cuối kỳ |
 | [`docs/report/Slide_Bao_cao_ImageGuard_Forensics.pptx`](docs/report/Slide_Bao_cao_ImageGuard_Forensics.pptx) | Bộ slide thuyết trình bảo vệ đồ án |
 | [`docs/report/Kich_ban_Demo_5_phut_ImageGuard.md`](docs/report/Kich_ban_Demo_5_phut_ImageGuard.md) | Kịch bản trình diễn trực tiếp 5 phút (Camera USB & Deepfake) |

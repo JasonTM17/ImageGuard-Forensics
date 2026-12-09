@@ -91,6 +91,7 @@ src/imageguard/
                widgets/  image_canvas.py verdict_panel.py colorbar.py
                          batch_folder_dialog.py camera_dialog.py
                          video_deepfake_dialog.py live_demo_dialog.py
+                         meeting_guard_dialog.py
 configs/thresholds.yaml
 tests/
 docs/      xem README.md — chỉ mục đầy đủ
