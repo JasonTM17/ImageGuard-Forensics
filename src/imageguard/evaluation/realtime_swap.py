@@ -41,6 +41,7 @@ import numpy as np
 
 from imageguard.evaluation.face_swap_demo import laplacian_pyramid_blend
 from imageguard.evaluation.neural_swap import (
+    ALIGN_MAX_REPROJ_PX,
     NeuralFaceSwapper,
     OneEuroLandmarkFilter,
     _align_face,
@@ -55,9 +56,12 @@ from imageguard.evaluation.neural_swap import (
     _run_facedancer,
     _run_hyperswap,
     _run_inswapper,
+    _taper_laplacian_below_face,
     _warp_crop_roi_bounds,
     align_face_gated,
+    enhance_face,
     facedancer_available,
+    gfpgan_available,
     hyperswap_available,
     neural_swap_error,
 )
@@ -491,6 +495,55 @@ class RealtimeStats:
         return 1000.0 / self.avg_swap_ms if self.avg_swap_ms > 0 else 0.0
 
 
+def _gfpgan_restore(
+    swapped: np.ndarray, pts: np.ndarray, ref_bgr: np.ndarray
+) -> tuple[np.ndarray, bool]:
+    """GFPGAN 1.4 phục hồi chi tiết mặt sau khi ghép; trả ``(frame, False)`` nếu thiếu model/lỗi.
+
+    ``pts`` là 5 điểm mốc YuNet (đúng tham số của ``enhance_face``); ``ref_bgr`` là
+    khung camera gốc — dùng làm tham chiếu màu để mặt ghép không bị ám xám.
+    """
+    if not gfpgan_available():
+        return swapped, False
+    try:
+        out, ok = enhance_face(
+            swapped, np.asarray(pts, dtype=np.float32), blend=0.62, target_ref_bgr=ref_bgr
+        )
+        return np.ascontiguousarray(out), bool(ok)
+    except Exception:  # noqa: BLE001 - phục hồi là tuỳ chọn, không phá luồng live
+        return swapped, False
+
+
+def _reapply_glasses_rim(
+    swapped: np.ndarray,
+    ref_bgr: np.ndarray,
+    mat: np.ndarray,
+    rim_mask: np.ndarray,
+) -> np.ndarray:
+    """Khôi phục lại vành gọng kính gốc sau khi GFPGAN làm nét (tránh mờ/mất gọng)."""
+    if swapped.shape[:2] != ref_bgr.shape[:2]:
+        return swapped
+    inv = cv2.invertAffineTransform(mat)
+    h, w = swapped.shape[:2]
+    bounds = _warp_crop_roi_bounds(rim_mask.shape[0], rim_mask.shape[1], inv, (h, w), 8)
+    if bounds is None:
+        return swapped
+    x0, y0, x1, y1 = bounds
+    rw, rh = x1 - x0, y1 - y0
+    inv_roi = inv.copy()
+    inv_roi[0, 2] -= float(x0)
+    inv_roi[1, 2] -= float(y0)
+    warped_rim = cv2.warpAffine(rim_mask, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR)
+    soft_rim = np.clip(cv2.GaussianBlur(warped_rim, (0, 0), 0.85), 0.0, 1.0)
+    if float(np.max(soft_rim)) <= 0.05:
+        return swapped
+    out = swapped.copy()
+    out[y0:y1, x0:x1] = cv2.blendLinear(
+        ref_bgr[y0:y1, x0:x1], swapped[y0:y1, x0:x1], soft_rim, 1.0 - soft_rim
+    )
+    return out
+
+
 class RealtimeFaceSwapper:
     """Gắn mặt nguồn vào khung camera với nhịp cập nhật nhanh nhất có thể trên CPU.
 
@@ -513,6 +566,9 @@ class RealtimeFaceSwapper:
         use_laplacian: bool = True,
         detect_max_side: int = DETECT_MAX_SIDE,
         async_mask: bool = False,
+        restore: bool = False,
+        restore_every: int = 1,
+        max_reproj_px: float = ALIGN_MAX_REPROJ_PX,
     ) -> None:
         if model not in {"hyperswap", "inswapper", "facedancer"}:
             raise ValueError(f"model không hỗ trợ: {model!r}")
@@ -553,9 +609,15 @@ class RealtimeFaceSwapper:
         self._prev_mask_full: np.ndarray | None = None
         self._prev_bbox: tuple[int, int, int, int] | None = None
         self._prev_face_id: int | None = None
+        self._prev_occ: float | None = None
         self.stats = RealtimeStats()
         self._lock = threading.Lock()
         self._async_mask = bool(async_mask)
+        self._restore = bool(restore)
+        self._restore_every = max(1, int(restore_every))
+        self._max_reproj_px = float(max_reproj_px)
+        self._swap_index = 0
+        self._mask_gen = 0
         self._mask_lock = threading.Lock()
         self._mask_thread: threading.Thread | None = None
         self._mask_closing = False
@@ -579,7 +641,9 @@ class RealtimeFaceSwapper:
     # ----------------------------------------------------------------- public
     def reset(self) -> None:
         self._filter.reset()
-        self._mask_cache = None
+        with self._ensure_mask_lock():
+            self._mask_gen = getattr(self, "_mask_gen", 0) + 1
+            self._mask_cache = None
         self._frames_since_mask = 0
         self._prev_pts = None
         self._tracker.reset()
@@ -589,11 +653,16 @@ class RealtimeFaceSwapper:
         self._prev_mask_full = None
         self._prev_bbox = None
         self._prev_face_id = None
+        self._prev_occ = None
+        self._last_filter_ts: float | None = None
         self.stats = RealtimeStats()
 
     def _reset_face_lost(self) -> None:
         """Mất mặt: xoá state theo khung. Dùng ``getattr`` để an toàn với các
         đối tượng dựng tay không qua ``__init__`` (back-compat với caller cũ)."""
+        with self._ensure_mask_lock():
+            self._mask_gen = getattr(self, "_mask_gen", 0) + 1
+            self._mask_cache = None
         tracker = getattr(self, "_tracker", None)
         if tracker is not None:
             tracker.reset()
@@ -605,6 +674,8 @@ class RealtimeFaceSwapper:
         self._prev_mask_full = None
         self._prev_bbox = None
         self._prev_face_id = None
+        self._prev_occ = None
+        self._last_filter_ts = None
 
     def swap(self, frame_bgr: np.ndarray) -> tuple[np.ndarray | None, dict[str, Any]]:
         """Trả ``(frame đã gắn mặt, meta)``; ``(None, meta)`` nếu không có mặt
@@ -627,7 +698,12 @@ class RealtimeFaceSwapper:
                 self._reset_face_lost()
                 return None, {"face": False, "ms": 0.0}
             bbox, conf, pts = det
-            pts_f = self._filter.filter(np.asarray(pts, dtype=np.float32))
+            raw_pts = np.asarray(pts, dtype=np.float32)
+            prev_f_ts = getattr(self, "_last_filter_ts", None)
+            if prev_f_ts is not None and (t0 - prev_f_ts) >= 0.35:
+                self._filter.reset()
+            self._last_filter_ts = t0
+            pts_f = self._filter.filter(raw_pts)
             jumped = self._jumped(pts_f)
             face_id = self._tracker.update(bbox)
             prev_face_id = getattr(self, "_prev_face_id", None)
@@ -662,6 +738,21 @@ class RealtimeFaceSwapper:
                     )
                 gate_mask = sub_m
             gate_ok, yaw_deg, occ_frac, gate_reason = frame_gate(pts_f, bbox, gate_mask)
+            # W5 (12/2026): proxy occlusion đo trên mask composite có nền ~0,45
+            # (cao hơn ngưỡng tuyệt đối 0,40) nên khung hợp lệ vẫn bị từ chối.
+            # Chuyển sang ngưỡng TƯƠNG ĐỐI: chỉ từ chối khi occlusion nhảy vọt
+            # so với khung liền trước (tay/vật che đột ngột); khung đầu vẫn
+            # fail-closed như cũ.
+            prev_occ = getattr(self, "_prev_occ", None)
+            if (
+                not gate_ok
+                and "occlusion" in gate_reason
+                and prev_occ is not None
+                and occ_frac <= prev_occ + 0.25
+            ):
+                gate_ok = True
+                gate_reason = "ok"
+            self._prev_occ = float(occ_frac)
             if not gate_ok:
                 # Từ chối có kiểm soát: giữ _prev_mask_full khi cùng mặt bị từ chối
                 # tạm thời (yaw/occlusion); chỉ xoá khi tracking lỗi/degenerate.
@@ -680,6 +771,7 @@ class RealtimeFaceSwapper:
                     "face_id": face_id,
                     "bbox": [int(v) for v in bbox],
                     "ms": round(ms, 1),
+                    "restored": False,
                 }
             model_name = getattr(self, "_model", "hyperswap")
             boost = int(getattr(self, "_boost", 1))
@@ -698,6 +790,9 @@ class RealtimeFaceSwapper:
                         pts_f,
                         dst_tpl,
                         size,
+                        max_reproj_px=float(
+                            getattr(self, "_max_reproj_px", ALIGN_MAX_REPROJ_PX)
+                        ),
                         prev_matrix=self._prev_good_mat if reuse_ok else None,
                     )
                     if align_meta.get("alignment_used_prev"):
@@ -800,6 +895,14 @@ class RealtimeFaceSwapper:
                 rim_mask=rim if has_rim else None,
                 use_laplacian=bool(getattr(self, "_use_laplacian", True)),
             )
+            restored = False
+            if self._should_restore():
+                # GFPGAN 1.4 phục hồi chi tiết da/mắt của generator 256px —
+                # mặt ghép không còn mờ/xám; tham chiếu màu lấy từ khung gốc.
+                # Trên CPU mỗi lần ~3s nên mặc định chạy theo nhịp restore_every.
+                swapped, restored = _gfpgan_restore(swapped, pts_f, frame_bgr)
+                if restored and has_rim and rim is not None:
+                    swapped = _reapply_glasses_rim(swapped, frame_bgr, mat, rim)
             self._prev_mask_full = maskf_full
             self._prev_bbox = bbox
             self._prev_face_id = face_id
@@ -821,11 +924,29 @@ class RealtimeFaceSwapper:
                 "occlusion_frac": round(float(occ_frac), 3),
                 "landmarks": np.asarray(pts_f, dtype=np.float32).tolist(),
                 "maskf": maskf_full,
+                "face_crop": face_bgr,
+                "crop_mat": mat,
+                "crop_mask": maskf,
+                "crop_rim": rim if has_rim else None,
                 "glasses_rim": has_rim,
                 "mask_cached": self._mask_cache is not None,
+                "restored": restored,
                 **align_meta,
                 "lab_stats": [[round(float(v), 2) for v in row] for row in lab_stats],
             }
+
+    def _should_restore(self) -> bool:
+        """Quyết định lần swap này có chạy GFPGAN không (theo nhịp ``restore_every``).
+
+        Lần swap đầu luôn phục hồi để người dùng thấy ngay chất lượng; sau đó
+        cách nhau ``restore_every`` lần (ví dụ 3) để giữ nhịp live trên CPU.
+        Dùng ``getattr`` để các instance dựng bằng ``__new__`` (test) vẫn an toàn.
+        """
+        if not getattr(self, "_restore", False):
+            return False
+        self._swap_index = getattr(self, "_swap_index", 0) + 1
+        every = max(1, int(getattr(self, "_restore_every", 1)))
+        return self._swap_index == 1 or self._swap_index % every == 0
 
     # ---------------------------------------------------------------- internal
     @staticmethod
@@ -887,6 +1008,7 @@ class RealtimeFaceSwapper:
                             if eye_centers_512 is not None
                             else None
                         )
+                        mask_gen_now = getattr(self, "_mask_gen", 0)
 
                         def _bg_parse() -> None:
                             try:
@@ -902,7 +1024,11 @@ class RealtimeFaceSwapper:
                                 )
                                 if sem is not None:
                                     with mask_lock:
-                                        if not getattr(self, "_mask_closing", False):
+                                        if (
+                                            not getattr(self, "_mask_closing", False)
+                                            and getattr(self, "_mask_gen", 0)
+                                            == mask_gen_now
+                                        ):
                                             self._mask_cache = {
                                                 "mask": sem,
                                                 "pure_skin": pure_skin,
@@ -1021,7 +1147,26 @@ class RealtimeFaceSwapper:
         else:
             mask_roi = np.clip(cv2.GaussianBlur(mask_roi, (0, 0), sigma), 0.0, 1.0)
         if use_laplacian:
-            blended_roi = laplacian_pyramid_blend(roi_frame, warped_roi, mask_roi, levels=2)
+            if min(rw, rh) >= 256:
+                # W5 (12/2026): pha Laplacian trên lưới 1/2 rồi nội suy lại — biên
+                # mask là thành phần tần số thấp nên chất lượng biên gần như không
+                # đổi, chi phí giảm ~4 lần (đo cProfile 64 ms → ~16 ms mỗi swap).
+                hw, hh = max(64, rw // 2), max(64, rh // 2)
+                roi_h = cv2.resize(roi_frame, (hw, hh), interpolation=cv2.INTER_AREA)
+                warp_h = cv2.resize(warped_roi, (hw, hh), interpolation=cv2.INTER_AREA)
+                mask_h = cv2.resize(mask_roi, (hw, hh), interpolation=cv2.INTER_AREA)
+                blend_h = laplacian_pyramid_blend(roi_h, warp_h, mask_h, levels=2)
+                blend_h = _taper_laplacian_below_face(roi_h, blend_h, mask_h, width=sigma)
+                blended_roi = cv2.resize(
+                    blend_h, (rw, rh), interpolation=cv2.INTER_LINEAR
+                )
+            else:
+                blended_roi = laplacian_pyramid_blend(
+                    roi_frame, warped_roi, mask_roi, levels=2
+                )
+                blended_roi = _taper_laplacian_below_face(
+                    roi_frame, blended_roi, mask_roi, width=2.0 * sigma
+                )
             if rim_mask is not None:
                 warped_rim = cv2.warpAffine(rim_mask, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR)
                 soft_rim = np.clip(cv2.GaussianBlur(warped_rim, (0, 0), 0.85), 0.0, 1.0)

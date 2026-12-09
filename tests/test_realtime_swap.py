@@ -677,3 +677,119 @@ def test_realtime_syncs_pure_skin_and_avoids_redundant_bgr2lab(monkeypatch) -> N
         np.full((4, 4, 3), (150, 170, 190), dtype=np.uint8), cv2.COLOR_BGR2LAB
     )
     assert float(meta["lab_stats"][0][0]) > float(expected_lab[0, 0, 0]) - 25.0
+
+
+def test_should_restore_cadence() -> None:
+    """Nhịp GFPGAN: lần đầu luôn phục hồi, sau đó mỗi restore_every lần."""
+    sw = RealtimeFaceSwapper.__new__(RealtimeFaceSwapper)
+    sw._restore = True
+    sw._restore_every = 3
+    sw._swap_index = 0
+    assert [sw._should_restore() for _ in range(7)] == [
+        True, False, True, False, False, True, False,
+    ]  # idx 1, 3, 6
+
+    sw2 = RealtimeFaceSwapper.__new__(RealtimeFaceSwapper)
+    sw2._restore = False
+    assert [sw2._should_restore() for _ in range(3)] == [False, False, False]
+
+    # Instance dựng bằng __new__ không có _restore (test cũ) vẫn an toàn.
+    sw3 = RealtimeFaceSwapper.__new__(RealtimeFaceSwapper)
+    assert sw3._should_restore() is False
+
+
+def test_gfpgan_restore_gate(monkeypatch) -> None:
+    """_gfpgan_restore fail-closed: thiếu model hoặc lỗi enhance đều trả frame gốc."""
+    frame = np.zeros((64, 64, 3), np.uint8)
+    pts = np.zeros((5, 2), np.float32)
+
+    monkeypatch.setattr(mod, "gfpgan_available", lambda: False)
+    out, ok = mod._gfpgan_restore(frame, pts, frame)
+    assert ok is False and out is frame
+
+    monkeypatch.setattr(mod, "gfpgan_available", lambda: True)
+    monkeypatch.setattr(
+        mod, "enhance_face", lambda *a, **k: (np.full_like(frame, 7), True)
+    )
+    out, ok = mod._gfpgan_restore(frame, pts, frame)
+    assert ok is True and float(out.mean()) == 7.0
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(mod, "enhance_face", _boom)
+    out, ok = mod._gfpgan_restore(frame, pts, frame)
+    assert ok is False and out is frame
+
+
+def test_swap_applies_restore_on_cadence(monkeypatch) -> None:
+    """swap() gọi GFPGAN đúng nhịp và ghi cờ 'restored' vào meta (generator fake)."""
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (
+            aligned.copy(),
+            np.ones(aligned.shape[:2], np.float32),
+        ),
+    )
+    calls: list[int] = []
+
+    def fake_restore(swapped, _pts, _ref):
+        calls.append(1)
+        return swapped, True
+
+    monkeypatch.setattr(mod, "_gfpgan_restore", fake_restore)
+    frame = np.zeros((240, 320, 3), np.uint8)
+    cv2.circle(frame, (160, 120), 70, (150, 160, 170), -1)
+    sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
+    sw._restore = True
+    sw._restore_every = 2
+    sw._swap_index = 0
+    metas = [sw.swap(frame)[1] for _ in range(4)]
+    assert all(m.get("swapped") for m in metas)
+    assert [m.get("restored") for m in metas] == [True, True, False, True]  # idx 1, 2, 4
+    assert len(calls) == 3
+    # Clean crop metadata exported for FaceTrackerCompositor
+    assert isinstance(metas[0].get("face_crop"), np.ndarray)
+    assert isinstance(metas[0].get("crop_mat"), np.ndarray)
+    assert isinstance(metas[0].get("crop_mask"), np.ndarray)
+
+
+def test_swap_reapplies_glasses_rim_after_gfpgan(monkeypatch) -> None:
+    """Khi GFPGAN làm mờ/xoá gọng kính trên frame đã ghép, rim gốc phải được khôi phục lại."""
+    from imageguard.evaluation import neural_swap as ns
+
+    sem = np.ones((256, 256), dtype=np.float32)
+    rim = np.zeros((256, 256), dtype=np.float32)
+    rim[90:105, 80:176] = 1.0
+    monkeypatch.setattr(
+        ns,
+        "_parse_crop_semantics",
+        lambda *_a, **_k: (sem.copy(), None, None, rim.copy()),
+    )
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (
+            np.full(aligned.shape, 200, dtype=np.uint8),
+            np.ones(aligned.shape[:2], np.float32),
+        ),
+    )
+
+    def fake_restore(swapped, _pts, _ref):
+        # Giả lập GFPGAN làm trắng xoá cả vùng gọng kính
+        return np.full_like(swapped, 210), True
+
+    monkeypatch.setattr(mod, "_gfpgan_restore", fake_restore)
+    frame = np.full((240, 320, 3), 20, dtype=np.uint8)
+    sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
+    sw._restore = True
+    sw._restore_every = 1
+    sw._swap_index = 0
+    out, meta = sw.swap(frame)
+    assert out is not None and meta["restored"] is True and meta["glasses_rim"] is True
+    # Vùng mắt/kính quanh (160, 102) có pixel được kéo về frame gốc tối (20) thay vì trắng 210
+    assert float(out[95:115, 130:190].min()) < 100.0

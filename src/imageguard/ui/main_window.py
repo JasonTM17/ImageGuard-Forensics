@@ -6,7 +6,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent
-from PySide6.QtWidgets import QMainWindow, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QLabel,
+    QMainWindow,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from imageguard.services.analysis_service import AnalysisService
 from imageguard.services.history_service import HistoryService
@@ -56,6 +63,23 @@ class MainWindow(QMainWindow):
 
         self.tabs.currentChanged.connect(_refresh)
         lay.addWidget(self.tabs, 1)
+        credits_divider = QFrame(central)
+        credits_divider.setFrameShape(QFrame.Shape.HLine)
+        lay.addWidget(credits_divider)
+        credits = QWidget(central)
+        credits_layout = QVBoxLayout(credits)
+        credits_layout.setContentsMargins(12, 4, 12, 8)
+        credits_layout.setSpacing(2)
+        self.project_topic = QLabel(strings.PROJECT_TOPIC, credits)
+        self.project_topic.setWordWrap(True)
+        topic_font = self.project_topic.font()
+        topic_font.setBold(True)
+        self.project_topic.setFont(topic_font)
+        credits_layout.addWidget(self.project_topic)
+        self.project_team = QLabel(strings.PROJECT_TEAM, credits)
+        self.project_team.setWordWrap(True)
+        credits_layout.addWidget(self.project_team)
+        lay.addWidget(credits)
 
     def _jobs_running(self) -> bool:
         # A result can already be queued while QRunnable.run is still returning.

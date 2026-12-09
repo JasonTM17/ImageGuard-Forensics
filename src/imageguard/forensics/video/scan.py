@@ -558,22 +558,10 @@ def _advance_triplet_capture(
     )
 
 
-def _validate_scan_request(
-    p: Path,
+def _validate_specs(
     chosen: list[str] | tuple[str, ...] | None,
-    cfg: ThresholdSet,
 ) -> tuple[list[str], list[str]] | ErrorResult:
-    """Kiểm tra file video hợp lệ, danh sách method và khả năng tải model ONNX."""
-    if not p.is_file():
-        return _err(ErrorCode.PATH_INVALID, f"Không phải file tồn tại: {p.name}")
-    max_bytes = cfg.limit("max_file_bytes", limits.MAX_FILE_BYTES)
-    if p.stat().st_size > max_bytes:
-        return _err(
-            ErrorCode.FILE_TOO_LARGE,
-            f"Video vượt giới hạn {max_bytes} bytes: {p.name}",
-            limit=max_bytes,
-        )
-
+    """Chuẩn hóa danh sách method và auto-degrade model ONNX chưa sẵn sàng."""
     methods_seq = DEFAULT_VIDEO_METHODS if chosen is None else chosen
     specs = [s for s in methods_seq if s]
     unknown = [s for s in specs if s not in METHOD_SPECS]
@@ -611,6 +599,24 @@ def _validate_scan_request(
             skipped=degraded,
         )
     return specs, degraded
+
+
+def _validate_scan_request(
+    p: Path,
+    chosen: list[str] | tuple[str, ...] | None,
+    cfg: ThresholdSet,
+) -> tuple[list[str], list[str]] | ErrorResult:
+    """Kiểm tra file video hợp lệ, danh sách method và khả năng tải model ONNX."""
+    if not p.is_file():
+        return _err(ErrorCode.PATH_INVALID, f"Không phải file tồn tại: {p.name}")
+    max_bytes = cfg.limit("max_file_bytes", limits.MAX_FILE_BYTES)
+    if p.stat().st_size > max_bytes:
+        return _err(
+            ErrorCode.FILE_TOO_LARGE,
+            f"Video vượt giới hạn {max_bytes} bytes: {p.name}",
+            limit=max_bytes,
+        )
+    return _validate_specs(chosen)
 
 
 def _pick_sharpest_candidate(
@@ -1510,6 +1516,107 @@ class VideoDeepfakeScanner:
             return int(self.cfg.value("deepfake_ml", "detect_max_side"))
         except KeyError:
             return 1280
+
+
+class FrameAnalyzer:
+    """Chấm một khung BGR đơn lẻ bằng cùng pipeline bộ dò của video — Qt-free.
+
+    Dùng cho ảnh chụp màn hình cuộc họp, khung camera hoặc ảnh tĩnh. Instance giữ
+    method đã nạp và tái dùng qua nhiều khung; không ghi đĩa, không phụ thuộc Qt.
+    """
+
+    def __init__(
+        self,
+        methods: list[str] | tuple[str, ...] | None = None,
+        cfg: ThresholdSet | None = None,
+    ) -> None:
+        self.cfg = cfg or load_thresholds()
+        validated = _validate_specs(methods)
+        if isinstance(validated, ErrorResult):
+            # Lỗi cấu hình method/model, không phải kiểu dữ liệu đầu vào.
+            raise RuntimeError(validated.message)  # noqa: TRY004
+        self.methods, self.degraded = validated
+        self._instances: list[tuple[str, Any]] = [
+            (spec, load_method(spec)) for spec in self.methods
+        ]
+
+    def analyze(
+        self,
+        frame: np.ndarray,
+        *,
+        frame_index: int = 0,
+        timestamp_s: float = 0.0,
+        source_name: str = "frame",
+        cancel: threading.Event | None = None,
+    ) -> FrameScanResult:
+        """Phân tích một khung; trả ``FrameScanResult`` hoặc raise ``ValueError``."""
+        if (
+            not isinstance(frame, np.ndarray)
+            or frame.ndim != 3
+            or frame.shape[2] != 3
+            or frame.size == 0
+        ):
+            raise ValueError("khung không hợp lệ — cần ndarray BGR HxWx3")
+
+        doc = _frame_document(frame, frame_index, source_name)
+        warnings: list[str] = []
+        try:
+            faces = detect_faces_details(
+                frame,
+                detect_max_side=self._detect_max_side(),
+                max_faces=4,
+                upscale_retry=True,
+            )
+            face_boxes = [box for box, _conf, _pts in faces]
+        except Exception:  # noqa: BLE001 - thiếu YuNet: vẫn chấm bằng method khác
+            face_boxes = []
+            warnings.append("YuNet không khả dụng — không đếm được mặt trên khung")
+        if not face_boxes and not warnings:
+            # Gợi ý hành động thay vì im lặng "0 mặt" — người dùng họp trực
+            # tuyến thường gặp khi ô video quá nhỏ hoặc chọn nhầm cửa sổ.
+            warnings.append(
+                "không thấy mặt nào trên khung — ghim/phóng to ô video hoặc "
+                "kiểm tra đúng cửa sổ/nguồn cuộc họp"
+            )
+
+        outcomes, method_warnings, verdict, _d, _c, _cancelled, _aborted = (
+            _evaluate_frame_methods(
+                doc,
+                frame_index,
+                self._ts(timestamp_s),
+                self._instances,
+                self.cfg,
+                cancel,
+            )
+        )
+        if not face_boxes and all(
+            o.verdict in {Verdict.NOT_APPLICABLE, Verdict.ERROR} for o in outcomes
+        ):
+            verdict = Verdict.NOT_APPLICABLE
+        h, w = frame.shape[:2]
+        return FrameScanResult(
+            frame_index=frame_index,
+            timestamp_s=timestamp_s,
+            frame_sha256=doc.sha256,
+            width=w,
+            height=h,
+            face_count=len(face_boxes),
+            face_boxes=face_boxes,
+            outcomes=outcomes,
+            warnings=warnings + method_warnings,
+            verdict=verdict,
+            sharpness=_frame_sharpness(frame),
+        )
+
+    def _detect_max_side(self) -> int:
+        try:
+            return int(self.cfg.value("deepfake_ml", "detect_max_side"))
+        except KeyError:
+            return 1280
+
+    @staticmethod
+    def _ts(timestamp_s: float) -> str:
+        return f"{timestamp_s:.1f}".replace(".", ",")
 
 
 def video_scan_report_to_dict(report: VideoScanReport) -> dict[str, Any]:

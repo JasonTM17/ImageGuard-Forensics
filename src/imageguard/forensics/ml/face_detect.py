@@ -177,16 +177,10 @@ def _detector(width: int, height: int) -> Any:
     )
 
 
-def detect_faces_details(
-    bgr: np.ndarray,
-    detect_max_side: int = DETECT_MAX_SIDE,
-    max_faces: int = 4,
+def _detect_once(
+    bgr: np.ndarray, detect_max_side: int, max_faces: int
 ) -> list[tuple[tuple[int, int, int, int], float, np.ndarray]]:
-    """Trả danh sách tối đa ``max_faces`` mặt hợp lệ, xếp theo diện tích thấy được giảm dần.
-
-    Mặt đầu tiên ``[0]`` luôn khớp hoàn toàn kết quả của ``detect_primary_face_details``
-    (giữ nguyên tie-breaking ``(-area, original_index)``).
-    """
+    """Một lượt dò YuNet: downscale theo ``detect_max_side`` rồi map bbox về ảnh gốc."""
     if max_faces < 1:
         return []
     h, w = bgr.shape[:2]
@@ -226,6 +220,28 @@ def detect_faces_details(
         )
         results.append((rect, float(row[14]), ordered))
     return results
+
+
+def detect_faces_details(
+    bgr: np.ndarray,
+    detect_max_side: int = DETECT_MAX_SIDE,
+    max_faces: int = 4,
+    upscale_retry: bool = False,
+) -> list[tuple[tuple[int, int, int, int], float, np.ndarray]]:
+    """Trả danh sách tối đa ``max_faces`` mặt hợp lệ, xếp theo diện tích thấy được giảm dần.
+
+    Mặt đầu tiên ``[0]`` luôn khớp hoàn toàn kết quả của ``detect_primary_face_details``
+    (giữ nguyên tie-breaking ``(-area, original_index)``).
+
+    ``upscale_retry=True``: nếu lượt đầu không thấy mặt nào, dò lại một lượt với
+    cap cạnh gấp đôi — ô video nhỏ trong cửa sổ họp lớn làm mặt bị thu nhỏ quá
+    mức sau bước downscale; lượt hai giữ nguyên toạ độ ảnh gốc nên caller dùng
+    được ngay.
+    """
+    faces = _detect_once(bgr, detect_max_side, max_faces)
+    if faces or not upscale_retry:
+        return faces
+    return _detect_once(bgr, min(2560, detect_max_side * 2), max_faces)
 
 
 def detect_primary_face_details(

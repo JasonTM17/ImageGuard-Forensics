@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -35,6 +36,9 @@ def build_services(db_path=None, artifacts_root=None):
 
 
 def main(initial_image: Path | str | None = None) -> int:
+    # W5 (12/2026): GUI ưu tiên EP GPU cho pipeline swap khi sẵn có; "auto"
+    # tự hạ về CPU khi không có CUDA/DML/CoreML. CLI giữ mặc định cpu xác định.
+    os.environ.setdefault("IMAGEGUARD_SWAP_PROVIDER", "auto")
     app = QApplication.instance() or QApplication(sys.argv)
     analysis, history = build_services()
     w = MainWindow(analysis, history)

@@ -1,6 +1,7 @@
 """Video forensics — quét deepfake từng khung trên file video."""
 
 from imageguard.forensics.video.scan import (
+    FrameAnalyzer,
     FrameScanResult,
     MethodOutcome,
     VideoDeepfakeScanner,
@@ -9,6 +10,7 @@ from imageguard.forensics.video.scan import (
 )
 
 __all__ = [
+    "FrameAnalyzer",
     "FrameScanResult",
     "MethodOutcome",
     "VideoDeepfakeScanner",

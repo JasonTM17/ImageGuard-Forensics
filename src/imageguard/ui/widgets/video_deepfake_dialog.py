@@ -577,7 +577,7 @@ class VideoDeepfakeDialog(QDialog):
         for label, path in list_demo_source_faces():
             self.cmb_donor.addItem(label, str(path))
         donor_row.addWidget(self.cmb_donor, 1)
-        self.btn_pick_donor = QPushButton("Chọn tệp…")
+        self.btn_pick_donor = QPushButton("Chọn ảnh nguồn…")
         self.btn_pick_donor.clicked.connect(self._browse_control_donor)
         donor_row.addWidget(self.btn_pick_donor)
         right.addLayout(donor_row)

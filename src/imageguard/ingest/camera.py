@@ -47,7 +47,7 @@ def _validate_non_negative_int(value: int, name: str, minimum: int = 0) -> int:
 
 
 def _configure_hd_capture(cap: object, width: int = 1280, height: int = 720) -> None:
-    """Thử yêu cầu MJPG + HD (1280×720) để tránh vỡ pixel; an toàn với mock."""
+    """Thử yêu cầu MJPG + HD (1280×720) + buffer nhỏ để tránh trễ khung; an toàn với mock."""
     set_prop = getattr(cap, "set", None)
     if not callable(set_prop):
         return
@@ -56,6 +56,8 @@ def _configure_hd_capture(cap: object, width: int = 1280, height: int = 720) -> 
         set_prop(cv2.CAP_PROP_FOURCC, mjpg)
         set_prop(cv2.CAP_PROP_FRAME_WIDTH, int(width))
         set_prop(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+        if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
+            set_prop(cv2.CAP_PROP_BUFFERSIZE, 1)
     except Exception:
         logging.getLogger(__name__).debug("cấu hình HD capture bỏ qua", exc_info=True)
 
@@ -76,6 +78,11 @@ def _open_capture(device_index: int, *, hd: bool = True):
     if hd and getattr(cap, "isOpened", lambda: False)():
         _configure_hd_capture(cap)
     return cap
+
+
+def open_camera_capture(device_index: int, *, hd: bool = True):
+    """Mở ``cv2.VideoCapture`` cho camera cục bộ (public wrapper cho UI)."""
+    return _open_capture(int(device_index), hd=hd)
 
 
 def _is_valid_bgr_frame(candidate: object) -> bool:

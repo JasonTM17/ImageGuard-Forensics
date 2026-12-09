@@ -157,6 +157,14 @@ class AnalyzeScreen(QWidget):
         demo_row.addWidget(self.btn_batch_folder, 1)
         rl.addLayout(demo_row)
 
+        meeting_row = QHBoxLayout()
+        self.btn_meeting_guard = QPushButton(strings.BTN_MEETING_GUARD)
+        self.btn_meeting_guard.setToolTip("Phím tắt: Ctrl+Shift+M")
+        apply_a11y(self.btn_meeting_guard, strings.A11Y_MEETING_GUARD)
+        self.btn_meeting_guard.clicked.connect(self._open_meeting_guard)
+        meeting_row.addWidget(self.btn_meeting_guard, 1)
+        rl.addLayout(meeting_row)
+
         ref_row = QHBoxLayout()
         self.btn_set_ref = QPushButton(strings.ANALYZE_BTN_SET_REFERENCE)
         apply_a11y(self.btn_set_ref, strings.ANALYZE_BTN_SET_REFERENCE)
@@ -390,6 +398,14 @@ class AnalyzeScreen(QWidget):
         self._sc_live_demo.activated.connect(
             lambda: self._open_live_demo() if self.btn_live_demo.isEnabled() else None
         )
+        self._sc_meeting_guard = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
+        self._sc_meeting_guard.activated.connect(
+            lambda: (
+                self._open_meeting_guard()
+                if self.btn_meeting_guard.isEnabled()
+                else None
+            )
+        )
         self._sc_camera = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
         self._sc_camera.activated.connect(
             lambda: self._capture_camera() if self.btn_camera.isEnabled() else None
@@ -546,6 +562,15 @@ class AnalyzeScreen(QWidget):
         from imageguard.ui.widgets.video_deepfake_dialog import VideoDeepfakeDialog
 
         dlg = VideoDeepfakeDialog(self._svc.cfg, self)
+        dlg.exec()
+
+    def _open_meeting_guard(self) -> None:
+        if self._worker is not None:
+            self._show_busy_open()
+            return
+        from imageguard.ui.widgets.meeting_guard_dialog import MeetingGuardDialog
+
+        dlg = MeetingGuardDialog(self._svc.cfg, self)
         dlg.exec()
 
     def _apply_method_preset(self, method_specs: list[str]) -> None:
@@ -722,6 +747,7 @@ class AnalyzeScreen(QWidget):
         self.btn_video.setEnabled(not running)
         self.btn_demo_sample.setEnabled(not running)
         self.btn_live_demo.setEnabled(not running)
+        self.btn_meeting_guard.setEnabled(not running)
         self.btn_batch_folder.setEnabled(not running)
         self.btn_preset_default.setEnabled(not running)
         self.btn_preset_camera.setEnabled(not running)

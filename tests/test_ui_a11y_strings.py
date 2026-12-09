@@ -27,6 +27,22 @@ def _assert_named(widget, expected: str) -> None:
     assert widget.accessibleName() == expected
 
 
+def test_project_credits_visible_when_switching_tabs(qtbot, services):
+    from imageguard.ui.main_window import MainWindow
+
+    window = MainWindow(*services)
+    qtbot.addWidget(window)
+    window.resize(840, 640)
+    window.show()
+    assert window.project_topic.text() == strings.PROJECT_TOPIC
+    assert window.project_team.text() == strings.PROJECT_TEAM
+    window.tabs.setCurrentWidget(window.settings)
+    for label in (window.project_topic, window.project_team):
+        assert label.isVisible()
+        assert label.wordWrap()
+        assert label.height() >= label.heightForWidth(label.width())
+
+
 def test_analyze_interactive_accessible_names(qtbot, services):
     from imageguard.ui.main_window import MainWindow
 
@@ -39,6 +55,7 @@ def test_analyze_interactive_accessible_names(qtbot, services):
     _assert_named(a.btn_cancel, strings.A11Y_ANALYZE_CANCEL)
     _assert_named(a.progress, strings.A11Y_ANALYZE_PROGRESS)
     _assert_named(a.overlay_box, strings.A11Y_ANALYZE_OVERLAY)
+    _assert_named(a.btn_meeting_guard, strings.A11Y_MEETING_GUARD)
     _assert_named(a.canvas, strings.A11Y_CANVAS)
     assert a.canvas.focusPolicy() == Qt.FocusPolicy.StrongFocus
 

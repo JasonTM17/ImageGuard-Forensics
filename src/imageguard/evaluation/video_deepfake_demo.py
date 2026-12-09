@@ -37,6 +37,10 @@ from imageguard.evaluation.face_swap_demo import (
     render_before_after_comparison_plate,
     synthesize_face_swap_prepared,
 )
+from imageguard.evaluation.synth_disclosure import (
+    apply_deepfake_disclosure,
+    disclosure_metadata,
+)
 from imageguard.forensics.ml.face_detect import yunet_integrity_error
 from imageguard.forensics.video import VideoDeepfakeScanner, VideoScanReport
 from imageguard.ui.strings import VERDICT_LABEL
@@ -371,7 +375,7 @@ def _swap_video_stream(
                     sample_orig = frame
                     sample_swapped = out_frame
                     sample_meta = fmeta
-            writer.write(out_frame)
+            writer.write(apply_deepfake_disclosure(out_frame))
             _emit_stream_progress(progress_cb, total, target_est, prog_step)
     finally:
         cap.release()
@@ -917,6 +921,7 @@ def run_video_deepfake_control(
             "fake_video_sha256": fake_leg.video_sha256,
         },
         "legs": [_leg_to_dict(leg) for leg in legs],
+        "synthetic_disclosure": disclosure_metadata(),
         "disclaimer": CONTROL_DISCLAIMER,
     }
     _write_video_control_artifacts(

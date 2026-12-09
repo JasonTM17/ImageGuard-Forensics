@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -67,6 +68,7 @@ def resolve_camera_index(preferred: int, available: list[int]) -> tuple[int, boo
     return avail[0], True
 
 
+@lru_cache(maxsize=4)
 def _hud_font(size: int = 14) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     for p in (
         Path("C:/Windows/Fonts/segoeui.ttf"),

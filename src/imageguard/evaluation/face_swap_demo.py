@@ -557,6 +557,12 @@ def _collect_sources_from_root(
         root / "deepfake-coc-pilot" / "case-04.png",
     )
     add_fn("CoC Deepfake mẫu (case-03)", root / "deepfake-coc-pilot" / "case-03.png")
+    sources_dir = root / "demo_output" / "sources"
+    if sources_dir.is_dir():
+        add_fn("Chân dung sắc nét (portrait_p15)", sources_dir / "portrait_p15.jpg")
+        for p in sorted(sources_dir.glob("*")):
+            if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                add_fn(f"Chân dung mẫu ({p.stem})", p)
     for p in sorted((root / "deepfake_real_samples").glob("*")):
         if p.suffix.lower() in {".png", ".jpg", ".jpeg"}:
             add_fn(f"Deepfake thực tế ({p.stem})", p)
@@ -897,6 +903,10 @@ def render_before_after_comparison_plate(
     metric_bars: list[tuple[str, float | None, float | None]] | None = None,
 ) -> np.ndarray:
     """Dựng ảnh đối chiếu 2 hoặc 3 cột (gốc | gắn mặt | bản đồ pháp y) tiếng Việt."""
+    from imageguard.evaluation.synth_disclosure import apply_deepfake_disclosure
+
+    # Sản phẩm trình bày: nửa ảnh ghép luôn mang nhãn công bố deepfake.
+    swapped_bgr = apply_deepfake_disclosure(swapped_bgr)
     rich_mode = any(
         x is not None for x in (donor_bgr, heatmap, fit_metrics, metric_bars)
     )

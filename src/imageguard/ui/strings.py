@@ -6,6 +6,13 @@ Nguyên tắc wording: nói "dấu hiệu", không nói "kết luận"; KHÔNG d
 """
 
 APP_TITLE = "ImageGuard Forensics"
+PROJECT_TOPIC = (
+    "Xây dựng hệ thống phát hiện và định vị dấu hiệu giả mạo ảnh số kết hợp "
+    "xử lý ảnh cổ điển và sàng lọc đa camera"
+)
+PROJECT_TEAM = (
+    "Nhóm thực hiện gồm Nguyễn Tiến Sơn, Trần Thị Ngọc Quyên và Trương Gia Kiệt"
+)
 
 ENHANCE_BANNER = (
     "Ảnh đã tăng cường bằng thuật toán hoặc mô hình AI. Đây là bản xem, "
@@ -83,7 +90,7 @@ DEMO_FACESWAP_DESC = (
 DEMO_FACESWAP_TARGET_LBL = "Ảnh đích (Webcam/ảnh gốc):"
 DEMO_FACESWAP_SOURCE_LBL = "Ảnh mặt nguồn (Deepfake):"
 DEMO_FACESWAP_BLEND_LBL = "Kiểu ghép mặt:"
-DEMO_FACESWAP_BTN_BROWSE = "Chọn tệp…"
+DEMO_FACESWAP_BTN_BROWSE = "Chọn ảnh nguồn…"
 DEMO_FACESWAP_ERR_EMPTY = "Vui lòng chọn đầy đủ cả tệp ảnh đích và ảnh mặt nguồn."
 
 BTN_PRESET_DEFAULT = "Mặc định (3)"
@@ -329,7 +336,7 @@ CAMERA_BTN_LIVE_STOP = "Dừng xem trực tiếp"
 CAMERA_LIVE_IDLE = "Chế độ xem trực tiếp đã tắt."
 CAMERA_LIVE_RUNNING = "Đang phát xem trực tiếp từ camera ({fps:.1f} FPS)…"
 
-BTN_LIVE_DEMO = "Trình diễn trực tiếp (Camera & Deepfake)…"
+BTN_LIVE_DEMO = "Trình diễn trực tiếp (Camera, Deepfake)…"
 A11Y_LIVE_DEMO = "Mở phòng trình diễn trực tiếp Camera và gắn mặt Deepfake"
 LIVE_DEMO_TITLE = "Phòng trình diễn trực tiếp — Camera USB & Đối chứng Deepfake"
 LIVE_DEMO_START = "Bật Camera trực tiếp"
@@ -371,6 +378,92 @@ LIVE_DEMO_BURST_LEG_FMT = (
     "dev {idx}: gốc {a}/{na} ({pa}) vs deepfake {b}/{nb} ({pb}) khung nghi vấn"
 )
 LIVE_DEMO_BURST_STATUS_FMT = "Burst đối chứng: {legs}"
+
+# --- Giám sát họp trực tuyến (Meeting Guard) ---
+BTN_MEETING_GUARD = "Giám sát họp trực tuyến (Deepfake)…"
+A11Y_MEETING_GUARD = (
+    "Mở giám sát họp trực tuyến: chụp cửa sổ, màn hình hoặc camera định kỳ và "
+    "cảnh báo dấu hiệu Deepfake"
+)
+MEETING_GUARD_TITLE = "Giám sát họp trực tuyến — cảnh báo dấu hiệu Deepfake"
+MEETING_GUARD_START = "Bắt đầu giám sát"
+MEETING_GUARD_STOP = "Dừng giám sát"
+MEETING_GUARD_SOURCE = "Nguồn"
+MEETING_GUARD_SOURCE_SCREEN = "Màn hình cuộc họp"
+MEETING_GUARD_SOURCE_WINDOW = "Cửa sổ cuộc họp (Google Meet)"
+MEETING_GUARD_SOURCE_CAMERA = "Camera trực tiếp"
+MEETING_GUARD_SCREEN = "Màn hình"
+MEETING_GUARD_WINDOW = "Cửa sổ"
+MEETING_GUARD_CAMERA = "Camera"
+MEETING_GUARD_WINDOW_REFRESH = "↻ Làm mới"
+MEETING_GUARD_WINDOW_TAG = "  · họp trực tuyến"
+MEETING_GUARD_WINDOW_HINT = (
+    "Tự dò cửa sổ Google Meet/Zoom/Teams theo tiêu đề và chọn sẵn cửa sổ họp. "
+    "Vào họp xong bấm ↻ Làm mới. Chỉ chụp đúng cửa sổ đã chọn nên ImageGuard "
+    "không che ô video và không dính nội dung màn hình khác."
+)
+MEETING_GUARD_ERR_NO_WINDOW = (
+    "Không tìm thấy cửa sổ cuộc họp — mở Google Meet trong trình duyệt rồi bấm "
+    "↻ Làm mới, hoặc chọn nguồn Màn hình cuộc họp."
+)
+MEETING_GUARD_INTERVAL = "Chu kỳ quét (giây)"
+MEETING_GUARD_METHODS = "Bộ dò"
+MEETING_GUARD_SAVE = "Lưu khung nghi vấn"
+MEETING_GUARD_BEEP = "Âm báo khi có cảnh báo"
+MEETING_GUARD_OPEN_FOLDER = "Mở thư mục bằng chứng"
+MEETING_GUARD_COL_INDEX = "#"
+MEETING_GUARD_COL_TIME = "Giây"
+MEETING_GUARD_COL_VERDICT = "Kết luận"
+MEETING_GUARD_COL_SCORE = "Điểm"
+MEETING_GUARD_COL_NOTE = "Ghi chú"
+MEETING_GUARD_IDLE = (
+    "Chưa giám sát. Chọn cửa sổ, màn hình hoặc camera rồi bấm Bắt đầu giám sát."
+)
+MEETING_GUARD_RUNNING = "Đang giám sát — lần quét đầu tiên đang chạy…"
+MEETING_GUARD_SCANNING = "Đang chấm khung hình…"
+MEETING_GUARD_ALERT_FMT = (
+    "CẢNH BÁO: dấu hiệu Deepfake được xác nhận — {n} lần cảnh báo. "
+    "Xác minh người tham gia qua kênh khác trước khi làm theo yêu cầu."
+)
+MEETING_GUARD_EARLY_FMT = (
+    "Có dấu hiệu nghi vấn ({n}/3 lần quét gần nhất) — cần thêm một lần quét "
+    "để xác nhận."
+)
+MEETING_GUARD_INCONCLUSIVE = "Không đủ bằng chứng ở lần quét gần nhất — không kết luận."
+MEETING_GUARD_CLEAN = "Không thấy dấu hiệu ở lần quét gần nhất."
+MEETING_GUARD_NO_FACE = (
+    "Không thấy khuôn mặt ở lần quét gần nhất — ghim/phóng to ô video hoặc "
+    "kiểm tra đúng cửa sổ cuộc họp rồi quét lại."
+)
+MEETING_GUARD_LIMITS = (
+    "Chỉ sàng lọc dấu hiệu kỹ thuật; không khẳng định người trong cuộc họp là AI. "
+    "Chỉ chụp khi đang bật giám sát; dữ liệu lưu cục bộ."
+)
+MEETING_GUARD_CAMERA_HINT = (
+    "Nếu ứng dụng họp đang giữ webcam, chọn camera USB ngoài hoặc dùng nguồn "
+    "Cửa sổ/Màn hình cuộc họp. Camera ảo (OBS Virtual Camera) thường mở được "
+    "song song để tự kiểm tra luồng camera chính."
+)
+MEETING_GUARD_STATUS_FMT = "Đang giám sát · {n} lần quét · {a} cảnh báo"
+MEETING_GUARD_DONE_FMT = "Đã dừng · {n} lần quét · {a} cảnh báo · bằng chứng: {folder}"
+MEETING_GUARD_ERR_NO_METHOD = "Chọn ít nhất một bộ dò."
+MEETING_GUARD_ERR_CAPTURE = "Không chụp được nguồn — thử lại sau 5 giây."
+MEETING_GUARD_ERR_CAMERA_FMT = (
+    "Không mở được camera [{idx}]. Kiểm tra kết nối hoặc chọn camera khác."
+)
+MEETING_GUARD_ERR_ANALYZER = "Không khởi tạo được bộ dò: {reason}"
+MEETING_GUARD_NO_SESSION = "Chưa có phiên giám sát để mở."
+A11Y_MEETING_GUARD_TABLE = "Bảng cảnh báo theo lần quét nguồn"
+A11Y_MEETING_GUARD_BANNER = "Trạng thái cảnh báo giám sát họp"
+A11Y_MEETING_GUARD_START = "Bắt đầu giám sát cửa sổ, màn hình hoặc camera cuộc họp"
+A11Y_MEETING_GUARD_STOP = "Dừng giám sát cửa sổ, màn hình hoặc camera cuộc họp"
+A11Y_MEETING_GUARD_SOURCE = "Chọn nguồn giám sát: cửa sổ, màn hình hoặc camera"
+A11Y_MEETING_GUARD_SCREEN = "Chọn màn hình cần giám sát"
+A11Y_MEETING_GUARD_WINDOW = "Chọn cửa sổ cuộc họp (Google Meet, Zoom, Teams) cần giám sát"
+A11Y_MEETING_GUARD_WINDOW_REFRESH = "Làm mới danh sách cửa sổ cuộc họp"
+A11Y_MEETING_GUARD_CAMERA = "Chọn camera cần giám sát"
+A11Y_MEETING_GUARD_INTERVAL = "Chu kỳ quét tính bằng giây"
+A11Y_MEETING_GUARD_METHODS = "Chọn bộ dò Deepfake trên ảnh cửa sổ, màn hình hoặc camera"
 
 # --- Quét Deepfake trên file Video (bắt từng khung + cảnh báo dấu hiệu) ---
 BTN_VIDEO_SCAN = "Quét video Deepfake…"

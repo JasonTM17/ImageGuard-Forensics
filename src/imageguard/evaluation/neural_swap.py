@@ -304,12 +304,19 @@ def _cuda_dll_dirs() -> list[str]:
     ``torch/lib`` — chỉ vì ORT không tìm ở đó. Thêm thư mục này vào DLL search
     path trước khi tạo session CUDA thì khởi tạo được (init 5.84s, RTX 3060).
     """
+    import os
     import sys
     import sysconfig
     from pathlib import Path
 
     roots = [Path(sysconfig.get_paths()["purelib"]), Path(sys.prefix) / "Lib" / "site-packages"]
     out: list[str] = []
+    # W5 (12/2026): cho phép trỏ sẵn thư mục DLL CUDA/cuDNN của một môi trường
+    # khác (vd. venv GPU) qua biến môi trường, tránh cài trùng vài GB thư viện.
+    extra = os.environ.get("IMAGEGUARD_CUDA_DLL_DIRS", "")
+    for part in extra.split(os.pathsep):
+        if part and Path(part).is_dir() and part not in out:
+            out.append(part)
     for root in roots:
         cand = root / "torch" / "lib"
         if cand.is_dir() and str(cand) not in out:

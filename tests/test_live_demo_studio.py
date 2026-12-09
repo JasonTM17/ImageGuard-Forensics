@@ -165,6 +165,48 @@ def test_live_demo_studio_has_burst_control_controls(qtbot, services) -> None:
     dlg.close()
 
 
+def test_live_demo_studio_window_maximizable_and_right_column_scrolls(
+    qtbot, services
+) -> None:
+    """W5: dialog có nút phóng to/thu nhỏ, resize tự do, cột phải cuộn được."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QScrollArea
+
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    analysis, _history = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    flags = dlg.windowFlags()
+    assert flags & Qt.WindowType.WindowMaximizeButtonHint
+    assert flags & Qt.WindowType.WindowMinimizeButtonHint
+    assert (dlg.minimumWidth(), dlg.minimumHeight()) == (960, 600)
+    assert dlg.findChildren(QScrollArea), "cột phải phải nằm trong QScrollArea"
+    dlg.resize(1400, 900)
+    assert (dlg.width(), dlg.height()) == (1400, 900)
+    dlg.close()
+
+
+def test_live_demo_studio_curtain_drag_on_image_syncs_slider(qtbot, services) -> None:
+    """W5: kéo ngang trực tiếp trên ảnh rèm phải đồng bộ slider và vẽ lại rèm."""
+    analysis, _history = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    rng = np.random.default_rng(3)
+    a = rng.integers(0, 255, (120, 160, 3), dtype=np.uint8)
+    b = rng.integers(0, 255, (120, 160, 3), dtype=np.uint8)
+    dlg._compare_result = {"orig_bgr": a, "fake_bgr": b}
+    dlg._update_curtain()
+    pm = dlg.lbl_curtain.pixmap()
+    assert pm is not None and not pm.isNull()
+    dlg.lbl_curtain.resize(pm.width(), pm.height())
+    dlg._curtain_drag_to(0.25 * pm.width())
+    assert abs(dlg.slider_curtain.value() - 250) <= 5
+    dlg._curtain_drag_to(0.8 * pm.width())
+    assert abs(dlg.slider_curtain.value() - 800) <= 5
+    dlg.close()
+
+
 def test_live_demo_burst_render_two_devices(qtbot, services) -> None:
     """_render_burst_control hiển thị đúng bảng 2 thiết bị + không crash khi rỗng."""
     from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
@@ -447,6 +489,7 @@ def test_presentation_shortcuts_registered(qtbot, services, tmp_path: Path) -> N
     assert "F5" in scr.btn_run.toolTip()
     assert "Ctrl+Shift+D" in scr.btn_live_demo.toolTip()
     assert "Ctrl+Shift+C" in scr.btn_camera.toolTip()
+    assert "Ctrl+Shift+M" in scr.btn_meeting_guard.toolTip()
     assert scr._sc_run.key().toString() == "F5"
 
     dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path)
@@ -577,3 +620,95 @@ def test_live_demo_studio_lifecycle_stops_live_and_joins_thread(
     assert not thread.is_alive()
     assert swapper.closed is True
     assert dlg._live_rt_swappers == {}
+
+
+def test_live_realtime_swapper_uses_quality_chain(qtbot, services, monkeypatch, tmp_path) -> None:
+    """Luồng live phải bật XSeg + Laplacian + GFPGAN theo nhịp; cache key theo restore."""
+    import imageguard.evaluation.realtime_swap as rt_mod
+
+    created: list[dict] = []
+
+    class _FakeRT:
+        def __init__(self, bgr, **kwargs) -> None:
+            created.append(kwargs)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(rt_mod, "RealtimeFaceSwapper", _FakeRT)
+    monkeypatch.setattr(
+        "imageguard.evaluation.neural_swap.neural_swap_error", lambda _m=None: None
+    )
+    donor = tmp_path / "donor.png"
+    cv2.imwrite(str(donor), np.full((64, 64, 3), 200, np.uint8))
+
+    analysis, _history = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    try:
+        assert dlg.chk_live_restore.isChecked() in (True, False)  # không crash
+        dlg.chk_live_restore.setChecked(True)
+        rt1 = dlg._get_realtime_swapper(donor)
+        assert created[-1]["use_xseg"] is True
+        assert created[-1]["use_laplacian"] is True
+        assert created[-1]["restore"] is True
+        assert created[-1]["restore_every"] == 3
+        assert rt1 is dlg._get_realtime_swapper(donor)  # cache trùng key
+        assert len(created) == 1
+
+        dlg.chk_live_restore.setChecked(False)
+        rt2 = dlg._get_realtime_swapper(donor)
+        assert created[-1]["restore"] is False
+        assert rt2 is not rt1  # đổi cờ restore -> cache key khác
+        assert len(created) == 2
+        assert created[-1]["max_reproj_px"] >= 5.0
+    finally:
+        dlg.close()
+
+
+def test_live_meet_camera_waiting_frame_no_raw_leak(
+    qtbot, services, monkeypatch, tmp_path
+) -> None:
+    """Khi camera live đang chạy mà swap chưa xong frame đầu, Meet chỉ nhận khung chờ."""
+    from imageguard.evaluation import virtual_camera as vc
+
+    monkeypatch.setattr(
+        vc, "virtual_camera_available", lambda *a, **k: (True, "Fake VCam (mock)")
+    )
+    sent_frames: list[np.ndarray] = []
+
+    class _FakeVCam:
+        def __init__(self, width, height, fps, **_kw) -> None:
+            self.width, self.height, self.fps = width, height, fps
+            self.device = "Fake VCam"
+            self.backend = "mock"
+
+        def send(self, frame, *, pace=False) -> None:
+            sent_frames.append(frame.copy())
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(vc, "VirtualCameraSender", _FakeVCam)
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+    try:
+        dlg.chk_live_swap.setChecked(True)
+        dlg.chk_virtual_cam.setChecked(True)
+        dlg._live_running.set()
+        dlg._live_swap_ready = False
+        raw_bright = np.full((240, 320, 3), 210, dtype=np.uint8)
+        dlg._send_virtual_camera(raw_bright)
+        assert len(sent_frames) == 1
+        # Khung chờ tối (không lộ mặt thật sáng 210)
+        assert float(sent_frames[0].mean()) < 40.0
+        assert dlg._last_vcam_frame is None
+
+        dlg._live_swap_ready = True
+        dlg._send_virtual_camera(raw_bright)
+        assert len(sent_frames) == 2
+        assert float(sent_frames[1].mean()) > 180.0
+        assert dlg._last_vcam_frame is not None
+    finally:
+        dlg.close()
