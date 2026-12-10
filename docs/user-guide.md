@@ -256,6 +256,31 @@ tick **Gắn Deepfake trực tiếp lên khung Camera** + **Phát lên Virtual C
 Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, chọn camera
 **OBS Virtual Camera**.
 
+- FPS trong phòng trình diễn tính theo khung camera mới đã xử lý. Luồng OBS tiếp
+  tục phát khi thu nhỏ cửa sổ. Khi chưa ghép được mặt vào khung hiện tại, preview
+  vẫn hiển thị camera trực tiếp và OBS hiển thị khung chờ.
+- Luồng ghép nhanh theo dõi chuyển động cục bộ giữa các lần sinh mặt để mắt và
+  miệng bám theo camera. Khi chuyển động khó theo dõi, ứng dụng dùng phép căn
+  chỉnh theo năm mốc. Góc quay làm lộ vùng mặt mới vẫn cần lần sinh tiếp theo.
+- Chọn **Giữ biểu cảm & biên mượt (FaceDancer-256)** và bật **Nhanh** để dùng
+  FaceDancer với lưới MediaPipe khi đã cài SDK và model. MediaPipe chạy trên
+  luồng dò mặt. Lưới điều chỉnh cục bộ mắt, môi và viền mặt giữa các lần sinh.
+  Khi có lưới webcam khớp với khung dùng để sinh mặt, app đo lại mốc trên
+  crop FaceDancer rồi căn mắt, mũi và môi vào lưới webcam. App gộp bước căn này
+  với biến đổi theo chuyển động để lấy mẫu ảnh mặt ghép một lần.
+  Khi lưới thuộc đúng khung hiện tại, phần bên trong miệng mở rộng lấy chi tiết
+  răng và lưỡi từ webcam. Nếu độ mở miệng lệch rõ so với crop FaceDancer, app
+  lấy cả viền môi từ webcam để giữ khẩu hình khi mở hoặc khép miệng. Khi quay
+  nghiêng, app vẫn căn vùng mũi và môi nếu chỉ một phần viền mặt bị lệch xa.
+  App bổ sung chi tiết độ sáng ở phần má nằm sâu trong vùng da từ đúng khung
+  camera để giảm cảm giác nhòe. FaceDancer giữ gọng và
+  vùng nhìn qua tròng kính trong từ webcam khi nhận diện được kính. Luồng trực
+  tiếp tránh mang phản sáng từ khung sinh mặt cũ.
+  Khi thiếu SDK/model hoặc mất dấu lưới, app dùng YuNet và optical flow.
+  Xem [thiết lập và nguồn model](third-party-models.md#mediapipe-cho-facedancer-live).
+- ImageGuard gửi OBS trên luồng riêng và chỉ giữ khung chờ mới nhất. FPS trong
+  Meet có thể gồm khung lặp. Muốn đo độ mượt đầu nhận, đếm khung có nội dung mới
+  và khoảng cách giữa các lần cập nhật.
 - Nút **Kiểm tra Deepfake bằng model** chấm chính khung đang phát (`deepfake_effort
   + deepfake_physics`) và hiện verdict/scores ngay trong studio.
 - Nếu chưa cài backend: `.\.venv\Scripts\pip install -e ".[virtualcam]"` và kiểm tra

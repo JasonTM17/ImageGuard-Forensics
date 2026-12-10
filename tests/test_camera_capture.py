@@ -66,6 +66,22 @@ def test_capture_device_frame_rejects_invalid_index(tmp_path: Path) -> None:
         camera_mod.capture_device_frame(device_index=True, out_dir=tmp_path)  # type: ignore[arg-type]
 
 
+def test_hd_capture_applies_mjpg_after_resolution() -> None:
+    class DirectShowCapture:
+        fourcc = None
+
+        def set(self, prop, value) -> None:
+            if prop in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT):
+                self.fourcc = cv2.VideoWriter_fourcc(*"YUY2")
+            elif prop == cv2.CAP_PROP_FOURCC:
+                self.fourcc = value
+
+    cap = DirectShowCapture()
+    camera_mod._configure_hd_capture(cap)
+
+    assert cap.fourcc == cv2.VideoWriter_fourcc(*"MJPG")
+
+
 def test_capture_iot_http_frame_delegates_to_pull_due(tmp_path: Path, monkeypatch) -> None:
     seen: dict = {}
 

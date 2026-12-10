@@ -71,9 +71,6 @@ def test_live_studio_sends_swapped_frame_to_virtual_camera(
     from imageguard.services.analysis_service import AnalysisService
     from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
 
-    monkeypatch.setattr(
-        vc, "virtual_camera_available", lambda *a, **k: (True, "Fake VCam (mock)")
-    )
     created: list[_FakeCamera] = []
 
     def _factory(width, height, fps, **kwargs):
@@ -87,7 +84,14 @@ def test_live_studio_sends_swapped_frame_to_virtual_camera(
     try:
         dlg.chk_live_swap.setChecked(True)
         dlg.chk_virtual_cam.setChecked(True)
+        dlg._live_swap_ready = True
         dlg._send_virtual_camera(np.zeros((480, 640, 3), np.uint8))
+
+        def seen_published_frame() -> bool:
+            dlg._poll_virtual_camera()
+            return dlg.btn_vcam_check.isEnabled()
+
+        qtbot.waitUntil(seen_published_frame)
         assert created and created[0].sent
         assert "Fake VCam" in dlg.lbl_virtual_cam.text()
         assert dlg.btn_vcam_check.isEnabled()

@@ -109,6 +109,7 @@ def test_draw_live_hud_and_label_formatting() -> None:
     assert np.array_equal(frame, orig)
     assert hud.shape == frame.shape
     assert not np.array_equal(hud, frame)
+    np.testing.assert_array_equal(hud[210:], frame[210:])
 
     names = ["Integrated Webcam", "USB Camera"]
     assert format_camera_label(0, names) == "[0] Integrated Webcam"
@@ -666,15 +667,13 @@ def test_live_realtime_swapper_uses_quality_chain(qtbot, services, monkeypatch, 
         dlg.close()
 
 
+@pytest.mark.parametrize("height,width", [(240, 320), (48, 48)])
 def test_live_meet_camera_waiting_frame_no_raw_leak(
-    qtbot, services, monkeypatch, tmp_path
+    qtbot, services, monkeypatch, tmp_path, height, width
 ) -> None:
     """Khi camera live đang chạy mà swap chưa xong frame đầu, Meet chỉ nhận khung chờ."""
     from imageguard.evaluation import virtual_camera as vc
 
-    monkeypatch.setattr(
-        vc, "virtual_camera_available", lambda *a, **k: (True, "Fake VCam (mock)")
-    )
     sent_frames: list[np.ndarray] = []
 
     class _FakeVCam:
@@ -698,17 +697,282 @@ def test_live_meet_camera_waiting_frame_no_raw_leak(
         dlg.chk_virtual_cam.setChecked(True)
         dlg._live_running.set()
         dlg._live_swap_ready = False
-        raw_bright = np.full((240, 320, 3), 210, dtype=np.uint8)
+        raw_bright = np.full((height, width, 3), 210, dtype=np.uint8)
         dlg._send_virtual_camera(raw_bright)
+        qtbot.waitUntil(lambda: len(sent_frames) == 1)
+        dlg._poll_virtual_camera()
         assert len(sent_frames) == 1
         # Khung chờ tối (không lộ mặt thật sáng 210)
+        assert sent_frames[0].shape == raw_bright.shape
         assert float(sent_frames[0].mean()) < 40.0
         assert dlg._last_vcam_frame is None
 
         dlg._live_swap_ready = True
         dlg._send_virtual_camera(raw_bright)
+
+        def received_ready_frame() -> bool:
+            dlg._poll_virtual_camera()
+            return dlg._last_vcam_frame is not None
+
+        qtbot.waitUntil(received_ready_frame)
         assert len(sent_frames) == 2
         assert float(sent_frames[1].mean()) > 180.0
         assert dlg._last_vcam_frame is not None
+    finally:
+        dlg.close()
+
+
+def test_live_preview_consumes_each_camera_frame_once(qtbot, services) -> None:
+    import threading
+
+    from PySide6.QtCore import Qt
+
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    assert dlg._live_timer.interval() <= 1000 / 30
+    assert dlg._live_timer.timerType() == Qt.TimerType.PreciseTimer
+    dlg._cam_reader_thread = threading.Thread()
+    dlg._cam_latest_frame = np.full((120, 160, 3), 100, np.uint8)
+    dlg._cam_frame_seq = 1
+
+    dlg._on_live_tick()
+    dlg._on_live_tick()
+    assert dlg._live_tick_count == 1
+
+    dlg._cam_frame_seq += 1
+    dlg._on_live_tick()
+    assert dlg._live_tick_count == 2
+
+
+def test_live_preview_corrects_late_pose_without_waiting(qtbot, services, monkeypatch) -> None:
+    from imageguard.evaluation import tracker_compositor as tracker
+
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    dlg.chk_live_swap.setChecked(True)
+    dlg.chk_hud.setChecked(False)
+    dlg._live_swap_ready = True
+    detected_frame = np.full((120, 160, 3), 60, np.uint8)
+    latest_frame = np.full_like(detected_frame, 120)
+    detection = ((40, 30, 60, 60), 0.95, np.zeros((5, 2)))
+    dlg._det_latest = (1, detected_frame, detection)
+    dlg._cam_frame_seq = 2
+    dlg._cam_latest_frame = latest_frame
+
+    observed: list[tuple[np.ndarray, object]] = []
+
+    def apply_swap(frame, det):
+        observed.append((frame, det))
+        return frame, "", True
+
+    def track_translation(before, after, bbox, landmarks):
+        assert before is detected_frame and after is latest_frame
+        assert bbox == detection[0] and landmarks is detection[2]
+        return landmarks + [9, 3]
+
+    monkeypatch.setattr(tracker, "track_face_translation", track_translation)
+    monkeypatch.setattr(dlg, "_apply_live_swap", apply_swap)
+    dlg._on_live_tick()
+    assert dlg._live_processed_seq == 2
+    assert observed[-1][0] is latest_frame
+    assert observed[-1][1][0] == (49, 33, 60, 60)
+    np.testing.assert_array_equal(observed[-1][1][2], np.tile([9, 3], (5, 1)))
+
+    dlg._on_live_tick()
+    assert len(observed) == 1
+
+
+def test_live_tracking_loss_keeps_preview_moving_and_uses_vcam_waiting_frame(
+    qtbot, services, monkeypatch, tmp_path
+) -> None:
+    import threading
+
+    from imageguard.evaluation import virtual_camera as vc
+
+    sent: list[np.ndarray] = []
+    rendered: list[np.ndarray] = []
+
+    class FakeCameraSender:
+        width, height = 160, 120
+        device, backend = "Virtual Camera", "fake"
+
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def send(self, frame, *, pace) -> None:
+            sent.append(frame)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(vc, "VirtualCameraSender", FakeCameraSender)
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    donor = tmp_path / "donor.png"
+    donor.write_bytes(cv2.imencode(".png", np.zeros((32, 32, 3), np.uint8))[1].tobytes())
+    dlg.cmb_donor.addItem("Test", str(donor))
+    dlg.cmb_donor.setCurrentIndex(dlg.cmb_donor.count() - 1)
+    dlg.chk_hud.setChecked(False)
+    dlg.chk_live_swap.setChecked(True)
+    dlg.chk_virtual_cam.setChecked(True)
+    dlg._live_running.set()
+    dlg._cam_reader_thread = threading.Thread()
+    pasted = np.full((120, 160, 3), 155, np.uint8)
+    comp_results = iter([(pasted, "pasted"), (None, "held"), (pasted, "pasted")])
+
+    class FakeCompositor:
+        def composite(self, frame, _landmarks):
+            output, state = next(comp_results)
+            return frame if output is None else output, state
+
+    monkeypatch.setattr(dlg, "_live_compositor", FakeCompositor)
+    monkeypatch.setattr(dlg, "_schedule_live_neural_swap", lambda *args, **kwargs: None)
+
+    def record_preview(_label, frame, *_args, **_kwargs) -> None:
+        rendered.append(frame)
+
+    monkeypatch.setattr(dlg, "_set_pixmap_fit", record_preview)
+    dlg._live_swap_ready = True
+
+    for count, (brightness, minimized) in enumerate(
+        ((185, False), (210, False), (220, True)), start=1
+    ):
+        monkeypatch.setattr(dlg, "isMinimized", lambda value=minimized: value)
+        dlg._cam_latest_frame = np.full((120, 160, 3), brightness, np.uint8)
+        dlg._cam_frame_seq += 1
+        dlg._on_live_tick()
+        if brightness == 210:
+            assert dlg._last_vcam_frame is None
+            assert not dlg.btn_vcam_check.isEnabled()
+        qtbot.waitUntil(lambda expected=count: len(sent) == expected)
+
+    def received_ready_frame() -> bool:
+        dlg._poll_virtual_camera()
+        return dlg._last_vcam_frame is not None
+
+    qtbot.waitUntil(received_ready_frame)
+
+    assert [int(frame[0, 0, 0]) for frame in rendered] == [155, 210]
+    assert sent[0] is pasted and sent[2] is pasted
+    assert float(sent[1].mean()) < 40.0
+    assert dlg._last_vcam_frame is not None
+    assert dlg.btn_vcam_check.isEnabled()
+
+
+def test_live_neural_worker_replaces_pending_frame_on_source_change(
+    qtbot, services, monkeypatch, tmp_path
+) -> None:
+    from threading import Event
+
+    started_first = Event()
+    release_first = Event()
+    started_latest = Event()
+    release_latest = Event()
+    calls: list[tuple[str, int]] = []
+
+    class FakeSwapper:
+        def __init__(self, donor: Path) -> None:
+            self.donor = donor
+
+        def swap(self, frame, *, crop_only):
+            frame_id = int(frame[0, 0, 0])
+            calls.append((self.donor.name, frame_id))
+            if frame_id == 1:
+                started_first.set()
+                release_first.wait(5.0)
+            elif frame_id == 5:
+                started_latest.set()
+                release_latest.wait(5.0)
+            return frame, {}
+
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    dlg._live_running.set()
+    monkeypatch.setattr(dlg, "_get_realtime_swapper", lambda path, **_kw: FakeSwapper(path))
+    old_donor, new_donor = tmp_path / "old.png", tmp_path / "new.png"
+
+    def schedule(frame_id: int, donor: Path) -> None:
+        dlg._schedule_live_neural_swap(np.full((4, 4, 3), frame_id, np.uint8), donor)
+
+    try:
+        schedule(1, old_donor)
+        assert started_first.wait(2.0)
+        schedule(2, old_donor)
+        dlg._reset_live_swap()
+        schedule(3, new_donor)
+        schedule(4, new_donor)
+        # Camera capture can publish a newer frame without waiting for a UI tick.
+        dlg._cam_latest_frame = np.full((4, 4, 3), 5, np.uint8)
+        release_first.set()
+        assert started_latest.wait(2.0)
+        assert calls == [("old.png", 1), ("new.png", 5)]
+        assert dlg._live_neural_result is None
+        release_latest.set()
+        qtbot.waitUntil(lambda: not dlg._live_neural_busy)
+        assert int(dlg._live_neural_result[0, 0, 0]) == 5
+        schedule(5, new_donor)
+        qtbot.waitUntil(lambda: not dlg._live_neural_busy)
+        assert calls == [("old.png", 1), ("new.png", 5)]
+    finally:
+        release_first.set()
+        release_latest.set()
+        dlg.close()
+
+
+def test_live_preview_requests_mesh_for_all_neural_presets_and_refines_exact_frame(
+    qtbot, services, monkeypatch
+) -> None:
+    """MediaPipe mesh is requested for HyperSwap/InSwapper too, and exact-frame det refines the render."""
+    import threading
+
+    monkeypatch.setattr(
+        "imageguard.evaluation.neural_swap.neural_swap_error", lambda _m=None: None
+    )
+    analysis, _ = services
+    dlg = LiveDemoStudioDialog(analysis)
+    qtbot.addWidget(dlg)
+    try:
+        dlg.chk_live_swap.setChecked(True)
+        dlg.chk_live_fast.setChecked(True)
+        dlg.chk_hud.setChecked(False)
+        idx = dlg.cmb_burst_engine.findData("neural_hyperswap")
+        assert idx >= 0
+        dlg.cmb_burst_engine.setCurrentIndex(idx)
+        dlg._cam_reader_thread = threading.Thread()
+        frame = np.full((120, 160, 3), 100, np.uint8)
+        dlg._cam_latest_frame = frame
+        dlg._cam_frame_seq = 10
+
+        seen: list[tuple[bool, object]] = []
+        monkeypatch.setattr(
+            dlg,
+            "_apply_live_swap",
+            lambda _f, det=None, mesh=None, mesh_current=False: (
+                seen.append((mesh_current, mesh)),
+                (_f, "", True),
+            )[1],
+        )
+
+        # First tick arrives before detection finishes -> renders once without current mesh.
+        dlg._on_live_tick()
+        assert dlg._live_mesh_requested is True
+        assert seen == [(False, None)]
+
+        # Detection for seq=10 arrives -> refines exact frame with mesh_current=True!
+        mesh = np.zeros((478, 2), np.float32)
+        det = ((40, 30, 60, 60), 1.0, np.zeros((5, 2), np.float32))
+        dlg._det_latest = (10, frame, det)
+        dlg._live_mesh_latest = (10, frame, mesh)
+        dlg._on_live_tick()
+        assert len(seen) == 2
+        assert seen[1][0] is True and seen[1][1] is mesh
+
+        # Subsequent tick with no new frame/detection does not re-render redundantly.
+        dlg._on_live_tick()
+        assert len(seen) == 2
     finally:
         dlg.close()

@@ -117,14 +117,16 @@ def draw_live_hud(
     if not lines:
         return canvas
 
-    bar_h = min(h, 10 + 22 * len(lines))
-    overlay = canvas.copy()
-    cv2.rectangle(overlay, (0, 0), (w, bar_h), (15, 23, 42), -1)
-    cv2.addWeighted(overlay, 0.62, canvas, 0.38, 0.0, canvas)
+    # Blend and convert only the strip that contains the HUD text.
+    bar = canvas[: min(h, 11 + 22 * len(lines))]
+    tint = np.empty_like(bar)
+    tint[:] = (15, 23, 42)
+    cv2.addWeighted(tint, 0.62, bar, 0.38, 0.0, dst=bar)
 
-    pil = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
+    pil = Image.fromarray(cv2.cvtColor(bar, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(pil)
     font = _hud_font(14)
     for idx, (text, color) in enumerate(lines):
         draw.text((10, 6 + idx * 22), text, fill=color, font=font)
-    return cv2.cvtColor(np.asarray(pil, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+    cv2.cvtColor(np.asarray(pil, dtype=np.uint8), cv2.COLOR_RGB2BGR, dst=bar)
+    return canvas

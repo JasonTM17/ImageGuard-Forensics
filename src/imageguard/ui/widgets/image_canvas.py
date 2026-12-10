@@ -46,22 +46,22 @@ def ndarray_to_qpixmap(bgr: np.ndarray) -> QPixmap:
             arr = np.nan_to_num(arr, nan=0.0, posinf=255.0, neginf=0.0)
         arr = np.clip(arr, 0, 255).astype(np.uint8)
     if arr.ndim == 2:
-        rgb = cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
+        pixels = cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
         fmt = QImage.Format.Format_RGB888
     elif arr.ndim == 3 and arr.shape[2] == 1:
-        rgb = cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2RGB)
+        pixels = cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2RGB)
         fmt = QImage.Format.Format_RGB888
     elif arr.ndim == 3 and arr.shape[2] == 3:
-        rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
-        fmt = QImage.Format.Format_RGB888
+        pixels = arr
+        fmt = QImage.Format.Format_BGR888
     elif arr.ndim == 3 and arr.shape[2] == 4:
-        rgb = cv2.cvtColor(arr, cv2.COLOR_BGRA2RGBA)
+        pixels = cv2.cvtColor(arr, cv2.COLOR_BGRA2RGBA)
         fmt = QImage.Format.Format_RGBA8888
     else:
         raise ValueError(f"Unsupported image shape for QPixmap: {arr.shape}")
-    rgb = np.ascontiguousarray(rgb)
-    h, w, ch = rgb.shape
-    img = QImage(rgb.data, w, h, ch * w, fmt).copy()
+    pixels = np.ascontiguousarray(pixels)
+    h, w, ch = pixels.shape
+    img = QImage(pixels.data, w, h, ch * w, fmt).copy()
     return QPixmap.fromImage(img)
 
 

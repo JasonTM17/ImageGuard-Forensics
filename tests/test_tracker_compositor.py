@@ -9,7 +9,62 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from imageguard.evaluation.tracker_compositor import FaceTrackerCompositor
+from imageguard.evaluation.face_mesh import (
+    CHEEK_CONTOURS,
+    INNER_LIP_CONTOUR,
+    MESH_CONTROL_POINTS,
+    NOSE_CONTOUR,
+    OUTER_LIP_CONTOUR,
+    TEXTURE_ANCHORS,
+)
+from imageguard.evaluation.tracker_compositor import (
+    FaceTrackerCompositor,
+    live_motion_reference,
+    track_face_translation,
+)
+
+
+def _textured_face_motion(
+    dx: int, dy: int
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int, int], np.ndarray]:
+    previous = np.full((720, 1280, 3), 90, np.uint8)
+    bbox = (440, 170, 320, 340)
+    x, y, width, height = bbox
+    noise = np.random.default_rng(23).integers(15, 240, (height, width), np.uint8)
+    previous[y : y + height, x : x + width] = cv2.GaussianBlur(noise, (0, 0), 1.2)[..., None]
+    landmarks = np.array(
+        [[541, 280], [665, 281], [602, 337], [559, 405], [644, 402]],
+        dtype=np.float32,
+    )
+    translation = np.array([[1, 0, dx], [0, 1, dy]], dtype=np.float32)
+    current = cv2.warpAffine(previous, translation, (1280, 720))
+    return previous, current, bbox, landmarks
+
+
+def test_track_face_translation_to_current_frame() -> None:
+    previous, current, bbox, points = _textured_face_motion(17, -9)
+    tracked = track_face_translation(previous, current, bbox, points)
+
+    assert tracked is not None
+    np.testing.assert_allclose(tracked, points + [17, -9], atol=1.0)
+
+
+def test_track_face_translation_rejects_occlusion_and_size_mismatch() -> None:
+    previous, current, bbox, points = _textured_face_motion(17, -9)
+    assert track_face_translation(previous, np.full_like(current, 90), bbox, points) is None
+    assert track_face_translation(previous, current[1:], bbox, points) is None
+
+
+def test_track_face_translation_rejects_excessive_jump() -> None:
+    previous, current, bbox, points = _textured_face_motion(93, 0)
+    assert track_face_translation(previous, current, bbox, points) is None
+
+
+def test_track_face_translation_rejects_one_sided_agreement() -> None:
+    previous, _, bbox, points = _textured_face_motion(0, 0)
+    rotate = cv2.getRotationMatrix2D((600, 340), 25, 1.0)
+    turned = cv2.warpAffine(previous, rotate, (1280, 720))
+    assert track_face_translation(previous, turned, bbox, points) is None
 
 
 def _frame_with_face(shift: int = 0) -> tuple[np.ndarray, np.ndarray]:
@@ -153,6 +208,246 @@ def test_clean_crop_preserves_glasses_rim_and_missed_frame_grace() -> None:
     assert int(out_grace[96, 100, 2]) > 180
 
 
+def test_live_clean_crop_tracks_local_movement_between_swap_results() -> None:
+    """The lip interior moves while all five outer detector points stay fixed."""
+    size = 256
+    yy, xx = np.indices((size, size), dtype=np.float32)
+    noise = np.random.default_rng(31).integers(30, 224, (size, size), dtype=np.uint8)
+    raw = cv2.cvtColor(cv2.GaussianBlur(noise, (0, 0), 2.0), cv2.COLOR_GRAY2BGR)
+    cv2.ellipse(raw, (128, 170), (24, 6), 0, 0, 360, (50, 50, 50), -1)
+    face = np.full_like(raw, 100)
+    cv2.ellipse(face, (128, 170), (24, 6), 0, 0, 360, (0, 0, 255), -1)
+    # Backward field that stretches the lip area independently of the eyes.
+    offset = 12 * np.exp(-((xx - 128) ** 2 + (yy - 175) ** 2) / 37**2)
+    current = cv2.remap(raw, xx, yy - offset, cv2.INTER_LINEAR)
+    expected = cv2.remap(face, xx, yy - offset, cv2.INTER_LINEAR)
+    pts = np.array(
+        [[85, 87], [171, 87], [128, 124], [103, 169], [153, 169]], np.float32
+    )
+    mask = np.zeros((size, size), np.float32)
+    cv2.ellipse(mask, (128, 130), (90, 100), 0, 0, 360, 1.0, -1)
+
+    def render(image: np.ndarray, ref: np.ndarray | None) -> np.ndarray:
+        comp = FaceTrackerCompositor(fade_seconds=0.0)
+        comp.update(
+            raw,
+            pts,
+            face_crop=face,
+            crop_mat=np.eye(2, 3, dtype=np.float32),
+            crop_mask=mask,
+            motion_ref=ref,
+        )
+        output, state = comp.composite(image, pts)
+        assert state == "pasted"
+        return output
+
+    reference = live_motion_reference(raw)
+    rigid = render(current, None)
+    tracked = render(current, reference)
+    lips = np.s_[148:201, 96:160, 2]
+
+    def lip_error(image: np.ndarray) -> float:
+        return float(np.abs(image[lips].astype(np.float32) - expected[lips]).mean())
+
+    assert lip_error(tracked) < 0.65 * lip_error(rigid)
+    np.testing.assert_array_equal(tracked[:8], current[:8])
+    # A fully covered crop has no valid correspondence.
+    occluded = np.full_like(current, 98)
+    np.testing.assert_array_equal(render(occluded, reference), render(occluded, None))
+
+
+def test_live_mesh_retargets_mouth_without_texture_matches() -> None:
+    size = 256
+    frame = np.full((size, size, 3), 96, np.uint8)
+    face = frame.copy()
+    cv2.rectangle(face, (115, 169), (141, 174), (0, 0, 255), -1)
+    cv2.circle(face, (128, 124), 3, (0, 255, 0), -1)
+    mask = np.zeros((size, size), np.float32)
+    cv2.ellipse(mask, (128, 130), (90, 100), 0, 0, 360, 1.0, -1)
+    pts = np.array(
+        [[85, 87], [171, 87], [128, 124], [103, 169], [153, 169]], np.float32
+    )
+    mesh = np.zeros((478, 2), np.float32)
+    indices = list(MESH_CONTROL_POINTS)
+    mesh[indices] = np.array(
+        [
+            [78, 86], [106, 86], [93, 81], [92, 90], [150, 86], [178, 86], [163, 81],
+            [163, 90], [128, 124], [128, 98], [114, 123], [142, 123], [103, 169],
+            [153, 169], [128, 161], [128, 183], [128, 168], [128, 174], [110, 171],
+            [146, 171], [116, 163], [140, 163], [116, 177], [140, 177], [128, 50],
+            [70, 63], [186, 63], [59, 125], [197, 125], [72, 178], [184, 178],
+            [128, 215],
+        ],
+        np.float32,
+    )
+    moved = mesh.copy()
+    moved[indices[12:24], 1] += 10
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    comp.update(
+        frame,
+        pts,
+        face_crop=face,
+        crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=mask,
+        motion_ref=live_motion_reference(frame),
+        mesh_landmarks=mesh,
+    )
+    rigid, _ = comp.composite(frame, pts)
+    aligned, state = comp.composite(frame, pts, mesh_landmarks=moved)
+
+    assert state == "pasted"
+    assert int(rigid[181, 128, 2]) < 110
+    assert int(aligned[181, 128, 2]) > 215
+    assert int(aligned[171, 128, 2]) < 110
+    across_turn = moved.copy()
+    across_turn[[1, 6, 98, 327], 0] += 9
+    across_turn[397, 0] -= 40  # Jaw outline moves faster than the inner features.
+    profile, _ = comp.composite(frame, pts, mesh_landmarks=across_turn, mesh_current=True)
+    stale, _ = comp.composite(frame, pts, mesh_landmarks=across_turn)
+    assert int(profile[181, 128, 2]) > 215
+    assert int(profile[124, 137, 1]) > 215
+    np.testing.assert_array_equal(stale, rigid)
+
+    moved[13, 1] += 80
+    outlier, _ = comp.composite(frame, pts, mesh_landmarks=moved, mesh_current=True)
+    np.testing.assert_array_equal(outlier, rigid)
+
+
+def test_current_open_mouth_keeps_fresh_teeth_and_preserves_generated_outer_lip() -> None:
+    size = 256
+    frame = np.full((size, size, 3), 80, np.uint8)
+    face = np.full_like(frame, (30, 45, 150))
+    pts = np.array(
+        [[85, 87], [171, 87], [128, 124], [103, 169], [153, 169]], np.float32
+    )
+    angle = np.arange(20) * np.pi / 10
+    lip = np.column_stack((128 - 24 * np.cos(angle), 171 + 12 * np.sin(angle)))
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[list(INNER_LIP_CONTOUR)] = lip
+    cv2.ellipse(frame, (128, 171), (24, 12), 0, 0, 360, (22, 22, 42), -1)
+    cv2.rectangle(frame, (119, 163), (137, 168), (213, 225, 232), -1)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    comp.update(
+        frame, pts, face_crop=face, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((size, size), np.float32),
+    )
+
+    old, _ = comp.composite(frame, pts, mesh_landmarks=mesh)
+    current, state = comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+
+    assert state == "pasted"
+    np.testing.assert_array_equal(current[165, 128], frame[165, 128])
+    np.testing.assert_array_equal(current[174, 128], frame[174, 128])
+    np.testing.assert_array_equal(current[156, 128], old[156, 128])
+    np.testing.assert_array_equal(old[165, 128], face[165, 128])
+    mesh[list(INNER_LIP_CONTOUR), 1] = 171
+    closed, _ = comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+    np.testing.assert_array_equal(closed, old)
+
+
+def test_stale_generated_expression_preserves_current_lip_edge_in_both_directions() -> None:
+    size = 256
+    frame = np.full((size, size, 3), 80, np.uint8)
+    face = np.full_like(frame, (30, 45, 150))
+    pts = np.array([[85, 87], [171, 87], [128, 124], [103, 169], [153, 169]], np.float32)
+    mesh = np.zeros((478, 2), np.float32)
+    angle = np.arange(20) * np.pi / 10
+    for inner_height, generated in ((10.0, 0.02), (1.0, 0.48)):
+        mesh[list(INNER_LIP_CONTOUR)] = np.column_stack(
+            (128 - 24 * np.cos(angle), 171 + inner_height * np.sin(angle))
+        )
+        mesh[list(OUTER_LIP_CONTOUR)] = np.column_stack(
+            (128 - 28 * np.cos(angle), 171 + (inner_height + 5) * np.sin(angle))
+        )
+        comp = FaceTrackerCompositor(fade_seconds=0.0)
+        comp.update(
+            frame, pts, face_crop=face, crop_mat=np.eye(2, 3, dtype=np.float32),
+            crop_mask=np.ones((size, size), np.float32), generated_lip_opening=generated,
+        )
+
+        current, state = comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+        stale_mesh, _ = comp.composite(frame, pts, mesh_landmarks=mesh)
+        outer_lip = (round(171 - inner_height - 2), 128)
+        assert state == "pasted"
+        np.testing.assert_array_equal(current[outer_lip], frame[outer_lip])
+        np.testing.assert_array_equal(stale_mesh[outer_lip], face[outer_lip])
+        np.testing.assert_array_equal(current[150, 128], face[150, 128])
+
+
+def test_live_cheek_detail_is_local_and_uses_only_matching_camera_frame() -> None:
+    size = 256
+    row = np.rint(135 + 10 * np.sin(np.arange(size) * np.pi / 3)).astype(np.uint8)
+    gray = np.tile(row, (size, 1))
+    frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    frame[122:135, 55:58] = 25
+    face = np.full_like(frame, (95, 115, 145))
+    pts = np.array([[85, 87], [171, 87], [128, 124], [103, 169], [153, 169]], np.float32)
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[list(CHEEK_CONTOURS[0])] = [
+        (48, 129), (61, 121), (81, 117), (99, 124), (95, 144), (72, 154), (49, 146),
+    ]
+    rim = np.zeros((size, size), np.float32)
+    rim[121:137, 52:61] = 1.0
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    comp.update(
+        frame, pts, face_crop=face, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((size, size), np.float32), crop_rim=rim, mesh_landmarks=mesh,
+    )
+
+    current, state = comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+    old, _ = comp.composite(frame, pts, mesh_landmarks=mesh)
+
+    delta = current.astype(np.int16) - old.astype(np.int16)
+    assert state == "pasted"
+    assert 1 <= np.max(np.abs(delta[126:140, 73:87])) <= 5
+    np.testing.assert_array_equal(delta[:, :, 0], delta[:, :, 2])
+    np.testing.assert_array_equal(current[121:137, 52:61], old[121:137, 52:61])
+    np.testing.assert_array_equal(current[:, :48], old[:, :48])
+    np.testing.assert_array_equal(current[:, 100:], old[:, 100:])
+    np.testing.assert_array_equal(current[155:], old[155:])
+
+
+def test_live_nose_and_lips_use_actual_residual_after_crop_warp() -> None:
+    size = 256
+    frame = np.full((size, size, 3), 70, np.uint8)
+    face = np.full_like(frame, 150)
+    pts = np.array([[85, 87], [171, 87], [128, 124], [103, 169], [153, 169]], np.float32)
+    mesh = np.zeros((478, 2), np.float32)
+    angle = np.arange(20, dtype=np.float32) * np.pi / 10
+    mesh[list(INNER_LIP_CONTOUR)] = np.column_stack(
+        (128 - 24 * np.cos(angle), 171 + 1 * np.sin(angle))
+    )
+    mesh[list(OUTER_LIP_CONTOUR)] = np.column_stack(
+        (128 - 28 * np.cos(angle), 171 + 7 * np.sin(angle))
+    )
+    mesh[list(NOSE_CONTOUR)] = [
+        (128, 106), (118, 114), (114, 122), (111, 129), (114, 134), (122, 135),
+        (128, 136), (134, 135), (142, 134), (145, 129), (142, 122), (138, 114),
+    ]
+    mesh[1] = (128, 124)
+    displacement = np.zeros((size, size, 2), np.float32)
+    displacement[..., 0] = 5
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+
+    def render(error: float, current: bool) -> np.ndarray:
+        generated = np.take(mesh, TEXTURE_ANCHORS, axis=0) + (5 + error, 0)
+        comp.update(
+            frame, pts, face_crop=face, crop_mat=np.eye(2, 3, dtype=np.float32),
+            crop_mask=np.ones((size, size), np.float32), crop_fit_offsets=displacement,
+            generated_anchors=generated, generated_lip_opening=2 / 48,
+        )
+        return comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=current)[0]
+
+    aligned = render(0, True)
+    np.testing.assert_array_equal(aligned, render(24, False))
+    assert aligned[124, 128, 0] == aligned[171, 128, 0] == 150
+
+    mismatched = render(24, True)
+    assert int(mismatched[124, 128, 0]) <= 80
+    assert mismatched[171, 128, 0] == 70
+    np.testing.assert_array_equal(mismatched[153, 128], aligned[153, 128])
+
+
 def test_smooth_tracker_tracks_fast_head_motion_at_low_fps_without_heavy_lag(
     monkeypatch,
 ) -> None:
@@ -205,6 +500,35 @@ def test_hold_grace_covers_missed_landmarks_without_max_missed() -> None:
     assert states[3] == "none"
 
 
+def test_late_swap_preserves_live_anchor_and_missed_frame_limit() -> None:
+    comp = FaceTrackerCompositor(max_jump=1.2, max_missed_frames=1, hold_grace=2)
+    swapped, old = _frame_with_face()
+    swapped[70:110, 70:110] = (0, 0, 255)
+    comp.update(swapped, old)
+
+    fresh, current = _frame_with_face(shift=16)
+    assert comp.composite(fresh, current)[1] == "pasted"
+
+    # Inference finishes on the old frame while the current detection is absent.
+    comp.update(swapped, old)
+    out, state = comp.composite(fresh, None)
+    assert state == "pasted"
+    assert int(out[90, 120, 2]) > 220
+    assert comp.composite(fresh, None)[1] == "pasted"
+    comp.update(swapped, old)
+    assert comp.composite(fresh, None)[1] == "pasted"
+    assert comp.composite(fresh, None)[1] == "none"
+
+    # A valid swap can seed a new anchor when the hold budget has expired.
+    new_swap = fresh.copy()
+    new_swap[70:110, 86:126] = (0, 0, 255)
+    comp.update(new_swap, current)
+    out, state = comp.composite(fresh, None)
+    assert state == "pasted"
+    assert int(out[90, 120, 2]) > 220
+    np.testing.assert_array_equal(fresh, _frame_with_face(shift=16)[0])
+
+
 def test_grace_extrapolation_follows_head_velocity(monkeypatch) -> None:
     """Mất mốc sau chuỗi chuyển động đều: mặt ngoại suy tiếp đà, không đứng khựng."""
     import imageguard.evaluation.tracker_compositor as tc_mod
@@ -254,12 +578,115 @@ def test_crossfade_blends_between_swap_updates(monkeypatch) -> None:
     clock[0] = 10.1
     out_mid, s1 = comp.composite(fresh, pts)
     assert s1 == "pasted"
-    px = out_mid[90, 90].astype(int)  # đỏ cũ pha 25% xanh mới
-    assert 120 < px[2] < 240
-    assert 30 < px[0] < 140
+    # Đỏ cũ pha 25% xanh mới, sai số tối đa một mức do làm tròn uint8.
+    np.testing.assert_allclose(out_mid[90, 90], [63.75, 0, 191.25], atol=1)
     clock[0] = 10.4
     out_end, s2 = comp.composite(fresh, pts)
     assert s2 == "pasted"
     px2 = out_end[90, 90].astype(int)  # hết fade: thuần mặt mới
     assert px2[0] > 200
     assert px2[2] < 60
+
+
+def test_live_immediate_crop_keeps_only_the_new_expression_edge(monkeypatch) -> None:
+    import imageguard.evaluation.tracker_compositor as tc_mod
+
+    clock = [10.0]
+    monkeypatch.setattr(tc_mod.time, "perf_counter", lambda: clock[0])
+    frame, pts = _frame_with_face()
+    mat = np.array([[1, 0, -58], [0, 1, -58]], dtype=np.float32)
+    mask = np.ones((64, 64), np.float32)
+    previous = np.full((64, 64, 3), 220, np.uint8)
+    current = previous.copy()
+    previous[32:38, 18:23] = 20
+    current[32:38, 43:48] = 20
+
+    with_fade = FaceTrackerCompositor()
+    immediate = FaceTrackerCompositor(fade_seconds=0.0)
+    for comp in (with_fade, immediate):
+        clock[0] = 10.0
+        comp.update(frame, pts, face_crop=previous, crop_mat=mat, crop_mask=mask)
+        clock[0] = 10.11
+        comp.update(frame, pts, face_crop=current, crop_mat=mat, crop_mask=mask)
+
+    clock[0] = 10.16
+    mixed, mixed_state = with_fade.composite(frame, pts)
+    fresh, fresh_state = immediate.composite(frame, pts)
+
+    assert mixed_state == fresh_state == "pasted"
+    assert int(mixed[93, 78, 0]) < 150
+    assert int(mixed[93, 103, 0]) > 100
+    assert int(fresh[93, 78, 0]) > 210
+    assert int(fresh[93, 103, 0]) < 30
+    assert immediate._prev_patched is None
+
+
+def test_face_oval_clip_and_large_mesh_motion_on_head_turn() -> None:
+    """Current-frame 36-point face oval clips stale border and mesh motion handles >10 px shifts."""
+    from imageguard.evaluation.face_mesh import FACE_OVAL_CONTOUR
+
+    size = 256
+    frame = np.full((size, size, 3), 40, np.uint8)
+    face = np.full_like(frame, (80, 120, 210))
+    pts = np.array([[85, 87], [171, 87], [128, 124], [103, 169], [153, 169]], np.float32)
+    mesh = np.zeros((478, 2), np.float32)
+    indices = list(MESH_CONTROL_POINTS)
+    mesh[indices] = np.array(
+        [
+            [78, 86], [106, 86], [93, 81], [92, 90], [150, 86], [178, 86], [163, 81],
+            [163, 90], [128, 124], [128, 98], [114, 123], [142, 123], [103, 169],
+            [153, 169], [128, 161], [128, 183], [128, 168], [128, 174], [110, 171],
+            [146, 171], [116, 163], [140, 163], [116, 177], [140, 177], [128, 50],
+            [70, 63], [186, 63], [59, 125], [197, 125], [72, 178], [184, 178],
+            [128, 215],
+        ],
+        np.float32,
+    )
+    angles = np.linspace(-np.pi / 2, 3 * np.pi / 2, len(FACE_OVAL_CONTOUR), endpoint=False)
+    mesh[list(FACE_OVAL_CONTOUR)] = np.column_stack(
+        (128 + 68 * np.cos(angles), 132 + 84 * np.sin(angles))
+    ).astype(np.float32)
+
+    # Simulate a wide turn where the right cheek moves inward by 22 px on 256-crop (11 px on 128-grid).
+    turned = mesh.copy()
+    for idx in FACE_OVAL_CONTOUR:
+        if turned[idx, 0] > 160:
+            turned[idx, 0] -= 28
+    turned[list(INNER_LIP_CONTOUR), 1] += 18
+    turned[13, 1] += 18
+    turned[14, 1] += 18
+
+    comp = FaceTrackerCompositor(fade_seconds=0.0, live_relight=True)
+    comp.update(
+        frame,
+        pts,
+        face_crop=face,
+        crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((size, size), np.float32),
+        motion_ref=live_motion_reference(frame),
+        mesh_landmarks=mesh,
+    )
+    out, state = comp.composite(frame, pts, mesh_landmarks=turned, mesh_current=True)
+    assert state == "pasted"
+    # Outside the turned right cheek (x=192, y=132), background must remain clipped near 40 (not 210).
+    assert int(out[132, 192, 2]) < 80
+    # Interior nose/cheek stays swapped.
+    assert int(out[124, 128, 2]) > 140
+
+
+def test_live_relight_adapts_luminance_to_camera_shift() -> None:
+    """With live_relight=True, a brighter live camera frame lifts the swapped face tone."""
+    size = 160
+    pts = np.array([[52, 54], [108, 54], [80, 80], [64, 108], [96, 108]], np.float32)
+    face = np.full((size, size, 3), 100, np.uint8)
+    mask = np.ones((size, size), np.float32)
+    dark_cam = np.full((size, size, 3), 100, np.uint8)
+    bright_cam = np.full((size, size, 3), 185, np.uint8)
+
+    comp = FaceTrackerCompositor(fade_seconds=0.0, live_relight=True)
+    comp.update(
+        dark_cam, pts, face_crop=face, crop_mat=np.eye(2, 3, dtype=np.float32), crop_mask=mask
+    )
+    out_dark, _ = comp.composite(dark_cam, pts)
+    out_bright, _ = comp.composite(bright_cam, pts)
+    assert float(out_bright[80, 80].mean()) > float(out_dark[80, 80].mean()) + 15.0

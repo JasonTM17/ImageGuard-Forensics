@@ -284,13 +284,19 @@ def neural_swap_error(model: str | None = None) -> str | None:
     return "; ".join(issues) if issues else None
 
 
-def _ort_options() -> Any:
+def _ort_options(provider: str) -> Any:
     import onnxruntime as ort
 
     options = ort.SessionOptions()
     options.log_severity_level = 3
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    if provider in {"CUDAExecutionProvider", "TensorrtExecutionProvider"}:
+        # GPU sessions can still create CPU pools for fallback operators. The
+        # live detector and compositor need CPU time while the GPU is running.
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     return options
 
 
@@ -425,21 +431,32 @@ def _session_providers() -> list[Any]:
 
 
 def _make_session(path: Any) -> Any:
-    """Tạo session ONNX và **fail-closed** khi provider yêu cầu không đăng ký được."""
+    """Tạo session ONNX và **fail-closed** khi provider yêu cầu rõ không đăng ký được."""
+    import os
+
     import onnxruntime as ort
 
     from imageguard.forensics.ml.ort_runtime import provider_name
 
     providers = _session_providers()
-    session = ort.InferenceSession(
-        str(path), sess_options=_ort_options(), providers=providers
-    )
     req_name = provider_name(providers[0])
-    if session.get_providers()[0] != req_name:
-        raise RuntimeError(
-            f"Provider yêu cầu {req_name!r} không đăng ký được; "
-            f"thực tế {session.get_providers()!r} — không tự hạ xuống CPU"
-        )
+    session = ort.InferenceSession(
+        str(path), sess_options=_ort_options(req_name), providers=providers
+    )
+    actual_first = session.get_providers()[0]
+    if actual_first != req_name:
+        choice = os.environ.get(SWAP_PROVIDER_ENV, "cpu").strip().lower()
+        if choice == "auto":
+            logging.getLogger(__name__).warning(
+                "Requested auto provider %r unavailable at runtime; using %r",
+                req_name,
+                actual_first,
+            )
+        else:
+            raise RuntimeError(
+                f"Provider yêu cầu {req_name!r} không đăng ký được; "
+                f"thực tế {session.get_providers()!r} — không tự hạ xuống CPU"
+            )
     return session
 
 
@@ -681,20 +698,21 @@ def _landmarks_68_in_crop(crop_bgr: np.ndarray) -> np.ndarray | None:
         return None
 
 
-def _tps_warp_crop(
-    img: np.ndarray,
+def _tps_crop_offsets(
+    shape: tuple[int, int],
     src_pts: np.ndarray,
     dst_pts: np.ndarray,
     *,
     grid_step: int = 8,
     reg: float = 18.0,
-) -> np.ndarray:
-    """Biến đổi đàn hồi 2D Thin-Plate-Spline (inverse remap dst→src) trên lưới thô."""
-    h, w = img.shape[:2]
+    max_shift_frac: float = 0.055,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Fit a bounded inverse Thin-Plate-Spline displacement on a coarse grid."""
+    h, w = shape
     src_arr = np.asarray(src_pts, dtype=np.float32).reshape(-1, 2)
     dst_arr = np.asarray(dst_pts, dtype=np.float32).reshape(-1, 2)
     if src_arr.shape != dst_arr.shape or src_arr.shape[0] < 4:
-        return img
+        return None
     anchors = np.array(
         [
             [0.0, 0.0],
@@ -724,7 +742,7 @@ def _tps_warp_crop(
     try:
         weights = np.linalg.solve(l_mat, rhs)
     except np.linalg.LinAlgError:
-        return img
+        return None
     w_tps, a_aff = weights[:n], weights[n:]
 
     gy = np.linspace(0.0, h - 1.0, max(2, h // max(2, grid_step) + 1), dtype=np.float64)
@@ -737,9 +755,26 @@ def _tps_warp_crop(
     disp = (
         kq @ w_tps + np.hstack([np.ones((q.shape[0], 1), dtype=np.float64), q]) @ a_aff
     )
-    max_shift = 0.055 * float(max(h, w))
+    max_shift = float(max_shift_frac) * float(max(h, w))
     dx = np.clip(disp[:, 0].reshape(xx.shape), -max_shift, max_shift).astype(np.float32)
     dy = np.clip(disp[:, 1].reshape(yy.shape), -max_shift, max_shift).astype(np.float32)
+    return dx, dy
+
+
+def _tps_warp_crop(
+    img: np.ndarray,
+    src_pts: np.ndarray,
+    dst_pts: np.ndarray,
+    *,
+    grid_step: int = 8,
+    reg: float = 18.0,
+) -> np.ndarray:
+    """Biến đổi đàn hồi 2D Thin-Plate-Spline (inverse remap dst→src) trên lưới thô."""
+    h, w = img.shape[:2]
+    offsets = _tps_crop_offsets((h, w), src_pts, dst_pts, grid_step=grid_step, reg=reg)
+    if offsets is None:
+        return img
+    dx, dy = offsets
     dx_full = cv2.resize(dx, (w, h), interpolation=cv2.INTER_CUBIC)
     dy_full = cv2.resize(dy, (w, h), interpolation=cv2.INTER_CUBIC)
     yy_f, xx_f = np.mgrid[0:h, 0:w].astype(np.float32)

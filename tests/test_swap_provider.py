@@ -23,6 +23,14 @@ def test_default_provider_is_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ns._session_providers() == ["CPUExecutionProvider"]
 
 
+@pytest.mark.parametrize("provider", ["CUDAExecutionProvider", "TensorrtExecutionProvider"])
+def test_gpu_swap_session_limits_cpu_contention(provider: str) -> None:
+    options = ns._ort_options(provider)
+    assert options.intra_op_num_threads == 2
+    assert options.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+    assert ns._ort_options("CPUExecutionProvider").intra_op_num_threads == 0
+
+
 def test_invalid_provider_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(ns.SWAP_PROVIDER_ENV, "invalid_ep")
     with pytest.raises(ValueError):

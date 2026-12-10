@@ -220,7 +220,192 @@ def test_realtime_wiring_gate_tracker_temporal_alignment(monkeypatch) -> None:
     assert "bbox_smooth" in meta2
 
 
-def test_realtime_wiring_rejects_profile_frame(monkeypatch) -> None:
+def test_crop_only_skips_pixel_blend_and_keeps_mask_history(monkeypatch) -> None:
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (
+            np.full_like(aligned, 150),
+            np.ones(aligned.shape[:2], np.float32),
+        ),
+    )
+    frame = np.full((360, 480, 3), 60, np.uint8)
+    pts = _tpl_pts5(240.0, 185.0, 1.25)
+    bbox = (150, 90, 180, 195)
+    full = _build_synth_swapper(pts, bbox)
+    for _ in range(2):
+        full_out, full_meta = full.swap(frame)
+        assert full_out is not None and full_out.shape == frame.shape
+
+    def unexpected_blend(*_args, **_kwargs):
+        pytest.fail("A clean crop must not also composite the full frame")
+
+    monkeypatch.setattr(mod, "laplacian_pyramid_blend", unexpected_blend)
+    cropped = _build_synth_swapper(pts, bbox)
+    for _ in range(2):
+        crop, meta = cropped.swap(frame, crop_only=True)
+        assert crop is meta["face_crop"] and crop.shape == (256, 256, 3)
+        assert meta["crop_only"] is True
+        np.testing.assert_array_equal(
+            meta["motion_ref"], np.full((128, 128), 60, np.uint8)
+        )
+
+    assert "motion_ref" not in full_meta
+    for key in ("face_id", "gate_reason", "occlusion_frac", "landmarks"):
+        assert meta[key] == full_meta[key]
+    np.testing.assert_array_equal(meta["maskf"], full_meta["maskf"])
+    np.testing.assert_array_equal(cropped._prev_mask_full, full._prev_mask_full)
+    np.testing.assert_array_equal(crop, full_meta["face_crop"])
+    assert cropped.stats.swaps == full.stats.swaps == 2
+
+    monkeypatch.setattr(mod, "_warp_crop_roi_bounds", lambda *_args: None)
+    outside, meta = cropped.swap(frame, crop_only=True)
+    assert outside is None and meta["gate_reason"] == "outside_frame"
+    assert cropped._prev_mask_full is None
+
+
+def test_live_crop_does_not_bake_in_inference_frame_glasses_glare(monkeypatch) -> None:
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod, "_run_hyperswap",
+        lambda _s, _e, aligned: (np.full_like(aligned, 100), None),
+    )
+    for method in ("_match_pure_skin_lab", "_match_local_shading"):
+        monkeypatch.setattr(mod, method, lambda face, *_a, **_kw: face)
+    aligned = np.full((256, 256, 3), 70, np.uint8)
+    aligned[81:87, 78:114] = 235
+    mat = np.array([[1.0, 0.0, -110.0], [0.0, 1.0, -52.0]], np.float32)
+    monkeypatch.setattr(
+        mod, "align_face_gated",
+        lambda *_a, **_kw: (aligned, mat, {"alignment_fallback": False}),
+    )
+    frame = np.full((360, 480, 3), 70, np.uint8)
+    pts = _tpl_pts5(240.0, 185.0, 1.25)
+    sw = _build_synth_swapper(pts, (150, 90, 180, 195))
+    mask = np.ones(aligned.shape[:2], np.float32)
+    lens = np.zeros_like(mask)
+    lens[70:99, 69:127] = 1.0
+    monkeypatch.setattr(sw, "_blend_mask", lambda *_a, **_kw: (mask, None, lens, None))
+
+    _, fixed = sw.swap(frame, crop_only=True)
+    _, full = sw.swap(frame)
+
+    np.testing.assert_array_equal(fixed["face_crop"][84, 93], (100, 100, 100))
+    assert int(full["face_crop"][84, 93, 0]) > 160
+
+
+def test_live_crop_alignment_filter_uses_actual_worker_interval(monkeypatch) -> None:
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod, "_run_hyperswap",
+        lambda _s, _e, aligned: (aligned, np.ones(aligned.shape[:2], np.float32)),
+    )
+    clock = [10.0]
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: clock[0])
+    pts = _tpl_pts5(240.0, 185.0, 1.25)
+    moved = pts + (12, 0)
+    frame = np.full((360, 480, 3), 70, np.uint8)
+    bounds = (150, 90, 180, 195)
+    full = _build_synth_swapper(pts, bounds)
+    live = _build_synth_swapper(pts, bounds)
+    full.swap(frame)
+    live.swap(frame, crop_only=True)
+
+    clock[0] += 0.14
+    full._detect = live._detect = lambda _frame: (bounds, 0.95, moved)
+    _, full_meta = full.swap(frame)
+    _, live_meta = live.swap(frame, crop_only=True)
+
+    def error(meta):
+        return float(np.linalg.norm(np.asarray(meta["landmarks"]) - moved, axis=1).mean())
+
+    assert error(live_meta) < 0.7 * error(full_meta)
+
+
+def test_facedancer_live_reuses_matching_camera_detection_and_preserves_lenses(
+    monkeypatch,
+) -> None:
+    pts = _tpl_pts5(240.0, 185.0, 1.25)
+    bounds = (150, 90, 180, 195)
+    sw = _build_synth_swapper(pts, bounds)
+    sw._model = "facedancer"
+    det = (bounds, 0.95, pts)
+    detection_calls = []
+
+    def detect(frame):
+        detection_calls.append(frame)
+        return det
+
+    sw._detect = detect
+    monkeypatch.setattr(mod, "_facedancer_session", lambda: None)
+    monkeypatch.setattr(mod, "_run_facedancer", lambda _s, _e, aligned: aligned.copy())
+    monkeypatch.setattr(sw, "_fit_current_crop", lambda *_: (None, None, None))
+    matte = np.ones((256, 256), np.float32)
+    lens = np.zeros_like(matte)
+    rim = np.zeros_like(matte)
+    rim[84:89, 58:104] = 1.0
+    lens[88:110, 60:102] = 1.0
+    monkeypatch.setattr(sw, "_blend_mask", lambda *_a, **_kw: (matte, None, lens, rim))
+    frame = np.full((360, 480, 3), 85, np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+
+    crop, meta = sw.swap(frame, crop_only=True, mesh_landmarks=mesh, face_detection=det)
+    assert crop is not None
+    assert not detection_calls
+    # Thin glasses rim is preserved without erasing the inner eye/lens region.
+    assert meta["crop_rim"][86, 80] == 1.0
+    assert meta["crop_rim"][98, 80] == 0.0
+
+    sw.reset()
+    _, full_meta = sw.swap(frame, mesh_landmarks=mesh, face_detection=det)
+    assert len(detection_calls) == 1
+    np.testing.assert_array_equal(full_meta["crop_rim"], rim)
+
+
+def test_hyperswap_live_reuses_detection_and_prefers_model_mask(monkeypatch) -> None:
+    """HyperSwap live with prefer_model_mask=True uses model_mask directly & reuses MediaPipe det."""
+    from imageguard.evaluation import neural_swap as ns
+
+    pts = _tpl_pts5(240.0, 185.0, 1.25)
+    bounds = (150, 90, 180, 195)
+    sw = _build_synth_swapper(pts, bounds)
+    sw._model = "hyperswap"
+    sw._prefer_model_mask = True
+    det = (bounds, 0.95, pts)
+    detection_calls = []
+    sem_calls = []
+
+    sw._detect = lambda frame: (detection_calls.append(frame), det)[1]  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        ns,
+        "_parse_crop_semantics",
+        lambda *_a, **_k: (sem_calls.append(1), (None, None, None, None))[1],
+    )
+    model_mask = np.zeros((256, 256), dtype=np.float32)
+    model_mask[32:224, 32:224] = 1.0
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (np.full_like(aligned, 140), model_mask.copy()),
+    )
+    frame = np.full((360, 480, 3), 85, np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+
+    crop, meta = sw.swap(frame, crop_only=True, mesh_landmarks=mesh, face_detection=det)
+    assert crop is not None
+    assert not detection_calls
+    assert not sem_calls
+    assert meta["crop_mask"][128, 128] == 1.0
+    assert meta["crop_mask"][0, 0] == 0.0
+
+
+@pytest.mark.parametrize("crop_only", [False, True])
+def test_realtime_wiring_rejects_profile_frame(monkeypatch, crop_only) -> None:
     """Khung quay ngang > 60° → trả (None, meta) kèm reason "yaw", không swap."""
     monkeypatch.setattr(mod, "_hyper_session", lambda: None)
     monkeypatch.setattr(
@@ -243,7 +428,7 @@ def test_realtime_wiring_rejects_profile_frame(monkeypatch) -> None:
         np.float32,
     )
     sw = _build_synth_swapper(profile, (110, 50, 140, 140))
-    out, meta = sw.swap(frame)
+    out, meta = sw.swap(frame, crop_only=crop_only)
     assert out is None
     assert meta["face"] is True and meta["swapped"] is False
     assert meta["gate_ok"] is False and meta["gate_reason"] == "yaw"
@@ -722,7 +907,8 @@ def test_gfpgan_restore_gate(monkeypatch) -> None:
     assert ok is False and out is frame
 
 
-def test_swap_applies_restore_on_cadence(monkeypatch) -> None:
+@pytest.mark.parametrize("crop_only", [False, True])
+def test_swap_applies_restore_on_cadence(monkeypatch, crop_only) -> None:
     """swap() gọi GFPGAN đúng nhịp và ghi cờ 'restored' vào meta (generator fake)."""
     _stub_no_semantics(monkeypatch)
     monkeypatch.setattr(mod, "_hyper_session", lambda: None)
@@ -747,7 +933,9 @@ def test_swap_applies_restore_on_cadence(monkeypatch) -> None:
     sw._restore = True
     sw._restore_every = 2
     sw._swap_index = 0
-    metas = [sw.swap(frame)[1] for _ in range(4)]
+    results = [sw.swap(frame, crop_only=crop_only) for _ in range(4)]
+    assert all(out is not None and out.shape == frame.shape for out, _ in results)
+    metas = [meta for _, meta in results]
     assert all(m.get("swapped") for m in metas)
     assert [m.get("restored") for m in metas] == [True, True, False, True]  # idx 1, 2, 4
     assert len(calls) == 3

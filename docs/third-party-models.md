@@ -137,6 +137,24 @@ Tải bằng `.\.venv\Scripts\python.exe scripts\download_neural_swap.py` (tất
 | 2DFAN-4 | `models/2dfan4.onnx` | 97 904 803 B | `678c6fa539d52335` | Tinh chỉnh 68 mốc mặt (hàm/mắt/môi/lông mày), đo EAR/MAR & `expression_sync` |
 | LivePortrait (9 tệp) | `models/liveportrait/*` | ~1,06 GB tổng | *(KlingTeam)* | Trung tính hóa khẩu hình ảnh nguồn (`stitching_lip.onnx` + `WarpDecodeEngine`) |
 
+### MediaPipe cho FaceDancer live
+
+Chế độ **Nhanh** của preset FaceDancer có thể dùng
+[MediaPipe Face Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker/python).
+App kiểm tra SHA-256 của [Face Landmarker float16 v1](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task)
+trong `models/face_landmarker.task`. SHA-256 là
+`64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`.
+Model và gói MediaPipe là thành phần tùy chọn của môi trường chạy từ source.
+Lượt thử Windows Python 3.14 dùng MediaPipe 1.3.0 với OpenCV sẵn có của dự án.
+Gói MediaPipe khai báo `opencv-contrib-python`. Hai wheel OpenCV dùng chung
+module `cv2`, nên môi trường thử chỉ dùng wheel `opencv-python` đã cài.
+
+FaceDancer giữ điều kiện CC BY-NC-SA 4.0. Hai ONNX xuất lại từ trọng số H5
+theo ADR-042 dùng trong lượt thử này có SHA-256 lần lượt là
+`7a9d2f35695d662e7968c776b0cdf93f16a84a9b834fba9df817165d656500af` (HQ)
+và `d215af4e8be03ef994156e544ad58e2451ff9b25e9b16a94184af1f1b0bfc246` (ArcFace).
+Kiểm tra `download_neural_swap.py --check` vẫn đối chiếu các hash lịch sử.
+
 ## 7. Effort CLIP ViT-L/14 SVD (`deepfake_effort` — ICML 2025 Spotlight) & SBI EfficientNet-B0 (`deepfake_sbi`)
 
 ### 7.1 Effort CLIP ViT-L/14 SVD (`deepfake_effort`)

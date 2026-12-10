@@ -52,10 +52,10 @@ def _configure_hd_capture(cap: object, width: int = 1280, height: int = 720) -> 
     if not callable(set_prop):
         return
     try:
-        mjpg = cv2.VideoWriter_fourcc(*"MJPG")
-        set_prop(cv2.CAP_PROP_FOURCC, mjpg)
         set_prop(cv2.CAP_PROP_FRAME_WIDTH, int(width))
         set_prop(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+        # DirectShow can renegotiate back to YUY2 when the resolution changes.
+        set_prop(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
             set_prop(cv2.CAP_PROP_BUFFERSIZE, 1)
     except Exception:
