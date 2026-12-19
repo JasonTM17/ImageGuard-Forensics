@@ -43,7 +43,7 @@ Trình bày nhanh 3 điểm kiến trúc trên màn hình chính (`Tab Phân tí
    - `deepfake_ml` (**GenConViT-ED**) & `deepfake_screen` (**CoC Xception** chuyên miền quay lại màn hình).
    - `deepfake_ensemble` (**Tổng hợp**): kết hợp trọng số chuẩn hóa cùng cơ chế **xác nhận vật lý (`physics_corroborator`)** — khi `deepfake_physics` bắt được đứt gãy cảm biến trên ảnh số lossless, nó tự động promote verdict kèm `mask` & `heatmap` mà không bị gate miền quay màn hình của CoC chặn nhầm.
    - `deepfake_multicam` (**Đối chiếu Đa Camera**): đo **ArcFace Identity Cosine** (`w600k_r50`) chéo giữa 2 cảm biến độc lập + đồng bộ biểu cảm 68 điểm (**2DFAN-4**: `ΔEAR`, `ΔMAR`) + sàng lọc từng luồng để quy kết chính xác camera bị can thiệp.
-3. **Nhánh Tăng cường / Siêu phân giải tách biệt**: chỉ phục vụ quan sát (`ENHANCE_BANNER`), **không** đưa pixel đã tăng cường quay lại bộ dò verdict.
+3. **Nhánh Tăng cường / Siêu phân giải** phục vụ quan sát. Bộ dò dấu hiệu dùng ảnh gốc.
 
 ---
 
@@ -64,10 +64,92 @@ Từ tab **Phân tích**, bấm nút **"Trình diễn trực tiếp (Camera & De
 
 ### Kịch bản thao tác chuẩn (F8 → F5 → F10)
 
+Khi chọn gắn mặt trực tiếp ở chế độ **Nhanh** với HyperSwap, cửa sổ sẽ nạp trước mô hình khi đang chờ. Webcam chỉ mở khi bạn bấm bật. Nếu bật ngay, lần ghép đầu vẫn cần thời gian khởi động. Bấm **Dừng Camera** sẽ giải phóng phiên đang chạy.
+
+Khi tắt phục hồi mặt, chế độ này bỏ qua bước dò kính trên ảnh nguồn để giảm thời gian chuẩn bị. Ứng dụng vẫn kiểm tra kính trên hình webcam. Đặt `IMAGEGUARD_LIVE_EMBEDDING_ONLY=0` trước khi mở Studio để đối chiếu với cách nạp cũ.
+
+Ở chế độ **Nhanh** với AI, Studio chỉ hiện mặt ghép khi đã căn được mặt mẫu theo lưới mặt và chiều sâu ước tính từ camera. Khi bạn quay đầu, ứng dụng dùng bề mặt 3D để hiệu chỉnh vùng còn nhìn thấy ở cả hai góc. Nếu mất bám, cửa sổ hiện hình camera và báo đang căn mặt. Camera ảo dùng hình chờ trong lúc đó. Cửa sổ thông thường không tự lưu ảnh chẩn đoán.
+
+Khi thử quay đầu, hãy giữ cả hai mắt trong tầm nhìn của camera. Studio ước tính góc quay từ hai mắt, mũi và hai khóe miệng. Nếu mặt quay quá xa hoặc mũi lệch quá nhiều so với hai mắt trên hình, Studio sẽ bỏ qua lần cập nhật mặt đó, kể cả khi vùng bị che vẫn giữ nguyên.
+
+Cuộn trang qua ô chọn mô hình sẽ giữ nguyên lựa chọn. Chế độ Nhanh có thể dùng mô hình AI khác nếu thiếu mô hình ưu tiên. Nếu không có mô hình AI phù hợp, Studio báo lỗi. Bạn vẫn có thể tự chọn chế độ ghép cổ điển từ danh sách.
+
+Khi đeo kính, hãy chớp mắt rồi nghiêng đầu và quan sát mép dưới hai tròng kính. Khi nhận ra cả hai viền gọng tối màu và xác định được các điểm mốc trên mặt thật lẫn mặt ghép, chế độ **Nhanh** giữ gọng kính thật và có thể ghép mắt, lông mày từ ảnh mẫu vào những phần gọng không che. Khi bạn chớp mắt, ứng dụng lấy hình mí mắt khép từ webcam. Nếu kính bị che, hình bị nhòe hoặc thiếu điểm mốc, bạn có thể thấy mắt thật. Để tắt bước ghép này, đặt `IMAGEGUARD_LIVE_MODEL_EYES=0` trước khi mở ứng dụng. Khi quay nghiêng, nếu chưa nhận ra gọng, ứng dụng tìm lại ở vị trí sống mũi và cân sáng riêng cho bước dò. Gọng bị khuất, sáng màu hoặc không vành vẫn có thể bị bỏ sót.
+
+Khi bạn vừa bắt đầu quay đầu, Studio kiểm tra lại cả hai viền kính theo sống mũi để hạn chế mắt mẫu nhảy về mắt thật. Nếu quay quá nhanh, gọng vẫn có thể lệch và mắt ghép có thể mở sai lúc. Đặt `IMAGEGUARD_LIVE_TURN_BRIDGE=0` trước khi mở ứng dụng để tắt riêng bước kiểm tra ở góc quay vừa phải.
+
+Khi nhận ra gọng kính tối màu và có lưới khuôn mặt của cùng khung hình, ứng dụng lọc phần tóc thừa trên trán phía trên lông mày. Bộ lọc có thể nhầm bóng đổ với tóc và làm khuôn mặt bớt giống ảnh mẫu một chút, nên nếu cần tắt, hãy đặt `IMAGEGUARD_LIVE_KEEP_HAIRLINE=0` trước khi mở ứng dụng.
+
+Khi bạn bật camera ngay sau khi mở Studio, chế độ **Nhanh** có thể nạp mô hình trong lúc chờ camera mở. Tính năng này áp dụng khi đã chọn ảnh mẫu, bật ghép mặt bằng HyperSwap, tắt phục hồi mặt và dùng chế độ tự động hoặc CUDA. Nếu chưa nạp sẵn, ứng dụng chờ có hình trước khi xử lý ảnh mẫu. Để so sánh thời gian chờ, đặt `IMAGEGUARD_LIVE_WEIGHT_PREFETCH=0` trước khi mở ứng dụng.
+
+Trên CUDA, HyperSwap còn có thể chạy thử bằng ảnh trống trong lúc chuẩn bị bộ bám mặt. Bước này chỉ chạy khi chưa chạy thử trước đó và đang tắt phục hồi mặt. Đặt `IMAGEGUARD_LIVE_KERNEL_PREFETCH=0` để tắt riêng bước chạy thử.
+
+Khi bạn cười làm hai khóe miệng nâng lên và các điểm mốc khớp nhau, ứng dụng ghép chi tiết môi từ ảnh mẫu dọc theo viền môi trên và môi dưới, đồng thời giữ lại răng thật. Để tắt riêng bước này, đặt `IMAGEGUARD_LIVE_MODEL_SMILE=0` trước khi mở ứng dụng.
+
+Khi quay đầu, nhìn phần nối từ tròng kính ra tai phía gần camera. Nếu nhận ra cả hai gọng và xác định được hướng nghiêng, ứng dụng giữ thêm phần càng kính thật để hạn chế viền kép trên má. Đặt `IMAGEGUARD_LIVE_KEEP_TEMPLES=0` trước khi mở ứng dụng để tắt riêng bước này.
+
+Nếu mốc khuôn mặt về trong lúc ứng dụng đang ước lượng chuyển động, ứng dụng dùng ngay mốc, hướng đầu và độ sâu của đúng khung đó. Bước này không đợi thêm. Nếu kết quả về sau khi đã gửi ảnh đi ghép, kính vẫn có thể bị lệch trong một khung. Đặt `IMAGEGUARD_LIVE_LATE_MESH=0` để tắt bước kiểm tra lại.
+
+Khi điện thoại che một tròng kính, ứng dụng có thể dựa vào gọng còn thấy rõ để giữ vùng mắt thật. Nếu đã nhận ra kính rồi mất dấu mặt lâu, cửa sổ xem trước sẽ tạm hiện hình camera. Camera ảo hiện màn hình chờ. Hạ vật che xuống để ứng dụng bắt lại mặt và tự ghép tiếp.
+
+Khi mở mắt sau một lần chớp, bạn có thể thấy tròng mắt bị kéo thành vệt. Nếu nhận ra kính và phát hiện các điểm ảnh trong mí bị ép quá mỏng và chồng lên nhau hoặc đảo chiều, ứng dụng sẽ căn lại mắt mẫu theo hai khóe và đường mí hiện tại. Đặt `IMAGEGUARD_LIVE_EYE_TEXTURE=0` trước khi mở ứng dụng để tắt riêng bước này.
+
+Để so sánh trước khi mở ứng dụng, đặt `IMAGEGUARD_LIVE_FOLLOW_BRIDGE=0` để tắt bước dò lại khi quay nghiêng hoặc `IMAGEGUARD_LIVE_KEEP_LENSES=0` để trở về cách chỉ giữ nét gọng.
+
+Khi vừa mất dấu khuôn mặt một khung nhưng hai mắt vẫn gần vị trí cũ, Studio dò lại hai gọng kính ngay trên ảnh đang ghép. Nếu kịp nhận ra cả hai gọng, ứng dụng giữ mắt và kính thật trong khung đó. Kết quả về trễ sẽ bị bỏ qua.
+
+Khi bạn cúi đầu nhanh, mép dưới kính có thể bị nhòe. Nếu vừa thấy rõ kính và vẫn nhận ra cầu kính cùng bốn cạnh dọc trên ảnh hiện tại, Studio giữ vùng mắt thật trong thời gian ngắn. Ảnh webcam bị nhòe thì mắt và kính cũng sẽ nhòe theo. Đặt `IMAGEGUARD_LIVE_BLURRED_RIMS=0` để tắt riêng bước này.
+
+Khi bạn quay đầu, Studio kiểm tra thêm càng kính, cạnh gọng và viền dưới trên ảnh hiện tại. Cách này chỉ dùng trong nửa giây kể từ khi thấy rõ kính và cần có mốc mặt của đúng khung hình. Đặt `IMAGEGUARD_LIVE_PROFILE_RIMS=0` để tắt riêng bước này.
+
+Khi quay gần ngang và mất mốc 3D, cửa sổ xem trước có thể hiện ảnh webcam thật trong lúc chờ bắt lại mặt. Khi đó Studio gửi màn hình chờ đến camera ảo. Đặt `IMAGEGUARD_LIVE_EXTREME_TURN=0` để tắt riêng bước kiểm tra góc quay này.
+
+Studio mặc định dò kính song song với bước ghép màu. Khi có đủ mốc mặt nhưng kết quả dò kính về trễ, Studio kiểm tra trực tiếp trên cùng ảnh để giữ kính.
+
+Để đối chiếu, đặt `IMAGEGUARD_LIVE_RECHECK_LENSES` trước khi mở ứng dụng. Giá trị `tracked` dùng cấu hình mặc định của Studio. Giá trị `parallel` chỉ dò song song khi thiếu mốc. Giá trị `1` dò tuần tự và `0` tắt bước dò lại khi thiếu mốc. Đặt `IMAGEGUARD_LIVE_COMPACT_LENSES=0` để tính đường bao tròng kính bằng toàn bộ điểm thay cho hai điểm ngoài cùng trên mỗi hàng.
+
+Ứng dụng mặc định dùng lại khoảng cách theo từng trục khi tính lưới căn mặt để giảm bộ nhớ tạm. Để đo đối chứng với cách tính cũ, đặt `IMAGEGUARD_TPS_SHARED_AXES=0` trước khi mở ứng dụng. Bỏ biến này hoặc đặt thành `1` rồi mở lại để khôi phục mặc định.
+
+Để thử giảm thời gian dò mặt trên webcam 1280 × 720, đặt `IMAGEGUARD_LIVE_MESH_WINDOW=1` trước khi mở ứng dụng. Sau khi bắt được mặt phía trước, bộ dò chỉ thu nhỏ vùng quanh mặt và giữ nguyên tọa độ của toàn khung. Thử nghiệm này mặc định tắt vì sai số lông mày tăng khi phát lại đoạn vừa nói vừa quay đầu.
+
+Ở chế độ Nhanh với HyperSwap, phần da ghép được làm nét nhẹ trên kênh độ sáng để bù độ mềm của ảnh sinh 256 px khi tắt phục hồi mặt. Bước này không tạo thêm mô hình; đặt `IMAGEGUARD_LIVE_SHARPEN=0` trước khi mở ứng dụng để so sánh với cách cũ. Bước dò lưới trên ảnh sinh chạy song song với khớp màu nên không chặn tuần tự nữa; đặt `IMAGEGUARD_LIVE_FIT_ASYNC=0` nếu cần đo lại cách chạy cũ.
+
+Cửa sổ xem trước được ưu tiên phần lớn chiều ngang (khoảng 960 × 540 ở cửa sổ 1400 × 860, đủ 1280 × 720 khi phóng to) thay vì bị cột đối chứng ép còn 626 × 352. Có thể kéo vách ngăn giữa hai cột; cột phải vẫn cuộn được.
+
+Khi gắn mặt, đưa tay chạm má rồi lướt ngón tay qua miệng. Ứng dụng dò tối đa hai bàn tay theo nhịp mặc định **2 khung/lần** (`IMAGEGUARD_LIVE_HANDS_EVERY=2`; đặt `=1` trước khi mở ứng dụng để dò mọi khung nếu máy khỏe) nhưng **mọi khung render đều được phủ bàn tay**: khung dò mới dùng mask cùng khung, khung xen kẽ hoặc future chưa xong dùng lại mask gần nhất (trễ tối đa 1 khung), cho cả engine Nhanh lẫn đầy đủ/classical. Nếu bàn tay che kính/mặt, ứng dụng không rơi cả khung về camera raw nhòe mà giữ texture sạch gần nhất, ghép theo 5 điểm rồi phủ bàn tay thật lên trên. Khi tay ở sát mặt, model gắn mặt tạm dừng sinh texture mới cho tới khi tay hạ xuống. Có thể bỏ sót ngón tay khi chuyển động quá nhanh hoặc máy xử lý chậm; nếu future bàn tay chưa xong trong ~6 ms, khung đó dùng mask cache gần nhất rồi chạy tiếp không chặn. Chế độ xem trực tiếp thông thường không tự lưu các ảnh đối chiếu.
+
+Để bật nhận diện tay trên máy khác, đặt [mô hình Hand Landmarker của Google](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) vào `models/hand_landmarker.task`. Ứng dụng kiểm tra SHA-256 trong `live_hands.py` trước khi nạp và vẫn chạy khi thiếu mô hình. Có thể đặt `IMAGEGUARD_LIVE_HANDS=0` trước khi khởi động để đối chiếu với bản bỏ qua bước giữ tay.
+
+Khi bạn quay nghiêng nhiều mà mô hình chưa tạo được ảnh mới, chế độ Nhanh có thể tạm dừng ghép. Cửa sổ hiển thị hình webcam thật và camera ảo hiện màn hình chờ. Quay mặt về phía camera để tiếp tục. Ứng dụng bỏ qua kết quả tính từ khung hình chụp trước lúc tạm dừng. Khi bắt lại khuôn mặt, nếu ảnh 3D đã chậm ít nhất 8 khung và đã chờ ghép từ 250 ms, ứng dụng sẽ đợi ảnh mới hơn để tránh nháy lại biểu cảm cũ.
+
+Để so sánh khi kiểm thử, đặt `IMAGEGUARD_LIVE_PROFILE_GUARD=0` trước khi mở ứng dụng để tắt cơ chế này. Khi có mốc của khung hiện tại, ứng dụng tạm dừng nếu góc quay ngang ước tính từ 45° và đã qua ít nhất 250 ms kể từ khi mô hình trả kết quả đang dùng. Nếu mất hướng mặt hiện tại, ứng dụng ngừng dùng ảnh có dữ liệu độ sâu khi ảnh đó đã chậm từ 8 khung webcam trở lên.
+
+**Xem lại lỗi trên video mẫu.** Khi đã có bộ video kiểm thử, chạy các lệnh sau từ thư mục dự án trong môi trường Python của ứng dụng. Chọn thư mục kết quả mới cho mỗi lần đo.
+
+```powershell
+python tools/benchmark.py --case speech-turn --trace --output data/live_benchmark/kiem-tra-cu-dong
+python tools/debug_overlay.py data/live_benchmark/kiem-tra-cu-dong/overlay/speech-turn
+```
+
+Phím mũi tên chuyển ảnh, **D** ẩn hoặc hiện mốc, **M** đổi vùng xem. Khi có lớp `hand_change`, vùng tô màu cho biết điểm ảnh thực sự thay đổi khi giữ tay. Ô bên phải hiện ảnh trước bước này. Nếu ứng dụng tạm ngừng ghép, xem lý do và tình trạng lưới của khung đó. Tệp lưu kèm có thể chứa ảnh gốc, ảnh ghép, mốc, hướng mặt và độ sâu tương đối. Giữ các tệp này trên máy.
+
+Chế độ `--trace` lưu tối đa 24 mẫu, ưu tiên cả thời điểm tạm ngừng và ghép lại. Đo tốc độ bằng lượt riêng bỏ `--trace` vì lưu các lớp ảnh làm tăng thời gian xử lý.
+
+**Tìm lúc mày hoặc mắt bị giật.** Sau lượt đo tốc độ, xem `quality.region_flicker_luma` trong `baseline.json`. Mỗi bên mày, mỗi mắt và miệng có số đo riêng. So sánh nhóm chuyển sang ảnh mặt mới `changed` với nhóm dùng lại ảnh mặt `reused`. Nhóm `unknown` thiếu dữ liệu thời gian để xác nhận ảnh nguồn. Xem `quality.temporal_pairs` để tìm số khung, khoảng thời gian và vùng thay đổi nhiều nhất.
+
+Phép đo lấy hai ảnh hiển thị liên tiếp đã chọn, căn vùng theo mốc camera rồi tính mức thay đổi độ sáng còn lại sau khi trừ thay đổi trên ảnh gốc. Giá trị lớn cũng có thể do màu hoặc ánh sáng. Đơn vị là mức xám, không phải khoảng lệch tính bằng điểm ảnh. Xem số cặp hợp lệ `n` trước khi so sánh. Vùng ra ngoài khung, thiếu mốc hoặc hai khung có vị trí mặt không tương ứng sẽ bị bỏ qua. Các chỉ số biểu cảm và độ trễ vẫn được tính riêng.
+
+**Khi mắt chớp chậm dù hình chạy mượt**, mở `baseline.json` của lượt đo tốc độ. Mỗi đoạn có hai đồng hồ cùng dừng khi ứng dụng cập nhật ảnh xem trước trong Qt.
+
+- `capture_to_pasted_ms` tính từ lúc đọc khung nền hiện tại. `crop_capture_to_pasted_ms` tính từ lúc đọc khung mà mô hình đã dùng để tạo mặt. Mặt có thể dùng lại ảnh cũ dù các mốc đã theo chuyển động mới.
+- `crop_return_to_pasted_ms` cho biết thời gian từ lúc mô hình trả kết quả đến lúc cập nhật ảnh, kể cả những lần dùng lại. Đây là số đo trong ứng dụng, chưa tính thời gian màn hình hiển thị thực tế.
+- `pasted_unique_fps` đếm các khung nền khác nhau đã ghép. `fresh_crop_fps` đếm số khung nguồn khác nhau tạo ra mặt đã hiển thị mỗi giây. Cả hai chỉ đếm trong khoảng phát video. Mặt tạo khi khởi động được tính vào độ trễ nếu còn hiện trong video, được đếm riêng ở `crop_warmup_pastes` và không tính vào tốc độ tạo mặt mới.
+- Độ trễ dùng lần ghép đầu trên mỗi khung nền. Nếu ứng dụng ghép lại trên cùng khung nền với ảnh mặt mới, ảnh mới vẫn được tính vào `fresh_crop_fps`. Nếu `crop_unmatched_pastes` khác 0, một số lần ghép đầu thiếu mốc thời gian đáng tin cậy và bị loại khỏi số đo của mặt. Xem `first_swaps` để đối chiếu khung hiện tại với `crop_source_index`.
+
 1. **Bật viewfinder (`F8`)**: chọn **Mặt nguồn** ở danh sách (có ảnh thu nhỏ đối chiếu), chọn engine mặc định **`Neural AI — Khớp mặt tối đa (InSwapper-128)`** (preset `identity`, boost=2). Giải thích nhanh lý do chọn `identity` thay vì `reconstruction` (`HyperSwap-256`): trên 6/6 cặp thực đo (3 mặt nguồn × 2 camera), InSwapper-128 cho độ khớp danh tính `cos_src` cao hơn (+0,039 đến +0,212) và phủ toàn mặt rộng hơn (77–78%) trong khi nền/tóc ngoài mặt chỉ biến đổi 1–2%.
 2. **Chạy đối chứng khép kín (`F5`)**:
    - Nếu người trình bày **đeo kính**, chỉ rõ trên ảnh sau gắn: **gọng kính vẫn nguyên vẹn** (`glasses_rim_preserved=True` nhờ BiSeNet lớp 6 + loại trừ hình học 2 mắt để mắt mặt nguồn sắc nét, không bị đè đồng tử người đích; còn trên fallback cổ điển dùng `glasses_mode="full"`).
-   - Chỉ vào dải chỉ số ở dưới: **Physics CFA/SRM** nhảy rõ giữa ảnh gốc (~0,00–0,09) và ảnh ghép (~0,83–0,97), đồng thời **Face-Fit ArcFace** (`cos_src` cao / `cos_tgt` thấp, drift vài px, `SSIM` nền >0,97).
+   - Đọc kết quả của **Ảnh gốc** và **Ảnh ghép thử nghiệm**. Khi cần trình bày số liệu kỹ thuật, bấm **Mở thư mục kết quả** và mở `closed_loop.json`.
    - Chuyển dropdown **Lớp phủ** giữa **Vùng nghi vấn (`mask`) → Bản đồ nhiệt (`heatmap` CFA/SRM) → Bản đồ sai khác (`diff`)** để hội đồng thấy vùng sáng tập trung khít khuôn mặt, còn nền/tóc/gọng kính tối sạch.
    - Bấm **"Lưu ảnh ghép đối chứng (.png)"** để lưu Plate 3 cột (tự thích ứng tỉ lệ 16:9 HD, không viền đen thừa).
    - Bấm **"Mở ảnh Deepfake vào Phân tích"** để chuyển sang tab chính xem thẻ chi tiết `MethodCard` (8 chỉ số vật lý Bayer CFA, Color-Diff SRM, Chroma Grid, X-ray seam, BAG 8×8, 2D-FFT và trạng thái `physics_corroborator` trên `DeepfakeEnsemble`).
@@ -101,7 +183,7 @@ Từ tab **Phân tích**, bấm nút **"Quét video Deepfake…"**.
    - Bấm **"Xuất báo cáo (Markdown)"** → mở file `.md` chỉ vào khối trích dẫn giới hạn khoa học và bảng điểm từng phương pháp (không có "xác suất giả mạo").
 3. **Tab Tăng cường & `ipkit` (≈30 giây)**:
    - Bấm **"Đưa sang Tăng cường / Siêu phân giải →"** → chạy **CLAHE** hoặc **Hiệu chuẩn Cảm biến & Khớp màu Camera** (hoặc **NAFNet** nếu muốn minh họa AI khử mờ) → kéo thanh trộn 0–100%.
-   - Chỉ thẳng vào **banner cố định**: bản tăng cường chỉ để quan sát, **không phải bằng chứng** và **không đưa ngược vào bộ dò verdict**.
+   - Khi so sánh hai bản, chỉ rõ bản gốc là đầu vào của bộ dò dấu hiệu.
 
 ---
 

@@ -37,6 +37,56 @@ def test_stats_records_and_fps() -> None:
     assert len(st.times) == 30  # cửa sổ trượt
 
 
+@pytest.mark.parametrize(
+    "enabled,prefer,restore,skip",
+    [(True, True, False, True), (False, True, False, False),
+     (True, False, False, False), (True, True, True, False)],
+)
+def test_live_skips_unused_donor_extras(monkeypatch, enabled, prefer, restore, skip):
+    from imageguard.evaluation import neural_swap as ns
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_EMBEDDING_ONLY", str(int(enabled)))
+    monkeypatch.setattr(mod, "hyperswap_available", lambda: True)
+    monkeypatch.setattr(ns, "neural_swap_error", lambda _: None)
+    monkeypatch.setattr(ns, "_arcface_session", lambda: None)
+    monkeypatch.setattr(ns, "_hyper_session", lambda: None)
+    monkeypatch.setattr(ns, "detect_primary_face_details", lambda _: (None, 1, ns.ARC_DST))
+    monkeypatch.setattr(ns, "_embedding_from_aligned", lambda _: np.float32([3, 4]))
+    monkeypatch.setattr(ns, "bisenet_available", lambda: True)
+    calls = []
+
+    def classify(crop):
+        calls.append(crop.shape)
+        return np.full((512, 512), 6, np.uint8)
+
+    monkeypatch.setattr(ns, "predict_bisenet_classes", classify)
+    image = np.full((144, 144, 3), 90, np.uint8)
+    sw = RealtimeFaceSwapper(image, prefer_model_mask=prefer, restore=restore)
+    assert calls == ([] if skip else [(256, 256, 3)])
+    full = ns.NeuralFaceSwapper(model="hyperswap").prepare_source(image)
+    assert full["source_wears_glasses"] and full["source_crop_256"].shape == (256, 256, 3)
+    np.testing.assert_array_equal(sw._embedding, full["embedding"])
+    assert len(calls) == (1 if skip else 2)
+    if skip:
+        # An unusable model mask must still trigger parsing on the live image.
+        camera = np.full((256, 256, 3), 150, np.uint8)
+        rim = np.ones((256, 256), np.float32)
+        seen = []
+
+        def parse(frame, **kwargs):
+            seen.append(frame)
+            return rim, None, None, rim
+
+        monkeypatch.setattr(ns, "_parse_crop_semantics", parse)
+        result = sw._blend_mask(camera, np.zeros_like(rim), 256, jumped=False)
+        assert len(seen) == 1 and seen[0] is camera
+        assert result[3] is rim
+    sw.close()
+    monkeypatch.setattr(ns, "detect_primary_face_details", lambda _: None)
+    with pytest.raises(ValueError, match="ảnh nguồn"):
+        RealtimeFaceSwapper(image, prefer_model_mask=prefer, restore=restore)
+
+
 def test_missing_model_raises(monkeypatch) -> None:
     monkeypatch.setattr(mod, "hyperswap_available", lambda: False)
     with pytest.raises(ValueError, match="download_neural_swap"):
@@ -343,7 +393,7 @@ def test_facedancer_live_reuses_matching_camera_detection_and_preserves_lenses(
     sw._detect = detect
     monkeypatch.setattr(mod, "_facedancer_session", lambda: None)
     monkeypatch.setattr(mod, "_run_facedancer", lambda _s, _e, aligned: aligned.copy())
-    monkeypatch.setattr(sw, "_fit_current_crop", lambda *_: (None, None, None))
+    monkeypatch.setattr(sw, "_fit_current_crop", lambda *_: (None, None, None, None))
     matte = np.ones((256, 256), np.float32)
     lens = np.zeros_like(matte)
     rim = np.zeros_like(matte)
@@ -364,6 +414,174 @@ def test_facedancer_live_reuses_matching_camera_detection_and_preserves_lenses(
     _, full_meta = sw.swap(frame, mesh_landmarks=mesh, face_detection=det)
     assert len(detection_calls) == 1
     np.testing.assert_array_equal(full_meta["crop_rim"], rim)
+
+
+def test_live_fallback_after_exact_mesh_uses_current_pose(monkeypatch) -> None:
+    """Sau chuỗi exact_mesh, One-Euro phải đồng bộ pose exact để fallback không trễ."""
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (
+            aligned.copy(),
+            np.ones(aligned.shape[:2], np.float32),
+        ),
+    )
+    frame = np.full((360, 480, 3), 85, np.uint8)
+    pts_a = _tpl_pts5(237.0, 185.0, 1.25)
+    pts_b = _tpl_pts5(249.0, 185.0, 1.25)
+    pts_c = pts_b + np.float32([0.5, 0.0])
+    bbox = (150, 90, 180, 195)
+    sw = _build_synth_swapper(pts_a, bbox)
+    sw._generated_mesh_unavailable = True
+    # 1) Fallback non-exact nạp filter ở pose A.
+    _, meta_a = sw.swap(frame)
+    assert meta_a["swapped"] is True
+    assert sw._filter._x_prev is not None
+    np.testing.assert_allclose(sw._filter._x_prev, pts_a, atol=1e-2)
+    # 2) Exact mesh ở pose B (crop_only) phải đồng bộ filter về B.
+    mesh = np.zeros((478, 2), np.float32)
+    crop, meta_b = sw.swap(
+        frame, crop_only=True, mesh_landmarks=mesh,
+        face_detection=(bbox, 0.95, pts_b),
+    )
+    assert crop is not None and meta_b["swapped"] is True
+    np.testing.assert_allclose(sw._filter._x_prev, pts_b, atol=1e-2)
+    # 3) Mesh rớt ở frame kế (pose C gần B): landmarks fallback phải gần C,
+    # không bị trộn với pose A trước chuỗi exact.
+    sw._detect = lambda _f: (bbox, 0.95, pts_c)  # type: ignore[method-assign]
+    _, meta_c = sw.swap(frame)
+    assert meta_c["swapped"] is True
+    got = np.asarray(meta_c["landmarks"], dtype=np.float32)
+    error = float(np.mean(np.linalg.norm(got - pts_c, axis=1)))
+    assert error < 2.0, f"filter lệch pose cũ sau exact_mesh: {error:.2f}px"
+
+
+def test_generated_fit_transient_errors_do_not_lock_and_reset_clears(monkeypatch) -> None:
+    sw = RealtimeFaceSwapper.__new__(RealtimeFaceSwapper)
+    sw._filter = mod.OneEuroLandmarkFilter()
+    sw._generated_mesh = None
+    sw._generated_mesh_unavailable = False
+    sw._generated_fit_errors = 0
+
+    class _Tracker:
+        def __init__(self) -> None:
+            self.fail = True
+            self.calls = 0
+
+        def detect(self, face):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("transient")
+            return None, np.zeros((478, 2), np.float32)
+
+    tracker = _Tracker()
+    sw._generated_mesh = tracker
+    monkeypatch.setattr(mod, "mesh_anchors", lambda _mesh: np.array([[0, 0], [30, 0]], np.float32))
+    monkeypatch.setattr(mod, "generated_face_offsets", lambda *_a: np.zeros((256, 256, 2), np.float32))
+    monkeypatch.setattr(mod, "lip_opening", lambda *_a: (12.0, 0.1))
+    face = np.zeros((256, 256, 3), np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+    mat = np.eye(2, 3, dtype=np.float32)
+    # Một lỗi đơn lẻ: không được khóa fit cả phiên.
+    assert sw._fit_current_crop(face, mesh, mat)[0] is None
+    assert sw._generated_mesh_unavailable is False
+    tracker.fail = False
+    offsets, opening, anchors, generated = sw._fit_current_crop(face, mesh, mat)
+    assert offsets is not None and opening is not None
+    assert anchors is not None and generated is not None
+    assert sw._generated_fit_errors == 0
+    # 5 lỗi liên tiếp mới khóa; reset() mở lại.
+    tracker.fail = True
+    for _ in range(5):
+        sw._fit_current_crop(face, mesh, mat)
+    assert sw._generated_mesh_unavailable is True
+    sw.reset()
+    assert sw._generated_mesh_unavailable is False
+    assert sw._generated_fit_errors == 0
+
+
+def test_generated_face_fit_overlaps_postprocess_on_worker_thread(monkeypatch) -> None:
+    """W6: MediaPipe trên crop sinh phải chạy song song với khớp màu/sharpen.
+
+    Trước 18/12/2026 ``_fit_current_crop`` (~27 ms) chặn tuần tự trước postprocess;
+    test này cố định điều kiện quá 2 s nếu fit chạy đồng bộ để bắt hồi quy.
+    """
+    import threading as _threading
+
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (
+            aligned.copy(),
+            np.ones(aligned.shape[:2], np.float32),
+        ),
+    )
+    entered_fit = _threading.Event()
+    entered_post = _threading.Event()
+    seen = {}
+
+    def fake_fit(face, mesh, mat):
+        seen["thread"] = _threading.get_ident()
+        entered_fit.set()
+        # Bản tuần tự sẽ chờ vô ích vì postprocess chưa thể bắt đầu.
+        seen["post_overlapped"] = entered_post.wait(2.0)
+        offsets = np.zeros((256, 256, 2), np.float32)
+        return offsets, 0.2, np.zeros((7, 2), np.float32), np.zeros((478, 2), np.float32)
+
+    def fake_postprocess(face, *_args, **_kwargs):
+        entered_post.set()
+        return face
+
+    sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
+    sw._fit_current_crop = fake_fit  # type: ignore[method-assign]
+    monkeypatch.setattr(mod, "_match_local_shading", fake_postprocess)
+    mesh = np.zeros((478, 2), np.float32)
+    frame = np.zeros((240, 320, 3), np.uint8)
+    crop, meta = sw.swap(
+        frame,
+        crop_only=True,
+        mesh_landmarks=mesh,
+        face_detection=((100, 60, 120, 130), 0.95, _tpl_pts5(160.0, 130.0, 0.9)),
+    )
+    assert crop is not None
+    assert entered_fit.is_set() and entered_post.is_set()
+    assert seen["post_overlapped"] is True
+    assert seen["thread"] != _threading.get_ident()
+    assert meta["crop_fit_offsets"].shape == (256, 256, 2)
+
+
+def test_generated_face_fit_sync_fallback_keeps_offsets(monkeypatch) -> None:
+    """Đường A/B đồng bộ (IMAGEGUARD_LIVE_FIT_ASYNC=0) vẫn phải gắn offsets vào meta."""
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_FIT_ASYNC", "0")
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (
+            aligned.copy(),
+            np.ones(aligned.shape[:2], np.float32),
+        ),
+    )
+    offsets = np.zeros((256, 256, 2), np.float32)
+    sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
+    sw._fit_current_crop = lambda *_a: (  # type: ignore[method-assign]
+        offsets, 0.2, np.zeros((7, 2), np.float32), np.zeros((478, 2), np.float32)
+    )
+    frame = np.zeros((240, 320, 3), np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+    crop, meta = sw.swap(
+        frame,
+        crop_only=True,
+        mesh_landmarks=mesh,
+        face_detection=((100, 60, 120, 130), 0.95, _tpl_pts5(160.0, 130.0, 0.9)),
+    )
+    assert crop is not None
+    assert meta["crop_fit_offsets"].shape == (256, 256, 2)
 
 
 def test_hyperswap_live_reuses_detection_and_prefers_model_mask(monkeypatch) -> None:
@@ -405,7 +623,8 @@ def test_hyperswap_live_reuses_detection_and_prefers_model_mask(monkeypatch) -> 
 
 
 @pytest.mark.parametrize("crop_only", [False, True])
-def test_realtime_wiring_rejects_profile_frame(monkeypatch, crop_only) -> None:
+@pytest.mark.parametrize("stable_occlusion", [False, True])
+def test_realtime_wiring_rejects_profile_frame(monkeypatch, crop_only, stable_occlusion) -> None:
     """Khung quay ngang > 60° → trả (None, meta) kèm reason "yaw", không swap."""
     monkeypatch.setattr(mod, "_hyper_session", lambda: None)
     monkeypatch.setattr(
@@ -428,10 +647,17 @@ def test_realtime_wiring_rejects_profile_frame(monkeypatch, crop_only) -> None:
         np.float32,
     )
     sw = _build_synth_swapper(profile, (110, 50, 140, 140))
+    if stable_occlusion:
+        # A stable mask may excuse occlusion alone, never an excessive turn.
+        sw._prev_bbox = (110, 50, 140, 140)
+        sw._prev_mask_full = np.zeros(frame.shape[:2], np.float32)
+        sw._prev_mask_full[50:120, 110:250] = 1.0
+        sw._prev_occ = 0.5
     out, meta = sw.swap(frame, crop_only=crop_only)
     assert out is None
     assert meta["face"] is True and meta["swapped"] is False
-    assert meta["gate_ok"] is False and meta["gate_reason"] == "yaw"
+    assert meta["gate_ok"] is False
+    assert meta["gate_reason"] == ("yaw+occlusion" if stable_occlusion else "yaw")
     assert abs(meta["yaw_deg"]) > 60.0
 
 
@@ -459,6 +685,105 @@ def test_realtime_wiring_tracker_switches_id_on_far_face(monkeypatch) -> None:
     )
     _out2, meta2 = sw.swap(frame)
     assert meta2["face_id"] != meta1["face_id"]
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_new_track_matches_fresh_first_frame(monkeypatch, live: bool) -> None:
+    """A different foreground must not inherit the old track's filters or color."""
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod, "_run_hyperswap",
+        lambda _s, _e, tile: (tile.copy(), np.ones(tile.shape[:2], np.float32)),
+    )
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: 1.0)
+    a = ((65, 60, 120, 130), 0.95, _tpl_pts5(125, 125, 0.9))
+    b = ((365, 60, 120, 130), 0.95, _tpl_pts5(425, 125, 0.9))
+    first = np.full((260, 560, 3), (45, 72, 92), np.uint8)
+    second = np.full_like(first, (160, 175, 211))
+    sw = _build_synth_swapper(a[2], a[0])
+    fresh = _build_synth_swapper(b[2], b[0])
+    _, start = sw.swap(first, crop_only=live, face_detection=a if live else None)
+    sw._detect = lambda _f: b
+    _, changed = sw.swap(second, crop_only=live, face_detection=b if live else None)
+    _, expected = fresh.swap(second, crop_only=live, face_detection=b if live else None)
+    assert start["swapped"] and changed["swapped"] and expected["swapped"]
+    assert changed["face_id"] != start["face_id"]
+    assert changed["lab_stats"] == expected["lab_stats"]
+    for key in ("bbox_smooth", "landmarks", "crop_mat", "crop_mask", "face_crop"):
+        np.testing.assert_array_equal(changed[key], expected[key])
+
+
+def test_new_track_after_failed_inference_has_fresh_geometry(monkeypatch) -> None:
+    """A failure on B must not transfer B's filters to C when switching from A."""
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: 1.0)
+    calls = 0
+
+    def predict(_session, _embedding, tile):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("interrupted generation")
+        return tile.copy(), np.ones(tile.shape[:2], np.float32)
+
+    monkeypatch.setattr(mod, "_run_hyperswap", predict)
+    frame = np.full((260, 720, 3), 120, np.uint8)
+    detections = [
+        ((x - 60, 60, 120, 130), 0.95, _tpl_pts5(x, 125, 0.9)) for x in (125, 355, 585)
+    ]
+    a, b, c = detections
+    sw = _build_synth_swapper(a[2], a[0])
+    sw.swap(frame, crop_only=True, face_detection=a)
+    with pytest.raises(RuntimeError, match="interrupted generation"):
+        sw.swap(frame, crop_only=True, face_detection=b)
+    _, changed = sw.swap(frame, crop_only=True, face_detection=c)
+    assert changed["face_id"] == 3
+    assert changed["bbox_smooth"] == list(c[0])
+    np.testing.assert_array_equal(changed["landmarks"], c[2])
+
+
+def test_new_track_drops_pending_mask_from_previous_face(monkeypatch) -> None:
+    """Finish an old semantic refresh after a different face has already been pasted."""
+    import threading
+
+    from imageguard.evaluation import neural_swap
+
+    started, release = threading.Event(), threading.Event()
+    old_mask = np.ones((256, 256), np.float32)
+    new_mask = old_mask.copy()
+    new_mask[:, :40] = 0.0
+
+    def parse(tile, **kwargs):
+        if threading.current_thread() is not owner:
+            started.set()
+            release.wait(timeout=5.0)
+            return old_mask, None, None, None
+        return new_mask, None, None, None
+
+    owner = threading.current_thread()
+    monkeypatch.setattr(neural_swap, "_parse_crop_semantics", parse)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(mod, "_run_hyperswap", lambda _s, _e, tile: (tile.copy(), None))
+    a = ((65, 60, 120, 130), 0.95, _tpl_pts5(125, 125, 0.9))
+    b = ((365, 60, 120, 130), 0.95, _tpl_pts5(425, 125, 0.9))
+    sw = _build_synth_swapper(a[2], a[0])
+    sw._async_mask = True
+    sw._prev_face_id = sw._tracker.update(a[0])
+    sw._mask_cache = {"mask": old_mask, "pure_skin": None, "lens": None, "rim": None}
+    frame = np.full((260, 560, 3), 120, np.uint8)
+    try:
+        sw.swap(frame, crop_only=True, face_detection=a)
+        assert started.wait(timeout=2.0)
+        pending = sw._mask_thread
+        _, result = sw.swap(frame, crop_only=True, face_detection=b)
+    finally:
+        release.set()
+    pending.join(timeout=2.0)
+    assert not pending.is_alive()
+    np.testing.assert_array_equal(result["crop_mask"], new_mask)
+    np.testing.assert_array_equal(sw._mask_cache["mask"], new_mask)
 
 
 def test_realtime_wiring_alignment_fallback_reuses_prev_matrix(monkeypatch) -> None:
@@ -920,13 +1245,18 @@ def test_swap_applies_restore_on_cadence(monkeypatch, crop_only) -> None:
             np.ones(aligned.shape[:2], np.float32),
         ),
     )
-    calls: list[int] = []
+    calls: list[str] = []
 
     def fake_restore(swapped, _pts, _ref):
-        calls.append(1)
+        calls.append("full")
         return swapped, True
 
+    def fake_restore_crop(crop, _template, _ref):
+        calls.append("crop")
+        return crop, True
+
     monkeypatch.setattr(mod, "_gfpgan_restore", fake_restore)
+    monkeypatch.setattr(mod, "_gfpgan_restore_crop", fake_restore_crop)
     frame = np.zeros((240, 320, 3), np.uint8)
     cv2.circle(frame, (160, 120), 70, (150, 160, 170), -1)
     sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
@@ -934,15 +1264,75 @@ def test_swap_applies_restore_on_cadence(monkeypatch, crop_only) -> None:
     sw._restore_every = 2
     sw._swap_index = 0
     results = [sw.swap(frame, crop_only=crop_only) for _ in range(4)]
-    assert all(out is not None and out.shape == frame.shape for out, _ in results)
     metas = [meta for _, meta in results]
+    assert all(out is not None for out, _ in results)
+    if crop_only:
+        # Fast live contract: crop_only stays a clean restored crop, never falls
+        # back to a blurry half-resolution full-frame composite.
+        assert all(out.shape == (256, 256, 3) for out, _ in results)
+        assert all(meta.get("crop_only") is True for meta in metas)
+        assert all(out is meta["face_crop"] for (out, _), meta in zip(results, metas))
+        assert calls.count("crop") == 3
+    else:
+        assert all(out.shape == frame.shape for out, _ in results)
+        assert calls.count("full") == 3
     assert all(m.get("swapped") for m in metas)
     assert [m.get("restored") for m in metas] == [True, True, False, True]  # idx 1, 2, 4
-    assert len(calls) == 3
     # Clean crop metadata exported for FaceTrackerCompositor
     assert isinstance(metas[0].get("face_crop"), np.ndarray)
     assert isinstance(metas[0].get("crop_mat"), np.ndarray)
     assert isinstance(metas[0].get("crop_mask"), np.ndarray)
+
+
+def test_live_restore_crop_failure_is_fail_closed(monkeypatch) -> None:
+    """Thiếu GFPGAN/lỗi trong đường crop vẫn trả crop gốc, không phá luồng live."""
+    monkeypatch.setattr(mod, "gfpgan_available", lambda: False)
+    crop = np.full((256, 256, 3), 120, np.uint8)
+    pts = np.zeros((5, 2), np.float32)
+    out, ok = mod._gfpgan_restore_crop(crop, pts, crop)
+    assert out is crop and ok is False
+
+    monkeypatch.setattr(mod, "gfpgan_available", lambda: True)
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("enhance failed")
+
+    monkeypatch.setattr(mod, "enhance_face", _boom)
+    out, ok = mod._gfpgan_restore_crop(crop, pts, crop)
+    assert out is crop and ok is False
+
+
+def test_live_crop_restore_does_not_disable_sharpen_on_non_restore_frames(monkeypatch) -> None:
+    """Bật GFPGAN không được bỏ sharpen các khung không restore (lỗi W6 cũ)."""
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (
+            aligned.copy(),
+            np.ones(aligned.shape[:2], np.float32),
+        ),
+    )
+    sharpen_calls: list[int] = []
+
+    def spy_sharpen(face, *_args, **_kwargs):
+        sharpen_calls.append(1)
+        return face
+
+    monkeypatch.setattr(mod, "_sharpen_live_crop", spy_sharpen)
+    monkeypatch.setattr(mod, "_gfpgan_restore_crop", lambda crop, *_a, **_k: (crop, False))
+    frame = np.zeros((240, 320, 3), np.uint8)
+    cv2.circle(frame, (160, 120), 70, (150, 160, 170), -1)
+    sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
+    sw._restore = True
+    sw._restore_every = 3
+    sw._swap_index = 0
+    for _ in range(4):
+        out, meta = sw.swap(frame, crop_only=True)
+        assert out is not None and out.shape == (256, 256, 3)
+        assert meta["crop_only"] is True
+    assert len(sharpen_calls) == 4
 
 
 def test_swap_reapplies_glasses_rim_after_gfpgan(monkeypatch) -> None:

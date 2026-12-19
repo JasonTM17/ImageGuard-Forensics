@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import cv2
 import numpy as np
+from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -14,6 +16,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -29,6 +32,30 @@ from imageguard.ui.a11y import apply_a11y
 from imageguard.ui.error_redaction import sanitize_exception_text
 from imageguard.ui.widgets.image_canvas import ImageCanvas
 from imageguard.ui.widgets.verdict_panel import _format_evidence_summary
+
+
+def _period_picker() -> QComboBox:
+    combo = QComboBox()
+    for label, days in strings.HISTORY_PERIOD_CHOICES:
+        combo.addItem(label, days)
+    apply_a11y(combo, strings.HISTORY_PERIOD_NAME)
+    return combo
+
+
+def _period_start(days: int | None) -> datetime | None:
+    if days is None:
+        return None
+    return datetime.now(UTC).replace(tzinfo=None) - timedelta(days=days)
+
+
+def _local_time(stamp: str) -> str:
+    try:
+        time = datetime.fromisoformat(stamp)
+    except ValueError:
+        return stamp[:19]
+    if time.tzinfo is None:
+        time = time.replace(tzinfo=UTC)
+    return time.astimezone().strftime("%d/%m/%Y %H:%M:%S")
 
 
 def _table_cell(text: str) -> QTableWidgetItem:
@@ -50,10 +77,35 @@ def _configure_history_table(table: QTableWidget) -> None:
 
 
 class HistoryScreen(QWidget):
+    analysis_requested = Signal()
+    _PAGE_SIZE = 100
+
     def __init__(self, history: HistoryService, parent=None) -> None:
         super().__init__(parent)
         self._svc = history
+        self._offset = 0
+        self._search = ""
+        self._since: datetime | None = None
         lay = QVBoxLayout(self)
+        filters = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText(strings.HISTORY_SEARCH_HINT)
+        apply_a11y(self.search, strings.HISTORY_SEARCH_HINT)
+        filters.addWidget(self.search, 1)
+        self.btn_search = QPushButton(strings.HISTORY_SEARCH)
+        filters.addWidget(self.btn_search)
+        self.verdict_filter = QComboBox()
+        self.verdict_filter.addItem(strings.HISTORY_ALL_RESULTS, None)
+        for verdict, label in strings.VERDICT_LABEL.items():
+            self.verdict_filter.addItem(label, verdict)
+        apply_a11y(self.verdict_filter, strings.HISTORY_VERDICT_FILTER)
+        filters.addWidget(self.verdict_filter)
+        self.period = _period_picker()
+        filters.addWidget(self.period)
+        self.btn_clear_filters = QPushButton(strings.HISTORY_CLEAR_FILTERS)
+        filters.addWidget(self.btn_clear_filters)
+        lay.addLayout(filters)
+
         self.table = QTableWidget(0, 5)
         apply_a11y(self.table, strings.A11Y_HISTORY_TABLE)
         self.table.setHorizontalHeaderLabels([
@@ -68,7 +120,18 @@ class HistoryScreen(QWidget):
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.itemActivated.connect(lambda _item: self._reopen())
         lay.addWidget(self.table)
+        nav = QHBoxLayout()
+        self.lbl_page = QLabel()
+        nav.addWidget(self.lbl_page, 1)
+        self.btn_previous = QPushButton(strings.HISTORY_PAGE_PREVIOUS)
+        self.btn_previous.clicked.connect(lambda: self._move_page(-1))
+        nav.addWidget(self.btn_previous)
+        self.btn_next = QPushButton(strings.HISTORY_PAGE_NEXT)
+        self.btn_next.clicked.connect(lambda: self._move_page(1))
+        nav.addWidget(self.btn_next)
+        lay.addLayout(nav)
         btns = QHBoxLayout()
         self.btn_reopen = QPushButton(strings.BTN_REOPEN)
         apply_a11y(self.btn_reopen, strings.A11Y_HISTORY_REOPEN)
@@ -99,7 +162,44 @@ class HistoryScreen(QWidget):
         apply_a11y(self.lbl_status, strings.A11Y_HISTORY_STATUS)
         lay.addWidget(self.lbl_status)
         self.lbl_empty = QLabel(strings.EMPTY_HISTORY)
+        self.lbl_empty.setWordWrap(True)
         lay.addWidget(self.lbl_empty)
+        self.btn_analyze_empty = QPushButton(strings.HISTORY_GO_ANALYZE)
+        self.btn_analyze_empty.clicked.connect(lambda: self.analysis_requested.emit())
+        lay.addWidget(self.btn_analyze_empty)
+        self.search.returnPressed.connect(self._apply_filters)
+        self.btn_search.clicked.connect(self._apply_filters)
+        self.verdict_filter.currentIndexChanged.connect(self._apply_filters)
+        self.period.currentIndexChanged.connect(self._apply_filters)
+        self.btn_clear_filters.clicked.connect(self._clear_filters)
+        self.refresh()
+
+    def set_filters(self, verdict: str | None, days: int | None, since: datetime | None) -> None:
+        """Đặt đúng phạm vi đã dùng ở Thống kê trước khi mở tab Lịch sử."""
+        with QSignalBlocker(self.verdict_filter), QSignalBlocker(self.period):
+            index = self.verdict_filter.findData(verdict)
+            if index < 0 and verdict is not None:
+                self.verdict_filter.addItem(verdict, verdict)
+                index = self.verdict_filter.count() - 1
+            self.verdict_filter.setCurrentIndex(max(0, index))
+            self.period.setCurrentIndex(max(0, self.period.findData(days)))
+        self.search.clear()
+        self._search = ""
+        self._since = since
+        self._offset = 0
+
+    def _apply_filters(self) -> None:
+        self._search = self.search.text().strip()
+        self._since = _period_start(self.period.currentData())
+        self._offset = 0
+        self.refresh()
+
+    def _clear_filters(self) -> None:
+        self.set_filters(None, None, None)
+        self.refresh()
+
+    def _move_page(self, direction: int) -> None:
+        self._offset = max(0, self._offset + direction * self._PAGE_SIZE)
         self.refresh()
 
     def _on_selection_changed(self) -> None:
@@ -119,28 +219,51 @@ class HistoryScreen(QWidget):
         return False
 
     def refresh(self) -> None:
+        filters = {
+            "image_name": self._search,
+            "verdict": self.verdict_filter.currentData(),
+            "since": self._since,
+        }
+        failed = False
         try:
-            rows = self._svc.list()
+            rows = self._svc.list(self._PAGE_SIZE + 1, offset=self._offset, **filters)
+            if not rows and self._offset:
+                self._offset = 0
+                rows = self._svc.list(self._PAGE_SIZE + 1, **filters)
         except Exception as e:  # noqa: BLE001 - ranh giới UI: báo lỗi cho người dùng, không crash
             rows = []
+            failed = True
             QMessageBox.warning(
                 self, "Lỗi cơ sở dữ liệu",
                 f"Không đọc được lịch sử phân tích: {sanitize_exception_text(e)}")
+        self.btn_previous.setEnabled(self._offset > 0 and not failed)
+        self.btn_next.setEnabled(len(rows) > self._PAGE_SIZE)
+        can_page = self.btn_previous.isEnabled() or self.btn_next.isEnabled()
+        self.btn_previous.setVisible(can_page)
+        self.btn_next.setVisible(can_page)
+        rows = rows[:self._PAGE_SIZE]
+        self.lbl_page.setText(strings.HISTORY_PAGE_RANGE.format(
+            first=self._offset + 1, last=self._offset + len(rows),
+        ) if rows else "")
         self.table.setRowCount(len(rows))
         # Xóa selection cũ TRƯỚC khi refill: currentRow cũ trỏ sang bản ghi
         # khác sau refresh — Reopen/Export/Delete có thể nhầm dòng mới.
         self.table.clearSelection()
         self.table.setCurrentCell(-1, -1)
         for i, r in enumerate(rows):
-            self.table.setItem(i, 0, _table_cell(r["created_at"][:19]))
+            self.table.setItem(i, 0, _table_cell(_local_time(r["created_at"])))
             self.table.setItem(i, 1, _table_cell(r["image_name"]))
             verdict_text = strings.VERDICT_LABEL.get(r["verdict"], r["verdict"])
             self.table.setItem(i, 2, _table_cell(verdict_text))
             self.table.setItem(i, 3, _table_cell(str(r["n_methods"])))
             self.table.setItem(i, 4, _table_cell(r["id"]))
         self._on_selection_changed()
-        self.lbl_empty.setText(strings.EMPTY_HISTORY if not rows else "")
-        self.lbl_empty.setVisible(not rows)
+        filtered = any(filters.values())
+        empty = not rows and not failed
+        empty_text = strings.HISTORY_NO_MATCH if filtered else strings.EMPTY_HISTORY
+        self.lbl_empty.setText(empty_text if empty else "")
+        self.lbl_empty.setVisible(empty)
+        self.btn_analyze_empty.setVisible(empty and not filtered)
 
     def _selected_id(self) -> str | None:
         # Accessibility can select a cell/row without moving the current index;
@@ -213,7 +336,7 @@ class AnalysisDetailDialog(QDialog):
         self._svc = svc
         self._aid = detail["id"]
         self._arts = detail["artifacts"]
-        self.setWindowTitle(f"{detail['image_name']} — {detail['created_at'][:19]}")
+        self.setWindowTitle(f"{detail['image_name']} — {_local_time(detail['created_at'])}")
         self.resize(900, 620)
         lay = QVBoxLayout(self)
         v = detail["verdict"]

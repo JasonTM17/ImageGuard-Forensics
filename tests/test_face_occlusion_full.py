@@ -90,6 +90,22 @@ def test_apply_overlay_restores_target_pixels(monkeypatch) -> None:
     assert float(out[core].mean()) > 150.0
 
 
+def test_full_glasses_overlay_keeps_the_selected_target(monkeypatch) -> None:
+    img = _install(monkeypatch)
+    img[:] = 200
+    chosen = m.detect_primary_face_details(img)
+    scans = []
+    monkeypatch.setattr(m, "detect_primary_face_details", lambda frame: scans.append(frame))
+
+    out, meta = m.apply_full_glasses_overlay(
+        np.full_like(img, 10), img, face_detection=chosen,
+    )
+
+    assert meta["glasses_frame_preserved"] is True
+    assert scans == []
+    assert out[40, 80].mean() > 150.0
+
+
 def test_apply_overlay_skipped_when_source_wears_glasses(monkeypatch) -> None:
     img = _install(monkeypatch)
     img[:] = 200

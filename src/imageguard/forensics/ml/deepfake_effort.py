@@ -365,7 +365,9 @@ class DeepfakeEffort:
             primary = detect_primary_face_details(doc.array, detect_max)
             faces = [primary] if primary is not None else []
         else:
-            faces = detect_faces_details(doc.array, detect_max, max_faces=max_faces)
+            faces = detect_faces_details(
+                doc.array, detect_max, max_faces=max_faces, upscale_retry=True
+            )
         if not faces:
             return self._done(
                 Verdict.NOT_APPLICABLE,

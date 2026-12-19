@@ -66,6 +66,10 @@ _DEMO_SPECS: dict[str, tuple[str, list[str]]] = {
         ),
         ["keypoint", "block", "ela", "deepfake"],
     ),
+    "jpeg": (
+        "Ảnh JPEG mô phỏng có một vùng đã qua nén mạnh hơn phần nền.",
+        ["ela", "noise", "splicing"],
+    ),
     "faceswap": (
         strings.DEMO_FACESWAP_DESC,
         list(DEMO_DEEPFAKE_METHODS),
@@ -77,16 +81,11 @@ _DEMO_SPECS: dict[str, tuple[str, list[str]]] = {
 }
 
 
-def generate_demo_sample(
-    kind: str,
-    out_dir: Path | None = None,
-) -> tuple[Path, list[str]]:
-    """Sinh ảnh mẫu tổng hợp theo ``kind``, trả ``(đường dẫn PNG, methods gợi ý)``."""
+def render_demo_sample(kind: str) -> np.ndarray:
+    """Dựng ảnh mẫu tổng hợp để dùng chung cho bản xem thử và tệp được chọn."""
     if kind not in _DEMO_SPECS:
         raise ValueError(f"Loại mẫu không hợp lệ: {kind!r}")
 
-    target_dir = Path(out_dir) if out_dir is not None else data_root() / "demo_samples"
-    target_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(20261113)
 
     if kind == "copymove":
@@ -152,6 +151,17 @@ def generate_demo_sample(
         m = face_mask > 0
         img[m] = np.clip(face_patch[m], 0, 255).astype(np.uint8)
 
+    elif kind == "jpeg":
+        img = render_demo_sample("clean")
+        region = img[64:192, 64:192]
+        ok, compressed = cv2.imencode(".jpg", region, [cv2.IMWRITE_JPEG_QUALITY, 30])
+        if not ok:
+            raise RuntimeError("Không tạo được vùng nén JPEG.")
+        decoded = cv2.imdecode(compressed, cv2.IMREAD_COLOR)
+        if decoded is None:
+            raise RuntimeError("Không đọc được vùng nén JPEG.")
+        region[:] = decoded
+
     else:  # clean
         yy, xx = np.mgrid[0:256, 0:256].astype(np.float32)
         base = np.zeros((256, 256, 3), dtype=np.float32)
@@ -161,10 +171,22 @@ def generate_demo_sample(
         base += rng.normal(0.0, 11.0, base.shape).astype(np.float32)
         img = np.clip(base, 0, 255).astype(np.uint8)
 
-    ok, buf = cv2.imencode(".png", img)
+    return img
+
+
+def generate_demo_sample(
+    kind: str,
+    out_dir: Path | None = None,
+) -> tuple[Path, list[str]]:
+    """Lưu ảnh mẫu và trả về đường dẫn cùng các phương pháp được gợi ý."""
+    img = render_demo_sample(kind)
+    extension = ".jpg" if kind == "jpeg" else ".png"
+    ok, buf = cv2.imencode(extension, img)
     if not ok:
-        raise RuntimeError("Không tạo được tệp PNG ảnh mẫu.")
-    out_path = target_dir / f"demo_{kind}_{secrets.token_hex(4)}.png"
+        raise RuntimeError("Không tạo được tệp ảnh mẫu.")
+    target_dir = Path(out_dir) if out_dir is not None else data_root() / "demo_samples"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_path = target_dir / f"demo_{kind}_{secrets.token_hex(4)}{extension}"
     out_path.write_bytes(buf.tobytes())
     return out_path, list(_DEMO_SPECS[kind][1])
 
@@ -193,7 +215,7 @@ def _run_faceswap_synthesis(
             raise ValueError("Không giải mã được tệp ảnh đích/nguồn.")
         if cancel.is_set():
             return None
-        swapper, boost = build_swapper(str(mode_param))
+        swapper, boost = build_swapper(str(mode_param), allow_fallback=True)
         prepared = swapper.prepare_source(s_bgr)
         if cancel.is_set():
             return None

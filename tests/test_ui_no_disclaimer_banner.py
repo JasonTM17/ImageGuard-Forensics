@@ -40,6 +40,8 @@ def services(tmp_path):
 
 
 def test_main_window_builds_without_disclaimer_bar(qtbot, services):
+    from PySide6.QtWidgets import QFrame
+
     from imageguard.ui.main_window import MainWindow
 
     analysis, history = services
@@ -48,8 +50,14 @@ def test_main_window_builds_without_disclaimer_bar(qtbot, services):
 
     lay = w.centralWidget().layout()
     assert lay is not None
-    assert lay.count() == 1
+    # Central layout holds only the tab widget plus the thesis credits footer (no disclaimer bar).
+    assert lay.count() == 3
     assert w.tabs is lay.itemAt(0).widget()
+    assert isinstance(lay.itemAt(1).widget(), QFrame)
+    credits = lay.itemAt(2).widget()
+    assert credits is not None
+    assert w.project_topic.parentWidget() is credits
+    assert w.project_team.parentWidget() is credits
 
 
 def test_no_removed_disclaimer_text_anywhere_in_main_window(qtbot, services):

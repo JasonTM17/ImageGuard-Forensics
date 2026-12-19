@@ -41,20 +41,13 @@ def _badge_size(width: int) -> tuple[float, int]:
 
 
 def apply_deepfake_disclosure(bgr: np.ndarray, *, badge_alpha: float = 0.75) -> np.ndarray:
-    """Dán badge + watermark chéo lên ảnh BGR; trả bản sao mới."""
-    out = np.ascontiguousarray(bgr).copy()
-    h, w = out.shape[:2]
+    """Dán nhãn và dấu chìm lên bản sao của ảnh BGR có giá trị màu từ 0 đến 255."""
+    h, w = bgr.shape[:2]
     if h < 48 or w < 48:
-        return out
-    # Idempotent: ảnh đã dán badge rồi thì không dán chồng (plate nhận ảnh đã đánh dấu).
-    # Median theo cửa sổ nhỏ trong lòng badge: bền với chữ trắng và nền tự nhiên.
-    if w >= 200 and h >= 60:
-        probe = out[10:24, w - 108 : w - 8]
-        if probe.size:
-            med_r = float(np.median(probe[:, :, 0]))
-            med_b = float(np.median(probe[:, :, 2]))
-            if med_b > 110 and med_r < 80:
-                return out
+        return bgr.copy()
+    # OpenCV only antialiases text on 8-bit buffers. Render the same glyphs
+    # we test for when an exported frame is reused on a comparison plate.
+    out = bgr.copy() if bgr.dtype == np.uint8 else np.clip(bgr, 0, 255).astype(np.uint8, order="C")
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale, thick = _badge_size(w)
     text = DISCLOSURE_LABEL
@@ -64,6 +57,18 @@ def apply_deepfake_disclosure(bgr: np.ndarray, *, badge_alpha: float = 0.75) -> 
     x1, y1 = min(w, x0 + bw), min(h, y0 + bh)
     if x1 > x0 and y1 > y0:
         region = out[y0:y1, x0:x1]
+        # A plate may receive an already marked frame. Check the lettering
+        # at its actual scale and position, since red scenery alone is common.
+        blue, green, red_mean, _ = cv2.mean(region)
+        if red_mean > max(blue, green):
+            glyphs = np.zeros(region.shape[:2], np.uint8)
+            cv2.putText(glyphs, text, (10, bh - 10), font, scale, 255, thick, cv2.LINE_AA)
+            # White letters brighten both channels. At opacity >= 0.6 the
+            # panel alone leaves at most 102 in either, even on white.
+            strokes = cv2.subtract(cv2.min(region[:, :, 0], region[:, :, 1]), 102)
+            match = cv2.matchTemplate(strokes, glyphs, cv2.TM_CCOEFF_NORMED)
+            if match[0, 0] >= 0.85:
+                return out
         red = np.zeros_like(region)
         red[:, :] = (0, 0, 190)
         a = float(np.clip(badge_alpha, 0.0, 1.0))

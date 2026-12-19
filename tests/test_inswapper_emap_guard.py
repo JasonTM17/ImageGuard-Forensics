@@ -54,7 +54,12 @@ def test_hyperswap_does_not_need_emap(monkeypatch, tmp_path) -> None:
 
 
 def test_prepare_source_uses_emap_when_present(monkeypatch) -> None:
-    """Có emap: embedding nguồn phải là emb @ emap / ||emb|| (không phải L2 thuần)."""
+    """Có emap: latent = normalize(normalize(emb) @ emap) theo reference InsightFace.
+
+    Reference ``inswapper.py``: ``latent = normed_embedding @ emap`` rồi
+    ``latent /= ||latent||`` — latent cuối có norm ≈ 1. Bản cũ thiếu bước
+    normalize sau emap (latent norm ≠ 1, lệch phân phối huấn luyện — plan 261210).
+    """
     emb = np.zeros((1, 512), np.float32)
     emb[0, :3] = [3.0, 4.0, 0.0]  # norm 5
     monkeypatch.setattr(
@@ -74,9 +79,30 @@ def test_prepare_source_uses_emap_when_present(monkeypatch) -> None:
     sw = NeuralFaceSwapper.__new__(NeuralFaceSwapper)
     sw.model = "inswapper"
     out = sw.prepare_source(np.zeros((64, 64, 3), np.uint8))["embedding"].reshape(-1)
-    # emb @ emap: chỉ THÀNH PHẦN 0 khác 0 (= 3+4+0 = 7) ; chia ||emb||=5 → 1,4
-    assert abs(float(out[0]) - 7.0 / 5.0) < 1e-5
+    # normalize(emb) = (0,6; 0,8; 0) → @emap: thành phần 0 = 1,4, còn lại 0
+    # → normalize sau emap: (1,0; 0; …) — latent cuối CÓ norm = 1.
+    assert abs(float(out[0]) - 1.0) < 1e-5
     assert abs(float(out[1])) < 1e-6  # các thành phần khác = 0
-    assert abs(float(np.linalg.norm(out)) - 1.4) < 1e-5
-    # phân biệt rõ với L2 thuần (sẽ cho 0,6 ở thành phần 0)
-    assert abs(float(out[0]) - 0.6) > 0.5
+    assert abs(float(np.linalg.norm(out)) - 1.0) < 1e-5
+
+
+def test_prepare_source_inswapper_fail_closed_without_emap(monkeypatch) -> None:
+    """Thiếu emap phải raise — không bao giờ lặng lẽ dùng raw L2 (mặt rác 04/12)."""
+    monkeypatch.setattr(
+        ns,
+        "detect_primary_face_details",
+        lambda *_a, **_k: ((0, 0, 64, 64), 0.9, np.zeros((5, 2))),
+    )
+    monkeypatch.setattr(
+        ns,
+        "_align_face",
+        lambda *_a, **_k: (np.zeros((112, 112, 3), np.uint8), np.eye(2, 3)),
+    )
+    monkeypatch.setattr(ns, "_embedding_from_aligned", lambda _a: np.ones((1, 512), np.float32))
+    monkeypatch.setattr(ns, "_load_emap", lambda: None)
+    sw = NeuralFaceSwapper.__new__(NeuralFaceSwapper)
+    sw.model = "inswapper"
+    import pytest
+
+    with pytest.raises(ValueError, match="emap"):
+        sw.prepare_source(np.zeros((64, 64, 3), np.uint8))

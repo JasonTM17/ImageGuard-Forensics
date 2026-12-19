@@ -405,10 +405,10 @@ code thực thi. Giới hạn hiện tại là 20.000 bản ghi dev và model 8 
 
 ### 4. Dùng model đã kiểm tra
 
-Trong GUI, ở nhóm Phương pháp chọn **Nạp mô hình DIP…**, chọn
-`dip_model.json`, rồi phân tích ảnh. Nút **Dùng trọng số mặc định** quay về
-heuristic. Mô hình chỉ có hiệu lực ở tab Phân tích khi phương pháp Deepfake
-được chọn; xem trước trong hộp thoại camera vẫn dùng heuristic. Với mô hình
+Trong nhóm Phương pháp, bấm **Chọn mô hình vùng mặt…**, mở
+`dip_model.json`, rồi phân tích ảnh. Nút **Dùng bộ dò vùng mặt có sẵn** khôi phục
+bộ dò ban đầu. Mô hình đã nạp dùng cho mục **Kiểm tra viền và chi tiết khuôn mặt**.
+Bản xem trước trong hộp thoại camera dùng bộ dò có sẵn. Với mô hình
 huấn luyện bằng cấu hình tùy chỉnh, cấu hình ứng dụng phải trùng cấu hình đó.
 
 Hoặc chạy CLI:

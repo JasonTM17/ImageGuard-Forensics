@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import weakref
 from pathlib import Path
+from unicodedata import normalize
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import URL
@@ -15,6 +16,10 @@ from imageguard.storage.models import SCHEMA_VERSION, Base, MetaKV
 DEFAULT_DB = data_root() / "imageguard.db"
 
 
+def filename_search_key(value: str | None) -> str:
+    return normalize("NFC", value or "").casefold()
+
+
 def make_session_factory(db_path: Path | str | None = None) -> sessionmaker[Session]:
     p = Path(db_path) if db_path is not None else data_root() / "imageguard.db"
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -24,6 +29,7 @@ def make_session_factory(db_path: Path | str | None = None) -> sessionmaker[Sess
     # MỌI connection từ pool đều bật FK, không chỉ connection khởi tạo.
     @event.listens_for(eng, "connect")
     def _fk_on(dbapi_conn, _record):
+        dbapi_conn.create_function("filename_search_key", 1, filename_search_key, deterministic=True)
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA foreign_keys=ON")
         cur.close()

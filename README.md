@@ -45,7 +45,7 @@ mặt: ảnh tĩnh, file video, camera trực tiếp và màn hình cuộc họp
 
 ### Nâng cấp chuyên sâu SOTA 2025–2026 (12/2026 — ADR-040 → ADR-054)
 
-- **Tier-1 End-to-End & Pháp y Metadata nâng cao (`ADR-054`):** nối `--fusion-policy {any,corroborated}` từ Engine tới CLI/GUI (*Xác nhận chéo Keypoint*); bổ sung kiểm toán `EXIF thumbnail` (SSIM/MSE/tỷ lệ), bảng lượng tử `JPEG DQT`, phát hiện marker `C2PA/JUMBF` và `compute_jpeg_ghost` trong `ELA`; thêm *Rèm so sánh* trước/sau, `Colorbar TruFor [0,00..1,00]`, hộp thoại *Quét thư mục…* (`BatchFolderDialog`, xuất CSV/JSON) trên `AnalyzeScreen`; làm mới `BiSeNet` bất đồng bộ (`async_mask=True`) và `unload_swap_sessions()` giải phóng VRAM trong `LiveDemoStudioDialog`.
+- **Tier-1 End-to-End & Pháp y Metadata nâng cao (`ADR-054`):** nối `--fusion-policy {any,corroborated}` từ Engine tới CLI/GUI (*Kiểm tra chéo vùng sao chép*); bổ sung kiểm toán `EXIF thumbnail` (SSIM/MSE/tỷ lệ), bảng lượng tử `JPEG DQT`, phát hiện marker `C2PA/JUMBF` và `compute_jpeg_ghost` trong `ELA`; thêm *Rèm so sánh* trước/sau, `Colorbar TruFor [0,00..1,00]`, hộp thoại *Quét thư mục…* (`BatchFolderDialog`, xuất CSV/JSON) trên `AnalyzeScreen`; làm mới `BiSeNet` bất đồng bộ (`async_mask=True`) và `unload_swap_sessions()` giải phóng VRAM trong `LiveDemoStudioDialog`.
 
 Hệ thống Pháp y ảnh mù 4 tầng & Đối chứng Face-Swap khép kín đã được kiểm toán thực nghiệm trên phần cứng thật (RTX 3060 Laptop 6GB + CPU `.venv`) và nâng cấp toàn diện:
 
@@ -86,7 +86,7 @@ trên build thiếu cascade, báo cáo hiện rõ khả năng detector bị gi�
 Có thể **học trọng số từ dữ liệu có nhãn của nhóm** bằng logistic regression
 trên 13 đặc trưng DIP, không cần GPU hoặc thư viện học sâu. Dùng
 `scripts/train_deepfake_model.py`, đánh giá mô hình cố định trên test bằng
-`scripts/evaluate_deepfake_cues.py --model ...`, rồi chọn **Nạp mô hình DIP…**
+`scripts/evaluate_deepfake_cues.py --model ...`, rồi bấm **Chọn mô hình vùng mặt…**
 trong giao diện. Mặc định vẫn dùng heuristic; repo không kèm trọng số Deepfake
 đã huấn luyện. Quy trình học giữ các frame cùng nguồn trong cùng fold,
 chuẩn hóa riêng trên fold train và kiểm tra trùng nguồn/ảnh khi chạy test.

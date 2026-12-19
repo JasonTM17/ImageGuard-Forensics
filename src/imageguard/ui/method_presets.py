@@ -11,6 +11,8 @@ copy-move; keep that sample off ``block``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 DEFAULT_ANALYZE_METHODS: tuple[str, ...] = (
     "keypoint",
     "block",
@@ -73,22 +75,31 @@ DEMO_COPYMOVE_METHODS: tuple[str, ...] = (
     "ela",
 )
 
-ALL_ANALYZE_METHODS: tuple[str, ...] = (
-    "keypoint",
-    "block",
-    "ela",
-    "noise",
-    "noise_local",
-    "freq",
-    "splicing",
-    "splicing_trufor",
-    "deepfake",
-    "deepfake_physics",
-    "deepfake_ml",
-    "deepfake_screen",
-    "deepfake_multicam",
-    "deepfake_ensemble",
-    "deepfake_sbi",
-    "deepfake_effort",
-    "aigen_cues",
-)
+ANALYZE_METHOD_SPECS = {
+    "copy_move_keypoint": "keypoint",
+    "copy_move_block": "block",
+    "ela": "ela",
+    "noise_inconsistency": "noise",
+    "noise_local": "noise_local",
+    "frequency_analysis": "freq",
+    "splicing_cues": "splicing",
+    "splicing_trufor": "splicing_trufor",
+    "deepfake_cues": "deepfake",
+    "deepfake_physics": "deepfake_physics",
+    "deepfake_ml": "deepfake_ml",
+    "deepfake_screen_coc": "deepfake_screen",
+    "deepfake_multicam": "deepfake_multicam",
+    "deepfake_ensemble": "deepfake_ensemble",
+    "deepfake_sbi": "deepfake_sbi",
+    "deepfake_effort": "deepfake_effort",
+    "aigen_cues": "aigen_cues",
+}
+
+ALL_ANALYZE_METHODS = tuple(ANALYZE_METHOD_SPECS.values())
+
+
+@dataclass(frozen=True, slots=True)
+class AnalyzeDefaults:
+    methods: tuple[str, ...] = DEFAULT_ANALYZE_METHODS
+    corroborated: bool = False
+    auto_face_methods: bool = True

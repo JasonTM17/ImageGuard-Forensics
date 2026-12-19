@@ -254,7 +254,7 @@ def test_history_long_unicode_rows(qtbot, services) -> None:
     long_img = _LONG + _UNICODE_RTL
 
     class _Stub:
-        def list(self, limit: int = 100):
+        def list(self, limit: int = 100, **_filters):
             return [{
                 "id": "id-" + "b" * 40,
                 "created_at": "2026-11-12 08:00:00.000000",
@@ -278,7 +278,7 @@ def test_stats_empty_verdict_map(qtbot, services) -> None:
     from imageguard.ui.screens.stats import StatsScreen
 
     class _EmptyStats:
-        def stats(self) -> dict:
+        def stats(self, *, since=None) -> dict:
             return {
                 "n_analyses": 0,
                 "avg_duration_ms": 0,
@@ -292,7 +292,8 @@ def test_stats_empty_verdict_map(qtbot, services) -> None:
     qtbot.addWidget(screen)
     screen.refresh()
     assert screen.table.rowCount() == 0
-    assert "0 phân tích" in screen.lbl_head.text()
+    assert screen.lbl_head.text() == "0 lượt phân tích ảnh đã lưu"
+    assert not screen.btn_empty.isHidden()
 
 
 def test_enhance_long_filename_and_bad_file(qtbot, tmp_path: Path) -> None:

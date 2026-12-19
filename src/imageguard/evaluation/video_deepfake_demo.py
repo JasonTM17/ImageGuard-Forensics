@@ -197,10 +197,14 @@ def _init_video_swap_engine(
 ) -> tuple[Any, Any, Any, Any, int]:
     """Khởi tạo swapper/source theo engine ``neural`` hoặc ``poisson``."""
     if engine == "neural":
-        from imageguard.evaluation.neural_swap import OneEuroLandmarkFilter
+        from imageguard.evaluation.neural_swap import (
+            OneEuroLandmarkFilter,
+            VideoColorConfig,
+        )
         from imageguard.evaluation.swap_goals import build_swapper
 
-        swapper, default_boost = build_swapper(swap_goal)
+        swapper, default_boost = build_swapper(swap_goal, allow_fallback=True)
+        swapper.video_color = VideoColorConfig(hyperswap_2x_lut=True)
         neural_src = (
             swapper.prepare_source(source_bgr, neutralize_donor=True)
             if neutralize_donor

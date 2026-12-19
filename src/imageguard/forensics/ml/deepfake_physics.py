@@ -868,7 +868,7 @@ class DeepfakePhysics:
         detect_max = int(cfg.value("deepfake_physics", "detect_max_side"))
         max_faces = int(cfg.value("deepfake_physics", "max_faces"))
         faces = detect_faces_details(
-            doc.array, detect_max_side=detect_max, max_faces=max_faces
+            doc.array, detect_max_side=detect_max, max_faces=max_faces, upscale_retry=True
         )
         if not faces:
             return self._done(

@@ -116,6 +116,41 @@ def _check_environment_and_models() -> bool:
 
     from imageguard.evaluation import neural_swap as ns
 
+    # Kiểm tra Execution Provider tăng tốc GPU cho Live Face-Swap (W6 12/2026)
+    try:
+        import onnxruntime as _ort
+
+        avail_eps = _ort.get_available_providers()
+        trt_ready = ns.tensorrt_runtime_available()
+        gpu_eps = [
+            ep
+            for ep in avail_eps
+            if ep in {"CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider"}
+            or (ep == "TensorrtExecutionProvider" and trt_ready)
+        ]
+        trt_note = (
+            ", TensorRT thiếu nvinfer DLL"
+            if ("TensorrtExecutionProvider" in avail_eps and not trt_ready)
+            else ""
+        )
+        dll_dirs = ns._cuda_dll_dirs()
+        swap_env = os.environ.get(ns.SWAP_PROVIDER_ENV, "auto").strip().lower()
+        if gpu_eps:
+            _print_row(
+                "PASS",
+                "Live Swap GPU Provider",
+                f"Sẵn sàng: {', '.join(gpu_eps)} "
+                f"(env={swap_env}, DLL dirs={len(dll_dirs)}{trt_note})",
+            )
+        else:
+            _print_row(
+                "WARN",
+                "Live Swap GPU Provider",
+                f"Chỉ có CPU ({', '.join(avail_eps)}) — live face-swap sẽ chậm khi quay đầu",
+            )
+    except Exception as exc:  # noqa: BLE001
+        _print_row("WARN", "Live Swap GPU Provider", f"{type(exc).__name__}: {exc}")
+
     neural_items = (
         ("ArcFace w600k_r50 (Identity)", ns.ARCFACE_PATH, ns.ARCFACE_MIN_BYTES),
         ("InSwapper-128 (Identity Swap)", ns.inswapper_path(), 100 * 1024 * 1024),
@@ -207,7 +242,7 @@ def _run_smoke_live(camera_index: int) -> bool:
                 and orig_bgr is not None
                 and donor_bgr is not None
             ):
-                swapper, boost = build_swapper("identity")
+                swapper, boost = build_swapper("identity", allow_fallback=True)
                 fake_bgr, meta = swapper.swap(
                     orig_bgr,
                     swapper.prepare_source(donor_bgr),

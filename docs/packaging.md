@@ -37,9 +37,9 @@ CI dùng wrapper và kiểm tra executable khởi động ở chế độ offscr
 nạp ảnh, chạy phân tích rồi kiểm tra overlay, verdict và lịch sử. Script báo
 lỗi nếu PyInstaller trả exit code khác 0.
 
-Với Deepfake, kiểm tra evidence `haar_cascade_status=available`. Nếu nạp
-model DIP đã huấn luyện, chọn JSON ngoài bundle qua **Nạp mô hình DIP…**;
-không có trọng số đã học được nhúng mặc định vào executable.
+Với Deepfake, kiểm tra evidence `haar_cascade_status=available`. Bấm
+**Chọn mô hình vùng mặt…** để mở tệp JSON mô hình DIP đã huấn luyện bên ngoài
+gói cài đặt. Bản đóng gói khởi đầu với bộ dò có sẵn.
 
 ```powershell
 dist\ImageGuard\ImageGuard.exe   # mở app, chạy 1 phân tích mẫu

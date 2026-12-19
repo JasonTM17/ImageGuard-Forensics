@@ -21,8 +21,11 @@ Máy đã cài `pyvirtualcam` và driver **OBS Virtual Camera** (kiểm tra:
    cho Meet**.
 4. Bấm **Bật Deepfake Camera cho Meet** (một nút tự bật cả hai).
 5. Trong Google Meet → biểu tượng camera → chọn **OBS Virtual Camera**.
-6. Bấm **Kiểm tra Deepfake bằng model** ngay trong studio để xem app có bắt được
-   chính khung đang phát hay không.
+6. Bấm **Kiểm tra Deepfake bằng model** ngay trong studio: app đọc tối đa 3
+   khung khác nhau từ OBS Virtual Camera (đúng thứ Meet nhận), chấm mặt chính
+   bằng `deepfake_effort` (quyết định) + `deepfake_physics` (tham khảo) rồi tổng
+   hợp median/đa số khung; nhãn ghi rõ `(khung OBS · k/n khung)` kèm verdict
+   từng model, còn nếu không đọc lại được sẽ ghi `(trước OBS)`.
 
 > Nếu Meet đang giữ **Integrated Webcam**, hãy đổi Meet sang **OBS Virtual Camera**
 > trước, rồi mới bật camera trực tiếp trong app (để app mở được webcam chính).

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -47,10 +48,12 @@ from imageguard.evaluation.face_mesh import (
     FaceMeshTracker,
     generated_face_offsets,
     lip_opening,
+    mesh_anchors,
 )
 from imageguard.evaluation.face_swap_demo import laplacian_pyramid_blend
 from imageguard.evaluation.neural_swap import (
     ALIGN_MAX_REPROJ_PX,
+    FACEDANCER_PATH,
     NeuralFaceSwapper,
     OneEuroLandmarkFilter,
     _align_face,
@@ -67,11 +70,14 @@ from imageguard.evaluation.neural_swap import (
     _run_inswapper,
     _taper_laplacian_below_face,
     _warp_crop_roi_bounds,
+    active_session_providers,
     align_face_gated,
     enhance_face,
     facedancer_available,
     gfpgan_available,
     hyperswap_available,
+    hyperswap_path,
+    inswapper_path,
     neural_swap_error,
 )
 from imageguard.evaluation.tracker_compositor import live_motion_reference
@@ -87,6 +93,9 @@ DETECT_MAX_SIDE = 640
 
 # Ngưỡng cổng khung (frame gate).
 GATE_YAW_DEG = 60.0
+# Tỉ lệ lệch mũi theo khoảng cách hai mắt của mẫu arcface_128.
+_NOSE_OFFSET_RATIO = 0.62
+_MAX_HORIZONTAL_OFFSET = _NOSE_OFFSET_RATIO * math.sin(math.radians(GATE_YAW_DEG))
 GATE_OCCLUSION = 0.40
 # Advisor 12/2026: mặt nhỏ hơn ngưỡng này không đủ chi tiết cho generator 128/256
 # → abstention thay vì phóng to ảnh đoán. Ngưỡng 96 px là UNVERIFIED policy,
@@ -96,6 +105,46 @@ GATE_MIN_FACE_SIDE = 96.0
 # một ma trận cũ lên mặt đã dịch/quay → crop sai mà trông vẫn "hợp lý". Giới hạn
 # số lần reuse liên tiếp; hết lượt thì dùng best-fit và gắn cờ cho caller biết.
 MAX_REUSE_STREAK = 3
+
+
+def _sharpen_live_crop(
+    face_bgr: np.ndarray,
+    target_lab: np.ndarray,
+    maskf: np.ndarray,
+) -> np.ndarray:
+    """Khôi phục độ nét vi mô trên kênh độ sáng L (LAB) cho crop 256×256 realtime.
+
+    Tránh hiện tượng mặt ghép bị nhòe/nhựa khi tắt GFPGAN:
+    1) Unsharp luminance giới hạn biên độ (chống halo quanh gọng kính/lông mày).
+    2) Truyền một phần rất nhỏ vân nhiễu cao tần của cảm biến camera thật để da
+       ghép khớp kết cấu quang học với nền video (~1,2 ms trên 256×256).
+    """
+    if (
+        face_bgr.ndim != 3
+        or target_lab.ndim != 3
+        or face_bgr.shape[:2] != target_lab.shape[:2]
+        or maskf.shape[:2] != face_bgr.shape[:2]
+    ):
+        return face_bgr
+    lab_f = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    l_f = lab_f[:, :, 0]
+    l_t = target_lab[:, :, 0]
+    # W6 (18/12/2026): A/B trên clip speech-turn (trace 5 khung) cho thấy mức
+    # cũ 0,48/0,22 chỉ nâng Laplacian mặt ghép từ 0,34–0,51 lên 0,49–0,66 lần
+    # camera gốc; 0,72/0,30 đạt 0,85 khi align còn LINEAR và ~0,97 khi align
+    # CUBIC, nhưng mặt thật 720p vẫn hơi mềm. Tăng lên 0,90/0,34 (sigma
+    # 1,02/0,82, kẹp ±24/±7) đưa tỉ lệ CUBIC lên ~1,10 với halo trung bình
+    # 0,32 mức L và chỉ ~3,8% pixel vượt biên >2 mức — không tạo quầng rõ.
+    blur_f = cv2.GaussianBlur(l_f, (0, 0), 1.02)
+    detail_f = np.clip(l_f - blur_f, -24.0, 24.0)
+    blur_t = cv2.GaussianBlur(l_t, (0, 0), 0.82)
+    hf_t = np.clip(l_t - blur_t, -7.0, 7.0)
+    m = np.clip(maskf, 0.0, 1.0)
+    delta = (0.90 * detail_f + 0.34 * hf_t) * m
+    if float(np.max(np.abs(delta))) < 0.5:
+        return face_bgr
+    lab_f[:, :, 0] = np.clip(l_f + delta, 0.0, 255.0)
+    return cv2.cvtColor(np.rint(lab_f).astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
 def _translate_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
@@ -150,16 +199,20 @@ def _yaw_solvepnp(pts5: np.ndarray, bbox: tuple[int, int, int, int]) -> float | 
         dtype=np.float64,
     )
     try:
-        ok, r_vec, _t = cv2.solvePnP(
+        # ITERATIVE khởi tạo bằng DLT cần ít nhất 6 điểm không đồng phẳng.
+        # SQPnP giải trực tiếp với đúng 5 mốc của khung hiện tại.
+        ok, r_vec, t_vec = cv2.solvePnP(
             POSE_MODEL_3D_5,
             np.asarray(pts5, dtype=np.float64).reshape(5, 2),
             k_mat,
             np.zeros((4, 1), dtype=np.float64),
-            flags=cv2.SOLVEPNP_ITERATIVE,
+            flags=cv2.SOLVEPNP_SQPNP,
         )
-        if not ok:
+        if not ok or not np.isfinite(r_vec).all() or not np.isfinite(t_vec).all():
             return None
         rot = np.asarray(cv2.Rodrigues(r_vec)[0], dtype=np.float64)
+        if not np.all(POSE_MODEL_3D_5 @ rot[2] + t_vec[2, 0] > 0):
+            return None
     except cv2.error:
         return None
     # R = Rz(roll)·Ry(yaw)·Rx(pitch) → yaw từ hàng thứ 3 của R.
@@ -169,14 +222,15 @@ def _yaw_solvepnp(pts5: np.ndarray, bbox: tuple[int, int, int, int]) -> float | 
 def _yaw_geometric_proxy(pts5: np.ndarray) -> float:
     """Proxy hình học khi solvePnP không khả dụng (thiếu/bị lỗi/gãy).
 
-    Lệch ngang của mũi so với trung điểm hai mắt, chuẩn hoá theo khoảng cách
+    Độ lệch của mũi dọc theo trục hai mắt, chuẩn hoá theo khoảng cách
     hai mắt (hệ số 0,62 đo trên template arcface_128) → ``asin ∈ [-90°, 90°]``.
     Xấp xỉ thô, chỉ dùng làm phương án dự phòng — đã tài liệu hoá ở đây.
     """
     pts = np.asarray(pts5, dtype=np.float64).reshape(5, 2)
     eye_mid = (pts[0] + pts[1]) / 2.0
-    d_eyes = max(float(np.linalg.norm(pts[1] - pts[0])), 1e-6)
-    asym = (float(pts[2, 0]) - float(eye_mid[0])) / (0.62 * d_eyes)
+    axis = pts[1] - pts[0]
+    # Yaw dương đẩy hai mắt sang phải so với mũi trong POSE_MODEL_3D_5.
+    asym = float((eye_mid - pts[2]) @ axis) / (_NOSE_OFFSET_RATIO * max(float(axis @ axis), 1e-12))
     return math.degrees(math.asin(float(np.clip(asym, -1.0, 1.0))))
 
 
@@ -201,7 +255,8 @@ def frame_gate(
       "40% mặt bị che". ``semantic_mask`` nhận mask nguyên khung (crop theo bbox)
       hoặc mask đúng cỡ bbox; không truyền → 0.0 với reason ``"no_mask"``.
     - Từ chối khi ``min(w, h) < GATE_MIN_FACE_SIDE`` (96 px — mặt quá nhỏ để
-      generator 128/256 tạo chi tiết thật), ``|yaw| > GATE_YAW_DEG`` (60°) hoặc
+      generator 128/256 tạo chi tiết thật), ``|yaw| > GATE_YAW_DEG`` (60°),
+      mũi lệch ngang quá giới hạn căn ảnh cũ (cũng trả lý do ``yaw``) hoặc
       ``occlusion > GATE_OCCLUSION`` (0,40). Chuỗi reason ổn định:
       ``"ok" | "no_mask" | "small_face" | "yaw" | "occlusion" | "yaw+occlusion"
       | "degenerate"``.
@@ -249,7 +304,10 @@ def frame_gate(
     yaw = _yaw_solvepnp(pts, bbox)
     if yaw is None:
         yaw = _yaw_geometric_proxy(pts)
-    bad_yaw = abs(float(yaw)) > GATE_YAW_DEG
+    # Keep the crop boundary independent of the reported 3D angle. A far
+    # eye can be hidden even when the generic face model estimates modest yaw.
+    nose_dx = abs(float(pts[2, 0] - (pts[0, 0] + pts[1, 0]) * 0.5))
+    bad_yaw = abs(yaw) > GATE_YAW_DEG or nose_dx > _MAX_HORIZONTAL_OFFSET * d_eyes
     bad_occ = has_mask and float(occ) > GATE_OCCLUSION
     if bad_yaw and bad_occ:
         return False, float(yaw), float(occ), "yaw+occlusion"
@@ -524,6 +582,32 @@ def _gfpgan_restore(
         return swapped, False
 
 
+def _gfpgan_restore_crop(
+    crop_bgr: np.ndarray, template_pts: np.ndarray, ref_aligned: np.ndarray
+) -> tuple[np.ndarray, bool]:
+    """Phục hồi GFPGAN trực tiếp trên crop sinh 256px đã căn template.
+
+    W6 (18/12/2026): đường ``restore=True`` cũ bỏ ``crop_only``, ghép full-frame
+    qua Laplacian nửa phân giải rồi chạy GFPGAN trên khung đã mờ, trong khi
+    compositor vẫn lấy ``meta["face_crop"]`` chưa phục hồi → độ nét giảm
+    0,807→0,513 kèm ~446 ms giật mỗi lần. Chạy GFPGAN trên chính crop đã căn
+    (``template_pts`` = 5 mốc template của generator) giữ nguyên đường crop
+    nhanh, không đụng khung đầy đủ và trả texture đã phục hồi cho compositor.
+    """
+    if not gfpgan_available():
+        return crop_bgr, False
+    try:
+        out, ok = enhance_face(
+            crop_bgr,
+            np.asarray(template_pts, dtype=np.float32),
+            blend=0.62,
+            target_ref_bgr=ref_aligned,
+        )
+        return np.ascontiguousarray(out), bool(ok)
+    except Exception:  # noqa: BLE001 - phục hồi là tuỳ chọn, không phá luồng live
+        return crop_bgr, False
+
+
 def _reapply_glasses_rim(
     swapped: np.ndarray,
     ref_bgr: np.ndarray,
@@ -580,6 +664,8 @@ class RealtimeFaceSwapper:
         restore_every: int = 1,
         max_reproj_px: float = ALIGN_MAX_REPROJ_PX,
         prefer_model_mask: bool = False,
+        instrument: bool = False,
+        source_embedding: np.ndarray | None = None,
     ) -> None:
         if model not in {"hyperswap", "inswapper", "facedancer"}:
             raise ValueError(f"model không hỗ trợ: {model!r}")
@@ -597,14 +683,34 @@ class RealtimeFaceSwapper:
             raise ValueError(
                 "thiếu inswapper_128.onnx / emap — chạy scripts/download_neural_swap.py"
             )
-        base = NeuralFaceSwapper(model=model)
+        use_cached_emb = (
+            source_embedding is not None
+            and np.asarray(source_embedding).size == 512
+            and bool(np.isfinite(source_embedding).all())
+        )
+        if use_cached_emb:
+            try:
+                base = NeuralFaceSwapper(model=model, load_arcface=False)
+            except TypeError:
+                base = NeuralFaceSwapper(model=model)
+        else:
+            base = NeuralFaceSwapper(model=model)
         self._model = model
         self._boost = max(1, min(int(boost), 2))
         self._use_xseg = bool(use_xseg)
         self._use_laplacian = bool(use_laplacian)
         self._detect_max_side = max(256, int(detect_max_side))
-        self._prepared = base.prepare_source(source_bgr)
-        self._embedding = self._prepared["embedding"]
+        if use_cached_emb:
+            self._embedding = np.asarray(source_embedding, dtype=np.float32).reshape(1, 512).copy()
+        elif (
+            model == "hyperswap" and prefer_model_mask and not restore
+            and os.environ.get("IMAGEGUARD_LIVE_EMBEDDING_ONLY", "1") == "1"
+        ):
+            # Fast live blending uses the camera's eyewear and the model mask.
+            # Keep the semantic camera fallback independent of donor parsing.
+            self._embedding, _ = base.source_identity(source_bgr)
+        else:
+            self._embedding = base.prepare_source(source_bgr)["embedding"]
         self._filter = OneEuroLandmarkFilter(min_cutoff=1.4, beta=0.05)
         self._mask_every = max(1, mask_every)
         self._jump_frac = float(jump_frac)
@@ -628,6 +734,7 @@ class RealtimeFaceSwapper:
         self._restore_every = max(1, int(restore_every))
         self._max_reproj_px = float(max_reproj_px)
         self._prefer_model_mask = bool(prefer_model_mask)
+        self._instrument = bool(instrument)
         self._swap_index = 0
         self._mask_gen = 0
         self._mask_lock = threading.Lock()
@@ -635,6 +742,7 @@ class RealtimeFaceSwapper:
         self._mask_closing = False
         self._generated_mesh: FaceMeshTracker | None = None
         self._generated_mesh_unavailable = False
+        self._generated_fit_errors = 0
 
     def _ensure_mask_lock(self) -> threading.Lock:
         lock = getattr(self, "_mask_lock", None)
@@ -662,10 +770,17 @@ class RealtimeFaceSwapper:
 
     def _fit_current_crop(
         self, face: np.ndarray, target_mesh: np.ndarray, matrix: np.ndarray
-    ) -> tuple[np.ndarray | None, float | None, np.ndarray | None]:
-        if getattr(self, "_generated_mesh_unavailable", False):
-            return None, None, None
+    ) -> tuple[np.ndarray | None, float | None, np.ndarray | None, np.ndarray | None]:
+        if (
+            getattr(self, "_generated_mesh_unavailable", False)
+            or target_mesh.shape not in ((468, 2), (478, 2))
+        ):
+            return None, None, None, None
         try:
+            target = cv2.transform(target_mesh[None], matrix)[0]
+            eyes = mesh_anchors(target)[:2]
+            if not np.isfinite(eyes).all() or np.linalg.norm(eyes[0] - eyes[1]) < 20.0:
+                return None, None, None, None
             tracker = getattr(self, "_generated_mesh", None)
             if tracker is None:
                 tracker = FaceMeshTracker(still=True)
@@ -673,47 +788,46 @@ class RealtimeFaceSwapper:
             detected = tracker.detect(face)
             if detected is not None:
                 generated = detected[1]
-                target = cv2.transform(target_mesh[None], matrix)[0]
                 offsets = generated_face_offsets(face.shape[:2], generated, target)
                 width, opening = lip_opening(np.take(generated, INNER_LIP_CONTOUR, axis=0))
+                self._generated_fit_errors = 0
                 return (
                     offsets,
                     opening if width >= 10.0 else None,
                     np.take(generated, TEXTURE_ANCHORS, axis=0),
+                    generated,
                 )
         except Exception:
-            self._generated_mesh_unavailable = True
+            # Một lỗi MediaPipe thoáng qua không được khóa fit 3D cả phiên.
+            errors = int(getattr(self, "_generated_fit_errors", 0)) + 1
+            self._generated_fit_errors = errors
+            if errors >= 5:
+                self._generated_mesh_unavailable = True
             logging.getLogger(__name__).debug("Generated face landmark fit unavailable", exc_info=True)
-        return None, None, None
+        return None, None, None, None
 
     # ----------------------------------------------------------------- public
     def reset(self) -> None:
+        self._reset_face_lost()
+        self._generated_mesh_unavailable = False
+        self._generated_fit_errors = 0
+        self.stats = RealtimeStats()
+
+    def _reset_face_lost(self) -> None:
+        self._clear_face_history()
+        tracker = getattr(self, "_tracker", None)
+        if tracker is not None:
+            tracker.reset()
+
+    def _clear_face_history(self) -> None:
+        """Discard the old face's filters while retaining the current track assignment."""
         self._filter.reset()
+        # An outstanding parser may finish after a new face has filled the cache.
         with self._ensure_mask_lock():
             self._mask_gen = getattr(self, "_mask_gen", 0) + 1
             self._mask_cache = None
         self._frames_since_mask = 0
         self._prev_pts = None
-        self._tracker.reset()
-        self._temporal.reset()
-        self._prev_good_mat = None
-        self._reuse_streak = 0
-        self._prev_mask_full = None
-        self._prev_bbox = None
-        self._prev_face_id = None
-        self._prev_occ = None
-        self._last_filter_ts: float | None = None
-        self.stats = RealtimeStats()
-
-    def _reset_face_lost(self) -> None:
-        """Mất mặt: xoá state theo khung. Dùng ``getattr`` để an toàn với các
-        đối tượng dựng tay không qua ``__init__`` (back-compat với caller cũ)."""
-        with self._ensure_mask_lock():
-            self._mask_gen = getattr(self, "_mask_gen", 0) + 1
-            self._mask_cache = None
-        tracker = getattr(self, "_tracker", None)
-        if tracker is not None:
-            tracker.reset()
         temporal = getattr(self, "_temporal", None)
         if temporal is not None:
             temporal.reset()
@@ -723,7 +837,7 @@ class RealtimeFaceSwapper:
         self._prev_bbox = None
         self._prev_face_id = None
         self._prev_occ = None
-        self._last_filter_ts = None
+        self._last_filter_ts: float | None = None
 
     def swap(
         self,
@@ -737,14 +851,16 @@ class RealtimeFaceSwapper:
         HOẶC khung bị cổng từ chối (yaw/che khuất — W1 12/2026).
 
         ``crop_only=True`` trả riêng crop mặt sinh trong ``meta["face_crop"]``
-        cho caller tự ghép với khung đích. Nếu bật phục hồi, vẫn trả cả khung.
-        ``face_detection`` is optional and must belong to the same frame as its mesh.
+        cho caller tự ghép với khung đích (kể cả khi bật phục hồi GFPGAN:
+        crop trả về đã được phục hồi, không rơi về full-frame).
+        ``face_detection`` is optional and must belong to ``frame_bgr``, as must its mesh.
         """
         with self._lock:
             t0 = time.perf_counter()
             self.stats.frames += 1
             is_fd = getattr(self, "_model", "hyperswap") == "facedancer"
-            has_live_det = crop_only and face_detection is not None and mesh_landmarks is not None
+            has_live_det = crop_only and face_detection is not None
+            exact_mesh = has_live_det and mesh_landmarks is not None
             det = face_detection if has_live_det else None
             if det is None:
                 det_max = int(getattr(self, "_detect_max_side", DETECT_MAX_SIDE))
@@ -754,19 +870,27 @@ class RealtimeFaceSwapper:
                     else self._detect(frame_bgr, detect_max_side=det_max)
                 )
             if det is None:
-                self._filter.reset()
-                self._mask_cache = None
                 self._reset_face_lost()
                 return None, {"face": False, "ms": 0.0}
             bbox, conf, pts = det
+            face_id = self._tracker.update(bbox)
+            prev_face_id = getattr(self, "_prev_face_id", None)
+            if prev_face_id is not None and face_id != prev_face_id:
+                self._clear_face_history()
+            # Own the filter state even if inference fails before a crop is returned.
+            self._prev_face_id = face_id
             raw_pts = np.asarray(pts, dtype=np.float32)
             prev_f_ts = getattr(self, "_last_filter_ts", None)
             elapsed = t0 - prev_f_ts if prev_f_ts is not None else 0.0
             if elapsed >= 0.35:
                 self._filter.reset()
             self._last_filter_ts = t0
-            if has_live_det:
+            if exact_mesh:
                 # Exact-frame MediaPipe anchors: avoid One-Euro crop lag during fast turns.
+                # Đồng bộ luôn state One-Euro về pose exact để nếu mesh rớt ở frame sau,
+                # fallback không trộn pose hiện tại với pose cũ trước chuỗi exact.
+                self._filter.reset()
+                self._filter.filter(raw_pts)
                 pts_f = raw_pts
             else:
                 # The live crop worker runs independently of the camera and often
@@ -774,13 +898,6 @@ class RealtimeFaceSwapper:
                 dt = elapsed if crop_only and 0.0 < elapsed < 0.35 else None
                 pts_f = self._filter.filter(raw_pts, dt=dt)
             jumped = self._jumped(pts_f)
-            face_id = self._tracker.update(bbox)
-            prev_face_id = getattr(self, "_prev_face_id", None)
-            if prev_face_id is not None and face_id != prev_face_id:
-                self._prev_mask_full = None
-                self._prev_bbox = None
-                self._prev_good_mat = None
-                self._reuse_streak = 0
             bbox_s = self._temporal.smooth_bbox(bbox)
             # Che khuất đo trên mask ngữ nghĩa KHUNG TRƯỚC (chỉ slice vùng bbox
             # cũ tương ứng với bbox mới thay vì warpAffine cả khung 720p/1080p).
@@ -815,7 +932,7 @@ class RealtimeFaceSwapper:
             prev_occ = getattr(self, "_prev_occ", None)
             if (
                 not gate_ok
-                and "occlusion" in gate_reason
+                and gate_reason == "occlusion"
                 and prev_occ is not None
                 and occ_frac <= prev_occ + 0.25
             ):
@@ -828,7 +945,6 @@ class RealtimeFaceSwapper:
                 if gate_reason == "degenerate":
                     self._prev_mask_full = None
                     self._prev_bbox = None
-                self._prev_face_id = face_id
                 ms = (time.perf_counter() - t0) * 1000.0
                 return None, {
                     "face": True,
@@ -852,7 +968,7 @@ class RealtimeFaceSwapper:
             if self.alignment_gate:
                 # W4: không tái dùng ma trận cũ quá MAX_REUSE_STREAK lần liên tiếp,
                 # và không tái dùng ma trận cũ khi đã có detection MediaPipe đúng khung.
-                reuse_ok = (self._reuse_streak < MAX_REUSE_STREAK) and not has_live_det
+                reuse_ok = (self._reuse_streak < MAX_REUSE_STREAK) and not exact_mesh
                 try:
                     aligned, mat, align_meta = align_face_gated(
                         frame_bgr,
@@ -886,6 +1002,11 @@ class RealtimeFaceSwapper:
             else:
                 aligned, mat = _align_face(frame_bgr, pts_f, dst_tpl, size)
 
+            instrumented = bool(getattr(self, "_instrument", False))
+            stage_crops: dict[str, np.ndarray] = {}
+            if instrumented:
+                stage_crops["aligned_input"] = aligned.copy()
+
             def _infer_tile(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
                 if is_hyper:
                     return _run_hyperswap(_hyper_session(), self._embedding, tile)
@@ -893,6 +1014,7 @@ class RealtimeFaceSwapper:
                     return _run_facedancer(_facedancer_session(), self._embedding, tile), None
                 return _run_inswapper(_inswapper_session(), self._embedding, tile), None
 
+            infer_t0 = time.perf_counter()
             if boost == 1:
                 face_bgr, model_mask = _infer_tile(aligned)
             else:
@@ -907,12 +1029,53 @@ class RealtimeFaceSwapper:
                             mask_buf[ty::boost, tx::boost] = sub_mask
                             saw_mask = True
                 model_mask = mask_buf if saw_mask else None
+            generator_ms = (time.perf_counter() - infer_t0) * 1000.0
+            if instrumented:
+                stage_crops["generator_raw"] = face_bgr.copy()
 
-            fit_offsets = generated_lip_opening = generated_anchors = None
-            if crop_only and is_fd and mesh_landmarks is not None:
-                fit_offsets, generated_lip_opening, generated_anchors = self._fit_current_crop(
-                    face_bgr, mesh_landmarks, mat
-                )
+            # W6 (18/12/2026): MediaPipe trên crop sinh (~27 ms CPU) là bước đắt
+            # nhất sau generator. Chạy nó trên luồng riêng SONG SONG với mask +
+            # khớp màu + sharpen + composite (CPU) thay vì chặn tuần tự: đo thực
+            # tế 31,3 → 21,1 ms cho cặp (fit + postprocess) trên 256×256.
+            # Chỉ đọc `face_bgr` gốc vì các bước sau trả mảng mới, không sửa nó.
+            fit_offsets = generated_lip_opening = generated_anchors = generated_mesh = None
+            fit_worker: threading.Thread | None = None
+            fit_result: dict[str, Any] = {}
+            if (
+                crop_only
+                and mesh_landmarks is not None
+                and not getattr(self, "_generated_mesh_unavailable", False)
+            ):
+                fit_input = face_bgr
+                fit_mesh = mesh_landmarks
+                fit_matrix = mat
+
+                def _run_generated_fit(
+                    _face: np.ndarray = fit_input,
+                    _mesh: np.ndarray = fit_mesh,
+                    _matrix: np.ndarray = fit_matrix,
+                ) -> None:
+                    try:
+                        fit_result["value"] = self._fit_current_crop(_face, _mesh, _matrix)
+                    except Exception:  # noqa: BLE001 - fit là tuỳ chọn, không làm hỏng swap
+                        fit_result["value"] = (None, None, None, None)
+
+                if os.environ.get("IMAGEGUARD_LIVE_FIT_ASYNC", "1") == "1":
+                    fit_worker = threading.Thread(
+                        target=_run_generated_fit, name="LiveGeneratedFit", daemon=True
+                    )
+                    try:
+                        fit_worker.start()
+                    except RuntimeError:
+                        fit_worker = None
+                        fit_result["value"] = self._fit_current_crop(
+                            fit_input, fit_mesh, fit_matrix
+                        )
+                else:
+                    # A/B đối chứng (mặc định vẫn bật luồng song song).
+                    fit_result["value"] = self._fit_current_crop(
+                        fit_input, fit_mesh, fit_matrix
+                    )
 
             ones = np.ones((2, 1), dtype=np.float32)
             pts2_crop = np.hstack([pts_f[:2], ones]) @ mat.T
@@ -952,6 +1115,7 @@ class RealtimeFaceSwapper:
                 if skin_region is not None and int(np.count_nonzero(skin_region)) >= 128
                 else synced_skin
             )
+            postprocess_t0 = time.perf_counter()
             face_bgr = _match_pure_skin_lab(
                 face_bgr,
                 aligned,
@@ -960,10 +1124,21 @@ class RealtimeFaceSwapper:
                 alpha=0.80 if is_hyper else 0.90,
                 target_stats=lab_stats,
                 target_lab=aligned_lab,
+                use_lut=True,
             )
+            if instrumented:
+                stage_crops["after_skin_match"] = face_bgr.copy()
             face_bgr = _match_local_shading(
                 face_bgr, aligned, maskf, strength=0.60, target_lab=aligned_lab
             )
+            if (
+                is_hyper
+                and os.getenv("IMAGEGUARD_LIVE_SHARPEN", "1") == "1"
+            ):
+                face_bgr = _sharpen_live_crop(face_bgr, aligned_lab, maskf)
+            if instrumented:
+                stage_crops["after_local_shading"] = face_bgr.copy()
+            postprocess_ms = (time.perf_counter() - postprocess_t0) * 1000.0
             # The live renderer puts back the current glasses rim. A clean
             # crop must not carry reflections from the older inference frame.
             if not crop_only:
@@ -971,7 +1146,7 @@ class RealtimeFaceSwapper:
             has_rim = bool(rim is not None and float(np.max(rim)) > 0.05)
 
             motion_ref = live_motion_reference(aligned) if crop_only else None
-            crop_only = crop_only and not getattr(self, "_restore", False)
+            composite_t0 = time.perf_counter()
             swapped, maskf_full = self._composite(
                 frame_bgr,
                 face_bgr,
@@ -982,10 +1157,16 @@ class RealtimeFaceSwapper:
                 use_laplacian=bool(getattr(self, "_use_laplacian", True)),
                 crop_only=crop_only,
             )
+            composite_ms = (time.perf_counter() - composite_t0) * 1000.0
+            if fit_worker is not None:
+                fit_worker.join()
+            if "value" in fit_result:
+                fit_offsets, generated_lip_opening, generated_anchors, generated_mesh = (
+                    fit_result["value"] or (None, None, None, None)
+                )
             if swapped is None:
                 self._prev_mask_full = None
                 self._prev_bbox = None
-                self._prev_face_id = face_id
                 ms = (time.perf_counter() - t0) * 1000.0
                 return None, {
                     "face": True,
@@ -997,24 +1178,48 @@ class RealtimeFaceSwapper:
                 }
             restored = False
             if self._should_restore():
-                # GFPGAN 1.4 phục hồi chi tiết da/mắt của generator 256px —
-                # mặt ghép không còn mờ/xám; tham chiếu màu lấy từ khung gốc.
-                # Trên CPU mỗi lần ~3s nên mặc định chạy theo nhịp restore_every.
-                swapped, restored = _gfpgan_restore(swapped, pts_f, frame_bgr)
-                if restored and has_rim and rim is not None:
-                    swapped = _reapply_glasses_rim(swapped, frame_bgr, mat, rim)
+                if crop_only:
+                    # Live fast path: restore the clean aligned crop itself so
+                    # the renderer actually displays it (previously the restored
+                    # full frame was discarded and the unsharpened crop shown).
+                    face_bgr, restored = _gfpgan_restore_crop(face_bgr, dst_tpl, aligned)
+                    if restored:
+                        swapped = face_bgr
+                else:
+                    # GFPGAN 1.4 phục hồi chi tiết da/mắt của generator 256px —
+                    # mặt ghép không còn mờ/xám; tham chiếu màu lấy từ khung gốc.
+                    # Trên CPU mỗi lần ~3s nên mặc định chạy theo nhịp restore_every.
+                    swapped, restored = _gfpgan_restore(swapped, pts_f, frame_bgr)
+                    if restored and has_rim and rim is not None:
+                        swapped = _reapply_glasses_rim(swapped, frame_bgr, mat, rim)
             self._prev_mask_full = maskf_full
             self._prev_bbox = bbox
-            self._prev_face_id = face_id
             ms = (time.perf_counter() - t0) * 1000.0
             self.stats.record(ms)
             self._prev_pts = pts_f
+            if model_name == "hyperswap":
+                model_file = hyperswap_path().name
+            elif model_name == "inswapper":
+                model_file = inswapper_path().name
+            else:
+                model_file = FACEDANCER_PATH.name
             return swapped, {
                 "face": True,
                 "swapped": True,
                 "conf": round(float(conf), 3),
                 "ms": round(ms, 1),
                 "fps": round(self.stats.fps, 2),
+                "engine_selected": model_name,
+                "engine_effective": model_name,
+                "model_file": model_file,
+                "boost": boost,
+                "input_size": size,
+                "detect_max_side": int(getattr(self, "_detect_max_side", DETECT_MAX_SIDE)),
+                "providers": active_session_providers(),
+                "generator_ms": round(generator_ms, 1),
+                "postprocess_ms": round(postprocess_ms, 1),
+                "composite_ms": round(composite_ms, 1),
+                **({"stage_crops": stage_crops} if instrumented else {}),
                 "bbox": [int(v) for v in bbox],
                 "bbox_smooth": [int(v) for v in bbox_s],
                 "face_id": face_id,
@@ -1032,6 +1237,7 @@ class RealtimeFaceSwapper:
                 **({"crop_fit_offsets": fit_offsets} if fit_offsets is not None else {}),
                 "generated_lip_opening": generated_lip_opening,
                 "generated_anchors": generated_anchors,
+                "generated_mesh": generated_mesh,
                 "glasses_rim": has_rim,
                 "mask_cached": self._mask_cache is not None,
                 "restored": restored,

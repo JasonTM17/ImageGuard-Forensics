@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import threading
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -76,6 +78,7 @@ def test_f5_writes_and_opens_plate_markdown_json(qtbot, tmp_path, monkeypatch) -
     from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
 
     monkeypatch.setattr(live_mod, "data_root", lambda: tmp_path)
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
     analysis, _history = build_services(
         db_path=tmp_path / "demo.db", artifacts_root=tmp_path / "art"
     )
@@ -85,25 +88,77 @@ def test_f5_writes_and_opens_plate_markdown_json(qtbot, tmp_path, monkeypatch) -
     orig = np.full((32, 40, 3), 90, dtype=np.uint8)
     fake = orig.copy()
     fake[8:24, 10:30] = (20, 20, 200)
-    dlg._worker = _Worker()
-    dlg._on_worker_done(
-        "compare",
-        {
-            "orig_bgr": orig,
-            "fake_bgr": fake,
-            "orig_report": _report("goc.png", 0.05, Verdict.NO_INDICATION),
-            "fake_report": _report("fake.png", 0.8, Verdict.SUSPICIOUS_INDICATION),
-            "fit_metrics": {"cos_src": 0.62},
-            "swap_meta": {},
-        },
-        "",
+    donor = tmp_path / "donor.png"
+    donor.write_bytes(cv2.imencode(".png", orig)[1].tobytes())
+    dlg.cmb_donor.addItem("Mẫu", str(donor))
+    dlg.cmb_donor.setCurrentIndex(dlg.cmb_donor.count() - 1)
+    monkeypatch.setattr(
+        dlg, "_synthesize_compare_pair", lambda *_args: (tmp_path / "ghep.png", fake, orig, {}),
     )
-    folder = Path(opened[-1]) if opened else dlg._results_dir
-    assert folder == tmp_path / "camera_demo" / "closed_loop"
+    reports = iter((
+        _report("goc.png", 0.05, Verdict.NO_INDICATION),
+        _report("ghep.png", 0.8, Verdict.SUSPICIOUS_INDICATION),
+    ))
+    monkeypatch.setattr(dlg._demo_svc, "analyze", lambda _request: next(reports))
+    monkeypatch.setattr(
+        "imageguard.evaluation.swap_goals.compute_facefit_metrics",
+        lambda *_args, **_kwargs: {"cos_src": 0.62},
+    )
+    write_pack = dlg._persist_closed_loop_pack
+    thread_ids = []
+
+    def record_write_thread(*args, **kwargs):
+        thread_ids.append(threading.get_ident())
+        return write_pack(*args, **kwargs)
+
+    monkeypatch.setattr(dlg, "_persist_closed_loop_pack", record_write_thread)
+    dlg.run_closed_loop_comparison(frame_bgr=orig)
+    qtbot.waitUntil(lambda: dlg._worker is None and dlg._compare_result is not None)
+    assert len(thread_ids) == 1 and thread_ids[0] != threading.get_ident()
+    folder = dlg._results_dir
+    assert folder is not None and folder.parent == tmp_path / "camera_demo" / "closed_loop"
     _assert_pack(folder, ("closed_loop_plate.png", "closed_loop.md", "closed_loop.json"))
+    markdown = (folder / "closed_loop.md").read_text(encoding="utf-8")
+    summary = dlg.lbl_delta.text()
+    for text in (markdown, summary):
+        assert "Ảnh gốc" in text and "Ảnh ghép thử nghiệm" in text
+        assert "Không thấy dấu hiệu" in text and "Có dấu hiệu nghi vấn" in text
+        assert "cos_src" not in text and "CFA/SRM" not in text
+    payload = json.loads((folder / "closed_loop.json").read_text(encoding="utf-8"))
+    assert payload["fit_metrics"]["cos_src"] == 0.62
+    assert payload["fake"]["methods"][0]["score"] == 0.8
     dlg.btn_open_results.click()
     assert Path(opened[-1]) == folder.resolve()
     dlg.close()
+
+
+def test_f5_curtain_builds_heatmap_only_when_requested(qtbot, tmp_path, monkeypatch) -> None:
+    from imageguard.core.config import load_thresholds
+    from imageguard.services.analysis_service import AnalysisService
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(AnalysisService(load_thresholds()), out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+    orig = np.full((72, 96, 3), 90, dtype=np.uint8)
+    fake = orig.copy()
+    calls = []
+
+    def heatmap(left, right, _report):
+        calls.append(left)
+        return right
+
+    monkeypatch.setattr(dlg, "_heatmap_view", heatmap)
+    dlg._compare_result = {"orig_bgr": orig, "fake_bgr": fake}
+    dlg.slider_curtain.setValue(100)
+    assert not calls
+    dlg.cmb_curtain.setCurrentIndex(dlg.cmb_curtain.findData("orig_heat"))
+    dlg.slider_curtain.setValue(200)
+    dlg.slider_curtain.setValue(300)
+    assert len(calls) == 1
+    dlg._compare_result = {"orig_bgr": orig.copy(), "fake_bgr": fake}
+    dlg.slider_curtain.setValue(400)
+    assert len(calls) == 2
 
 
 def test_f9_multi_pack_opens_plate_markdown_json(qtbot, tmp_path, monkeypatch) -> None:

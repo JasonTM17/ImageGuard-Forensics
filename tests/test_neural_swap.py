@@ -186,6 +186,49 @@ def test_68pt_refinement_and_boost2_and_enhance() -> None:
         assert meta["enhanced"] is True
 
 
+@pytest.mark.parametrize(("nx", "ny"), [(33, 33), (43, 43), (11, 7)])
+def test_tps_grid_kernel_matches_dense_coordinates(nx: int, ny: int) -> None:
+    # Keep the order and the zero-radius convention of the dense TPS grid.
+    gx = np.linspace(0, 255, nx)
+    gy = np.linspace(0, 127, ny)
+    points = np.random.default_rng(31415).uniform(-4, 260, (47, 2))
+    points[:4] = [[0, 0], [255, 127], [1e-6, 0], [gx[2], gy[4]]]
+    xx, yy = np.meshgrid(gx, gy)
+    dx = xx.ravel()[:, None] - points[:, 0]
+    dy = yy.ravel()[:, None] - points[:, 1]
+    r2 = dx * dx + dy * dy
+    expected = np.where(r2 > 1e-10, r2 * np.log(np.maximum(r2, 1e-10)) * 0.5, 0.0)
+
+    actual = neural_swap._tps_grid_kernel(gx, gy, points)
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize(("shape", "step"), [((128, 128), 4), ((256, 256), 6), ((91, 137), 7)])
+def test_tps_grid_switch_preserves_offsets(monkeypatch, shape, step) -> None:
+    rng = np.random.default_rng(31)
+    src = rng.uniform(0, shape[::-1], (40, 2)).astype(np.float32)
+    dst = src + rng.normal(size=src.shape).astype(np.float32)
+    calls = []
+    kernel = neural_swap._tps_grid_kernel
+
+    def record(gx, gy, points):
+        calls.append((len(gx), len(gy)))
+        return kernel(gx, gy, points)
+
+    monkeypatch.setattr(neural_swap, "_tps_grid_kernel", record)
+    outputs = []
+    for value in ("0", "1"):
+        monkeypatch.setenv("IMAGEGUARD_TPS_SHARED_AXES", value)
+        monkeypatch.setattr(neural_swap, "TPS_GRID", neural_swap.TpsGridConfig.from_env())
+        offsets = neural_swap._tps_crop_offsets(shape, src, dst, grid_step=step)
+        assert offsets is not None
+        assert len(calls) == int(value)
+        outputs.append(tuple(x.tobytes() for x in offsets))
+    assert outputs[0] == outputs[1]
+    monkeypatch.delenv("IMAGEGUARD_TPS_SHARED_AXES")
+    assert neural_swap.TpsGridConfig.from_env().shared_axes
+
+
 def test_tps_warp_crop_identity_and_translation() -> None:
     from imageguard.evaluation.neural_swap import _tps_warp_crop
 
@@ -615,3 +658,45 @@ def test_lab_color_helpers_avoid_redundant_target_bgr2lab(
         preserve_glasses=False,
     )
     assert aligned_lab_calls == 1
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_skin_lut_matches_float_mapping(monkeypatch, fallback: bool) -> None:
+    rng = np.random.default_rng(552)
+    face = rng.integers(0, 256, size=(61, 146, 3), dtype=np.uint8)[:, ::2]
+    target = rng.integers(0, 256, size=face.shape, dtype=np.uint8)
+    if fallback:
+        face[:] = (120, 95, 71)
+    mask = np.full(face.shape[:2], 255, dtype=np.uint8)
+    skin = None if fallback else target[:, :, 0] < 128
+    lab = cv2.cvtColor(target, cv2.COLOR_BGR2LAB).astype(np.float32)
+    calls = []
+    lookup = cv2.LUT
+
+    def spy(image, table):
+        calls.append(table.shape)
+        return lookup(image, table)
+
+    monkeypatch.setattr(cv2, "LUT", spy)
+    args = (face, target, skin, mask)
+    expected = neural_swap._match_pure_skin_lab(*args, target_lab=lab)
+    assert not calls
+    actual = neural_swap._match_pure_skin_lab(*args, target_lab=lab, use_lut=True)
+    assert calls == [(256, 1, 3)]
+    np.testing.assert_array_equal(actual, expected)
+
+    stats = np.array([[145, 24], [134, 18], [127, 16]], dtype=np.float32)
+    ema = neural_swap._match_pure_skin_lab(*args, target_stats=stats)
+    guarded = neural_swap._match_pure_skin_lab(*args, target_stats=stats, use_lut=True)
+    # EMA target_stats cũng dùng LUT 8-bit tương đương (tiết kiệm float32 toàn crop).
+    assert calls == [(256, 1, 3), (256, 1, 3)]
+    np.testing.assert_array_equal(guarded, ema)
+
+
+def test_skin_lut_only_for_hyperswap_video_2x() -> None:
+    assert not NeuralFaceSwapper.video_color.use_lut("hyperswap", 2)
+    config = neural_swap.VideoColorConfig(hyperswap_2x_lut=True)
+    assert config.use_lut("hyperswap", 2)
+    assert not config.use_lut("inswapper", 2)
+    assert not config.use_lut("hyperswap", 1)
+    assert not config.use_lut("hyperswap", 4)

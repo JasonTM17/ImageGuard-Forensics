@@ -2,16 +2,57 @@ import cv2
 import numpy as np
 import pytest
 
+from imageguard.evaluation import face_surface
 from imageguard.evaluation.face_mesh import (
+    BROW_CONTOURS,
+    CHEEK_CONTOURS,
+    EYE_CONTOURS,
+    EYE_DETAIL_POINTS,
+    INNER_LIP_CONTOUR,
+    IRIS_CENTERS,
     MESH_CONTROL_POINTS,
+    OUTER_LIP_CONTOUR,
+    _view_from_face_transform,
     generated_face_offsets,
     mesh_anchors,
 )
 from imageguard.evaluation.tracker_compositor import (
+    _PROFILE_CHEEKS,
     FaceTrackerCompositor,
     _affine_crop_maps,
     _feather_mask,
+    live_motion_reference,
 )
+
+
+@pytest.mark.parametrize("move", [-4.0, 4.0])
+@pytest.mark.parametrize("separation", [1.0, 4.0])
+def test_surface_remap_uses_only_texels_visible_in_both_observations(
+    monkeypatch, move: float, separation: float,
+) -> None:
+    monkeypatch.setattr(face_surface, "_triangles", lambda: np.arange(6).reshape(2, 3))
+    face = np.float32([[20, 20, -1], [20, 60, -1], [60, 20, -1]])
+    hidden = face + np.float32((0, 0, separation))
+    source = np.vstack((face, hidden))
+    current = source.copy()
+    current[:, 0] += move
+    reference = face_surface.FaceSurfaceReference.from_points(source, 80)
+    assert reference is not None
+    fallback = np.zeros((80, 80, 2), np.float32)
+
+    offsets = reference.correct_motion(fallback, current, strength=1.0)
+
+    assert offsets is not None
+    np.testing.assert_allclose(offsets[35, 30], (-move, 0.0), atol=0.01)
+    current[3:, 0] -= move
+    current[3:, 1] += 8.0
+    offsets = reference.correct_motion(fallback, current, strength=1.0)
+    assert offsets is not None
+    # A newly visible triangle keeps the fallback where it was behind the source texture.
+    np.testing.assert_array_equal(offsets[59, 27], (0.0, 0.0))
+    np.testing.assert_array_equal(offsets[10, 10], (0.0, 0.0))
+    unchanged = reference.correct_motion(fallback, source, strength=1.0)
+    np.testing.assert_allclose(unchanged, fallback, atol=0.01)
 
 
 def test_generated_mouth_fit_repositions_lip_without_moving_eyes() -> None:
@@ -55,6 +96,575 @@ def test_generated_mouth_fit_repositions_lip_without_moving_eyes() -> None:
     assert int(fitted[90, 90, 1]) > 220
     assert generated_face_offsets(image.shape[:2], target + (40, 0), target) is None
     assert generated_face_offsets(image.shape[:2], target, target) is None
+
+
+def _expression_mesh(left_aperture: float = 7.0) -> np.ndarray:
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[list(MESH_CONTROL_POINTS)] = (
+        (75, 90), (105, 90), (90, 83), (90, 97),
+        (151, 90), (181, 90), (166, 83), (166, 97),
+        (128, 124), (128, 100), (111, 127), (145, 127),
+        (106, 164), (150, 164), (128, 158), (128, 170),
+        (128, 162), (128, 166), (108, 164), (148, 164),
+        (118, 158), (138, 158), (118, 169), (138, 169),
+        (128, 50), (65, 70), (191, 70), (60, 125),
+        (196, 125), (73, 183), (183, 183), (128, 215),
+    )
+    angle = np.linspace(np.pi, -np.pi, 16, endpoint=False)
+    for index, (center, aperture) in enumerate(((90, left_aperture), (166, 7.0))):
+        mesh[list(EYE_CONTOURS[index])] = np.column_stack(
+            (center + 15 * np.cos(angle), 90 + aperture * np.sin(angle))
+        )
+        mesh[list(EYE_DETAIL_POINTS[index][-3:])] = (
+            (center - 8, 70), (center, 68), (center + 8, 70),
+        )
+        mesh[IRIS_CENTERS[index]] = (center, 90)
+    return mesh
+
+
+def test_generated_fit_tracks_iris_and_brow_even_if_five_anchors_are_unchanged() -> None:
+    source = _expression_mesh()
+    target = source.copy()
+    target[IRIS_CENTERS[0], 0] += 6
+    brows = list(EYE_DETAIL_POINTS[0][-3:])
+    target[brows, 1] -= 8
+
+    offsets = generated_face_offsets((256, 256), source, target)
+    assert offsets is not None
+    selected = [IRIS_CENTERS[0], brows[1], 1, 14]
+    desired = target[selected]
+    mapped = desired + cv2.remap(
+        offsets, desired[:, :1].copy(), desired[:, 1:].copy(), cv2.INTER_LINEAR,
+    )[:, 0]
+
+    np.testing.assert_allclose(mapped, source[selected], atol=2.0)
+
+
+def test_live_motion_moves_generated_iris_and_brow_on_same_texture() -> None:
+    source = _expression_mesh()
+    target = source.copy()
+    target[IRIS_CENTERS[0], 0] += 2
+    target[list(EYE_DETAIL_POINTS[0][-3:]), 1] -= 8
+    rgb = np.full((256, 256, 3), 80, np.uint8)
+    generated = rgb.copy()
+    cv2.circle(generated, (90, 90), 3, (0, 240, 0), -1)
+    cv2.line(generated, (81, 68), (99, 68), (0, 0, 240), 3)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(source)
+    comp.update(
+        rgb, anchors, face_crop=generated, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), motion_ref=live_motion_reference(rgb),
+        mesh_landmarks=source, generated_mesh=source,
+    )
+
+    fitted, state = comp.composite(rgb, anchors, mesh_landmarks=target, mesh_current=True)
+
+    assert state == "pasted"
+    _, iris_x = np.where(fitted[:, :, 1] > 165)
+    assert abs(float(np.mean(iris_x)) - 92.0) < 1.65
+    assert 20 <= len(iris_x) <= 38
+    assert fitted[60, 90, 2] > 180
+    assert fitted[68, 90, 2] < 130
+
+
+def test_large_gaze_change_keeps_the_single_current_iris() -> None:
+    previous = _expression_mesh()
+    current = previous.copy()
+    current[IRIS_CENTERS[0], 0] += 6
+    rgb = np.full((256, 256, 3), 80, np.uint8)
+    crop = np.full_like(rgb, 145)
+    cv2.circle(rgb, (96, 90), 2, (240, 0, 0), -1)
+    cv2.circle(crop, (90, 90), 2, (0, 240, 0), -1)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(previous)
+    comp.update(
+        rgb, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), generated_mesh=previous,
+    )
+
+    fitted, state = comp.composite(rgb, anchors, mesh_landmarks=current, mesh_current=True)
+
+    assert state == "pasted"
+    np.testing.assert_array_equal(fitted[90, 96], rgb[90, 96])
+    np.testing.assert_array_equal(fitted[90, 90], rgb[90, 90])
+    np.testing.assert_array_equal(fitted[90, 166], crop[90, 166])
+
+
+@pytest.mark.parametrize("movement", ["blink", "gaze", "gaze_edge", "brow"])
+def test_live_eye_detail_does_not_flash_across_a_small_movement(movement: str) -> None:
+    generated = _expression_mesh(4.0 if movement == "blink" else 7.0)
+    if movement == "brow":
+        angle = np.arange(len(BROW_CONTOURS[0])) * np.pi / 5
+        generated[list(BROW_CONTOURS[0])] = np.column_stack(
+            (90 + 12 * np.cos(angle), 68 + 3 * np.sin(angle))
+        )
+    camera = np.full((256, 256, 3), 70, np.uint8)
+    crop = np.full_like(camera, 145)
+    cv2.circle(crop, (90, 90), 3, (0, 255, 0), -1)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(generated)
+    comp.update(
+        camera, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32),
+        motion_ref=None if movement == "brow" else live_motion_reference(camera),
+        mesh_landmarks=generated, generated_mesh=generated,
+    )
+
+    outputs = []
+    for direction in (-1, 1):
+        observed = generated.copy()
+        if movement == "blink":
+            observed[list(EYE_CONTOURS[0])] = _expression_mesh(
+                15 * (0.100 + direction * 0.001)
+            )[list(EYE_CONTOURS[0])]
+        elif movement == "gaze":
+            observed[IRIS_CENTERS[0], 0] += 2.70 + direction * 0.03
+        elif movement == "gaze_edge":
+            observed[IRIS_CENTERS[0], 0] = 105.00 + direction * 0.02
+        else:
+            observed[list(BROW_CONTOURS[0]), 1] -= 9.60 + direction * 0.03
+        fitted, state = comp.composite(camera, anchors, mesh_landmarks=observed, mesh_current=True)
+        assert state == "pasted"
+        outputs.append(fitted)
+
+    eye = np.s_[87:94, 83:105, 1]
+    brow = np.s_[65:71, 84:98, 1]
+    region = brow if movement == "brow" else eye
+    assert abs(float(outputs[0][region].mean()) - float(outputs[1][region].mean())) <= 6.0
+    np.testing.assert_array_equal(outputs[0][85:95, 156:176], outputs[1][85:95, 156:176])
+
+
+def test_large_brow_mismatch_preserves_one_brow_without_overwriting_eye() -> None:
+    mesh = _expression_mesh()
+    contour = list(BROW_CONTOURS[0])
+    theta = np.arange(len(contour)) * np.pi / 5
+    mesh[contour] = np.column_stack((90 + 12 * np.cos(theta), 68 + 3 * np.sin(theta)))
+    generated = mesh.copy()
+    generated[contour, 1] += 7.0
+    camera = np.full((256, 256, 3), 60, np.uint8)
+    crop = np.full_like(camera, 125)
+    cv2.line(camera, (83, 68), (97, 68), (0, 0, 220), 2)
+    cv2.line(crop, (83, 75), (97, 75), (0, 220, 0), 2)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(mesh)
+    comp.update(
+        camera, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), generated_mesh=generated,
+    )
+
+    fitted, state = comp.composite(camera, anchors, mesh_landmarks=mesh, mesh_current=True)
+
+    assert state == "pasted"
+    np.testing.assert_array_equal(fitted[68, 90], camera[68, 90])
+    np.testing.assert_array_equal(fitted[75, 90], camera[75, 90])
+    np.testing.assert_array_equal(fitted[90, 90], crop[90, 90])
+
+
+def test_live_brow_is_stable_across_generated_texture_refreshes() -> None:
+    mesh = _expression_mesh()
+    theta = np.arange(len(BROW_CONTOURS[0])) * np.pi / 5
+    mesh[list(BROW_CONTOURS[0])] = np.column_stack(
+        (90 + 12 * np.cos(theta), 68 + 3 * np.sin(theta))
+    )
+    camera = np.full((256, 256, 3), 65, np.uint8)
+    cv2.line(camera, (82, 68), (98, 68), (25, 35, 42), 2, cv2.LINE_AA)
+    current_brow = np.s_[67:70, 84:97]
+    addresses = mesh_anchors(mesh)
+    compositor = FaceTrackerCompositor(fade_seconds=0.0)
+
+    for glow in (80, 230):
+        texture = np.full_like(camera, 135)
+        cv2.line(texture, (82, 68), (98, 68), (20, glow, 195), 3)
+        compositor.update(
+            camera, addresses, face_crop=texture, crop_mat=np.eye(2, 3, dtype=np.float32),
+            crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=mesh, generated_mesh=mesh,
+        )
+        result, state = compositor.composite(camera, addresses, mesh_landmarks=mesh, mesh_current=True)
+        assert state == "pasted"
+        np.testing.assert_array_equal(result[current_brow], camera[current_brow])
+        np.testing.assert_array_equal(result[90, 90], texture[90, 90])
+        np.testing.assert_array_equal(result[110, 85], texture[110, 85])
+
+
+def test_brow_overlapping_the_eyelid_does_not_cover_the_eye() -> None:
+    mesh = _expression_mesh()
+    angles = np.arange(len(BROW_CONTOURS[0])) * np.pi / 5
+    mesh[list(BROW_CONTOURS[0])] = np.column_stack(
+        (90 + 12 * np.cos(angles), 85 + 4 * np.sin(angles))
+    )
+    camera = np.full((256, 256, 3), 70, np.uint8)
+    crop = np.full_like(camera, 145)
+    anchors = mesh_anchors(mesh)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    comp.update(
+        camera, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), generated_mesh=mesh,
+    )
+    fitted, state = comp.composite(camera, anchors, mesh_landmarks=mesh, mesh_current=True)
+    assert state == "pasted"
+    np.testing.assert_array_equal(fitted[86:92, 87:94], crop[86:92, 87:94])
+
+
+def test_exact_live_pose_follows_movement_across_an_older_texture() -> None:
+    source = _expression_mesh()
+    camera = np.full((256, 256, 3), 70, np.uint8)
+    crop = np.full_like(camera, 145)
+    depth = np.zeros(478, dtype=np.float32)
+    view = (0.0, 0.0, 1.0)
+    comp = FaceTrackerCompositor(fade_seconds=0.0, smooth=True, max_jump=0.18, hold_grace=2)
+    comp.update(
+        camera, mesh_anchors(source), face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=source,
+        mesh_view=view, mesh_depth=depth,
+    )
+
+    for angle, x in ((0, 0), (5, 7), (10, 15)):
+        mat = cv2.getRotationMatrix2D((128, 120), angle, 1.0)
+        mat[0, 2] += x
+        mesh = cv2.transform(source[None], mat)[0]
+        anchors = mesh_anchors(mesh)
+        _, state = comp.composite(
+            camera, anchors, mesh_landmarks=mesh, mesh_current=True, mesh_view=view, mesh_depth=depth,
+        )
+        assert state == "pasted"
+        assert comp.last_decision["extrapolated"] is False
+        np.testing.assert_array_equal(comp._last_pts, anchors)
+
+
+def test_missing_mesh_does_not_jump_after_cumulative_movement(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import tracker_compositor as live
+
+    clock = [5.0]
+    monkeypatch.setattr(live, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    source = _expression_mesh()
+    camera = np.full((256, 384, 3), 70, np.uint8)
+    texture = np.full((256, 256, 3), 145, np.uint8)
+    comp = FaceTrackerCompositor(fade_seconds=0.0, smooth=True, max_jump=1.15, hold_grace=6)
+    comp.update(
+        camera, mesh_anchors(source), face_crop=texture,
+        crop_mat=np.eye(2, 3, dtype=np.float32), crop_mask=np.ones((256, 256), np.float32),
+        mesh_landmarks=source,
+    )
+    for x, exact in ((0, True), (50, True), (100, True), (100, False), (100, True)):
+        clock[0] += 0.06
+        mesh = source + np.float32((x, 0))
+        anchors = mesh_anchors(mesh)
+        _, state = comp.composite(
+            camera, anchors, mesh_landmarks=mesh if exact else None, mesh_current=exact,
+        )
+        assert state == "pasted"
+        assert comp.last_decision["extrapolated"] is False
+        np.testing.assert_allclose(comp._last_pts, anchors, atol=0.01)
+
+
+@pytest.mark.parametrize("missing", [None, "depth", "generated", "fit", "current", "flow_only", "turned"])
+def test_fit_requires_both_meshes_and_current_depth(monkeypatch, missing):
+    mesh = _expression_mesh()
+    depth = np.linspace(-8, 8, len(mesh), dtype=np.float32)
+    view = (0.0, 0.0, 1.0)
+    camera = np.full((256, 256, 3), 70, np.uint8)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(mesh)
+    comp.update(
+        camera, anchors, face_crop=np.full_like(camera, 145),
+        crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), motion_ref=live_motion_reference(camera),
+        mesh_landmarks=mesh, mesh_view=view, mesh_depth=depth,
+        generated_mesh=None if missing == "generated" else mesh,
+        crop_fit_offsets=None if missing == "fit" else np.zeros((256, 256, 2), np.float32),
+    )
+    if missing == "flow_only":
+        monkeypatch.setattr(FaceTrackerCompositor, "_mesh_motion", lambda *_args: None)
+        monkeypatch.setattr(FaceTrackerCompositor, "_surface_motion", lambda *_args: None)
+    if missing == "turned":
+        # A valid sparse 2D fit must not hide a rejected 3D visibility test.
+        view = (0.5, 0.0, float(np.sqrt(0.75)))
+        monkeypatch.setattr(face_surface.FaceSurfaceReference, "correct_motion", lambda *_args: None)
+    _, state = comp.composite(
+        camera, anchors, mesh_landmarks=mesh, mesh_current=missing != "current",
+        mesh_view=view, mesh_depth=None if missing == "depth" else depth,
+    )
+    assert state == "pasted"
+    if missing == "turned":
+        assert comp.last_decision["motion_correction"]
+        assert not comp.last_decision.get("surface_motion")
+    assert comp.last_decision.get("fit_3d", False) is (missing is None)
+
+
+@pytest.mark.parametrize("view_change", [0.0, 0.25])
+def test_exact_surface_can_rescue_missing_sparse_and_flow_motion(monkeypatch, view_change) -> None:
+    mesh = _expression_mesh()
+    cheek = (50, 36, 101)
+    mesh[list(cheek)] = [(83, 128), (85, 169), (122, 130)]
+    target = mesh.copy()
+    target[list(CHEEK_CONTOURS[0]), 0] += 10.0
+    monkeypatch.setattr(face_surface, "_triangles", lambda: np.array([cheek]))
+    monkeypatch.setattr(FaceTrackerCompositor, "_mesh_motion", lambda *_args: None)
+    monkeypatch.setattr(FaceTrackerCompositor, "_flow_motion", lambda *_args: None)
+    camera = np.full((256, 256, 3), 70, np.uint8)
+    crop = np.full_like(camera, 145)
+    depth = np.zeros(478, dtype=np.float32)
+    anchors = mesh_anchors(mesh)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    comp.update(
+        camera, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), motion_ref=live_motion_reference(camera),
+        mesh_landmarks=mesh, mesh_view=(0.0, 0.0, 1.0), mesh_depth=depth,
+    )
+
+    _, state = comp.composite(
+        camera, anchors, mesh_landmarks=target, mesh_current=True,
+        mesh_view=(view_change, 0.0, float(np.sqrt(1.0 - view_change**2))), mesh_depth=depth,
+    )
+    assert state == "pasted"
+    assert comp.last_decision.get("surface_motion") is True
+    assert comp.last_decision["motion_correction"] is True
+
+
+def test_mouth_motion_does_not_drag_rigid_eye_and_nose_placement() -> None:
+    source = _expression_mesh()
+    target = source.copy()
+    target[[61, 291], 1] += 24.0
+    camera = np.full((256, 256, 3), 80, np.uint8)
+    crop = camera.copy()
+    cv2.circle(crop, (128, 124), 3, (0, 0, 240), -1)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    comp.update(
+        camera, mesh_anchors(source), face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=source,
+    )
+
+    for observed, current in ((target, True), (target, False), (None, False), (target, True)):
+        fitted, state = comp.composite(
+            camera, mesh_anchors(target), mesh_landmarks=observed, mesh_current=current,
+        )
+        assert state == "pasted"
+        assert fitted[124, 128, 2] > 230
+        assert fitted[132, 128, 2] < 100
+
+
+def test_live_mouth_preserves_teeth_inside_a_small_current_opening() -> None:
+    mesh = _expression_mesh()
+    angle = np.arange(len(INNER_LIP_CONTOUR)) * np.pi / 10
+    mesh[list(INNER_LIP_CONTOUR)] = np.column_stack(
+        (128 - 24 * np.cos(angle), 168 + 3 * np.sin(angle))
+    )
+    camera = np.full((256, 256, 3), 60, np.uint8)
+    cv2.line(camera, (123, 167), (133, 167), (220, 225, 230), 2)
+    crop = np.full_like(camera, 120)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(mesh)
+    comp.update(
+        camera, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32),
+    )
+
+    fitted, state = comp.composite(camera, anchors, mesh_landmarks=mesh, mesh_current=True)
+
+    assert state == "pasted"
+    np.testing.assert_array_equal(fitted[167, 128], camera[167, 128])
+    np.testing.assert_array_equal(fitted[161, 128], crop[161, 128])
+
+
+def test_live_mouth_keeps_the_opening_and_blends_the_surrounding_skin() -> None:
+    mesh = _expression_mesh()
+    angle = np.arange(len(INNER_LIP_CONTOUR)) * np.pi / 10
+    mesh[list(INNER_LIP_CONTOUR)] = np.column_stack(
+        (128 - 24 * np.cos(angle), 168 + 7 * np.sin(angle))
+    )
+    mesh[list(OUTER_LIP_CONTOUR)] = np.column_stack(
+        (128 - 28 * np.cos(angle), 168 + 12 * np.sin(angle))
+    )
+    frame = np.full((256, 256, 3), 70, np.uint8)
+    cv2.ellipse(frame, (128, 168), (24, 7), 0, 0, 360, (15, 15, 15), -1)
+    cv2.line(frame, (120, 166), (136, 166), (220, 223, 226), 1)
+    crop = np.full_like(frame, 185)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(mesh)
+    comp.update(
+        frame, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32),
+    )
+
+    fitted, state = comp.composite(frame, anchors, mesh_landmarks=mesh, mesh_current=True)
+
+    assert state == "pasted"
+    np.testing.assert_array_equal(fitted[163:172, 120:137], frame[163:172, 120:137])
+    # The texture boundary crosses the surrounding skin over several pixels.
+    seam = fitted[149:159, 128, 0].astype(int)
+    assert seam[0] == 185 and seam[-1] == 70
+    assert 70 < fitted[153, 128, 0] < 185
+    assert np.count_nonzero(np.diff(seam)) >= 4
+    assert np.abs(np.diff(seam)).max() <= 55
+
+
+def test_face_view_direction_uses_rotation_and_the_ray_to_the_camera() -> None:
+    transform = np.eye(4, dtype=np.float32)
+    transform[:3, :3] = ((1.2, 0.0, 1.6), (0.0, 2.0, 0.0), (-1.6, 0.0, 1.2))
+    transform[:3, 3] = (0.0, 0.0, -42.0)
+    np.testing.assert_allclose(_view_from_face_transform(transform), (-0.8, 0.0, 0.6))
+    transform[0, 3] = -56.0
+    np.testing.assert_allclose(_view_from_face_transform(transform), (0.0, 0.0, 1.0), atol=1e-6)
+    assert _view_from_face_transform(np.zeros((4, 4))) is None
+    assert _view_from_face_transform(np.eye(3)) is None
+    transform[2, 0] = np.nan
+    assert _view_from_face_transform(transform) is None
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_profile_texture_keeps_the_cheek_revealed_by_a_new_view(side: int) -> None:
+    mesh = _expression_mesh()
+    left = np.array(
+        ((61, 112), (61, 124), (64, 142), (68, 155), (82, 169), (81, 150),
+         (92, 151), (107, 149), (108, 135), (105, 121), (96, 114), (81, 112)),
+        dtype=np.float32,
+    )
+    mesh[list(_PROFILE_CHEEKS[0])] = left
+    mesh[list(_PROFILE_CHEEKS[1])] = left * (-1, 1) + (256, 0)
+    frame = np.full((256, 256, 3), 65, np.uint8)
+    crop = np.full_like(frame, 150)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(mesh)
+    profile = (0.82 if side == 0 else -0.82, 0.0, 0.572)
+    front = (0.0, 0.0, 1.0)
+    comp.update(
+        frame, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=mesh, mesh_view=profile,
+    )
+    stable, _ = comp.composite(
+        frame, anchors, mesh_landmarks=mesh, mesh_current=True, mesh_view=profile,
+    )
+    stale, _ = comp.composite(
+        frame, anchors, mesh_landmarks=mesh, mesh_current=False, mesh_view=front,
+    )
+    np.testing.assert_array_equal(stale, stable)
+    assert stable[133, 80, 0] == stable[133, 176, 0] == 150
+
+    changed, state = comp.composite(
+        frame, anchors, mesh_landmarks=mesh, mesh_current=True, mesh_view=front,
+    )
+
+    assert state == "pasted"
+    assert changed[133, (80, 176)[side], 0] == 65
+    assert changed[133, (176, 80)[side], 0] == 150
+    assert changed[124, 128, 0] == 150
+    assert comp.last_decision["revealed_cheek"][side] > 0.9
+
+
+@pytest.mark.parametrize("current_aperture", [1.0, 7.0])
+def test_live_blink_preserves_current_eyelids_without_ungluing_rest_of_face(
+    current_aperture: float,
+) -> None:
+    live = _expression_mesh(current_aperture)
+    generated = _expression_mesh(7.0 if current_aperture == 1.0 else 1.0)
+    rgb = np.full((256, 256, 3), 70, np.uint8)
+    crop = np.full_like(rgb, 145)
+    cv2.circle(crop, (90, 90), 3, (0, 255, 0), -1)
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(live)
+    comp.update(
+        rgb, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), generated_mesh=generated,
+    )
+
+    fitted, state = comp.composite(rgb, anchors, mesh_landmarks=live, mesh_current=True)
+    assert state == "pasted"
+    np.testing.assert_array_equal(fitted[90, 90], rgb[90, 90])
+    np.testing.assert_array_equal(fitted[121, 90], crop[121, 90])
+    np.testing.assert_array_equal(fitted[90, 166], crop[90, 166])
+
+    stale, state = comp.composite(rgb, anchors, mesh_landmarks=live, mesh_current=False)
+    assert state == "pasted"
+    np.testing.assert_array_equal(stale[90, 90], crop[90, 90])
+
+
+@pytest.mark.parametrize(("angle", "dtype"), [(0.0, np.float32), (18.0, np.float32), (18.0, np.float64)])
+def test_live_blink_detail_follows_camera_rim_without_recoloring_the_face(
+    monkeypatch, angle: float, dtype: type,
+) -> None:
+    first = _expression_mesh(7.0)
+    closed = _expression_mesh(1.0)
+    camera = np.full((256, 256, 3), 70, dtype=np.uint8)
+    crop = np.full_like(camera, 145)
+    cv2.line(camera, (80, 78), (100, 78), (20, 40, 62), 3)
+    transform = cv2.getRotationMatrix2D((128, 128), angle, 1)
+    camera = cv2.warpAffine(camera, transform, (256, 256), borderMode=cv2.BORDER_REFLECT)
+    closed = cv2.transform(closed[None], transform)[0].astype(dtype, copy=False)
+    positions = cv2.transform(np.float32([[[90, 78], [90, 74]]]), transform)[0]
+    (x1, y1), (x2, y2) = np.rint(positions).astype(int)
+
+    previews = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("IMAGEGUARD_LIVE_BLINK_DETAIL", flag)
+        comp = FaceTrackerCompositor(fade_seconds=0.0, live_relight=True)
+        comp.update(
+            camera, mesh_anchors(first), face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+            crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=first, generated_mesh=first,
+        )
+        result, state = comp.composite(camera, mesh_anchors(closed), mesh_landmarks=closed, mesh_current=True)
+        assert state == "pasted"
+        previews.append(result)
+
+    camera_contrast = int(camera[y1, x1, 0]) - int(camera[y2, x2, 0])
+    error = [abs(int(image[y1, x1, 0]) - int(image[y2, x2, 0]) - camera_contrast) for image in previews]
+    assert error[1] < error[0]
+    np.testing.assert_array_equal(previews[1][130:], previews[0][130:])
+
+
+@pytest.mark.parametrize("previous_aperture", [9.5, 10.5])
+def test_closed_lid_covers_entire_previous_open_iris(previous_aperture: float) -> None:
+    live = _expression_mesh(1.0)
+    generated = _expression_mesh(previous_aperture)
+    rgb = np.full((256, 256, 3), 20, np.uint8)
+    crop = np.full_like(rgb, 85)
+    cv2.fillPoly(
+        crop, [np.rint(generated[list(EYE_CONTOURS[0])]).astype(np.int32)], (220, 245, 250),
+    )
+    comp = FaceTrackerCompositor(fade_seconds=0.0)
+    anchors = mesh_anchors(live)
+    comp.update(
+        rgb, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), generated_mesh=generated,
+    )
+
+    fitted, state = comp.composite(rgb, anchors, mesh_landmarks=live, mesh_current=True)
+
+    assert state == "pasted"
+    old_eye = crop[:, :, 2] == 250
+    assert fitted[old_eye].max() < 35
+    np.testing.assert_array_equal(fitted[110, 90], crop[110, 90])
+
+
+def test_legacy_fade_keeps_one_pose_for_both_textures(monkeypatch) -> None:
+    from imageguard.evaluation import tracker_compositor as tracker
+
+    now = [10.0]
+    monkeypatch.setattr(tracker.time, "perf_counter", lambda: now[0])
+    mesh = _expression_mesh()
+    opened = mesh.copy()
+    opened[[61, 291], 1] += 24
+    camera = np.full((256, 256, 3), 80, np.uint8)
+    crop = camera.copy()
+    cv2.circle(crop, (128, 124), 3, (0, 0, 240), -1)
+    comp = FaceTrackerCompositor(fade_seconds=0.4)
+    anchors = mesh_anchors(mesh)
+
+    def refresh():
+        comp.update(
+            camera, anchors, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+            crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=mesh,
+        )
+
+    refresh()
+    points = mesh_anchors(opened)
+    baseline, _ = comp.composite(camera, points, mesh_landmarks=opened, mesh_current=True)
+    now[0] += 0.2
+    refresh()
+    now[0] += 0.2
+    faded, _ = comp.composite(camera, points, mesh_landmarks=opened, mesh_current=True)
+    np.testing.assert_array_equal(faded, baseline)
 
 
 def test_generated_offsets_compose_with_preview_motion_and_leave_camera_rim(monkeypatch) -> None:
@@ -175,3 +785,13 @@ def test_large_alpha_feather_is_close_to_full_resolution_on_soft_edges() -> None
     rgb_error = abs(fast - full) * 255.0
     assert 0.0 < float(rgb_error.max()) <= 3.0
     assert float(np.percentile(rgb_error, 99)) <= 1.5
+
+
+def test_live_alpha_feather_half_grid_close_at_live_sigma() -> None:
+    mask = np.zeros((280, 300), np.float32)
+    cv2.ellipse(mask, (150, 140), (110, 120), 7, 0, 360, 1.0, -1)
+    fast = _feather_mask(mask, 3.4, large_mesh_crop=True)
+    full = _feather_mask(mask, 3.4, large_mesh_crop=False)
+    error = abs(fast - full) * 255.0
+    assert float(error.max()) <= 5.0
+    assert float(np.percentile(error, 99)) <= 4.0

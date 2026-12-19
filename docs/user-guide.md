@@ -49,27 +49,27 @@ Model phải khớp bộ trích đặc trưng và cấu hình đã dùng khi fit
    Preview và phân tích dùng chung giới hạn đọc ảnh.
    Nếu app đọc được ảnh có nội dung khác preview, app dừng trước khi chạy
    detector và không lưu lượt đó. Mở lại ảnh rồi phân tích.
-3. **Chọn phương pháp** —
-   - *Copy-Move keypoint (SIFT/ORB)*: tìm vùng nhân đôi trong cùng ảnh.
-   - *Copy-Move block (DCT)*: baseline kinh điển, chậm hơn nhưng độc lập.
+3. **Chọn phương pháp.** Rê chuột lên một ô chọn để đọc công dụng. Mở tab
+   **Cài đặt** và bấm **Lưu lựa chọn** để đặt phương pháp bật sẵn khi mở ứng dụng.
+   - *Tìm vùng sao chép theo điểm mốc* dùng SIFT/ORB để tìm vùng nhân đôi trong cùng ảnh.
+   - *Tìm vùng sao chép theo khối* đối chiếu các khối ảnh bằng DCT.
    - *ELA / EXIF / JPEG Ghost*: *ELA* quét nén đa chất lượng (tự tách thêm tín hiệu *JPEG Ghost* khi có khác biệt chất lượng cục bộ) — chỉ áp dụng với JPEG; *EXIF Audit* kiểm tra cả bất thường bảng lượng tử `DQT`, sai lệch ảnh thu nhỏ `EXIF thumbnail` và marker `C2PA/JUMBF` (chú thích rõ giới hạn không xác thực chữ ký số).
    - *Tùy chọn xác nhận chéo & Công cụ trực quan (Tab Phân tích)*:
-     - **Xác nhận chéo Keypoint** (`--fusion-policy corroborated`): hạ cảnh báo `copy_move_keypoint` đơn lẻ về `INCONCLUSIVE` khi không có detector khác đồng thuận.
+     - **Kiểm tra chéo vùng sao chép** (`--fusion-policy corroborated`) đối chiếu cảnh báo từ phép dò theo điểm mốc với các phương pháp khác.
      - **Rèm so sánh**: thanh kéo `0..100%` chia đôi ảnh gốc và lớp phủ overlay để đối chiếu biên vùng chỉnh sửa.
      - **Colorbar TruFor**: tự hiển thị thang màu `COLORMAP_JET [0,00 .. 1,00]` khi xem heatmap xác suất của `splicing_trufor`.
      - **Quét thư mục…**: mở hộp thoại quét hàng loạt tối đa 200 ảnh trong thư mục, hỗ trợ hủy giữa chừng và xuất bảng tổng hợp `JSON`/`CSV`.
-   - *Noise inconsistency / Frequency / Splicing cues / Dấu hiệu Deepfake / AI (biên khuôn mặt & phổ)* (L2 — `deepfake`): bằng chứng
-     khám phá (`AUX_METHODS`) — KHÔNG BAO GIỜ tự kết luận.
-   - *Deepfake ML — GenConViT* (L3 — `deepfake_ml`, tùy chọn, cần tải model theo
+   - *So nhiễu giữa các vùng*, *Kiểm tra kết cấu ảnh*, *Tìm dấu hiệu cắt ghép* và *Kiểm tra viền và chi tiết khuôn mặt* cung cấp tín hiệu bổ trợ (`AUX_METHODS`).
+   - *Dò giả mạo khuôn mặt bằng AI* (GenConViT, `deepfake_ml`, tùy chọn, cần tải model theo
      `docs/third-party-models.md`): classifier học sâu chấm crop khuôn mặt, có thể
      trả *Có dấu hiệu đáng ngờ* khi điểm vượt ngưỡng. Ảnh không có mặt → không áp dụng.
      Chỉ dùng phi thương mại (licence weights CC BY-NC 4.0).
-   - *Deepfake SBI - tự hoà trộn* (L3 - `deepfake_sbi`, tùy chọn): detector do đồ án
+   - *Tìm dấu vết hòa trộn khuôn mặt* (`deepfake_sbi`, tùy chọn) dùng bộ dò do đồ án
      train trên ảnh thật theo Self-Blended Images (CVPR 2022) -
      `scripts/train_sbi_detector.py`.
      Cần YuNet + 2DFAN-4; thiếu model hoặc thiếu mặt → *Không áp dụng*. Chọn
      tick để chạy; chỉ dùng phi thương mại (train trên CelebA-HQ).
-   - *Deepfake Effort — CLIP ViT-L/14 SVD (4:2:0 video)* (L3 — `deepfake_effort`,
+   - *Dò giả mạo trên hình nén* (Effort, `deepfake_effort`,
      tự bật khi ảnh/video có mặt và đã cài `models/deepfake_effort_clip_l14.onnx`):
      detector ICML 2025 Spotlight chuyên trị video nén 4:2:0 và ảnh nén mạng xã hội
      (JPEG Q85/Q75/Q60), tự sinh mặt nạ khoanh vùng giải phẫu BiSeNet-19 và bản đồ
@@ -82,14 +82,18 @@ Model phải khớp bộ trích đặc trưng và cấu hình đã dùng khi fit
      *Không thấy dấu hiệu* (xám), *Không đủ bằng chứng* (vàng trung tính).
    - Cards từng method: verdict + thời gian chạy (ms) + score + định nghĩa score + chỉ số evidence + limitations.
    - **Công cụ hỗ trợ thuyết trình & kiểm thử ngay trên GUI:**
+     - Bấm **Chọn ảnh mẫu…** rồi chọn một hình xem trước. Ứng dụng mở ảnh và bật nhóm phương pháp phù hợp với mẫu.
      - *Tạo kịch bản ảnh mẫu…*: sinh nhanh **6 kịch bản** tổng hợp (`Copy-Move`, `Splicing`, `Deepfake / AI`, `Ảnh đối chứng sạch`, `Copy-Move trên ảnh thật`, `Face-Swap đối chứng`) và tự động chọn nhóm method phù hợp.
-     - Các nút chọn nhanh (*Mặc định (3)*, *Chế độ Camera / AI*, *Tất cả*) và nút *Đưa sang Tăng cường / Siêu phân giải →* chuyển ảnh gốc sang tab Tăng cường.
+     - Các nút chọn nhanh gồm *Dùng thiết lập đã lưu*, *Chế độ Camera / AI* và *Tất cả*. Nút *Đưa sang Tăng cường / Siêu phân giải →* chuyển ảnh gốc sang tab Tăng cường.
    - Dropdown overlay: mask đỏ / heatmap trên ảnh gốc (`TruFor` giữ thang xác suất `[0, 1]`), plus mặt nạ hợp nhất **`Union` / `Intersection`** (`fuse_masks`) tự tạo khi ≥ 2 bộ dò cùng xuất mask (zoom: lăn chuột, pan: kéo).
    - Kết quả là *dấu hiệu*, không phải kết luận; câu lưu ý nằm trong báo cáo xuất ra.
    - **Xuất Markdown & JSON:** sau khi có báo cáo, nút *Xuất báo cáo (Markdown)* lưu file `.md` (`ReportService.export_markdown`) và nút *Xuất báo cáo (JSON)…* lưu `report.json` sạch (`ReportService.export_json`): disclaimer, metadata ảnh, hash ngưỡng, bảng từng method — không xác suất “ảnh giả”.
-6. **Lịch sử** — tab "Lịch sử" liệt kê phân tích đã lưu (SQLite); xóa sẽ
-   xóa cả artifacts. Chọn một dòng → *Xuất báo cáo* (Markdown) hoặc *Xuất JSON* (hỗ trợ cả trong hộp thoại *Xem chi tiết*).
-   Tab "Thống kê" tổng hợp phiên làm việc.
+6. **Lịch sử** dùng để tìm lại các lượt phân tích ảnh đã lưu. Nhập một phần tên
+   ảnh, chọn kết quả hoặc khoảng thời gian rồi bấm **Tìm**. Chọn một dòng để
+   **Xem chi tiết**, xuất báo cáo hoặc xóa lượt đã lưu cùng tệp bằng chứng đi kèm.
+7. **Thống kê** tổng hợp số lượt và tỷ lệ từng nhóm kết quả trong khoảng đang xem.
+   Bấm **Xem lượt** ở một nhóm để mở đúng danh sách trong **Lịch sử**. Dùng luồng
+   này để xem lại các lượt có dấu hiệu hoặc cần thêm bằng chứng.
 
 Nếu lưu lịch sử/artifact thất bại, kết quả tính toán vẫn được trả về kèm
 cảnh báo trong limitations, nhưng lượt lưu chưa hoàn tất được thu hồi.
@@ -103,13 +107,14 @@ thước, tương phản và nền đối chiếu được ưu tiên. Khi thiế
 điều kiện đo, phương pháp hiện *Không đủ bằng chứng*, lý do và không cấp
 điểm. Các số đo vùng trung tâm không có mặt chỉ phục vụ minh họa.
 GenConViT và CoC bỏ qua ảnh ghép hai camera, kể cả khi được chọn qua preset.
-Dùng *Dấu hiệu Deepfake / AI* cho tín hiệu hai camera hoặc phân tích từng
+Dùng *Kiểm tra viền và chi tiết khuôn mặt* cho tín hiệu hai camera hoặc phân tích từng
 ảnh riêng nếu cần chạy các model ONNX.
 
-Với ảnh tải lên, bật *Dấu hiệu Deepfake / AI* hoặc chọn *Chế độ Camera / AI*.
-Mở ảnh có mặt YuNet phát hiện được sẽ tự chọn các mục Deepfake ML cho ảnh đó;
-ảnh sau chỉ giữ những mục bạn đã chủ động chọn. Mục *Mặc định* và CLI không
-truyền `--methods` dùng nhóm copy-move/ELA. Dòng `Deepfake:` dưới kết quả tổng
+Với ảnh tải lên, bật *Kiểm tra viền và chi tiết khuôn mặt* hoặc chọn *Chế độ Camera / AI*.
+Khi bật **Tự thêm phương pháp kiểm tra khuôn mặt** trong Cài đặt, ứng dụng
+có thể tự chọn thêm bộ dò vùng mặt khi mở ảnh. Nút *Dùng thiết lập đã lưu* áp dụng
+các phương pháp bạn đã chọn trong Cài đặt. Nhóm mặc định ban đầu của ứng dụng và
+CLI gồm hai phép dò sao chép và kiểm tra nén JPEG. Dòng `Deepfake:` dưới kết quả tổng
 cho biết đã sàng lọc, chỉ có kết quả một phần hay chưa sàng lọc. Khi một
 detector đang bật trong ensemble không có điểm, dòng này không báo đã sàng
 lọc đầy đủ, ngay cả khi ensemble đủ thành viên để ra verdict. Nếu chọn cả
@@ -118,10 +123,10 @@ model riêng lẫn ensemble, kết quả ONNX được dùng lại trong cùng l
 không chứng minh ảnh thật. Muốn đo chất lượng trên dữ liệu có nhãn, dùng
 [hướng dẫn đánh giá Deepfake](deepfake-evaluation.md).
 
-**Dùng mô hình đã học:** bấm *Nạp mô hình DIP…* trong nhóm Phương pháp và
-chọn JSON đã huấn luyện/đánh giá. Chọn hợp lệ sẽ bật phương pháp Deepfake và
-xóa kết quả cũ để tránh lẫn mô hình. File không hợp lệ giữ lựa chọn trước và
-báo lý do; *Dùng trọng số mặc định* quay lại heuristic. Khi chạy, GUI khóa
+Để dùng mô hình đã học, bấm *Chọn mô hình vùng mặt…* trong nhóm Phương pháp và
+chọn tệp JSON đã huấn luyện. Chọn hợp lệ sẽ bật *Kiểm tra viền và chi tiết khuôn mặt*
+và xóa kết quả cũ để tránh lẫn mô hình. File không hợp lệ giữ lựa chọn trước và
+báo lý do. *Dùng bộ dò vùng mặt có sẵn* khôi phục bộ dò ban đầu. Khi chạy, GUI khóa
 việc đổi model; nếu file bị sửa sau khi chọn, cần chọn lại. Card kết quả ghi
 rõ nhánh learned, chỉ số chưa hiệu chuẩn và nhắc nếu ảnh thuộc dữ liệu dev.
 Ảnh không đủ điều kiện vẫn không có score; heatmap không phải mask của
@@ -155,10 +160,6 @@ không kết luận điều gì về ảnh. Khi dùng ảnh từ camera, luôn c
 Deepfake/Forensics trên khung hình gốc từ cảm biến trước khi dùng *Siêu phân giải*
 cho mục đích quan sát.
 
-- **Banner cố định**: "Ảnh đã tăng cường bằng thuật toán hoặc mô hình AI.
-  Đây là bản xem, không phải bằng chứng. Phân tích dấu hiệu chỉ gắn với
-  file gốc." Nghĩa là ảnh tăng cường chỉ để xem; dấu hiệu forensics chỉ
-  được gắn với file gốc, không phải với bản tăng cường.
 - **NAFNet (AI)**: không có tham số chỉnh trong tab; chọn nó sẽ hiện banner
   cảnh báo AI riêng. Extra tùy chọn trong `pyproject.toml` tên **`lama`**
   (dùng chung cho mọi suy luận ONNX model-forge, gồm NAFNet) — cài bằng
@@ -256,12 +257,38 @@ tick **Gắn Deepfake trực tiếp lên khung Camera** + **Phát lên Virtual C
 Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, chọn camera
 **OBS Virtual Camera**.
 
+- Lần đầu bật gắn mặt, ảnh camera vẫn chạy trong lúc ứng dụng chuẩn bị mô hình.
+  Khi chuẩn bị xong, ứng dụng lấy khung webcam mới để bắt đầu ghép. Bạn có thể
+  tắt gắn mặt hoặc đóng phòng trình diễn ngay trong lúc chờ.
+- **Dừng Camera** xóa ngay ảnh xem trước và thông tin của khung cuối.
+  Ô xem trước hiện **Camera đã tắt.** sau khi thiết bị được nhả.
 - FPS trong phòng trình diễn tính theo khung camera mới đã xử lý. Luồng OBS tiếp
   tục phát khi thu nhỏ cửa sổ. Khi chưa ghép được mặt vào khung hiện tại, preview
-  vẫn hiển thị camera trực tiếp và OBS hiển thị khung chờ.
-- Luồng ghép nhanh theo dõi chuyển động cục bộ giữa các lần sinh mặt để mắt và
-  miệng bám theo camera. Khi chuyển động khó theo dõi, ứng dụng dùng phép căn
-  chỉnh theo năm mốc. Góc quay làm lộ vùng mặt mới vẫn cần lần sinh tiếp theo.
+  vẫn hiển thị camera trực tiếp và OBS hiển thị khung chờ. Nếu detector chỉ trễ
+  tạm thời ≤250ms, OBS giữ nguyên khung đã ghép gần nhất thay vì chớp bảng chờ;
+  khi guard (kính/hồ sơ/khung) buộc dừng lâu hơn, OBS trở về bảng chờ. Khi cửa sổ
+  Live đang được xem, preview cập nhật theo từng khung đã xử lý; khi bạn chuyển
+  sang Meet/Chrome, preview được giới hạn nhịp để nhường CPU. Dưới tải nặng,
+  preview có thể thu về ~640×360 nhưng OBS/Meet vẫn nhận khung đầy đủ 1280×720.
+- Tay chỉ che một phần nhỏ khuôn mặt không làm dừng sinh texture; chỉ khi tay che
+  ≥35% hộp mặt model mới tạm dừng và tự chạy lại sau tối đa 0,8 giây.
+- Luồng ghép nhanh theo dõi mí mắt, hướng nhìn và khẩu hình giữa các lần sinh
+  mặt. Khi quan sát được góc quay rõ, ứng dụng dùng lưới mặt có chiều sâu để
+  căn ảnh ghép. Nếu tạm mất lưới trong một khung, ứng dụng dùng vị trí vừa xác
+  nhận để giữ độ bám. Vùng má vừa lộ ra có thể giữ thêm chi tiết từ camera
+  cho đến lần sinh ảnh tiếp theo.
+- Khung xem trước chiếm phần lớn chiều ngang để giữ độ nét gần 720p (khoảng
+  960 × 540 ở cửa sổ mặc định 1400 × 860; đủ 1280 × 720 khi phóng to). Kéo vách
+  ngăn giữa hai cột nếu cần xem rộng hơn cột đối chứng. Bước làm nét crop ghép
+  và dò lưới trên ảnh sinh đã được tối ưu để giảm độ trễ; xem các biến
+  `IMAGEGUARD_LIVE_SHARPEN` / `IMAGEGUARD_LIVE_FIT_ASYNC` trong
+  [demo-script.md](demo-script.md).
+- Khi bật camera, đưa khuôn mặt cần ghép vào tiền cảnh. Ứng dụng bám khuôn mặt
+  đó trong lượt xem và hiện ảnh camera gốc khi mất dấu. Lông mày giữ theo cử
+  động thật của người trước camera.
+- Khi chớp mắt, đổi hướng nhìn hoặc mở miệng rộng, luồng ghép ưu tiên mốc của cùng
+  khung hình. Vùng mắt và khoang miệng có thể dùng chi tiết từ camera để tránh
+  hiện hai mí, hai tròng mắt hoặc răng từ khung trước.
 - Chọn **Giữ biểu cảm & biên mượt (FaceDancer-256)** và bật **Nhanh** để dùng
   FaceDancer với lưới MediaPipe khi đã cài SDK và model. MediaPipe chạy trên
   luồng dò mặt. Lưới điều chỉnh cục bộ mắt, môi và viền mặt giữa các lần sinh.
@@ -281,8 +308,22 @@ Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, ch�
 - ImageGuard gửi OBS trên luồng riêng và chỉ giữ khung chờ mới nhất. FPS trong
   Meet có thể gồm khung lặp. Muốn đo độ mượt đầu nhận, đếm khung có nội dung mới
   và khoảng cách giữa các lần cập nhật.
-- Nút **Kiểm tra Deepfake bằng model** chấm chính khung đang phát (`deepfake_effort
-  + deepfake_physics`) và hiện verdict/scores ngay trong studio.
+- Nút **Kiểm tra Deepfake bằng model** đọc tối đa 3 khung khác nhau từ **OBS
+  Virtual Camera** (đúng khung Meet nhận) rồi chấm mặt chính bằng
+  `deepfake_effort` (quyết định) + `deepfake_physics` (tham khảo trên 4:2:0),
+  tổng hợp median điểm và bỏ phiếu đa số khung; nhãn ghi rõ `(khung OBS · k/n
+  khung)` kèm verdict từng model, còn nếu không đọc lại được sẽ fallback khung
+  gửi trước OBS và ghi `(trước OBS)` để bạn không nhầm với khung thực tế Meet
+  nhận. Di chuột vào nhãn để xem chi tiết nguồn/model/khung hợp lệ; đặt
+  `IMAGEGUARD_VCAM_CHECK_FRAMES=1..5` trước khi mở ứng dụng để đổi số khung.
+  Việc đọc lại OBS và chạy model được tách sang tiến trình con ngắn hạn (tự
+  thoát sau khi trả kết quả; timeout mặc định tự tăng theo số khung, 45 s cho
+  1 khung + 8 s mỗi khung thêm, có thể đặt `IMAGEGUARD_VCAM_CHECK_TIMEOUT_S`)
+  để không giữ RAM/CUDA trong lúc live; không chọn OBS Virtual Camera làm
+  camera nguồn khi phát lên chính nó. Điểm Effort tổng hợp là trung vị các
+  khung hợp lệ và verdict luôn khớp ngưỡng của điểm đó (bỏ qua khung lỗi/không
+  áp dụng); ảnh mặt nhỏ được dò lại với `upscale_retry` để không báo nhầm
+  "không thấy mặt rõ".
 - Nếu chưa cài backend: `.\.venv\Scripts\pip install -e ".[virtualcam]"` và kiểm tra
   bằng `python scripts\send_deepfake_camera.py --probe`.
 - Phát clip có sẵn (không cần webcam): `python scripts\send_deepfake_camera.py`.

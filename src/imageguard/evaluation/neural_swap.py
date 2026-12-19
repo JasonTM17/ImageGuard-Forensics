@@ -29,14 +29,17 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import os
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 
-from imageguard.core.paths import model_root
+from imageguard.core.paths import data_root, model_root
+from imageguard.evaluation.face_mesh import FaceDetection
 from imageguard.evaluation.face_swap_demo import (
     laplacian_pyramid_blend as _laplacian_pyramid_blend,
 )
@@ -180,6 +183,58 @@ def unload_swap_sessions(keep: set[str] | None = None) -> list[str]:
     return released
 
 
+def active_session_providers() -> dict[str, list[str]]:
+    """Provider thật của các ONNX Runtime session đã khởi tạo.
+
+    Chỉ báo session đã tồn tại; không tạo session mới và không suy ra khả năng
+    từ ``get_available_providers()``. Dùng cho chẩn đoán/runtime metadata.
+    """
+    providers: dict[str, list[str]] = {}
+    mod_globals = globals()
+    with _session_lock:
+        for name, var_name in _SESSION_GLOBALS:
+            if name == "emap":
+                continue
+            session = mod_globals.get(var_name)
+            get_providers = getattr(session, "get_providers", None)
+            if callable(get_providers):
+                try:
+                    providers[name] = [str(p) for p in get_providers()]
+                except Exception:  # noqa: BLE001 - metadata chẩn đoán không phá pipeline
+                    providers[name] = ["unreadable"]
+    return providers
+
+
+def provider_label(providers: object, engine: str) -> str:
+    """Nhãn ngắn EP THẬT đang chạy generator (``CUDA``/``TensorRT``/``CPU``/...).
+
+    W6 (12/2026): đo trên webcam thật 18/12/2026 — cùng model HyperSwap-1c,
+    CPU gen p50 461–655 ms so với CUDA p50 35–61 ms (≈7×); texture hiển thị cũ
+    7 khung (CPU) so với 1–2 khung (CUDA) kéo theo lệch góc nguồn–hiện tại
+    p95 ~21° so với ~4° — nguyên nhân gốc của "mặt không khớp khi quay đầu".
+    Mode ``auto`` hạ xuống CPU chỉ ghi log warning (xem ``_make_session``) nên
+    nhãn này là tín hiệu duy nhất người dùng thấy được app đang chạy EP nào.
+    Trả ``""`` khi chưa có dữ liệu (chưa swap lần nào) — không suy diễn.
+    """
+    if not isinstance(providers, dict):
+        return ""
+    chain = providers.get(engine) or providers.get("hyperswap") or []
+    if not isinstance(chain, (list, tuple)) or not chain:
+        return ""
+    first = str(chain[0])
+    if "Tensorrt" in first:
+        return "TensorRT"
+    if "CUDA" in first:
+        return "CUDA"
+    if "CPU" in first:
+        return "CPU"
+    if "Dml" in first:
+        return "DirectML"
+    if "CoreML" in first:
+        return "CoreML"
+    return first
+
+
 def hyperswap_path() -> Path:
     """Ưu tiên hyperswap_1c_256 (độ nét & danh tính cao hơn 1a — ADR-047) nếu đã tải."""
     if (
@@ -303,12 +358,121 @@ def _ort_options(provider: str) -> Any:
 SWAP_PROVIDER_ENV = "IMAGEGUARD_SWAP_PROVIDER"
 
 
+def tensorrt_runtime_available() -> bool:
+    """True chỉ khi TensorRT EP vừa có trong ORT vừa tìm thấy DLL runtime (nvinfer)."""
+    import os
+    import sys
+
+    try:
+        import onnxruntime as ort
+
+        if "TensorrtExecutionProvider" not in ort.get_available_providers():
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+
+    dll_names = (
+        ("nvinfer_10.dll", "nvinfer.dll")
+        if sys.platform == "win32"
+        else ("libnvinfer.so.10", "libnvinfer.so")
+    )
+    search_dirs: list[Path] = [Path(d) for d in _cuda_dll_dirs()]
+    for part in os.environ.get("PATH", "").split(os.pathsep):
+        if part:
+            search_dirs.append(Path(part))
+    for folder in search_dirs:
+        if not folder.is_dir():
+            continue
+        for name in dll_names:
+            if (folder / name).is_file():
+                return True
+    return False
+
+
+def donor_embedding_cache_dir() -> Path:
+    """Thư mục cache embedding mặt nguồn trên đĩa để khởi động live nhanh."""
+    return data_root() / ".cache" / "donor_embeddings"
+
+
+def _donor_cache_key(donor_path: Path, model: str) -> str | None:
+    import hashlib
+
+    try:
+        resolved = donor_path.resolve()
+        d_stat = resolved.stat()
+        arc_path = FACEDANCER_ARCFACE_PATH if model == "facedancer" else ARCFACE_PATH
+        a_stat = arc_path.stat()
+    except OSError:
+        return None
+    parts = [
+        "v1",
+        str(resolved).lower(),
+        str(d_stat.st_mtime_ns),
+        str(d_stat.st_size),
+        model,
+        arc_path.name,
+        str(a_stat.st_mtime_ns),
+        str(a_stat.st_size),
+    ]
+    if model == "inswapper":
+        ip = inswapper_path()
+        try:
+            i_stat = ip.stat()
+        except OSError:
+            return None
+        parts.extend((ip.name, str(i_stat.st_mtime_ns), str(i_stat.st_size)))
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def load_cached_donor_embedding(donor_path: Path, model: str) -> np.ndarray | None:
+    """Nạp embedding 512-D của ảnh nguồn đã cache trên đĩa (None nếu chưa có/hỏng)."""
+    key = _donor_cache_key(donor_path, model)
+    if key is None:
+        return None
+    path = donor_embedding_cache_dir() / f"{key}.npy"
+    if not path.is_file():
+        return None
+    try:
+        arr = np.load(str(path), allow_pickle=False)
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.size == 512 and np.isfinite(arr).all():
+            return arr.reshape(1, 512)
+    except Exception:  # noqa: BLE001 - cache hỏng thì tính lại an toàn
+        return None
+    return None
+
+
+def save_cached_donor_embedding(
+    donor_path: Path, model: str, embedding: np.ndarray
+) -> Path | None:
+    """Lưu nguyên tử embedding 512-D của ảnh nguồn ra đĩa để lần mở sau không cần chạy lại ArcFace."""
+    key = _donor_cache_key(donor_path, model)
+    if key is None:
+        return None
+    arr = np.asarray(embedding, dtype=np.float32)
+    if arr.size != 512 or not np.isfinite(arr).all():
+        return None
+    cache_dir = donor_embedding_cache_dir()
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target = cache_dir / f"{key}.npy"
+        tmp = cache_dir / f"{key}.{os.getpid()}.tmp"
+        with tmp.open("wb") as fh:
+            np.save(fh, arr.reshape(1, 512), allow_pickle=False)
+        os.replace(tmp, target)
+        return target
+    except OSError:
+        return None
+
+
 def _cuda_dll_dirs() -> list[str]:
-    """Thư mục chứa DLL CUDA/cuDNN/nvrtc đi kèm torch của venv GPU (nếu có).
+    """Thư mục chứa DLL CUDA/cuDNN/nvrtc đi kèm torch hoặc gói ``nvidia-*`` (nếu có).
 
     Đo thật 05/12/2026: ORT báo thiếu ``nvrtc64_120_0.dll`` dù file nằm sẵn trong
-    ``torch/lib`` — chỉ vì ORT không tìm ở đó. Thêm thư mục này vào DLL search
-    path trước khi tạo session CUDA thì khởi tạo được (init 5.84s, RTX 3060).
+    ``torch/lib`` — chỉ vì ORT không tìm ở đó. Ngoài ra venv không cài PyTorch
+    đặt DLL ở ``site-packages/nvidia/*/bin`` (``cudnn64_9.dll``, ``cublas64_12.dll``,
+    ``cudart64_12.dll``…). Thêm các thư mục này vào DLL search path trước khi tạo
+    session CUDA giúp cả tiến trình chính lẫn spawn-child khởi tạo GPU ổn định.
     """
     import os
     import sys
@@ -317,16 +481,29 @@ def _cuda_dll_dirs() -> list[str]:
 
     roots = [Path(sysconfig.get_paths()["purelib"]), Path(sys.prefix) / "Lib" / "site-packages"]
     out: list[str] = []
+    seen: set[str] = set()
+
+    def _add_dir(cand: Path) -> None:
+        if not cand.is_dir():
+            return
+        key = str(cand).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(str(cand))
+
     # W5 (12/2026): cho phép trỏ sẵn thư mục DLL CUDA/cuDNN của một môi trường
     # khác (vd. venv GPU) qua biến môi trường, tránh cài trùng vài GB thư viện.
     extra = os.environ.get("IMAGEGUARD_CUDA_DLL_DIRS", "")
     for part in extra.split(os.pathsep):
-        if part and Path(part).is_dir() and part not in out:
-            out.append(part)
+        if part:
+            _add_dir(Path(part))
     for root in roots:
-        cand = root / "torch" / "lib"
-        if cand.is_dir() and str(cand) not in out:
-            out.append(str(cand))
+        _add_dir(root / "torch" / "lib")
+        nvidia_root = root / "nvidia"
+        if nvidia_root.is_dir():
+            for pkg_dir in sorted(nvidia_root.iterdir()):
+                if pkg_dir.is_dir():
+                    _add_dir(pkg_dir / "bin")
     return out
 
 
@@ -430,6 +607,24 @@ def _session_providers() -> list[Any]:
     return ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
+def _session_provider_entries(providers: list[Any]) -> list[Any]:
+    """Gắn tùy chọn cuDNN ``HEURISTIC`` cho CUDA EP khi tạo session ONNX.
+
+    Đo thực tế trên RTX 3060 Laptop (18/12/2026): ``HEURISTIC`` cắt thời gian
+    init + khung đầu tiên của HyperSwap-256 từ ~5,0s xuống ~2,7s (tránh exhaustive
+    autotune của cuDNN), đồng thời giữ nguyên danh sách chuỗi từ ``_session_providers()``.
+    """
+    configured: list[Any] = []
+    for entry in providers:
+        if entry == "CUDAExecutionProvider":
+            configured.append(
+                ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"})
+            )
+        else:
+            configured.append(entry)
+    return configured
+
+
 def _make_session(path: Any) -> Any:
     """Tạo session ONNX và **fail-closed** khi provider yêu cầu rõ không đăng ký được."""
     import os
@@ -441,7 +636,9 @@ def _make_session(path: Any) -> Any:
     providers = _session_providers()
     req_name = provider_name(providers[0])
     session = ort.InferenceSession(
-        str(path), sess_options=_ort_options(req_name), providers=providers
+        str(path),
+        sess_options=_ort_options(req_name),
+        providers=_session_provider_entries(providers),
     )
     actual_first = session.get_providers()[0]
     if actual_first != req_name:
@@ -698,6 +895,34 @@ def _landmarks_68_in_crop(crop_bgr: np.ndarray) -> np.ndarray | None:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class TpsGridConfig:
+    """Select the grid calculation once per process, including the model worker."""
+
+    shared_axes: bool = True
+
+    @classmethod
+    def from_env(cls) -> TpsGridConfig:
+        return cls(shared_axes=os.getenv("IMAGEGUARD_TPS_SHARED_AXES", "1") != "0")
+
+
+TPS_GRID = TpsGridConfig.from_env()
+
+
+def _tps_grid_kernel(gx: np.ndarray, gy: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Evaluate the TPS basis in row-major order, sharing distances along each axis."""
+    dx2 = np.square(gx[:, None] - points[:, 0])
+    dy2 = np.square(gy[:, None] - points[:, 1])
+    r2 = (dx2[None, :, :] + dy2[:, None, :]).reshape(-1, len(points))
+    # Keep only two full grid-by-anchor buffers. Coincident anchors contribute zero.
+    kernel = np.maximum(r2, 1e-10)
+    np.log(kernel, out=kernel)
+    kernel *= r2
+    kernel *= 0.5
+    kernel[r2 <= 1e-10] = 0.0
+    return kernel
+
+
 def _tps_crop_offsets(
     shape: tuple[int, int],
     src_pts: np.ndarray,
@@ -729,8 +954,9 @@ def _tps_crop_offsets(
     p = np.vstack([dst_arr, anchors]).astype(np.float64)
     v = np.vstack([src_arr - dst_arr, np.zeros_like(anchors)]).astype(np.float64)
     n = p.shape[0]
-    diff = p[:, None, :] - p[None, :, :]
-    r2 = np.sum(diff * diff, axis=2)
+    diff_x = p[:, 0, None] - p[None, :, 0]
+    diff_y = p[:, 1, None] - p[None, :, 1]
+    r2 = diff_x * diff_x + diff_y * diff_y
     k_mat = np.where(r2 > 1e-10, r2 * np.log(np.maximum(r2, 1e-10)) * 0.5, 0.0)
     k_mat += np.eye(n, dtype=np.float64) * float(reg)
     l_mat = np.zeros((n + 3, n + 3), dtype=np.float64)
@@ -747,17 +973,25 @@ def _tps_crop_offsets(
 
     gy = np.linspace(0.0, h - 1.0, max(2, h // max(2, grid_step) + 1), dtype=np.float64)
     gx = np.linspace(0.0, w - 1.0, max(2, w // max(2, grid_step) + 1), dtype=np.float64)
-    xx, yy = np.meshgrid(gx, gy)
-    q = np.stack([xx.ravel(), yy.ravel()], axis=1)
-    dq = q[:, None, :] - p[None, :, :]
-    rq2 = np.sum(dq * dq, axis=2)
-    kq = np.where(rq2 > 1e-10, rq2 * np.log(np.maximum(rq2, 1e-10)) * 0.5, 0.0)
-    disp = (
-        kq @ w_tps + np.hstack([np.ones((q.shape[0], 1), dtype=np.float64), q]) @ a_aff
-    )
+    if TPS_GRID.shared_axes:
+        kq = _tps_grid_kernel(gx, gy, p)
+        affine = np.ones((gy.size, gx.size, 3), dtype=np.float64)
+        affine[:, :, 1] = gx
+        affine[:, :, 2] = gy[:, None]
+        disp = kq @ w_tps + affine.reshape(-1, 3) @ a_aff
+    else:
+        # Dense reference for paired replays with the same solve and clipping.
+        xx, yy = np.meshgrid(gx, gy)
+        q = np.stack([xx.ravel(), yy.ravel()], axis=1)
+        dq_x = q[:, 0, None] - p[None, :, 0]
+        dq_y = q[:, 1, None] - p[None, :, 1]
+        rq2 = dq_x * dq_x + dq_y * dq_y
+        kq = np.where(rq2 > 1e-10, rq2 * np.log(np.maximum(rq2, 1e-10)) * 0.5, 0.0)
+        disp = kq @ w_tps + np.hstack([np.ones((q.shape[0], 1), dtype=np.float64), q]) @ a_aff
     max_shift = float(max_shift_frac) * float(max(h, w))
-    dx = np.clip(disp[:, 0].reshape(xx.shape), -max_shift, max_shift).astype(np.float32)
-    dy = np.clip(disp[:, 1].reshape(yy.shape), -max_shift, max_shift).astype(np.float32)
+    grid_shape = (gy.size, gx.size)
+    dx = np.clip(disp[:, 0].reshape(grid_shape), -max_shift, max_shift).astype(np.float32)
+    dy = np.clip(disp[:, 1].reshape(grid_shape), -max_shift, max_shift).astype(np.float32)
     return dx, dy
 
 
@@ -838,6 +1072,7 @@ def _match_pure_skin_lab(
     target_stats: np.ndarray | None = None,
     *,
     target_lab: np.ndarray | None = None,
+    use_lut: bool = False,
 ) -> np.ndarray:
     """Chuyển phân bố Lab chỉ tính trên pixel da thuần (loại lông mày/mắt/môi/kính).
 
@@ -859,26 +1094,43 @@ def _match_pure_skin_lab(
             if target_lab is not None
             else cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
         )
-    f_lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    m_lab = f_lab.copy()
+    # An 8-bit channel has just 256 possible inputs to the same affine map.
+    lookup = use_lut and face_bgr.dtype == np.uint8
+    f_lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB)
+    if lookup:
+        bins = np.arange(256, dtype=np.float32)[:, None]
+        m_lab = np.empty((256, 1, 3), dtype=np.uint8)
+    else:
+        f_lab = f_lab.astype(np.float32)
+        m_lab = f_lab.copy()
     for ch in range(3):
         if ts is not None:
             # W3-S1: dùng thống kê đích đã EMA (ổn định theo thời gian).
             t_mean = float(ts[ch, 0])
             t_std = float(ts[ch, 1]) + 1e-4
+        elif lookup:
+            assert t_lab is not None
+            target_samples = t_lab[:, :, ch][region]
+            t_mean = float(target_samples.mean())
+            t_std = float(target_samples.std()) + 1e-4
         else:
             assert t_lab is not None
             t_mean = float(t_lab[:, :, ch][region].mean())
             t_std = float(t_lab[:, :, ch][region].std()) + 1e-4
-        f_mean = float(f_lab[:, :, ch][region].mean())
-        f_std = float(f_lab[:, :, ch][region].std()) + 1e-4
+        if lookup:
+            samples = f_lab[:, :, ch][region].astype(np.float32)
+            f_mean = float(samples.mean())
+            f_std = float(samples.std()) + 1e-4
+            values = bins
+        else:
+            values = f_lab[:, :, ch]
+            f_mean = float(values[region].mean())
+            f_std = float(values[region].std()) + 1e-4
         scale = float(np.clip(t_std / f_std, 0.65, 1.45))
-        m_lab[:, :, ch] = np.clip(
-            (f_lab[:, :, ch] - f_mean) * scale + t_mean,
-            0.0,
-            255.0,
-        )
-    matched = cv2.cvtColor(np.rint(m_lab).astype(np.uint8), cv2.COLOR_LAB2BGR)
+        mapped = np.clip((values - f_mean) * scale + t_mean, 0.0, 255.0)
+        m_lab[:, :, ch] = np.rint(mapped) if lookup else mapped
+    result = cv2.LUT(f_lab, m_lab) if lookup else np.rint(m_lab).astype(np.uint8)
+    matched = cv2.cvtColor(result, cv2.COLOR_LAB2BGR)
     a = float(np.clip(alpha, 0.0, 1.0))
     return cv2.addWeighted(matched, a, face_bgr, 1.0 - a, 0)
 
@@ -1261,11 +1513,15 @@ def align_face_gated(
     mat, meta = _compute_gated_matrix(
         pts, dst, max_reproj_px=max_reproj_px, prev_matrix=prev_matrix
     )
+    # W6 (18/12/2026): INTER_CUBIC giữ chi tiết tần số cao khi warp mắt/miệng
+    # về lưới 256 của generator. Đo trên clip 720p: round-trip LINEAR+CUBIC chỉ
+    # còn ~0,40-0,55 độ nét so với camera; đổi khâu align sang CUBIC nâng tỉ lệ
+    # sau ghép 0,849 -> 0,969 (~1-2 ms/khung) và generator raw +20% Laplacian.
     aligned = cv2.warpAffine(
         bgr,
         mat,
         (int(size), int(size)),
-        flags=cv2.INTER_LINEAR,
+        flags=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_REFLECT_101,
     )
     return aligned, mat, meta
@@ -1297,7 +1553,7 @@ def _align_face(
         bgr,
         mat,
         (size, size),
-        flags=cv2.INTER_LINEAR,
+        flags=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_REFLECT_101,
     )
     return aligned, mat
@@ -1970,6 +2226,16 @@ def _run_facedancer(
     return face_rgb[:, :, ::-1].copy()
 
 
+@dataclass(frozen=True)
+class VideoColorConfig:
+    """Opt in only on the sequential video engine, never on live previews."""
+
+    hyperswap_2x_lut: bool = False
+
+    def use_lut(self, model: str, boost: int) -> bool:
+        return self.hyperswap_2x_lut and model == "hyperswap" and boost == 2
+
+
 class NeuralFaceSwapper:
     """Bọc session ONNX: chuẩn bị embedding nguồn MỘT lần, swap từng khung.
 
@@ -1977,7 +2243,9 @@ class NeuralFaceSwapper:
     không dùng inswapper_128. ``model='inswapper'`` ép dùng bản 128 cũ.
     """
 
-    def __init__(self, model: str = "auto") -> None:
+    video_color = VideoColorConfig()
+
+    def __init__(self, model: str = "auto", *, load_arcface: bool = True) -> None:
         if model == "auto":
             model = "hyperswap" if hyperswap_available() else "inswapper"
         if model not in {"inswapper", "hyperswap", "facedancer"}:
@@ -1990,25 +2258,19 @@ class NeuralFaceSwapper:
             )
         self.model = model
         if model == "facedancer":
-            _facedancer_arcface_session()
+            if load_arcface:
+                _facedancer_arcface_session()
             _facedancer_session()
         else:
-            _arcface_session()
+            if load_arcface:
+                _arcface_session()
             if model == "hyperswap":
                 _hyper_session()
             else:
                 _inswapper_session()
 
-    def prepare_source(
-        self, source_bgr: np.ndarray, *, neutralize_donor: bool = False
-    ) -> dict[str, Any]:
-        neutral_meta: dict[str, Any] = {"neutralized": False}
-        if neutralize_donor:
-            from imageguard.evaluation.expression_sync import (
-                neutralize_donor_mouth_liveportrait,
-            )
-
-            source_bgr, neutral_meta = neutralize_donor_mouth_liveportrait(source_bgr)
+    def source_identity(self, source_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the generator embedding and alignment points without parsing accessories."""
         det = detect_primary_face_details(source_bgr)
         if det is None:
             raise ValueError("Không phát hiện được mặt trên ảnh nguồn.")
@@ -2023,10 +2285,35 @@ class NeuralFaceSwapper:
             else:
                 emap = _load_emap()
                 if emap is not None:
-                    norm = float(np.linalg.norm(embedding)) + 1e-9
-                    embedding = (embedding.reshape(-1) @ emap).reshape(1, -1) / norm
+                    # Reference InsightFace inswapper.py: latent = normed_embedding;
+                    # latent = latent @ emap; latent /= ||latent||. Bước normalize
+                    # SAU emap là bắt buộc — thiếu nó latent có norm ≠ 1, lệch
+                    # phân phối huấn luyện của generator và làm giảm danh tính
+                    # theo cách phụ thuộc donor (plan 261210, phase 2).
+                    latent = embedding.reshape(1, -1).astype(np.float32)
+                    latent = latent / (np.linalg.norm(latent) + 1e-9)
+                    latent = latent @ emap
+                    embedding = latent / (np.linalg.norm(latent) + 1e-9)
                 else:
-                    embedding = embedding / (np.linalg.norm(embedding) + 1e-9)
+                    # Fail-closed: inswapper với raw L2 embedding cho mặt rác
+                    # (cos_src ≈ 0, đo 04/12) — không bao giờ fallback im lặng.
+                    raise ValueError(
+                        "inswapper thiếu emap — không dùng raw L2 embedding "
+                        "(neural_swap_error lẽ ra phải chặn từ constructor)"
+                    )
+        return embedding, pts
+
+    def prepare_source(
+        self, source_bgr: np.ndarray, *, neutralize_donor: bool = False
+    ) -> dict[str, Any]:
+        neutral_meta: dict[str, Any] = {"neutralized": False}
+        if neutralize_donor:
+            from imageguard.evaluation.expression_sync import (
+                neutralize_donor_mouth_liveportrait,
+            )
+
+            source_bgr, neutral_meta = neutralize_donor_mouth_liveportrait(source_bgr)
+        embedding, pts = self.source_identity(source_bgr)
         src_crop, _ = _align_face(source_bgr, pts, ARC128_DST * 2.0, 256)
         source_wears_glasses = False
         if bisenet_available():
@@ -2247,6 +2534,7 @@ class NeuralFaceSwapper:
                 alpha=color_alpha,
                 target_stats=target_lab_stats,
                 target_lab=aligned_lab,
+                use_lut=self.video_color.use_lut(self.model, boost),
             )
 
         if self.model != "hyperswap" and detail_transfer > 0.0:
@@ -2394,6 +2682,7 @@ class NeuralFaceSwapper:
         boundary_detail: float = 0.0,
         sync_expression: bool = False,
         mar_gate: float = 0.08,
+        face_detection: FaceDetection | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Swap toàn bộ khuôn mặt vào khung đích với 68-pt TPS & đa băng tần.
 
@@ -2408,7 +2697,7 @@ class NeuralFaceSwapper:
         """
         if blend_mode not in {"laplacian", "seamless"}:
             raise ValueError(f"blend_mode không hỗ trợ: {blend_mode!r}")
-        det = detect_primary_face_details(target_bgr)
+        det = face_detection if face_detection is not None else detect_primary_face_details(target_bgr)
         if det is None:
             raise ValueError("Không phát hiện được mặt trên ảnh đích.")
         bbox, _conf, pts = det

@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 from imageguard.core.config import load_thresholds
+from imageguard.core.paths import data_root
 from imageguard.services.analysis_service import (
     AnalysisService,
     reclaim_orphan_artifacts,
@@ -41,7 +42,8 @@ def main(initial_image: Path | str | None = None) -> int:
     os.environ.setdefault("IMAGEGUARD_SWAP_PROVIDER", "auto")
     app = QApplication.instance() or QApplication(sys.argv)
     analysis, history = build_services()
-    w = MainWindow(analysis, history)
+    preferences_path = (data_root() / "preferences.ini").resolve()
+    w = MainWindow(analysis, history, preferences_path=preferences_path)
 
     img_to_load = initial_image
     if img_to_load is None:

@@ -26,10 +26,13 @@ from imageguard.evaluation.realtime_swap import (
     GATE_MIN_FACE_SIDE,
     GATE_OCCLUSION,
     GATE_YAW_DEG,
+    POSE_FOCAL_FACTOR,
+    POSE_MODEL_3D_5,
     IouFaceTracker,
     TemporalSwapState,
     _bbox_iou,
     _translate_mask,
+    _yaw_solvepnp,
     ema_update,
     frame_gate,
     jitter_hf,
@@ -197,6 +200,68 @@ def test_alignment_gate_still_trips_when_normalized() -> None:
 
 
 # ================================================================ item 2
+def _project_five_points(yaw: float, pitch: float, roll: float) -> np.ndarray:
+    x, y, w, h = _FRONTAL_BBOX
+    f = POSE_FOCAL_FACTOR * max(w, h)
+    camera = np.array([[f, 0, x + w / 2], [0, f, y + h / 2], [0, 0, 1]])
+    rx, ry, rz = (
+        cv2.Rodrigues(axis * math.radians(angle))[0]
+        for axis, angle in zip(np.eye(3), (pitch, yaw, roll), strict=True)
+    )
+    image, _ = cv2.projectPoints(
+        POSE_MODEL_3D_5, rz @ ry @ rx, np.array([0., 0., 240.]), camera, None,
+    )
+    return image.reshape(5, 2)
+
+
+@pytest.mark.parametrize("yaw", [-65, -35, 0, 35, 65])
+@pytest.mark.parametrize(("pitch", "roll"), [(-12, 25), (0, 0), (12, -25)])
+def test_five_point_yaw_separates_turn_from_roll(yaw: int, pitch: int, roll: int) -> None:
+    points = _project_five_points(yaw, pitch, roll)
+    assert _yaw_solvepnp(points, _FRONTAL_BBOX) == pytest.approx(yaw, abs=0.01)
+    ok, measured, _, reason = frame_gate(points, _FRONTAL_BBOX)
+    assert measured == pytest.approx(yaw, abs=0.01)
+    # Compare against the original horizontal proxy, including rolled views.
+    dx = abs(points[2, 0] - points[:2, 0].mean())
+    ratio = dx / (0.62 * np.linalg.norm(points[1] - points[0]))
+    unsafe_crop = math.degrees(math.asin(min(1.0, ratio))) > GATE_YAW_DEG
+    assert ok == (abs(yaw) <= GATE_YAW_DEG and not unsafe_crop)
+    assert reason == ("no_mask" if ok else "yaw")
+
+
+def test_five_point_crop_veto_keeps_measured_angle_and_occlusion() -> None:
+    # Mirror the same turn. Verify displacement, independently of the solver.
+    pts = _project_five_points(-35, -12, -25)
+    dx = abs(pts[2, 0] - pts[:2, 0].mean())
+    assert dx > 0.62 * np.linalg.norm(pts[0] - pts[1]) * math.sin(math.radians(60))
+    mask = np.zeros((130, 120), np.float32)
+    ok, yaw, occ, reason = frame_gate(pts, _FRONTAL_BBOX, mask)
+    assert not ok and reason == "yaw+occlusion"
+    assert yaw == pytest.approx(-35, abs=0.01) and occ == 1.0
+
+
+def test_five_point_fallback_tracks_eye_axis(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise cv2.error("unavailable")
+
+    monkeypatch.setattr(cv2, "solvePnP", unavailable)
+    for angle in (-35, 35):
+        estimates = [
+            frame_gate(_project_five_points(angle, 0, roll), _FRONTAL_BBOX)[1]
+            for roll in (-25, 0, 25)
+        ]
+        assert estimates[0] * angle > 0
+        assert estimates == pytest.approx([estimates[0]] * 3)
+
+
+@pytest.mark.parametrize("depth", [-300., math.nan])
+def test_five_point_invalid_pose_uses_fallback(monkeypatch: pytest.MonkeyPatch, depth: float) -> None:
+    invalid = (True, np.zeros((3, 1)), np.array([[0.], [0.], [depth]]))
+    monkeypatch.setattr(cv2, "solvePnP", lambda *a, **kw: invalid)
+    assert _yaw_solvepnp(_FRONTAL_PTS, _FRONTAL_BBOX) is None
+    assert frame_gate(_profile_pts5(), (110, 50, 140, 140))[3] == "yaw"
+
+
 def test_frame_gate_frontal_ok() -> None:
     ok, yaw, occ, reason = frame_gate(_FRONTAL_PTS, _FRONTAL_BBOX)
     assert ok is True

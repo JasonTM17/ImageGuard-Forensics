@@ -48,7 +48,7 @@ from imageguard.ui.method_presets import (
     ALL_ANALYZE_METHODS,
     CAMERA_AI_METHODS,
     DEEPFAKE_SCREENING_METHODS,
-    DEFAULT_ANALYZE_METHODS,
+    AnalyzeDefaults,
 )
 from imageguard.ui.widgets.camera_dialog import CameraCaptureDialog
 from imageguard.ui.widgets.colorbar import ProbabilityColorbar
@@ -112,6 +112,8 @@ class AnalyzeScreen(QWidget):
         self._deepfake_model_path: Path | None = None
         self._deepfake_model_sha256: str | None = None
         self._automatic_deepfake_checks: set[QCheckBox] = set()
+        self._saved_defaults = AnalyzeDefaults()
+        self._apply_defaults_when_idle = False
         self._build()
 
     def _build(self) -> None:
@@ -129,6 +131,14 @@ class AnalyzeScreen(QWidget):
         self.btn_open = QPushButton(strings.BTN_OPEN)
         apply_a11y(self.btn_open, strings.A11Y_ANALYZE_OPEN)
         self.btn_open.clicked.connect(self._pick_file)
+        self.btn_open_sample = QPushButton(strings.BTN_OPEN_SAMPLE)
+        apply_a11y(self.btn_open_sample, strings.BTN_OPEN_SAMPLE)
+        self.btn_open_sample.clicked.connect(self._open_quick_sample)
+        file_row.addWidget(self.btn_open, 1)
+        file_row.addWidget(self.btn_open_sample, 1)
+        rl.addLayout(file_row)
+
+        capture_row = QHBoxLayout()
         self.btn_camera = QPushButton(strings.CAMERA_BTN_OPEN)
         self.btn_camera.setToolTip("Phím tắt: Ctrl+Shift+C")
         apply_a11y(self.btn_camera, strings.A11Y_CAMERA_OPEN)
@@ -136,10 +146,9 @@ class AnalyzeScreen(QWidget):
         self.btn_video = QPushButton(strings.BTN_VIDEO_SCAN)
         apply_a11y(self.btn_video, strings.A11Y_VIDEO_SCAN)
         self.btn_video.clicked.connect(self._open_video_scan)
-        file_row.addWidget(self.btn_open, 1)
-        file_row.addWidget(self.btn_camera, 1)
-        file_row.addWidget(self.btn_video, 1)
-        rl.addLayout(file_row)
+        capture_row.addWidget(self.btn_camera, 1)
+        capture_row.addWidget(self.btn_video, 1)
+        rl.addLayout(capture_row)
 
         demo_row = QHBoxLayout()
         self.btn_demo_sample = QPushButton(strings.BTN_DEMO_SAMPLE)
@@ -193,9 +202,7 @@ class AnalyzeScreen(QWidget):
         self.btn_preset_default = QPushButton(strings.BTN_PRESET_DEFAULT)
         self.btn_preset_camera = QPushButton(strings.BTN_PRESET_CAMERA)
         self.btn_preset_all = QPushButton(strings.BTN_PRESET_ALL)
-        self.btn_preset_default.clicked.connect(
-            lambda: self._apply_method_preset(list(DEFAULT_ANALYZE_METHODS))
-        )
+        self.btn_preset_default.clicked.connect(self._apply_saved_defaults)
         self.btn_preset_camera.clicked.connect(
             lambda: self._apply_method_preset(list(CAMERA_AI_METHODS))
         )
@@ -279,14 +286,24 @@ class AnalyzeScreen(QWidget):
                 group=strings.A11Y_ANALYZE_METHODS,
                 label=label,
             )
-            apply_a11y(c, a11y_name)
+            description = strings.METHOD_HELP[method_key]
+            c.setToolTip(description)
+            apply_a11y(c, a11y_name, description)
             methods_grid.addWidget(c, i, 0)
         methods_outer.addLayout(methods_grid)
         model_row = QHBoxLayout()
         self.btn_deepfake_model = QPushButton(strings.BTN_DEEPFAKE_MODEL)
         self.btn_deepfake_model_clear = QPushButton(strings.BTN_DEEPFAKE_MODEL_CLEAR)
-        apply_a11y(self.btn_deepfake_model, strings.BTN_DEEPFAKE_MODEL)
-        apply_a11y(self.btn_deepfake_model_clear, strings.BTN_DEEPFAKE_MODEL_CLEAR)
+        self.btn_deepfake_model.setToolTip(strings.HELP_DEEPFAKE_MODEL)
+        self.btn_deepfake_model_clear.setToolTip(strings.HELP_DEEPFAKE_MODEL_CLEAR)
+        apply_a11y(
+            self.btn_deepfake_model, strings.BTN_DEEPFAKE_MODEL, strings.HELP_DEEPFAKE_MODEL,
+        )
+        apply_a11y(
+            self.btn_deepfake_model_clear,
+            strings.BTN_DEEPFAKE_MODEL_CLEAR,
+            strings.HELP_DEEPFAKE_MODEL_CLEAR,
+        )
         self.btn_deepfake_model.clicked.connect(self._pick_deepfake_model)
         self.btn_deepfake_model_clear.clicked.connect(self._clear_deepfake_model)
         self.btn_deepfake_model_clear.setEnabled(False)
@@ -299,6 +316,12 @@ class AnalyzeScreen(QWidget):
         methods_outer.addWidget(self.lbl_deepfake_model)
         self.chk_corroborated_fusion = QCheckBox(strings.CHK_CORROBORATED_FUSION)
         self.chk_corroborated_fusion.setChecked(False)
+        self.chk_corroborated_fusion.setToolTip(strings.HELP_CORROBORATED_FUSION)
+        apply_a11y(
+            self.chk_corroborated_fusion,
+            strings.CHK_CORROBORATED_FUSION,
+            strings.HELP_CORROBORATED_FUSION,
+        )
         methods_outer.addWidget(self.chk_corroborated_fusion)
         rl.addWidget(methods_box)
 
@@ -541,6 +564,21 @@ class AnalyzeScreen(QWidget):
             if dlg.recommended_methods:
                 self._apply_method_preset(dlg.recommended_methods)
 
+    def _open_quick_sample(self) -> None:
+        if self._worker is not None:
+            self._show_busy_open()
+            return
+        from imageguard.ui.widgets.sample_gallery import SampleGalleryDialog
+
+        dlg = SampleGalleryDialog(self)
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        path, methods = dlg.selected_path, dlg.recommended_methods
+        dlg.deleteLater()
+        if accepted and path is not None:
+            self.load_path(path)
+            if self._path is not None:
+                self._apply_method_preset(methods)
+
     def _open_live_demo(self) -> None:
         if self._worker is not None:
             self._show_busy_open()
@@ -572,6 +610,17 @@ class AnalyzeScreen(QWidget):
 
         dlg = MeetingGuardDialog(self._svc.cfg, self)
         dlg.exec()
+
+    def set_saved_defaults(self, defaults: AnalyzeDefaults) -> None:
+        self._saved_defaults = defaults
+        self._apply_defaults_when_idle = self._worker is not None
+        if not self._apply_defaults_when_idle:
+            self._apply_saved_defaults()
+
+    def _apply_saved_defaults(self) -> None:
+        self._apply_defaults_when_idle = False
+        self._apply_method_preset(list(self._saved_defaults.methods))
+        self.chk_corroborated_fusion.setChecked(self._saved_defaults.corroborated)
 
     def _apply_method_preset(self, method_specs: list[str]) -> None:
         selected = set(method_specs)
@@ -643,17 +692,20 @@ class AnalyzeScreen(QWidget):
 
     def _enable_screening_if_face(self, doc: ImageDocument) -> None:
         """Làm mới các bộ dò tự chọn cho ảnh, giữ nguyên lựa chọn chủ động."""
-        from imageguard.forensics.ml.face_detect import (
-            detect_primary_face,
-            yunet_integrity_error,
-        )
-
         self._probe_gen += 1
         if self._probe_cancel is not None:
             self._probe_cancel.set()
 
         while self._automatic_deepfake_checks:
             self._automatic_deepfake_checks.pop().setChecked(False)
+        if not self._saved_defaults.auto_face_methods:
+            return
+
+        from imageguard.forensics.ml.face_detect import (
+            detect_primary_face,
+            yunet_integrity_error,
+        )
+
         if doc.capture_layout != "single":
             if not self.chk_dfmc.isChecked():
                 self.chk_dfmc.setChecked(True)
@@ -743,6 +795,7 @@ class AnalyzeScreen(QWidget):
 
     def _set_running(self, running: bool) -> None:
         self.btn_open.setEnabled(not running)
+        self.btn_open_sample.setEnabled(not running)
         self.btn_camera.setEnabled(not running)
         self.btn_video.setEnabled(not running)
         self.btn_demo_sample.setEnabled(not running)
@@ -765,6 +818,8 @@ class AnalyzeScreen(QWidget):
         self._refresh_ref_status()
         if not running:
             self.progress.setFormat("%p%")
+            if self._apply_defaults_when_idle:
+                self._apply_saved_defaults()
         for attr, _spec in self._METHOD_CHECKBOXES:
             getattr(self, attr).setEnabled(not running)
 

@@ -20,7 +20,6 @@ from imageguard.evaluation.face_mesh import (
 from imageguard.evaluation.tracker_compositor import (
     FaceTrackerCompositor,
     live_motion_reference,
-    track_face_translation,
 )
 
 
@@ -39,32 +38,6 @@ def _textured_face_motion(
     translation = np.array([[1, 0, dx], [0, 1, dy]], dtype=np.float32)
     current = cv2.warpAffine(previous, translation, (1280, 720))
     return previous, current, bbox, landmarks
-
-
-def test_track_face_translation_to_current_frame() -> None:
-    previous, current, bbox, points = _textured_face_motion(17, -9)
-    tracked = track_face_translation(previous, current, bbox, points)
-
-    assert tracked is not None
-    np.testing.assert_allclose(tracked, points + [17, -9], atol=1.0)
-
-
-def test_track_face_translation_rejects_occlusion_and_size_mismatch() -> None:
-    previous, current, bbox, points = _textured_face_motion(17, -9)
-    assert track_face_translation(previous, np.full_like(current, 90), bbox, points) is None
-    assert track_face_translation(previous, current[1:], bbox, points) is None
-
-
-def test_track_face_translation_rejects_excessive_jump() -> None:
-    previous, current, bbox, points = _textured_face_motion(93, 0)
-    assert track_face_translation(previous, current, bbox, points) is None
-
-
-def test_track_face_translation_rejects_one_sided_agreement() -> None:
-    previous, _, bbox, points = _textured_face_motion(0, 0)
-    rotate = cv2.getRotationMatrix2D((600, 340), 25, 1.0)
-    turned = cv2.warpAffine(previous, rotate, (1280, 720))
-    assert track_face_translation(previous, turned, bbox, points) is None
 
 
 def _frame_with_face(shift: int = 0) -> tuple[np.ndarray, np.ndarray]:
@@ -345,6 +318,49 @@ def test_current_open_mouth_keeps_fresh_teeth_and_preserves_generated_outer_lip(
     np.testing.assert_array_equal(closed, old)
 
 
+def test_smile_tracks_donor_lip_but_keeps_teeth_and_occlusion(monkeypatch) -> None:
+    frame = np.full((256, 256, 3), 62, np.uint8)
+    frame[166:175, 114:140] = 222
+    face = np.full_like(frame, 15)
+    pts = np.float32([[85, 87], [171, 87], [128, 124], [90, 160], [166, 160]])
+    mesh = np.zeros((478, 2), np.float32)
+    theta = np.arange(20) * np.pi / 10
+    for ids, width, height in ((INNER_LIP_CONTOUR, 40, 10), (OUTER_LIP_CONTOUR, 46, 18)):
+        mesh[list(ids)] = np.column_stack(
+            (128 - width * np.cos(theta), 161 + height * np.sin(theta) + 10 * np.sin(theta)**2)
+        )
+    donor = mesh.copy()
+    donor[:, 0] += 18
+    cv2.fillPoly(face, [np.int32(donor[list(OUTER_LIP_CONTOUR)])], (44, 51, 201))
+    cv2.fillPoly(face, [np.int32(donor[list(INNER_LIP_CONTOUR)])], (5, 5, 5))
+    mask = np.ones((256, 256), np.float32)
+    mask[144:167, 114:142] = 0
+    for enabled in (False, True):
+        monkeypatch.setenv("IMAGEGUARD_LIVE_MODEL_SMILE", str(int(enabled)))
+        comp = FaceTrackerCompositor(fade_seconds=0)
+        comp.update(frame, pts, face_crop=face, crop_mat=np.eye(2, 3), crop_mask=mask,
+                    generated_mesh=donor, generated_lip_opening=0.25)
+        result, state = comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+        assert state == "pasted"
+        np.testing.assert_array_equal(result[170, 128], frame[170, 128])
+        np.testing.assert_array_equal(result[157, 128], frame[157, 128])
+        assert (int(result[185, 128, 2]) > 150) == enabled
+
+
+def test_smile_does_not_trigger_for_speech_with_a_dropped_jaw() -> None:
+    from imageguard.evaluation.live_smile import model_smile
+
+    mask = np.ones((256, 256), np.float32)
+    face = np.full((256, 256, 3), 120, np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+    theta = np.arange(20) * np.pi / 10
+    for ids, width, height in ((INNER_LIP_CONTOUR, 40, 17), (OUTER_LIP_CONTOUR, 46, 23)):
+        mesh[list(ids)] = np.column_stack(
+            (128 - width * np.cos(theta), 161 + height * np.sin(theta) + 8 * np.sin(theta)**2)
+        )
+    assert model_smile(mesh, mesh, face, mask, 0, 0, 86) is None
+
+
 def test_stale_generated_expression_preserves_current_lip_edge_in_both_directions() -> None:
     size = 256
     frame = np.full((size, size, 3), 80, np.uint8)
@@ -621,6 +637,29 @@ def test_live_immediate_crop_keeps_only_the_new_expression_edge(monkeypatch) -> 
     assert immediate._prev_patched is None
 
 
+def test_live_motion_skips_reverse_flow_when_no_vectors_can_pass() -> None:
+    from imageguard.evaluation.tracker_compositor import LIVE_MOTION_SIZE
+
+    class ZeroFlow:
+        calls = 0
+
+        def calc(self, current, _reference, _initial):
+            self.calls += 1
+            return np.zeros((*current.shape, 2), dtype=np.float32)
+
+    n = LIVE_MOTION_SIZE
+    compositor = FaceTrackerCompositor()
+    flow = ZeroFlow()
+    compositor._motion_flow = flow
+    reference = np.full((n, n), 40, dtype=np.uint8)
+    current = np.full((n, n, 3), 140, dtype=np.uint8)
+    support = np.ones((n, n), dtype=bool)
+    map_to_frame = np.eye(2, 3, dtype=np.float32)
+
+    assert compositor._flow_motion(current, reference, support, map_to_frame) is None
+    assert flow.calls == 1
+
+
 def test_face_oval_clip_and_large_mesh_motion_on_head_turn() -> None:
     """Current-frame 36-point face oval clips stale border and mesh motion handles >10 px shifts."""
     from imageguard.evaluation.face_mesh import FACE_OVAL_CONTOUR
@@ -690,3 +729,27 @@ def test_live_relight_adapts_luminance_to_camera_shift() -> None:
     out_dark, _ = comp.composite(dark_cam, pts)
     out_bright, _ = comp.composite(bright_cam, pts)
     assert float(out_bright[80, 80].mean()) > float(out_dark[80, 80].mean()) + 15.0
+
+
+def test_current_dark_rims_protect_bridge_and_leave_eyes_and_background_untouched():
+    from imageguard.evaluation.live_eyewear import protect_dark_rims
+
+    frame = np.full((112, 214, 3), 168, np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[[33, 133, 362, 263]] = [[58, 73], [86, 73], [138, 73], [166, 73]]
+    opacity = np.ones(frame.shape[:2], np.float32)
+    for x in (62, 142):
+        cv2.ellipse(frame, (x, 50), (33, 24), 0, 0, 360, (35, 35, 35), 4)
+        cv2.circle(frame, (x, 47), 5, (20, 20, 20), -1)
+    no_bridge = frame.copy()
+    cv2.line(frame, (94, 41), (110, 41), (25, 25, 25), 5)
+    assert protect_dark_rims(frame, opacity, mesh, 10, 26)
+    assert opacity[41, 102] < 0.1
+    assert opacity[74, 62] < 0.25 and opacity[74, 142] < 0.25
+    assert opacity[47, 62] == opacity[47, 142] == opacity[98, 150] == 1
+    for negative in (no_bridge, np.full_like(frame, 120)):
+        opacity.fill(1)
+        assert not protect_dark_rims(negative, opacity, mesh, 10, 26)
+        assert np.all(opacity == 1)
+    mesh[33, 0] = np.nan
+    assert not protect_dark_rims(frame, opacity, mesh, 10, 26)

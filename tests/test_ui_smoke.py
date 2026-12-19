@@ -44,10 +44,12 @@ def test_app_shell(qtbot, services):
         "Thống kê",
         strings.TAB_SETTINGS,
     ]
-    # Không còn thanh disclaimer cố định ngoài tab
+    # Không còn thanh disclaimer cố định ngoài tab (chỉ có tabs + footer đề tài/nhóm)
     central_lay = w.centralWidget().layout()
-    assert central_lay.count() == 1
+    assert central_lay.count() == 3
     assert w.tabs is central_lay.itemAt(0).widget()
+    assert w.project_topic.text() == strings.PROJECT_TOPIC
+    assert w.project_team.text() == strings.PROJECT_TEAM
     assert not any(
         _REMOVED_MAIN_DISCLAIMER_SNIPPET in t for t in _main_window_label_texts(w)
     )
@@ -258,7 +260,7 @@ def test_progress_format_reset_when_running_stops(qtbot, services, valid_png):
     w.analyze.load_path(valid_png)
 
     w.analyze._on_progress(0.4, "ela")
-    assert "ELA" in w.analyze.progress.format()
+    assert strings.METHOD_LABEL["ela"] in w.analyze.progress.format()
     assert w.analyze.progress.format() != "%p%"
 
     w.analyze._set_running(False)

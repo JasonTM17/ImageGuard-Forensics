@@ -15,9 +15,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox
 
-from imageguard.ui import strings
 from imageguard.ui import workers as workers_mod
 
 
@@ -45,18 +44,12 @@ def _enhance(window):
     return window.enhance
 
 
-def _banner_text(e) -> str:
-    from PySide6.QtWidgets import QLabel
-
-    labs = e.banner.findChildren(QLabel)
-    assert labs
-    return labs[0].text()
-
-
-def test_enhance_banner_visible(qtbot, window):
-    e = _enhance(window)
-    assert e.banner.isVisible()
-    assert strings.ENHANCE_BANNER in _banner_text(e)
+def test_enhance_has_no_fixed_preview_banner(window):
+    screen = _enhance(window)
+    assert not any(
+        label.text().startswith("Ảnh đã tăng cường bằng thuật toán hoặc mô hình AI.")
+        for label in screen.findChildren(QLabel)
+    )
 
 
 def test_open_image_does_not_mutate_source_bytes(qtbot, window, valid_png):

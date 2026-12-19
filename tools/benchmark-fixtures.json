@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "donor": {
+    "file": "web_portrait_01.jpg",
+    "sha256": "57d9e0c6e19db571cecdc634e6b59393e6c80ddd8dca4ca1d0222c83b513c220",
+    "origin": "The existing ImageGuard sample in data/demo_output/sources"
+  },
+  "sources": {
+    "openface": {
+      "file": "openface-head-pose.avi",
+      "url": "https://raw.githubusercontent.com/TadasBaltrusaitis/OpenFace/master/samples/2015-10-15-15-14.avi",
+      "sha256": "18cb0ab4ac4cb2a6fcaecb1099b19855ea89efcb457d52d1c63b3f501b5fdd5f",
+      "origin": "OpenFace sample 2015-10-15-15-14, Tadas Baltrusaitis"
+    },
+    "nasa": {
+      "file": "nasa-what-effects.mp4",
+      "url": "https://svs.gsfc.nasa.gov/vis/a010000/a010800/a010899/What_effects_from_this_one-MPEG4_1280X720_29.97.mp4",
+      "sha256": "fe2db09849652bab0e550f3b4f2068e93632911e5826794dfc5a5bc5ae2089f0",
+      "origin": "NASA/Goddard Space Flight Center, SVS 10899, What effects from this one"
+    },
+    "portrait_d3": {
+      "file": "liveportrait-d3.mp4",
+      "url": "https://raw.githubusercontent.com/KlingAIResearch/LivePortrait/main/assets/examples/driving/d3.mp4",
+      "sha256": "ef5c86e49b1b43dcb1449b499eb5a7f0cbae2f78aec08b5598193be1e4257099",
+      "origin": "LivePortrait official driving example d3"
+    },
+    "portrait_d9": {
+      "file": "liveportrait-d9.mp4",
+      "url": "https://raw.githubusercontent.com/KlingAIResearch/LivePortrait/main/assets/examples/driving/d9.mp4",
+      "sha256": "9a414aa1d547be35306d692065a2157434bf40a6025ba8e30ce12e5bb322cc33",
+      "origin": "LivePortrait official driving example d9"
+    },
+    "portrait_d12": {
+      "file": "liveportrait-d12.mp4",
+      "url": "https://raw.githubusercontent.com/KlingAIResearch/LivePortrait/main/assets/examples/driving/d12.mp4",
+      "sha256": "2895169e5aa2a882d39dfc80a17a3eab1cf6ec23b9b6f6be76bae48deda15219",
+      "origin": "LivePortrait official driving example d12"
+    }
+  },
+  "cases": [
+    {"id": "speech-turn", "label": "Nói và quay đầu", "source": "nasa", "first": 340, "count": 230},
+    {"id": "still", "label": "Đứng yên 10 giây", "source": "openface", "first": 185, "hold_seconds": 10},
+    {"id": "yaw", "label": "Quay trái và phải", "source": "openface", "first": 332, "count": 223},
+    {"id": "pitch", "label": "Gật và ngẩng", "source": "openface", "first": 539, "count": 225},
+    {"id": "speech", "label": "Nói chuyện", "source": "nasa", "first": 60, "count": 172},
+    {"id": "smile-mouth", "label": "Cười và há miệng", "source": "portrait_d12", "first": 0, "count": 183},
+    {"id": "blink-brow", "label": "Chớp mắt và nhướn mày", "source": "portrait_d3", "first": 68, "count": 184},
+    {"id": "glasses", "label": "Đeo kính và đổi hướng", "source": "portrait_d9", "first": 220, "count": 167},
+    {"id": "dim-speech-turn", "label": "Nói và quay đầu trong ảnh giảm sáng", "source": "nasa", "first": 340, "count": 230, "gain": 0.4}
+  ]
+}

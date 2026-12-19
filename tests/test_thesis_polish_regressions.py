@@ -101,7 +101,7 @@ def test_compute_facefit_metrics_handles_no_face_safely() -> None:
 
 
 def test_swap_goals_fallback_uses_boost_2(monkeypatch) -> None:
-    """Khi thiếu inswapper, build_swapper fallback sang hyperswap với boost=2."""
+    """Thiếu inswapper: strict raise mặc định; opt-in mới fallback có nhãn (plan 261210)."""
     from imageguard.evaluation import neural_swap as ns_mod
 
     created: list[str] = []
@@ -110,6 +110,7 @@ def test_swap_goals_fallback_uses_boost_2(monkeypatch) -> None:
         def __init__(self, model: str = "hyperswap") -> None:
             created.append(model)
             self.model = model
+            self.fallback_info = "unset"
 
     monkeypatch.setattr(
         ns_mod,
@@ -118,10 +119,14 @@ def test_swap_goals_fallback_uses_boost_2(monkeypatch) -> None:
     )
     monkeypatch.setattr(ns_mod, "NeuralFaceSwapper", _DummySwapper)
 
-    swapper, boost = swap_goals.build_swapper("identity")
+    with pytest.raises(ValueError, match="inswapper"):
+        swap_goals.build_swapper("identity")
+
+    swapper, boost = swap_goals.build_swapper("identity", allow_fallback=True)
     assert swapper.model == "hyperswap"
     assert created == ["hyperswap"]
     assert boost == 2
+    assert swapper.fallback_info == {"requested": "inswapper", "reason": "missing"}
 
 
 def test_ensemble_physics_promotion_propagates_mask_and_heatmap(monkeypatch) -> None:

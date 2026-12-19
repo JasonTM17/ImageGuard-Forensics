@@ -39,6 +39,29 @@ def test_build_swapper_returns_engine_and_boost() -> None:
         assert swapper.model == "inswapper"
 
 
+def test_identity_preset_never_silently_falls_back(monkeypatch) -> None:
+    """Regression H1 (plan 261210): preset ``identity`` thiếu InSwapper KHÔNG được
+    lặng lẽ trả HyperSwap — người dùng/UI tưởng đang chạy InSwapper trong khi
+    engine thật khác (đo baseline: cos_src chênh nhau tới ~0,3 tuỳ donor).
+
+    Contract sau sửa (Phase 2): raise ``ValueError`` nêu rõ model thiếu; caller
+    muốn fallback phải opt-in tường minh và gán nhãn engine thật. Fail trên mã
+    hiện tại vì ``build_swapper`` âm thầm đổi ``model`` sang engine còn lại.
+    """
+    from imageguard.evaluation import neural_swap as ns
+
+    real_error = ns.neural_swap_error
+
+    def fake_error(model: str | None = None):
+        if model in (None, "inswapper"):
+            return "thiếu inswapper_128.onnx (giả lập test)"
+        return real_error(model) if model not in ("hyperswap",) else None
+
+    monkeypatch.setattr(ns, "neural_swap_error", fake_error)
+    with pytest.raises(ValueError, match="inswapper"):
+        sg.build_swapper("identity")
+
+
 def test_measure_identity_handles_no_face() -> None:
     blank = np.zeros((64, 64, 3), np.uint8)
     out = sg.measure_identity(blank, blank, blank)

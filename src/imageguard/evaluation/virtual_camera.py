@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Self
 
@@ -58,6 +59,227 @@ def virtual_camera_available(
     finally:
         with contextlib.suppress(Exception):
             cam.close()
+
+
+def _readback_metrics(
+    frame: np.ndarray,
+    expected_i16: np.ndarray,
+    expected_gray: np.ndarray,
+) -> tuple[np.ndarray, float, bool]:
+    """So khung đọc lại với khung gửi: MAD 64×36 + tương quan luma chuẩn hoá.
+
+    MAD một mình dễ nhận nhầm webcam/cảnh khác có nền tương tự; tương quan luma
+    bắt buộc đúng bố cục/cấu trúc cảnh. Khung gửi phẳng (std < 2) dùng ngưỡng MAD
+    chặt hơn vì tương quan không xác định.
+    """
+    small = cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA)
+    diff = float(np.mean(np.abs(small.astype(np.int16) - expected_i16)))
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    exp_std = float(expected_gray.std())
+    got_std = float(gray.std())
+    if exp_std >= 2.0 and got_std >= 2.0:
+        corr = float(np.corrcoef(expected_gray.ravel(), gray.ravel())[0, 1])
+        if not np.isfinite(corr):
+            corr = 0.0
+    else:
+        corr = 1.0 if exp_std < 2.0 and got_std < 2.0 else 0.0
+    if exp_std < 2.0 and got_std < 2.0:
+        accepted = diff <= 12.0
+    else:
+        accepted = corr >= 0.55
+    return small, diff, accepted
+
+
+def _obs_readback_frames_impl(
+    expected_bgr: np.ndarray,
+    *,
+    frames: int,
+    start_index: int,
+    max_devices: int,
+    skip_index: int | None,
+    preferred_index: int | None,
+    attempts_per_index: int,
+    match_threshold: float,
+    dedupe_mad: float,
+) -> tuple[list[np.ndarray], int | None, str]:
+    if (
+        not isinstance(expected_bgr, np.ndarray)
+        or expected_bgr.ndim != 3
+        or expected_bgr.shape[2] != 3
+        or expected_bgr.size == 0
+    ):
+        return [], None, "khung_tham_chieu_khong_hop_le"
+    if sys.platform != "win32" or not hasattr(cv2, "CAP_DSHOW"):
+        return [], None, "obs_readback_chi_ho_tro_windows_dshow"
+    want = max(1, min(8, int(frames)))
+    start = max(0, int(start_index))
+    preferred = None if preferred_index is None else int(preferred_index)
+    candidates: list[int] = []
+    if preferred is not None and preferred >= start and preferred != skip_index:
+        candidates.append(preferred)
+    for idx in range(start, start + max(1, int(max_devices))):
+        if idx == skip_index or idx in candidates:
+            continue
+        candidates.append(idx)
+    if not candidates:
+        return [], None, "khong_co_ung_vien_obs"
+
+    expected_small = cv2.resize(expected_bgr, (64, 36), interpolation=cv2.INTER_AREA)
+    expected_i16 = expected_small.astype(np.int16)
+    expected_gray = cv2.cvtColor(expected_small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    eh, ew = expected_bgr.shape[:2]
+    expected_aspect = float(ew) / max(1, eh)
+    backend = cv2.CAP_DSHOW
+    tried: list[str] = []
+    pre = max(1, int(attempts_per_index))
+    for idx in candidates:
+        cap = None
+        try:
+            cap = cv2.VideoCapture(idx, backend)
+            if cap is None or not cap.isOpened():
+                tried.append(f"{idx}:dong")
+                continue
+            with contextlib.suppress(Exception):
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(ew))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(eh))
+                if hasattr(cv2, "CAP_PROP_FOURCC") and hasattr(cv2, "VideoWriter_fourcc"):
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"NV12"))
+            best_diff = 999.0
+            matched = False
+            kept_smalls: list[np.ndarray] = []
+            collected: list[np.ndarray] = []
+            pre_used = 0
+            max_reads = pre + (want - 1) * 4
+            reads = 0
+            while reads < max_reads:
+                reads += 1
+                try:
+                    ok, frame = cap.read()
+                except Exception:  # noqa: BLE001 - camera driver lỗi -> thử khung/index khác
+                    ok, frame = False, None
+                if not ok or not isinstance(frame, np.ndarray) or frame.size == 0:
+                    if not matched:
+                        pre_used += 1
+                        if pre_used >= pre:
+                            break
+                        time.sleep(0.01)
+                    continue
+                if frame.ndim != 3 or frame.shape[2] != 3:
+                    if not matched:
+                        pre_used += 1
+                        if pre_used >= pre:
+                            break
+                    continue
+                fh, fw = frame.shape[:2]
+                if abs(float(fw) / max(1, fh) - expected_aspect) > 0.12:
+                    if not matched:
+                        pre_used += 1
+                        if pre_used >= pre:
+                            break
+                    continue
+                small, diff, corr_ok = _readback_metrics(
+                    frame, expected_i16, expected_gray,
+                )
+                if not matched:
+                    pre_used += 1
+                    best_diff = min(best_diff, diff)
+                    if diff <= float(match_threshold) and corr_ok:
+                        matched = True
+                        collected.append(frame)
+                        kept_smalls.append(small)
+                        if len(collected) >= want:
+                            return collected, idx, ""
+                    if pre_used >= pre:
+                        break
+                    continue
+                # Đã khớp camera OBS: thu thêm khung khác biệt để chống trùng khung.
+                if all(
+                    float(np.mean(np.abs(small.astype(np.int16) - kept.astype(np.int16))))
+                    >= float(dedupe_mad)
+                    for kept in kept_smalls
+                ):
+                    collected.append(frame)
+                    kept_smalls.append(small)
+                    if len(collected) >= want:
+                        break
+                elif want > 1:
+                    time.sleep(0.006)
+            if matched and collected:
+                return collected, idx, ""
+            tried.append(f"{idx}:lech={best_diff:.1f}")
+        except Exception:  # noqa: BLE001 - thiếu driver/thiết bị bận -> thử index kế
+            tried.append(f"{idx}:loi")
+        finally:
+            if cap is not None:
+                with contextlib.suppress(Exception):
+                    cap.release()
+    return [], None, "khong_doc_duoc_obs_khop_khung_gui (" + ",".join(tried) + ")"
+
+
+def capture_obs_readback(
+    expected_bgr: np.ndarray,
+    *,
+    start_index: int = 2,
+    max_devices: int = 5,
+    skip_index: int | None = None,
+    preferred_index: int | None = None,
+    attempts_per_index: int = 4,
+    match_threshold: float = 32.0,
+) -> tuple[np.ndarray | None, int | None, str]:
+    """Đọc lại một khung từ OBS Virtual Camera để tự kiểm tra đúng khung Meet nhận.
+
+    Trên Windows, DirectShow thường thêm OBS Virtual Camera sau các webcam vật lý
+    (``start_index`` = số webcam vật lý). Chỉ thử các index từ ``start_index`` trở đi
+    để tránh mở nhầm webcam vật lý khác; mỗi khung đọc được phải khớp gần đúng khung
+    ``expected_bgr`` (cùng cảnh, chỉ khác 4:2:0/nén của OBS), nhờ vậy không chấm nhầm
+    một camera khác cùng phòng. Trả ``(frame, index, "")`` khi thành công, hoặc
+    ``(None, None, lý_do)`` khi không đọc lại được.
+    """
+    frames, idx, detail = _obs_readback_frames_impl(
+        expected_bgr,
+        frames=1,
+        start_index=start_index,
+        max_devices=max_devices,
+        skip_index=skip_index,
+        preferred_index=preferred_index,
+        attempts_per_index=attempts_per_index,
+        match_threshold=match_threshold,
+        dedupe_mad=0.5,
+    )
+    if frames and idx is not None:
+        return frames[0], idx, ""
+    return None, None, detail
+
+
+def capture_obs_readback_frames(
+    expected_bgr: np.ndarray,
+    *,
+    frames: int = 3,
+    start_index: int = 2,
+    max_devices: int = 5,
+    skip_index: int | None = None,
+    preferred_index: int | None = None,
+    attempts_per_index: int = 4,
+    match_threshold: float = 32.0,
+    dedupe_mad: float = 0.5,
+) -> tuple[list[np.ndarray], int | None, str]:
+    """Như ``capture_obs_readback`` nhưng thu tối đa ``frames`` khung khác biệt.
+
+    Mở OBS Virtual Camera một lần, khớp khung đầu với ``expected_bgr`` rồi đọc tiếp
+    các khung kế tiếp đủ khác (bỏ khung trùng do OBS lặp lại cùng frame). Dùng cho
+    tự kiểm tra nhiều khung để verdict không phụ thuộc một khung đơn lẻ.
+    """
+    return _obs_readback_frames_impl(
+        expected_bgr,
+        frames=frames,
+        start_index=start_index,
+        max_devices=max_devices,
+        skip_index=skip_index,
+        preferred_index=preferred_index,
+        attempts_per_index=attempts_per_index,
+        match_threshold=match_threshold,
+        dedupe_mad=dedupe_mad,
+    )
 
 
 def _letterbox(frame: np.ndarray, width: int, height: int) -> np.ndarray:

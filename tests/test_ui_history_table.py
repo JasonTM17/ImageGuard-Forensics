@@ -12,6 +12,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import QHeaderView
 
@@ -129,18 +130,25 @@ def test_history_table_row_counts(qtbot, services) -> None:
             "image_name": f"img_{i}.png",
             "n_methods": 3,
         }
-        for i in range(100)
+        for i in range(103)
     ]
 
     class _ListOnly:
-        def list(self, limit: int = 100) -> list[dict]:
-            return rows[:limit]
+        def list(self, limit: int = 100, *, offset: int = 0, **_filters) -> list[dict]:
+            return rows[offset:offset + limit]
 
     many = HistoryScreen(_ListOnly())  # type: ignore[arg-type]
     qtbot.addWidget(many)
     many.refresh()
     assert many.table.rowCount() == 100
     assert not many.lbl_empty.isVisible()
+    assert many.btn_next.isEnabled()
+    many.btn_next.click()
+    assert many.table.rowCount() == 3
+    assert many.table.item(0, 1).text() == "img_100.png"
+    assert not many.btn_next.isEnabled()
+    many.btn_previous.click()
+    assert many.table.rowCount() == 100
 
 
 def test_stats_headers_and_resize(qtbot, services) -> None:
@@ -153,6 +161,8 @@ def test_stats_headers_and_resize(qtbot, services) -> None:
     assert _header_labels(screen.table) == [
         strings.STATS_COL_VERDICT,
         strings.STATS_COL_COUNT,
+        strings.STATS_COL_SHARE,
+        strings.STATS_COL_HISTORY,
     ]
     hdr = screen.table.horizontalHeader()
     assert hdr.sectionResizeMode(0) == QHeaderView.ResizeMode.Stretch
@@ -161,3 +171,59 @@ def test_stats_headers_and_resize(qtbot, services) -> None:
     cell = screen.table.item(0, 0)
     assert cell is not None
     assert cell.toolTip() == label
+
+
+def test_stats_opens_history_with_matching_result_and_period(qtbot, services) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import update
+
+    from imageguard.storage.models import Analysis
+    from imageguard.storage.repository import ImageRepository
+    from imageguard.ui.main_window import MainWindow
+
+    _, history = services
+    sf = history.analyses._sf
+    images = ImageRepository(sf)
+    new = images.get_or_create("ab" * 32, "moi.png", 8, 8, "png")
+    old = images.get_or_create("cd" * 32, "cu.png", 8, 8, "png")
+    for key, image, verdict in (
+        ("flag-new", new, "suspicious_indication"),
+        ("flag-old", old, "suspicious_indication"),
+        ("clean", new, "no_indication"),
+    ):
+        history.analyses.save_report(key, image.id, _report_dict(verdict), "h", 5)
+    with sf.begin() as session:
+        session.execute(update(Analysis).where(Analysis.id == "flag-old").values(
+            created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(days=20),
+        ))
+
+    window = MainWindow(*services)
+    qtbot.addWidget(window)
+    window.tabs.setCurrentWidget(window.history)
+    window.history.search.setText("cu.png")
+    window.history.btn_search.click()
+    assert window.history.table.rowCount() == 1
+    assert window.history.table.item(0, 4).text() == "flag-old"
+
+    window.tabs.setCurrentWidget(window.stats)
+    window.stats.period.setCurrentIndex(window.stats.period.findData(7))
+    assert window.stats.lbl_head.text() == strings.FMT_STATS_SUMMARY.format(n=2)
+    assert window.stats.table.item(0, 1).text() == "1"
+    window.stats.table.cellWidget(0, 3).click()
+
+    assert window.tabs.currentWidget() is window.history
+    assert window.history.search.text() == ""
+    assert window.history.period.currentData() == 7
+    assert window.history.verdict_filter.currentData() == "suspicious_indication"
+    assert window.history.table.rowCount() == 1
+    assert window.history.table.item(0, 4).text() == "flag-new"
+
+    window.tabs.setCurrentWidget(window.stats)
+    action = window.stats.table.item(1, 3)
+    assert action.data(Qt.ItemDataRole.AccessibleTextRole) == strings.A11Y_STATS_OPEN_RECORDS.format(
+        result=strings.VERDICT_LABEL["no_indication"],
+    )
+    window.stats.table.itemActivated.emit(action)
+    assert window.history.table.rowCount() == 1
+    assert window.history.table.item(0, 4).text() == "clean"

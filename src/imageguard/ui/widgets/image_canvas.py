@@ -33,12 +33,13 @@ from imageguard.ui import strings
 from imageguard.ui.a11y import apply_a11y
 
 
-def ndarray_to_qpixmap(bgr: np.ndarray) -> QPixmap:
+def ndarray_to_qimage(bgr: np.ndarray) -> QImage:
+    """Convert to an owned QImage that can be passed back from a worker."""
     arr = np.asarray(bgr)
     if np.iscomplexobj(arr) or arr.dtype.kind not in "biuf":
         raise ValueError(f"Unsupported image dtype for QPixmap: {arr.dtype}")
     if arr.size == 0:
-        return QPixmap()
+        return QImage()
     if arr.dtype == np.bool_:
         arr = arr.astype(np.uint8) * 255
     elif arr.dtype != np.uint8:
@@ -61,8 +62,11 @@ def ndarray_to_qpixmap(bgr: np.ndarray) -> QPixmap:
         raise ValueError(f"Unsupported image shape for QPixmap: {arr.shape}")
     pixels = np.ascontiguousarray(pixels)
     h, w, ch = pixels.shape
-    img = QImage(pixels.data, w, h, ch * w, fmt).copy()
-    return QPixmap.fromImage(img)
+    return QImage(pixels.data, w, h, ch * w, fmt).copy()
+
+
+def ndarray_to_qpixmap(bgr: np.ndarray) -> QPixmap:
+    return QPixmap.fromImage(ndarray_to_qimage(bgr))
 
 
 def heat_to_qpixmap(

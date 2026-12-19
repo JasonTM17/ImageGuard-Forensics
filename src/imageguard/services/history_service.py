@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 from imageguard.storage.artifacts import ArtifactStore
 from imageguard.storage.repository import AnalysisRepository
@@ -23,13 +24,24 @@ class HistoryService:
         self.analyses = analyses
         self.store = store or ArtifactStore()
 
-    def list(self, limit: int = 100) -> list[dict]:
+    def list(
+        self,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        image_name: str = "",
+        verdict: str | None = None,
+        since: datetime | None = None,
+    ) -> list[dict]:
+        rows = self.analyses.list(
+            limit, offset=offset, image_name=image_name.strip(), verdict=verdict, since=since,
+        )
         return [{
             "id": a.id, "created_at": str(a.created_at),
             "verdict": a.overall_verdict, "duration_ms": a.duration_ms,
             "image_name": a.image.file_name if a.image else "?",
             "n_methods": len(a.method_results),
-        } for a in self.analyses.list(limit)]
+        } for a in rows]
 
     def get(self, analysis_id: str) -> dict | None:
         a = self.analyses.get(analysis_id)
@@ -62,5 +74,5 @@ class HistoryService:
             self.analyses.delete(analysis_id)
         return True
 
-    def stats(self) -> dict:
-        return self.analyses.stats()
+    def stats(self, *, since: datetime | None = None) -> dict:
+        return self.analyses.stats(since=since)

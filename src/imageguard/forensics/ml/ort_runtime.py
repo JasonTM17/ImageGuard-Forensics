@@ -28,6 +28,14 @@ VALID_PROVIDERS = frozenset(
 
 def intra_op_threads() -> int:
     """Số luồng intra-op cân bằng trên CPU (tránh quá tải khi chạy nền UI)."""
+    override = os.environ.get("IMAGEGUARD_ORT_INTRA_THREADS", "").strip()
+    if override:
+        try:
+            value = int(override)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return max(1, min(32, value))
     return max(1, min(8, (os.cpu_count() or 1) // 2))
 
 
@@ -175,6 +183,10 @@ def create_onnx_session(
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     options.intra_op_num_threads = intra_op_threads()
     options.inter_op_num_threads = 1
+    if os.environ.get("IMAGEGUARD_ORT_COMPACT", "").strip().lower() in {"1", "on", "true", "yes"}:
+        # Worker kiểm tra ngắn hạn: tắt arena/mem-pattern để giảm đỉnh RSS.
+        options.enable_cpu_mem_arena = False
+        options.enable_mem_pattern = False
     providers = preferred_ort_providers(env_var=env_var, strict=strict)
     session = ort.InferenceSession(
         str(model_path),

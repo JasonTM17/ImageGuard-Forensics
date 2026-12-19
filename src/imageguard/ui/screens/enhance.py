@@ -156,18 +156,6 @@ class EnhanceScreen(QWidget):
         right = QWidget()
         rl = QVBoxLayout(right)
 
-        # Banner cố định — luôn hiển thị, không ẩn được.
-        self.banner = QFrame()
-        self.banner.setFrameShape(QFrame.Shape.StyledPanel)
-        self.banner.setStyleSheet("background:#fef3c7; color:#713f12; padding:4px;")
-        banner_lay = QVBoxLayout(self.banner)
-        banner_lay.setContentsMargins(8, 4, 8, 4)
-        banner_lbl = QLabel(strings.ENHANCE_BANNER)
-        banner_lbl.setWordWrap(True)
-        banner_lay.addWidget(banner_lbl)
-        apply_a11y(self.banner, strings.ENHANCE_BANNER)
-        rl.addWidget(self.banner)
-
         self.ai_banner = QFrame()
         self.ai_banner.setObjectName("enhance_ai_banner")
         self.ai_banner.setFrameShape(QFrame.Shape.StyledPanel)

@@ -30,8 +30,15 @@ _METHOD_CHECKBOXES = (
     ("chk_freq", "frequency_analysis"),
     ("chk_spl", "splicing_cues"),
     ("chk_trufor", "splicing_trufor"),
+    ("chk_df", "deepfake_cues"),
+    ("chk_dfphys", "deepfake_physics"),
+    ("chk_dfml", "deepfake_ml"),
+    ("chk_dfscreen", "deepfake_screen_coc"),
+    ("chk_dfmc", "deepfake_multicam"),
+    ("chk_dfens", "deepfake_ensemble"),
     ("chk_dfsbi", "deepfake_sbi"),
     ("chk_dfeffort", "deepfake_effort"),
+    ("chk_aigen", "aigen_cues"),
 )
 
 
@@ -43,17 +50,25 @@ def test_analyze_method_checkboxes_distinct_accessible_names(qtbot, services):
     qtbot.addWidget(w)
     a = w.analyze
     seen: set[str] = set()
+    assert set(strings.METHOD_HELP) == {key for _, key in _METHOD_CHECKBOXES}
     for attr, method_key in _METHOD_CHECKBOXES:
         chk = getattr(a, attr)
         label = strings.METHOD_LABEL[method_key]
+        description = strings.METHOD_HELP[method_key]
         expected = strings.FMT_A11Y_ANALYZE_METHOD.format(
             group=strings.A11Y_ANALYZE_METHODS,
             label=label,
         )
+        assert chk.text() == label
+        assert "(" not in label and ")" not in label
+        assert description and chk.toolTip() == description
+        assert chk.accessibleDescription() == description
         assert chk.accessibleName() == expected
         assert chk.accessibleName() != strings.A11Y_ANALYZE_METHODS
         seen.add(chk.accessibleName())
     assert len(seen) == len(_METHOD_CHECKBOXES)
+    assert "(" not in a.chk_corroborated_fusion.text()
+    assert a.chk_corroborated_fusion.toolTip() == strings.HELP_CORROBORATED_FUSION
 
 
 class _Exc(Exception):
@@ -183,7 +198,7 @@ def test_history_screen_and_detail_sanitize_exceptions(qtbot, monkeypatch, tmp_p
     class _BadSvc:
         store = SimpleNamespace(read=lambda _rel: (_ for _ in ()).throw(secret_err))
 
-        def list(self):
+        def list(self, *_args, **_filters):
             raise secret_err
 
         def delete(self, _aid):

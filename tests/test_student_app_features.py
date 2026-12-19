@@ -12,6 +12,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from PySide6.QtCore import Qt
+
 from imageguard.core.config import load_thresholds
 from imageguard.core.enums import MethodName, Verdict
 from imageguard.core.io import safe_open
@@ -52,6 +54,41 @@ def test_sample_generator_dialog_flow(qtbot, tmp_path: Path) -> None:
     assert dlg.generated_path is not None and dlg.generated_path.is_file()
     assert "deepfake" in dlg.recommended_methods
     assert {"deepfake_ml", "deepfake_screen", "deepfake_ensemble"} <= set(dlg.recommended_methods)
+
+
+def test_analyze_gallery_opens_selected_jpeg(qtbot, services, tmp_path, monkeypatch) -> None:
+    from imageguard.ui.main_window import MainWindow
+    from imageguard.ui.widgets.sample_gallery import SampleGalleryDialog
+
+    monkeypatch.chdir(tmp_path)
+    sample_dir = tmp_path / "data" / "demo_samples"
+
+    def select_jpeg(dialog):
+        assert not sample_dir.exists()
+        assert dialog.samples.count() >= 5
+        jpeg_item = None
+        for index in range(dialog.samples.count()):
+            item = dialog.samples.item(index)
+            assert not item.icon().isNull()
+            if item.data(Qt.ItemDataRole.UserRole) == "jpeg":
+                jpeg_item = item
+        assert jpeg_item is not None
+        dialog.samples.itemActivated.emit(jpeg_item)
+        return dialog.result()
+
+    monkeypatch.setattr(SampleGalleryDialog, "exec", select_jpeg)
+    window = MainWindow(*services)
+    qtbot.addWidget(window)
+    window.analyze.btn_open_sample.click()
+
+    path = window.analyze._path
+    assert path is not None and path.suffix == ".jpg"
+    assert len(list(sample_dir.iterdir())) == 1
+    assert window.analyze._doc is not None
+    assert window.analyze.btn_run.isEnabled()
+    assert "ela" in window.analyze._methods()
+    window.analyze.btn_preset_default.click()
+    assert window.analyze._methods() == ["keypoint", "block", "ela"]
 
 
 def test_camera_enhance_operators_and_no_lab_clutter(qtbot, services) -> None:
@@ -128,6 +165,7 @@ def test_analyze_presets_and_send_to_enhance(qtbot, services, valid_png: Path) -
 
     assert set(a._methods()) == set(CAMERA_AI_METHODS)
     a._set_running(True)
+    assert not a.btn_open_sample.isEnabled()
     assert not a.btn_video.isEnabled()
     assert not a.chk_trufor.isEnabled()
     assert not a.chk_dfsbi.isEnabled()
@@ -141,6 +179,7 @@ def test_analyze_presets_and_send_to_enhance(qtbot, services, valid_png: Path) -
     if hasattr(a, "chk_dfmc"):
         assert not a.chk_dfmc.isEnabled()
     a._set_running(False)
+    assert a.btn_open_sample.isEnabled()
     assert a.btn_video.isEnabled()
     assert a.chk_trufor.isEnabled()
     assert a.chk_dfsbi.isEnabled()

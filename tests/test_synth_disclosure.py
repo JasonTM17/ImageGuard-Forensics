@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
+import pytest
 
 from imageguard.evaluation.synth_disclosure import (
     apply_deepfake_disclosure,
@@ -30,6 +32,57 @@ def test_disclosure_is_idempotent() -> None:
     twice = apply_deepfake_disclosure(once)
     diff = np.abs(twice.astype(int) - once.astype(int))
     assert float(diff.mean()) < 1.0
+
+
+@pytest.mark.parametrize("width", [160, 320, 512, 1280])
+@pytest.mark.parametrize("color", [(0, 0, 190), (28, 120, 219), (255, 255, 255)])
+def test_disclosure_requires_actual_letters_and_preserves_second_pass(width, color) -> None:
+    src = np.full((240, width, 3), color, dtype=np.uint8)
+    original = src.copy()
+    once = apply_deepfake_disclosure(src)
+    np.testing.assert_array_equal(src, original)
+    # White lettering on a red field, even if the original background was red.
+    badge = once[8:32, -150:-12]
+    assert np.count_nonzero(badge.min(axis=2) > 205) > 20
+    assert float(badge[:, :, 2].mean()) > float(badge[:, :, 0].mean()) + 60
+    if color != (255, 255, 255):
+        assert np.any(once[60:] != src[60:])
+    twice = apply_deepfake_disclosure(once)
+    np.testing.assert_array_equal(twice, once)
+    assert not np.shares_memory(twice, once)
+
+
+def test_unrelated_white_text_on_red_does_not_hide_disclosure() -> None:
+    src = np.full((240, 512, 3), (8, 20, 185), dtype=np.uint8)
+    cv2.putText(src, "LIVE CAMERA", (360, 26), cv2.FONT_HERSHEY_SIMPLEX,
+                0.5, (255, 255, 255), 1, cv2.LINE_AA)
+    marked = apply_deepfake_disclosure(src)
+    assert np.any(marked[8:36, 330:500] != src[8:36, 330:500])
+    assert np.any(marked[60:] != src[60:])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.uint16])
+@pytest.mark.parametrize("color", [(8, 12, 200), (0, 0, 0)])
+def test_disclosure_with_wider_pixel_types(dtype, color) -> None:
+    src = np.full((240, 512, 3), color, dtype=dtype)
+    result = apply_deepfake_disclosure(src)
+    assert np.any(result[8:36, 330:500].min(axis=2) > 205)
+    assert np.any(result[60:] != src[60:])
+    np.testing.assert_array_equal(result, apply_deepfake_disclosure(result))
+
+
+def test_disclosure_on_green_with_translucent_badge() -> None:
+    src = np.full((240, 512, 3), (0, 255, 0), dtype=np.uint8)
+    marked = apply_deepfake_disclosure(src, badge_alpha=0.6)
+    np.testing.assert_array_equal(apply_deepfake_disclosure(marked, badge_alpha=0.6), marked)
+
+
+@pytest.mark.parametrize("width,split", [(320, 226), (640, 514)])
+def test_disclosure_survives_contrast_under_letters(width, split) -> None:
+    src = np.zeros((240, width, 3), dtype=np.uint8)
+    src[:, split:] = 255
+    marked = apply_deepfake_disclosure(src)
+    np.testing.assert_array_equal(apply_deepfake_disclosure(marked), marked)
 
 
 def test_small_frame_unchanged() -> None:

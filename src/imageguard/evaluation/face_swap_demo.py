@@ -23,6 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from imageguard.core.io import safe_open
 from imageguard.core.paths import data_root, model_root
+from imageguard.evaluation.face_mesh import FaceDetection
 from imageguard.evaluation.face_occlusion import apply_glasses_overlay
 from imageguard.forensics.ml.face_detect import (
     detect_primary_face_details,
@@ -342,6 +343,7 @@ def _validate_classical_swap_inputs(
     target_bgr: np.ndarray,
     blend_mode: BlendMode,
     detect_max_side: int,
+    face_detection: FaceDetection | None = None,
 ) -> tuple[tuple[int, int, int, int], np.ndarray, int, int]:
     """Kiểm tra tiền điều kiện ảnh đích + YuNet cho ghép mặt cổ điển."""
     if blend_mode not in ("poisson", "feather"):
@@ -356,8 +358,10 @@ def _validate_classical_swap_inputs(
     if h < 32 or w < 32:
         raise ValueError("Ảnh đích quá nhỏ để ghép khuôn mặt.")
 
-    det_target = detect_primary_face_details(
-        target_bgr, detect_max_side=detect_max_side
+    det_target = (
+        face_detection
+        if face_detection is not None
+        else detect_primary_face_details(target_bgr, detect_max_side=detect_max_side)
     )
     if det_target is None:
         raise ValueError("Không phát hiện được khuôn mặt đủ điều kiện trên ảnh đích.")
@@ -375,10 +379,11 @@ def synthesize_face_swap_prepared(
     enhance_realism: bool = False,
     preserve_glasses: bool = False,
     glasses_mode: str = "dark",
+    face_detection: FaceDetection | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Ghép khuôn mặt từ ``prepared`` vào ``target_bgr`` không phải dò lại ảnh nguồn."""
     target_bbox, dst_pts, h, w = _validate_classical_swap_inputs(
-        target_bgr, blend_mode, detect_max_side
+        target_bgr, blend_mode, detect_max_side, face_detection
     )
 
     source_bgr = prepared.bgr
@@ -439,7 +444,7 @@ def synthesize_face_swap_prepared(
             )
 
             swapped, overlay_meta = apply_full_glasses_overlay(
-                swapped, target_bgr, source_bgr=source_bgr
+                swapped, target_bgr, source_bgr=source_bgr, face_detection=face_detection,
             )
         else:
             swapped, overlay_meta = apply_glasses_overlay(
@@ -643,15 +648,15 @@ def _build_diagnostic_panel_bgr(
         hm_u8 = np.clip(hm * 255.0, 0, 255).astype(np.uint8)
         hm_col = cv2.applyColorMap(hm_u8, cv2.COLORMAP_INFERNO)
         vis = cv2.addWeighted(swapped_bgr, 0.45, hm_col, 0.55, 0.0)
-        return vis, "3. Bản đồ nhiệt pháp y (Vật lý CFA/SRM)"
+        return vis, "Bản đồ dấu hiệu"
     if orig_bgr.shape[:2] == swapped_bgr.shape[:2]:
         diff = np.abs(orig_bgr.astype(np.int16) - swapped_bgr.astype(np.int16)).mean(
             axis=2
         )
         diff_u8 = np.clip(diff * 7.5, 0, 255).astype(np.uint8)
         vis = cv2.applyColorMap(diff_u8, cv2.COLORMAP_INFERNO)
-        return vis, "3. Bản đồ sai khác vùng mặt (Zone Audit)"
-    return swapped_bgr, "3. Kiểm chứng vùng ghép"
+        return vis, "Bản đồ sai khác"
+    return swapped_bgr, "Vùng ghép thử nghiệm"
 
 
 def _paste_panel(
@@ -877,13 +882,13 @@ def _draw_panel_footer(
         return
     draw.text(
         (x0, ty + 28),
-        "Vùng sáng = mật độ sai khác / bất liên tục cảm biến.",
+        "Màu sáng biểu thị giá trị cao hơn.",
         fill=(71, 85, 105),
         font=font_small,
     )
     draw.text(
         (x0, ty + 50),
-        "Vùng tối = nền, tóc & gọng kính được bảo toàn.",
+        "Đối chiếu vị trí với ảnh gốc.",
         fill=(71, 85, 105),
         font=font_small,
     )
@@ -957,10 +962,10 @@ def render_before_after_comparison_plate(
         swapped_bgr, swapped_mask, rich_mode=rich_mode, heatmap=heatmap
     )
     panels: list[tuple[np.ndarray, str, tuple[int, int, int], list[str] | None]] = [
-        (orig_bgr, "1. Ảnh gốc từ Camera", (51, 65, 85), orig_lines),
+        (orig_bgr, "Ảnh gốc", (51, 65, 85), orig_lines),
         (
             right_bgr,
-            "2. Ảnh sau gắn Deepfake (Face-Swap)",
+            "Ảnh ghép thử nghiệm",
             (180, 83, 9),
             swapped_lines,
         ),

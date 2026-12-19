@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
+from imageguard.storage.db import filename_search_key
 from imageguard.storage.models import (
     Analysis,
     Artifact,
@@ -83,15 +85,30 @@ class AnalysisRepository:
                            rel_path=rel_path))
             s.commit()
 
-    def list(self, limit: int = 100) -> list[Analysis]:
+    def list(
+        self,
+        limit: int = 100,
+        *,
+        offset: int = 0,
+        image_name: str = "",
+        verdict: str | None = None,
+        since: datetime | None = None,
+    ) -> list[Analysis]:
         # Eager load — trả object detached ra ngoài session, lazy load sẽ crash.
+        stmt = select(Analysis).options(
+            selectinload(Analysis.image), selectinload(Analysis.method_results),
+        )
+        if image_name:
+            stmt = stmt.join(Analysis.image).where(
+                func.instr(func.filename_search_key(ImageAsset.file_name), filename_search_key(image_name)) > 0,
+            )
+        if verdict is not None:
+            stmt = stmt.where(Analysis.overall_verdict == verdict)
+        if since is not None:
+            stmt = stmt.where(Analysis.created_at >= since)
+        stmt = stmt.order_by(Analysis.created_at.desc(), Analysis.id.desc()).offset(offset).limit(limit)
         with self._sf() as s:
-            return list(s.scalars(
-                select(Analysis)
-                .options(selectinload(Analysis.image),
-                         selectinload(Analysis.method_results))
-                .order_by(Analysis.created_at.desc())
-                .limit(limit)))
+            return list(s.scalars(stmt))
 
     def get(self, analysis_id: str) -> Analysis | None:
         with self._sf() as s:
@@ -118,16 +135,20 @@ class AnalysisRepository:
         with self._sf() as s:
             return set(s.scalars(select(Analysis.id)))
 
-    def stats(self) -> dict:
+    def stats(self, *, since: datetime | None = None) -> dict:
+        stmt = select(Analysis.overall_verdict, func.count(), func.sum(Analysis.duration_ms))
+        if since is not None:
+            stmt = stmt.where(Analysis.created_at >= since)
         with self._sf() as s:
-            total = s.scalar(select(func.count(Analysis.id))) or 0
-            by_verdict = dict(s.execute(
-                select(Analysis.overall_verdict, func.count())
-                .group_by(Analysis.overall_verdict)).all())
-            avg_ms = s.scalar(select(func.avg(Analysis.duration_ms)))
-            return {"n_analyses": total, "by_verdict": by_verdict,
-                    "avg_duration_ms": float(avg_ms) if avg_ms else None,
-                    "label": "thống kê phiên — không phải benchmark"}
+            rows = s.execute(stmt.group_by(Analysis.overall_verdict)).all()
+        total = sum(count for _, count, _ in rows)
+        duration = sum(ms or 0 for _, _, ms in rows)
+        return {
+            "n_analyses": total,
+            "by_verdict": {verdict: count for verdict, count, _ in rows},
+            "avg_duration_ms": duration / total if total and duration else None,
+            "label": "thống kê phiên — không phải benchmark",
+        }
 
 
 class ExperimentRepository:

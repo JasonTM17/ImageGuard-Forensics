@@ -38,13 +38,17 @@ ui/
     analyze.py     open(drag-drop/picker) → preview+EXIF → methods → run/cancel
                    → Markdown export sau khi có ForensicReport
     enhance.py     open → operator+params → run/cancel → blend slider → export PNG
-    history.py     bảng analyses từ SQLite → reopen/delete/export Markdown
-    stats.py       tổng hợp thống kê phiên từ HistoryService
-    settings.py    thresholds tree viewer (key|value|nguồn)
+    history.py     lọc lượt đã lưu theo tên ảnh, kết quả, thời gian → chi tiết và xuất
+    stats.py       số lượt và tỷ lệ theo kết quả → mở cùng bộ lọc trong Lịch sử
+    settings.py    chọn và lưu phương pháp mặc định cho tab Phân tích
 ```
 
 Thứ tự tab (theo `main_window.py`): Phân tích → Tăng cường → Lịch sử →
 Thống kê → Cài đặt. Smoke test: `tests/test_ui_smoke.py` assert `tabs.count() == 5`.
+Tab Cài đặt dùng chung tên và mô tả với tab Phân tích. Ứng dụng lưu phương pháp
+mặc định và tùy chọn kiểm tra khuôn mặt, kiểm tra chéo trong `data/preferences.ini`.
+Hộp thoại `SampleGalleryDialog` xem trước mẫu tổng hợp bằng bộ sinh ảnh của dự án.
+Tệp ảnh được lưu khi người dùng chọn mẫu.
 
 ## Data flow
 
@@ -82,17 +86,17 @@ database-free) và check `threading.Event` trước khi emit `result`;
   pháp bị hủy giữ nguyên kết quả-cancel chuẩn của service (INCONCLUSIVE +
   limitation "cancelled"); trạng thái "Đang dừng/Đã hủy" hiển thị kèm.
   Quyết định ghi ngày 2026-11-24 sau audit vòng 4.
-- Banner `strings.ENHANCE_BANNER` cố định, luôn hiện: ảnh tăng cường là
-  bản xem, không phải bằng chứng; phân tích dấu hiệu chỉ gắn với file gốc.
+- Ảnh tăng cường phục vụ quan sát. Phân tích dấu hiệu dùng tệp ảnh gốc.
 - Xuất: PNG + `.json` sibling (`derive.write_sibling`) ghi `derived`,
   `parent_sha256`/`derived_sha256`/`method`/`params`/`model_sha256` (null với
   operator cổ điển, hash ONNX với NAFNet)/`created_utc`; đích trùng file gốc bị
   từ chối, đích đã tồn tại phải xác nhận ghi đè.
 
-## Stats tab
+## Lịch sử và Thống kê
 
-`StatsScreen` đọc aggregate từ `HistoryService` (số lần phân tích, verdict
-phân bố trong DB cục bộ) — không chạy detector, không thay verdict đã lưu.
+`HistoryScreen` truy vấn theo bộ lọc và đọc từng trang trước khi hiển thị kết quả.
+`StatsScreen` tổng hợp một lần truy vấn cho khoảng đang xem. Nút **Xem lượt**
+chuyển kết quả và mốc thời gian của lần tổng hợp đó sang bộ lọc Lịch sử.
 
 ## Overlay rendering
 

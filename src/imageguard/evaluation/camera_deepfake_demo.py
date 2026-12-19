@@ -366,7 +366,7 @@ def _swap_camera_frames(
             )
         from imageguard.evaluation.swap_goals import build_swapper
 
-        swapper, default_boost = build_swapper(swap_goal)
+        swapper, default_boost = build_swapper(swap_goal, allow_fallback=True)
         eff_boost = default_boost if boost is None else int(boost)
         neural_prepared = swapper.prepare_source(source_bgr)
         enhance_flag = False if enhance is None else bool(enhance)
@@ -887,7 +887,7 @@ def _synthesize_cross_camera_target(
     if engine == "neural":
         from imageguard.evaluation.swap_goals import build_swapper
 
-        sw, def_boost = build_swapper(swap_goal)
+        sw, def_boost = build_swapper(swap_goal, allow_fallback=True)
         prep = sw.prepare_source(source_bgr)
         enh = False if enhance is None else bool(enhance)
         return sw.swap(right_real, prep, boost=def_boost, enhance=enh)

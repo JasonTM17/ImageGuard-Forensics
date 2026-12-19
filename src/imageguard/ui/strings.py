@@ -14,11 +14,6 @@ PROJECT_TEAM = (
     "Nhóm thực hiện gồm Nguyễn Tiến Sơn, Trần Thị Ngọc Quyên và Trương Gia Kiệt"
 )
 
-ENHANCE_BANNER = (
-    "Ảnh đã tăng cường bằng thuật toán hoặc mô hình AI. Đây là bản xem, "
-    "không phải bằng chứng. Phân tích dấu hiệu chỉ gắn với file gốc."
-)
-
 ENHANCE_AI_BANNER = (
     "Dạng xem này dùng mô hình AI; một số chi tiết có thể do mô hình tạo ra. "
     "Đây không phải bằng chứng; phân tích dấu hiệu vẫn dựa trên file gốc."
@@ -41,25 +36,55 @@ VERDICT_COLOR = {  # trung tính có chủ đích — không đỏ/xanh phán qu
 }
 
 METHOD_LABEL = {
-    "copy_move_keypoint": "Copy-Move (keypoint SIFT/ORB)",
-    "copy_move_block": "Copy-Move (block DCT)",
-    "ela": "ELA (JPEG error levels)",
+    "copy_move_keypoint": "Tìm vùng sao chép theo điểm mốc",
+    "copy_move_block": "Tìm vùng sao chép theo khối",
+    "ela": "Kiểm tra dấu nén JPEG",
     "exif_audit": "Kiểm tra metadata EXIF",
-    "noise_inconsistency": "Noise inconsistency",
-    "noise_local": "Noise local-MAD (vùng lạ cục bộ)",
-    "frequency_analysis": "Frequency-domain cues",
-    "splicing_cues": "Splicing cues (noise×ELA)",
-    "splicing_trufor": "Định vị cắt ghép — TruFor (SegFormer + Noiseprint++)",
-    "deepfake_cues": "Dấu hiệu Deepfake / AI (biên khuôn mặt & phổ)",
-    "deepfake_ml": "Deepfake ML — GenConViT (model học sâu)",
-    "deepfake_screen_coc": "Deepfake qua màn hình — CoC Xception",
-    "deepfake_physics": "Deepfake Vật lý Cảm biến — CFA/SRM & Phổ FFT",
-    "deepfake_multicam": "Đối chiếu Đa Camera — Danh tính & Cảm biến chéo",
-    "deepfake_ensemble": "Nhận diện Deepfake tổng hợp (ensemble nhiều mô hình)",
-    "deepfake_sbi": "Deepfake SBI — tự hoà trộn (model học sâu)",
-    "deepfake_effort": "Deepfake Effort — CLIP ViT-L/14 SVD (4:2:0 video)",
-    "aigen_cues": "Dấu hiệu ảnh sinh bởi AI (phổ & nhiễu)",
+    "noise_inconsistency": "So nhiễu giữa các vùng",
+    "noise_local": "Tìm vùng nhiễu bất thường",
+    "frequency_analysis": "Kiểm tra kết cấu ảnh",
+    "splicing_cues": "Tìm dấu hiệu cắt ghép",
+    "splicing_trufor": "Khoanh vùng cắt ghép bằng AI",
+    "deepfake_cues": "Kiểm tra viền và chi tiết khuôn mặt",
+    "deepfake_ml": "Dò giả mạo khuôn mặt bằng AI",
+    "deepfake_screen_coc": "Dò giả mạo qua màn hình",
+    "deepfake_physics": "Kiểm tra dấu vết camera",
+    "deepfake_multicam": "Đối chiếu hai camera",
+    "deepfake_ensemble": "Dò giả mạo tổng hợp",
+    "deepfake_sbi": "Tìm dấu vết hòa trộn khuôn mặt",
+    "deepfake_effort": "Dò giả mạo trên hình nén",
+    "aigen_cues": "Tìm dấu hiệu ảnh do AI tạo",
     "deepfake": "Dấu hiệu Deepfake / AI",
+}
+
+METHOD_HELP_GROUPS = {
+    "Kiểm tra ảnh": {
+        "copy_move_keypoint": "So các điểm nổi bật để tìm vùng lặp trong cùng ảnh.",
+        "copy_move_block": "So các ô ảnh nhỏ để tìm những mảng bị sao chép.",
+        "ela": "Nén lại ảnh JPEG để tìm vùng có mức thay đổi khác thường.",
+        "noise_inconsistency": "So độ nhiễu giữa các vùng để tìm chỗ khác biệt.",
+        "noise_local": "Khoanh vùng nhỏ có độ nhiễu lệch với vùng xung quanh.",
+        "frequency_analysis": "Hiện biểu đồ chi tiết ảnh và đo dấu vết nén theo khối.",
+        "splicing_cues": "Đối chiếu độ nhiễu và dấu nén để tìm dấu hiệu cắt ghép.",
+        "splicing_trufor": "Dùng AI để khoanh vùng có dấu hiệu bị chỉnh sửa hoặc cắt ghép.",
+    },
+    "Khuôn mặt, camera và ảnh AI": {
+        "deepfake_cues": "Tìm dấu hiệu ghép mặt ở đường viền và kết cấu quanh mặt.",
+        "deepfake_physics": "Kiểm tra dấu vết cảm biến quanh mặt để tìm dấu hiệu ghép sửa.",
+        "deepfake_ml": "Dùng mô hình AI để tìm dấu hiệu giả mạo trong vùng khuôn mặt.",
+        "deepfake_screen_coc": "Tìm dấu hiệu giả mạo khuôn mặt trong ảnh do camera chụp lại từ màn hình.",
+        "deepfake_multicam": "So khuôn mặt và dấu vết hình ảnh giữa hai camera.",
+        "deepfake_ensemble": "Gộp kết quả từ nhiều bộ dò để đánh giá dấu hiệu giả mạo.",
+        "deepfake_sbi": "Tìm dấu hiệu khi một khuôn mặt được ghép và hòa vào ảnh.",
+        "deepfake_effort": "Tìm dấu hiệu giả mạo khuôn mặt trong ảnh hoặc khung video đã nén.",
+        "aigen_cues": "Xem kết cấu và độ nhiễu để tìm dấu hiệu ảnh do AI tạo.",
+    },
+}
+
+METHOD_HELP = {
+    method: description
+    for group in METHOD_HELP_GROUPS.values()
+    for method, description in group.items()
 }
 
 ENHANCE_OP_SUPER_RES = "Siêu phân giải cổ điển (Bicubic + IBP)"
@@ -80,6 +105,17 @@ CAMERA_BTN_PROBE = "Quét cổng Camera"
 A11Y_CAMERA_OPEN = "Chụp khung hình trực tiếp từ webcam hoặc camera ngoài"
 
 BTN_DEMO_SAMPLE = "Tạo kịch bản ảnh mẫu…"
+BTN_OPEN_SAMPLE = "Chọn ảnh mẫu…"
+SAMPLE_GALLERY_TITLE = "Chọn ảnh mẫu"
+SAMPLE_GALLERY_HINT = "Chọn một ảnh để mở cùng các phương pháp phù hợp."
+SAMPLE_GALLERY_FAILED = "Không mở được ảnh mẫu. Hãy thử lại."
+SAMPLE_GALLERY_LABELS = {
+    "clean": "Ảnh đối chứng",
+    "copymove": "Ảnh có vùng sao chép",
+    "splicing": "Ảnh có vùng cắt ghép",
+    "jpeg": "Ảnh JPEG có dấu nén khác nhau",
+    "deepfake": "Khuôn mặt mô phỏng",
+}
 DEMO_DIALOG_TITLE = "Bộ tạo kịch bản kiểm thử Forensics & Deepfake"
 A11Y_DEMO_SAMPLE = "Tạo ảnh mẫu tổng hợp để kiểm chứng phát hiện thao túng"
 DEMO_FACESWAP_RADIO = "5. Gắn Deepfake khuôn mặt (Face-Swap trên ảnh thật / Webcam)"
@@ -93,14 +129,17 @@ DEMO_FACESWAP_BLEND_LBL = "Kiểu ghép mặt:"
 DEMO_FACESWAP_BTN_BROWSE = "Chọn ảnh nguồn…"
 DEMO_FACESWAP_ERR_EMPTY = "Vui lòng chọn đầy đủ cả tệp ảnh đích và ảnh mặt nguồn."
 
-BTN_PRESET_DEFAULT = "Mặc định (3)"
+BTN_PRESET_DEFAULT = "Dùng thiết lập đã lưu"
 BTN_PRESET_CAMERA = "Chế độ Camera / AI"
 BTN_PRESET_ALL = "Tất cả"
-BTN_DEEPFAKE_MODEL = "Nạp mô hình DIP…"
-BTN_DEEPFAKE_MODEL_CLEAR = "Dùng trọng số mặc định"
-DEEPFAKE_MODEL_DEFAULT = "Dấu hiệu vùng mặt: đang dùng trọng số heuristic mặc định."
+BTN_DEEPFAKE_MODEL = "Chọn mô hình vùng mặt…"
+BTN_DEEPFAKE_MODEL_CLEAR = "Dùng bộ dò vùng mặt có sẵn"
+HELP_DEEPFAKE_MODEL = "Chọn tệp mô hình cho mục kiểm tra viền và chi tiết khuôn mặt."
+HELP_DEEPFAKE_MODEL_CLEAR = "Khôi phục cách kiểm tra ban đầu sau khi đã chọn mô hình riêng."
+DEEPFAKE_MODEL_DEFAULT = "Đang dùng thiết lập có sẵn để kiểm tra vùng mặt."
 DEEPFAKE_MODEL_SELECTED = (
-    "Mô hình đã học: {name}. Chỉ áp dụng khi chọn Dấu hiệu Deepfake / AI."
+    "Đã nạp {name} cho mục "
+    f"{METHOD_LABEL['deepfake_cues']}."
 )
 DEEPFAKE_MODEL_LOAD_ERROR = "Không dùng được mô hình: {reason}"
 DEEPFAKE_MODEL_APPLIED = (
@@ -119,8 +158,7 @@ DEEPFAKE_AUTO_DUAL = (
     "Ảnh ghép hai camera: GenConViT và CoC chỉ phân tích từng ảnh riêng."
 )
 DEEPFAKE_AUTO_ENABLED = (
-    "Deepfake tự động: phát hiện khuôn mặt, đã bật sàng lọc ML "
-    "(bấm 'Mặc định (3)' để chạy nhanh hơn)."
+    "Đã tự bật thêm phương pháp kiểm tra khuôn mặt sau khi mở ảnh."
 )
 ANALYZE_REUSED_INFERENCE = "dùng lại kết quả"
 BTN_SEND_TO_ENHANCE = "Đưa sang Tăng cường / Siêu phân giải →"
@@ -130,7 +168,7 @@ BTN_RUN = "Phân tích"
 BTN_CANCEL = "Hủy"
 BTN_CLOSE = "Đóng"
 BTN_DELETE = "Xóa"
-BTN_REOPEN = "Mở lại"
+BTN_REOPEN = "Xem chi tiết"
 TAB_ANALYZE = "Phân tích"
 TAB_ENHANCE = "Tăng cường"
 TAB_HISTORY = "Lịch sử"
@@ -165,7 +203,10 @@ OVERLAY_PAIRS_FMT = "Cặp điểm nối — {label}"
 OVERLAY_FUSED_UNION = "Mặt nạ hợp nhất (Union — mọi bộ dò)"
 OVERLAY_FUSED_INTERSECT = "Mặt nạ đồng thuận (Intersection — trùng khớp)"
 LBL_OVERLAY_SPLIT = "Rèm so sánh (Gốc ↔ Lớp phủ):"
-CHK_CORROBORATED_FUSION = "Xác nhận chéo Keypoint (giảm báo nhầm)"
+CHK_CORROBORATED_FUSION = "Kiểm tra chéo vùng sao chép"
+HELP_CORROBORATED_FUSION = (
+    "Đối chiếu dấu hiệu từ phép dò theo điểm mốc với phương pháp khác để giảm báo nhầm."
+)
 BTN_BATCH_FOLDER = "Quét thư mục…"
 A11Y_BATCH_FOLDER = "Mở hộp thoại quét hàng loạt thư mục ảnh"
 
@@ -176,13 +217,29 @@ STATUS_CLOSING_JOBS = "Đang dừng tác vụ trước khi đóng…"
 
 HIST_COL_TIME = "Thời gian"
 HIST_COL_IMAGE = "Ảnh"
-HIST_COL_VERDICT = "Dấu hiệu"
+HIST_COL_VERDICT = "Kết quả"
 HIST_COL_METHODS = "Số phương pháp"
 HIST_COL_ID = "ID"
+HISTORY_SEARCH_HINT = "Tìm theo tên ảnh"
+HISTORY_SEARCH = "Tìm"
+HISTORY_ALL_RESULTS = "Mọi kết quả"
+HISTORY_CLEAR_FILTERS = "Xóa bộ lọc"
+HISTORY_NO_MATCH = "Chưa có lượt khớp bộ lọc. Hãy thử tên ảnh khác hoặc xóa bộ lọc."
+HISTORY_PAGE_PREVIOUS = "Trang trước"
+HISTORY_PAGE_NEXT = "Trang sau"
+HISTORY_PAGE_RANGE = "Đang xem lượt {first}–{last}"
+HISTORY_PERIOD_CHOICES = (("Toàn bộ thời gian", None), ("7 ngày qua", 7), ("30 ngày qua", 30))
+HISTORY_PERIOD_NAME = "Khoảng thời gian phân tích"
+HISTORY_VERDICT_FILTER = "Lọc theo kết quả phân tích"
+HISTORY_GO_ANALYZE = "Mở tab Phân tích"
 
-STATS_COL_VERDICT = "Dấu hiệu"
-STATS_COL_COUNT = "Số lượng"
-FMT_STATS_SUMMARY = "{n} phân tích · thời gian TB: {avg_ms:.0f} ms"
+STATS_COL_VERDICT = "Kết quả"
+STATS_COL_COUNT = "Số lượt"
+STATS_COL_SHARE = "Tỷ lệ số lượt"
+STATS_COL_HISTORY = "Lịch sử"
+STATS_OPEN_RECORDS = "Xem lượt"
+A11Y_STATS_OPEN_RECORDS = "Xem các lượt có kết quả {result}"
+FMT_STATS_SUMMARY = "{n} lượt phân tích ảnh đã lưu"
 
 VERDICT_SIGNALS_PREFIX = "Dấu hiệu: "
 
@@ -200,13 +257,16 @@ ERR_SOURCE_CHANGED_REOPEN = (
     "File ảnh đã thay đổi kể từ khi mở — mở lại ảnh để phân tích."
 )
 
-SETTINGS_THRESHOLDS_INTRO = (
-    "Ngưỡng thuật toán (configs/thresholds.yaml) — mỗi giá trị kèm "
-    "nguồn; chỉnh sửa bằng cách sửa file yaml rồi khởi động lại."
-)
-SETTINGS_TREE_HDR_KEY = "Khóa"
-SETTINGS_TREE_HDR_VALUE = "Giá trị"
-SETTINGS_TREE_HDR_SOURCE = "Nguồn"
+SETTINGS_ANALYSIS_OPTIONS = "Tùy chọn bổ sung"
+SETTINGS_DEFAULTS_INTRO = "Chọn các phương pháp bật sẵn khi mở ứng dụng rồi lưu lựa chọn."
+SETTINGS_AUTO_FACE = "Tự thêm phương pháp kiểm tra khuôn mặt"
+SETTINGS_AUTO_FACE_HELP = "Bật thêm phương pháp phù hợp khi ảnh có khuôn mặt hoặc có hai góc camera."
+SETTINGS_SAVE = "Lưu lựa chọn"
+SETTINGS_RESET = "Khôi phục thiết lập ban đầu"
+SETTINGS_SAVED = "Đã lưu lựa chọn cho tab Phân tích."
+SETTINGS_RESET_READY = "Đã chọn thiết lập ban đầu. Bấm Lưu lựa chọn để áp dụng."
+SETTINGS_NO_METHODS = "Chọn ít nhất một phương pháp để lưu."
+SETTINGS_SAVE_FAILED = "Chưa lưu được lựa chọn. Hãy thử lại."
 
 HIST_ARTIFACT_PLACEHOLDER = "Chọn artifact…"
 ARTIFACT_KIND_LABEL = {
@@ -222,7 +282,7 @@ MSG_EXPORT_OVERWRITE_SIDECAR = (
 MSG_EXPORT_OVERWRITE_BOTH = (
     "Ảnh và tệp siêu dữ liệu đã tồn tại:\n{name}\n{sidecar}\nGhi đè?"
 )
-EMPTY_STATS = "Chưa có dữ liệu phân tích trong phiên này."
+EMPTY_STATS = "Chưa có lượt phân tích ảnh đã lưu trong khoảng đang xem."
 
 # --- Accessible names (screen readers) ---
 A11Y_CANVAS = "Khung xem ảnh"
@@ -264,7 +324,7 @@ FMT_A11Y_METHOD_CARD = "Kết quả chi tiết phương pháp {title}"
 A11Y_HIST_DETAIL_ARTIFACT = "Chọn artifact xem lại"
 A11Y_STATS_REFRESH = "Làm mới thống kê phiên"
 
-A11Y_SETTINGS_TREE = "Cây ngưỡng thuật toán"
+A11Y_SETTINGS_GUIDE = "Giải thích các phương pháp phân tích"
 
 A11Y_VERDICT_BANNER = "Tóm tắt dấu hiệu tổng thể"
 
@@ -339,8 +399,12 @@ CAMERA_LIVE_RUNNING = "Đang phát xem trực tiếp từ camera ({fps:.1f} FPS)
 BTN_LIVE_DEMO = "Trình diễn trực tiếp (Camera, Deepfake)…"
 A11Y_LIVE_DEMO = "Mở phòng trình diễn trực tiếp Camera và gắn mặt Deepfake"
 LIVE_DEMO_TITLE = "Phòng trình diễn trực tiếp — Camera USB & Đối chứng Deepfake"
+LIVE_DEMO_REPORT_SUMMARY = "Ảnh gốc · {original}\nẢnh ghép thử nghiệm · {comparison}"
+LIVE_DEMO_PACK_FAILED = "Chưa lưu được báo cáo. Bạn vẫn có thể xem và lưu ảnh đối chiếu."
 LIVE_DEMO_START = "Bật Camera trực tiếp"
 LIVE_DEMO_STOP = "Dừng Camera"
+LIVE_DEMO_PREVIEW_STOPPING = "Đang tắt camera…"
+LIVE_DEMO_PREVIEW_STOPPED = "Camera đã tắt."
 LIVE_DEMO_SWAP_CHK = "Gắn Deepfake trực tiếp lên khung Camera"
 LIVE_DEMO_HUD_CHK = "Hiện 5 mốc YuNet && chẩn đoán sáng"
 LIVE_DEMO_COMPARE_BTN = "Chụp && Đối chứng Khép kín: Ảnh gốc so với Gắn Deepfake"

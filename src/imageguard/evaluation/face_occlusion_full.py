@@ -18,6 +18,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from imageguard.evaluation.face_mesh import FaceDetection
 from imageguard.forensics.ml.face_detect import detect_primary_face_details
 
 
@@ -26,6 +27,7 @@ def full_glasses_frame_mask(
     *,
     keep_eyes: bool = True,
     dilate_px: int = 2,
+    face_detection: FaceDetection | None = None,
 ) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
     """Mask uint8 0/255 của TOÀN BỘ vùng kính (BiSeNet class 6), trừ mắt.
 
@@ -34,7 +36,7 @@ def full_glasses_frame_mask(
     if target_bgr.ndim != 3 or target_bgr.shape[2] != 3:
         return None
     try:
-        det = detect_primary_face_details(target_bgr)
+        det = face_detection if face_detection is not None else detect_primary_face_details(target_bgr)
         if det is None:
             return None
         bbox, _conf, pts = det
@@ -80,6 +82,7 @@ def apply_full_glasses_overlay(
     target_bgr: np.ndarray,
     *,
     source_bgr: np.ndarray | None = None,
+    face_detection: FaceDetection | None = None,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Dán pixel gọng/tròng kính GỐC của ảnh đích lên mặt đã ghép.
 
@@ -95,7 +98,7 @@ def apply_full_glasses_overlay(
         if src is not None and float(np.mean(src[0] > 0)) >= 0.001:
             meta["glasses_overlay_skipped"] = "source_wears_glasses"
             return swapped_bgr, meta
-    got = full_glasses_frame_mask(target_bgr)
+    got = full_glasses_frame_mask(target_bgr, face_detection=face_detection)
     if got is None:
         return swapped_bgr, meta
     frame, _bbox = got

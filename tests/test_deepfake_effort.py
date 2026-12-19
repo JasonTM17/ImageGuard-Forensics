@@ -141,7 +141,7 @@ def test_multiface_detects_smaller_swapped_face_and_masks_only_suspicious(monkey
     monkeypatch.setattr(
         dfe,
         "detect_faces_details",
-        lambda _bgr, _max, max_faces=4: [face_real, face_fake][:max_faces],
+        lambda _bgr, _max, max_faces=4, **_kwargs: [face_real, face_fake][:max_faces],
     )
     scores = iter([0.22, 0.91])
     monkeypatch.setattr(dfe, "infer_fake_prob", lambda _t: next(scores))

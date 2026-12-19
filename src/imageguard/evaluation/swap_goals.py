@@ -61,12 +61,17 @@ def identity_ok(
     return bool(float(cos_src) >= float(threshold))
 
 
-def build_swapper(goal: str = "identity") -> tuple[Any, int]:
-    """Trả ``(NeuralFaceSwapper, boost)`` theo ``goal``; tự fallback nếu thiếu model.
+def build_swapper(goal: str = "identity", *, allow_fallback: bool = False) -> tuple[Any, int]:
+    """Trả ``(NeuralFaceSwapper, boost)`` theo ``goal`` — KHÔNG fallback im lặng.
 
     ``goal="identity"``: InSwapper-128 + pixel-boost 2 (khớp nguồn nhất).
-    ``goal="reconstruction"``: HyperSwap-256 (mặc định cũ).
-    Thiếu model yêu cầu → dùng engine còn khả dụng, không raise.
+    ``goal="reconstruction"``: HyperSwap-256.
+
+    Thiếu engine mục tiêu → raise ``ValueError`` nêu rõ model thiếu (plan 261210:
+    preset identity từng lặng lẽ chạy HyperSwap khiến người dùng tưởng đang dùng
+    InSwapper). Caller chấp nhận degraded mode phải opt-in ``allow_fallback=True``
+    — khi đó engine thật nằm ở ``swapper.model`` và lý do ở
+    ``swapper.fallback_info = {"requested", "reason"}`` để UI/report gán nhãn đúng.
     """
     from imageguard.evaluation.neural_swap import (
         NeuralFaceSwapper,
@@ -78,16 +83,25 @@ def build_swapper(goal: str = "identity") -> tuple[Any, int]:
             f"goal không hỗ trợ: {goal!r} (identity|reconstruction|expression)"
         )
     model, boost = SWAP_PRESETS[goal]
-    if neural_swap_error(model) is not None:
-        # fallback: engine còn lại
+    err = neural_swap_error(model)
+    if err is not None:
+        if not allow_fallback:
+            raise ValueError(
+                f"engine {model!r} cho preset {goal!r} không khả dụng: {err} — "
+                "không fallback im lặng (allow_fallback=True nếu chấp nhận degraded)"
+            )
         other = "hyperswap" if model == "inswapper" else "inswapper"
         if neural_swap_error(other) is not None:
             raise ValueError(
                 "không có model neural swap khả dụng — "
                 "chạy scripts/download_neural_swap.py"
             )
-        model, boost = other, 2
-    return NeuralFaceSwapper(model=model), boost
+        swapper = NeuralFaceSwapper(model=other)
+        swapper.fallback_info = {"requested": model, "reason": err}
+        return swapper, 2
+    swapper = NeuralFaceSwapper(model=model)
+    swapper.fallback_info = None
+    return swapper, boost
 
 
 def swap_for_identity(
