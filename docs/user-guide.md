@@ -266,10 +266,11 @@ Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, ch�
   tục phát khi thu nhỏ cửa sổ. Khi chưa ghép được mặt vào khung hiện tại, preview
   vẫn hiển thị camera trực tiếp và OBS hiển thị khung chờ. Nếu detector chỉ trễ
   tạm thời ≤250ms, OBS giữ nguyên khung đã ghép gần nhất thay vì chớp bảng chờ;
-  khi guard (kính/hồ sơ/khung) buộc dừng lâu hơn, OBS trở về bảng chờ. Khi cửa sổ
-  Live đang được xem, preview cập nhật theo từng khung đã xử lý; khi bạn chuyển
-  sang Meet/Chrome, preview được giới hạn nhịp để nhường CPU. Dưới tải nặng,
-  preview có thể thu về ~640×360 nhưng OBS/Meet vẫn nhận khung đầy đủ 1280×720.
+  khi guard (kính/hồ sơ/khung) buộc dừng lâu hơn, OBS trở về bảng chờ. Preview
+  cập nhật theo từng khung đã xử lý bất kể cửa sổ Live có đang giữ focus hay không
+  (mặc định không throttle để tránh giật; chỉ bật lại bằng
+  `IMAGEGUARD_LIVE_PREVIEW_INTERVAL_MS` > 0). Dưới tải nặng, preview có thể thu về
+  ~640×360 nhưng OBS/Meet vẫn nhận khung đầy đủ 1280×720.
 - Tay chỉ che một phần nhỏ khuôn mặt không làm dừng sinh texture; chỉ khi tay che
   ≥35% hộp mặt model mới tạm dừng và tự chạy lại sau tối đa 0,8 giây.
 - Luồng ghép nhanh theo dõi mí mắt, hướng nhìn và khẩu hình giữa các lần sinh

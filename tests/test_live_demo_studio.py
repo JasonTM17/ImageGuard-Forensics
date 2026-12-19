@@ -1009,10 +1009,19 @@ def test_live_preview_throttled_only_when_visible_and_running(
     import time
 
     monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
-    monkeypatch.setenv("IMAGEGUARD_LIVE_PREVIEW_INTERVAL_MS", "100")
+    monkeypatch.delenv("IMAGEGUARD_LIVE_PREVIEW_INTERVAL_MS", raising=False)
     dlg = LiveDemoStudioDialog(services[0])
     qtbot.addWidget(dlg)
     try:
+        dlg.show()
+        dlg._live_running.set()
+        monkeypatch.setattr(dlg, "isActiveWindow", lambda: False)
+        dlg._live_last_preview_at = time.perf_counter()
+        assert dlg._live_preview_throttled() is False  # mặc định tắt throttle: không giật
+        assert dlg._live_preview_throttled() is False
+        monkeypatch.setenv("IMAGEGUARD_LIVE_PREVIEW_INTERVAL_MS", "100")
+        dlg._live_last_preview_at = 0.0
+        dlg.hide()
         assert dlg._live_preview_throttled() is False  # chưa hiện cửa sổ
         dlg.show()
         dlg._live_running.set()

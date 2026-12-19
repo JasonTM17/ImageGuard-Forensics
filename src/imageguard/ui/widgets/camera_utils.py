@@ -83,6 +83,27 @@ def _hud_font(size: int = 14) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+@lru_cache(maxsize=24)
+def _hud_text_overlay(
+    status_line: str, warning_line: str, width: int, height: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Render HUD text once per unique string; reuse RGBA as alpha+BGR arrays."""
+    rgba = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(rgba)
+    font = _hud_font(14)
+    lines: list[tuple[str, tuple[int, int, int, int]]] = []
+    if status_line.strip():
+        lines.append((status_line.strip(), (248, 250, 252, 255)))
+    if warning_line.strip():
+        lines.append((warning_line.strip(), (253, 224, 71, 255)))
+    for idx, (text, color) in enumerate(lines):
+        draw.text((10, 6 + idx * 22), text, fill=color, font=font)
+    arr = np.asarray(rgba, dtype=np.uint8)
+    alpha = arr[..., 3:4].astype(np.float32) * (1.0 / 255.0)
+    color_bgr = arr[..., 2::-1].astype(np.float32)
+    return alpha, color_bgr
+
+
 def draw_live_hud(
     bgr: np.ndarray,
     *,
@@ -90,9 +111,10 @@ def draw_live_hud(
     landmarks: np.ndarray | None = None,
     status_line: str = "",
     warning_line: str = "",
+    copy: bool = True,
 ) -> np.ndarray:
     """Vẽ khung mặt YuNet, 5 mốc landmark và thanh thông số HUD lên bản sao xem trước."""
-    canvas = bgr.copy()
+    canvas = bgr.copy() if (copy or not bgr.flags.writeable) else bgr
     h, w = canvas.shape[:2]
 
     if face_bbox is not None:
@@ -118,15 +140,16 @@ def draw_live_hud(
         return canvas
 
     # Blend and convert only the strip that contains the HUD text.
-    bar = canvas[: min(h, 11 + 22 * len(lines))]
+    bar_h = min(h, 11 + 22 * len(lines))
+    if bar_h <= 0 or w <= 0:
+        return canvas
+    bar = canvas[:bar_h]
     tint = np.empty_like(bar)
     tint[:] = (15, 23, 42)
     cv2.addWeighted(tint, 0.62, bar, 0.38, 0.0, dst=bar)
-
-    pil = Image.fromarray(cv2.cvtColor(bar, cv2.COLOR_BGR2RGB))
-    draw = ImageDraw.Draw(pil)
-    font = _hud_font(14)
-    for idx, (text, color) in enumerate(lines):
-        draw.text((10, 6 + idx * 22), text, fill=color, font=font)
-    cv2.cvtColor(np.asarray(pil, dtype=np.uint8), cv2.COLOR_RGB2BGR, dst=bar)
+    alpha, color_bgr = _hud_text_overlay(
+        status_line.strip(), warning_line.strip(), w, bar_h,
+    )
+    blended = bar.astype(np.float32) * (1.0 - alpha) + color_bgr * alpha
+    bar[:] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
     return canvas

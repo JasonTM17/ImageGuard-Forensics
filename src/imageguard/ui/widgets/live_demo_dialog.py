@@ -3214,7 +3214,7 @@ class LiveDemoStudioDialog(QDialog):
         if tag:
             display = cls._draw_live_preview_hud(
                 display, face, tag, fps, telemetry or last_telemetry,
-                scale=hud_scale,
+                scale=hud_scale, copy=(display is display_bgr),
             )
         image = cls._bgr_to_rgb32_qimage(display)
         return _LivePreview(
@@ -3445,9 +3445,11 @@ class LiveDemoStudioDialog(QDialog):
 
     def _live_preview_throttled(self) -> bool:
         try:
-            interval_ms = float(os.getenv("IMAGEGUARD_LIVE_PREVIEW_INTERVAL_MS", "80"))
+            # Mặc định 0: preview luôn theo mọi khung đã xử lý để không giật
+            # khi cửa sổ Live không giữ focus (ví dụ đang mở Meet/Chrome cạnh đó).
+            interval_ms = float(os.getenv("IMAGEGUARD_LIVE_PREVIEW_INTERVAL_MS", "0"))
         except ValueError:
-            interval_ms = 80.0
+            interval_ms = 0.0
         if interval_ms <= 0.0 or not self.isVisible() or not self._live_running.is_set():
             return False
         # Người dùng đang xem trực tiếp cửa sổ Live Demo: giữ preview mượt.
@@ -4029,6 +4031,7 @@ class LiveDemoStudioDialog(QDialog):
         telemetry: tuple[float, float, float, str],
         *,
         scale: float = 1.0,
+        copy: bool = True,
     ) -> np.ndarray:
         luma, _, sharp, warn = telemetry
         bbox, landmarks = face if face is not None else (None, None)
@@ -4037,12 +4040,16 @@ class LiveDemoStudioDialog(QDialog):
                 bbox = tuple(round(float(v) * scale) for v in bbox)
             if landmarks is not None:
                 landmarks = np.asarray(landmarks, dtype=np.float32) * float(scale)
+        fps_txt = f"{fps:.0f}" if math.isfinite(fps) else "0"
         return draw_live_hud(
             display,
             face_bbox=bbox,
             landmarks=landmarks,
-            status_line=f"{tag} · {fps:.1f} FPS · Sáng {luma:.0f}/255 · Nét {sharp:.0f}",
+            status_line=(
+                f"{tag} · {fps_txt} FPS · Sáng {luma:.0f}/255 · Nét {sharp:.0f}"
+            ),
             warning_line=warn,
+            copy=copy,
         )
 
     def _present_live_frame_impl(
