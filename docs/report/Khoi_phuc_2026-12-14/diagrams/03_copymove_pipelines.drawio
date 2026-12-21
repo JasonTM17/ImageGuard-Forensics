@@ -1,0 +1,64 @@
+<mxfile host="app.diagrams.net" agent="draw.io" version="24.7.17">
+  <diagram id="imageguard-3" name="Phát hiện sao chép">
+    <mxGraphModel dx="1420" dy="900" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="800" pageHeight="394" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="a0" value="So khớp điểm" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#EEEEEE;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=23;fontFamily=Times New Roman;fontStyle=1;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="8" y="7" width="380" height="56" />
+        </mxCell>
+        <mxCell id="a1" value="Tìm điểm bằng SIFT hoặc ORB" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=20;fontFamily=Times New Roman;fontStyle=0;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="8" y="88" width="380" height="56" />
+        </mxCell>
+        <mxCell id="a0-a1" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#486780;strokeWidth=2.2;endArrow=block;endSize=5;labelBackgroundColor=#FFFFFF;fontSize=18;fontFamily=Arial;fontColor=#244764;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" value="" edge="1" parent="1" source="a0" target="a1">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="a2" value="Ghép các điểm tương đồng" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=20;fontFamily=Times New Roman;fontStyle=0;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="8" y="169" width="380" height="56" />
+        </mxCell>
+        <mxCell id="a1-a2" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#486780;strokeWidth=2.2;endArrow=block;endSize=5;labelBackgroundColor=#FFFFFF;fontSize=18;fontFamily=Arial;fontColor=#244764;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" value="" edge="1" parent="1" source="a1" target="a2">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="a3" value="Kiểm tra hình học bằng RANSAC" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=20;fontFamily=Times New Roman;fontStyle=0;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="8" y="250" width="380" height="56" />
+        </mxCell>
+        <mxCell id="a2-a3" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#486780;strokeWidth=2.2;endArrow=block;endSize=5;labelBackgroundColor=#FFFFFF;fontSize=18;fontFamily=Arial;fontColor=#244764;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" value="" edge="1" parent="1" source="a2" target="a3">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="a4" value="Tô vùng có nhiều điểm khớp" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=20;fontFamily=Times New Roman;fontStyle=0;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="8" y="331" width="380" height="56" />
+        </mxCell>
+        <mxCell id="a3-a4" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#486780;strokeWidth=2.2;endArrow=block;endSize=5;labelBackgroundColor=#FFFFFF;fontSize=18;fontFamily=Arial;fontColor=#244764;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" value="" edge="1" parent="1" source="a3" target="a4">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="b0" value="So khớp khối" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#EEEEEE;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=23;fontFamily=Times New Roman;fontStyle=1;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="412" y="7" width="380" height="56" />
+        </mxCell>
+        <mxCell id="b1" value="Quét các khối trượt 16 × 16" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=20;fontFamily=Times New Roman;fontStyle=0;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="412" y="88" width="380" height="56" />
+        </mxCell>
+        <mxCell id="b0-b1" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#486780;strokeWidth=2.2;endArrow=block;endSize=5;labelBackgroundColor=#FFFFFF;fontSize=18;fontFamily=Arial;fontColor=#244764;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" value="" edge="1" parent="1" source="b0" target="b1">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="b2" value="So sánh hệ số DCT của các khối" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=20;fontFamily=Times New Roman;fontStyle=0;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="412" y="169" width="380" height="56" />
+        </mxCell>
+        <mxCell id="b1-b2" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#486780;strokeWidth=2.2;endArrow=block;endSize=5;labelBackgroundColor=#FFFFFF;fontSize=18;fontFamily=Arial;fontColor=#244764;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" value="" edge="1" parent="1" source="b1" target="b2">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="b3" value="Gom các cặp cùng độ dịch chuyển" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=20;fontFamily=Times New Roman;fontStyle=0;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="412" y="250" width="380" height="56" />
+        </mxCell>
+        <mxCell id="b2-b3" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#486780;strokeWidth=2.2;endArrow=block;endSize=5;labelBackgroundColor=#FFFFFF;fontSize=18;fontFamily=Arial;fontColor=#244764;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" value="" edge="1" parent="1" source="b2" target="b3">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="b4" value="Tô các cụm khối khớp nhau" style="rounded=0;arcSize=10;html=0;whiteSpace=wrap;fillColor=#FFFFFF;strokeColor=#333333;strokeWidth=1.6;fontColor=#000000;fontSize=20;fontFamily=Times New Roman;fontStyle=0;spacing=2;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="412" y="331" width="380" height="56" />
+        </mxCell>
+        <mxCell id="b3-b4" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#486780;strokeWidth=2.2;endArrow=block;endSize=5;labelBackgroundColor=#FFFFFF;fontSize=18;fontFamily=Arial;fontColor=#244764;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" value="" edge="1" parent="1" source="b3" target="b4">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
