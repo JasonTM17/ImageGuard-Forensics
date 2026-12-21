@@ -63,16 +63,55 @@ def _configure_hd_capture(
                 "bỏ qua thuộc tính camera prop=%s value=%s", prop, value, exc_info=True
             )
 
-    # Request MJPG before dimensions so USB/DirectShow webcams advertise HD@30fps modes.
-    _try_set(cv2.CAP_PROP_FOURCC, mjpg)
+    # DirectShow renegotiates on every fourcc/fps/resolution change. One
+    # fourcc request at the end avoids ~1.2 s of redundant mode switches on
+    # cameras that accept the requested mode directly. Cameras that only
+    # advertise HD in MJPG mode need the legacy MJPG-first order below.
     _try_set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
     _try_set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
     if hasattr(cv2, "CAP_PROP_FPS"):
         _try_set(cv2.CAP_PROP_FPS, int(fps))
-    # DirectShow can renegotiate back to YUY2 when the resolution changes.
     _try_set(cv2.CAP_PROP_FOURCC, mjpg)
+    if not _capture_mode_matches(cap, width, height, fps, mjpg):
+        _try_set(cv2.CAP_PROP_FOURCC, mjpg)
+        _try_set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+        _try_set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+        if hasattr(cv2, "CAP_PROP_FPS"):
+            _try_set(cv2.CAP_PROP_FPS, int(fps))
+        _try_set(cv2.CAP_PROP_FOURCC, mjpg)
     if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
         _try_set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+
+def _capture_mode_matches(
+    cap: object, width: int, height: int, fps: int, mjpg: int,
+) -> bool:
+    """Cheap capability check used only to choose a negotiation order."""
+    get_prop = getattr(cap, "get", None)
+    if not callable(get_prop):
+        return True
+
+    def value(prop: int) -> float | None:
+        try:
+            result = float(get_prop(prop))
+        except (TypeError, ValueError, OverflowError, cv2.error):
+            return None
+        return result if np.isfinite(result) else None
+
+    got_w = value(cv2.CAP_PROP_FRAME_WIDTH)
+    got_h = value(cv2.CAP_PROP_FRAME_HEIGHT)
+    if got_w is not None and got_w > 0 and abs(got_w - width) > 0.5:
+        return False
+    if got_h is not None and got_h > 0 and abs(got_h - height) > 0.5:
+        return False
+    got_fps = value(cv2.CAP_PROP_FPS) if hasattr(cv2, "CAP_PROP_FPS") else None
+    if got_fps is not None and got_fps > 0 and abs(got_fps - fps) > 1.0:
+        return False
+    got_fourcc = value(cv2.CAP_PROP_FOURCC)
+    return not (
+        got_fourcc is not None and got_fourcc > 0
+        and (int(got_fourcc) & 0xFFFFFFFF) != (int(mjpg) & 0xFFFFFFFF)
+    )
 
 
 def _open_capture(device_index: int, *, hd: bool = True):

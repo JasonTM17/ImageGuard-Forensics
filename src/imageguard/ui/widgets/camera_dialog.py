@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from imageguard.core.io import _capture_layout
 from imageguard.core.paths import data_root
 from imageguard.ingest.camera import (
+    _is_valid_bgr_frame,
     _open_capture,
     capture_device_frame,
     capture_dual_device_frames,
@@ -235,21 +236,54 @@ class _CameraSignals(QObject):
 class _CameraWorker(QRunnable):
     """Native camera I/O can finish after cancellation. Always signal cleanup."""
 
-    def __init__(self, task: Callable[[], object]) -> None:
+    def __init__(self, task: Callable[[], object], reader: threading.Thread | None = None) -> None:
         super().__init__()
         self.task = task
+        self.reader = reader
         self.cancelled = threading.Event()
         self.signals = _CameraSignals()
 
     def run(self) -> None:
         value, error = None, ""
         try:
+            # A still capture or probe can follow Stop immediately. Wait for
+            # DirectShow to release its handle here, never in the dialog slot.
+            if self.reader is not None and not self.cancelled.is_set():
+                self.reader.join(timeout=2.0)
+                if self.reader.is_alive():
+                    raise RuntimeError("Camera đang đóng phiên xem trước. Hãy thử lại.")
             if not self.cancelled.is_set():
                 value = self.task()
         except Exception as exc:  # noqa: BLE001 - surface device/decode failures through Qt signals
             error = sanitize_exception_text(exc)
         finally:
             self.signals.completed.emit(value, error)
+
+
+class _LiveFaceDetection:
+    """One immutable camera sample. Only the GUI consumes a finished result."""
+
+    def __init__(self, frame: np.ndarray, seq: int) -> None:
+        self.frame = frame
+        self.seq = seq
+        self.face = None
+        self.done = threading.Event()
+        self.cancelled = threading.Event()
+
+    def run(self) -> None:
+        try:
+            if not self.cancelled.is_set():
+                from imageguard.forensics.ml.face_detect import (
+                    detect_primary_face_details,
+                )
+
+                det = detect_primary_face_details(self.frame, detect_max_side=640)
+                if det is not None:
+                    self.face = (det[0], det[2])
+        except Exception:  # A missing overlay must not stop the camera.
+            logging.getLogger(__name__).debug("Camera overlay unavailable", exc_info=True)
+        finally:
+            self.done.set()
 
 
 class CameraCaptureDialog(QDialog):
@@ -264,17 +298,22 @@ class CameraCaptureDialog(QDialog):
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(33)
         self._live_timer.timeout.connect(self._on_live_tick)
-        self._live_cap = None
+        self._pending_live_index: int | None = None
+        self._live_detector: _LiveFaceDetection | None = None
+        self._live_next_detection = 1
         self._live_running = False
         self._live_frame_lock = threading.Lock()
         self._live_latest_frame: np.ndarray | None = None
         self._live_frame_seq = 0
         self._live_shown_seq = 0
         self._live_reader_thread: threading.Thread | None = None
+        self._live_reader_error = ""
         self._live_tick_count = 0
         self._live_last_ts = 0.0
         self._live_fps = 0.0
         self._live_face = None
+        # Frame that produced the current landmarks; used to track them on newer frames.
+        self._live_face_frame: np.ndarray | None = None
         self.captured_path: Path | None = None
         self.setWindowTitle(strings.CAMERA_DIALOG_TITLE)
         self.setMinimumWidth(680)
@@ -462,19 +501,45 @@ class CameraCaptureDialog(QDialog):
         self.lbl_preview.setPixmap(pix)
         return True
 
-    def _live_reader_loop(self, cap) -> None:
-        while self._live_running and not self._closed:
-            try:
+    def _live_reader_loop(self, idx: int) -> None:
+        # VideoCapture is opened, read and released by this thread. Releasing
+        # it from stop_live_preview while read() is blocked can crash the
+        # DirectShow backend or leave the device stuck until restart.
+        failures = 0
+        cap = None
+        try:
+            if not self._live_running:
+                return
+            cap = _open_capture(idx)
+            if not cap.isOpened():
+                raise RuntimeError(f"Không mở được thiết bị camera (index={idx}) để xem trực tiếp.")
+            while self._live_running and not self._closed:
                 ok, frame = cap.read()
-            except Exception as exc:  # noqa: BLE001
-                logging.getLogger(__name__).debug("live reader error ignored: %s", exc)
-                break
-            if ok and isinstance(frame, np.ndarray) and frame.size > 0:
-                with self._live_frame_lock:
-                    self._live_latest_frame = frame
-                    self._live_frame_seq += 1
-            else:
-                time.sleep(0.005)
+                if ok and _is_valid_bgr_frame(frame):
+                    failures = 0
+                    with self._live_frame_lock:
+                        if not self._live_running:
+                            break
+                        self._live_latest_frame = frame
+                        self._live_frame_seq += 1
+                else:
+                    failures += 1
+                    if failures >= 45:
+                        raise RuntimeError("Camera ngừng trả khung hình (đã thử đọc 45 lần).")
+                    time.sleep(0.005)
+        except Exception as exc:  # noqa: BLE001 - report through the GUI timer
+            message = f"Lỗi camera: {sanitize_exception_text(exc)}"
+            with self._live_frame_lock:
+                if self._live_running:
+                    self._live_reader_error = message
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    logging.getLogger(__name__).debug("Camera release failed", exc_info=True)
+            if self._live_reader_thread is threading.current_thread():
+                self._live_reader_thread = None
 
     def start_live_preview(self) -> None:
         if self._worker is not None or self._closed or self._live_timer.isActive():
@@ -482,90 +547,154 @@ class CameraCaptureDialog(QDialog):
         if not (self.rad_webcam.isChecked() or self.rad_usb.isChecked()):
             self.lbl_err.setText("Xem trực tiếp chỉ hỗ trợ Webcam hoặc Camera USB đơn lẻ.")
             return
-        idx = 0 if self.rad_webcam.isChecked() else int(self.spin_usb.value())
+        self._pending_live_index = 0 if self.rad_webcam.isChecked() else int(self.spin_usb.value())
         self.lbl_err.setText("")
-        cap = _open_capture(idx)
-        if not cap.isOpened():
-            cap.release()
-            self.lbl_err.setText(f"Không mở được thiết bị camera (index={idx}) để xem trực tiếp.")
+        self.lbl_probe_info.setText("Đang mở camera…")
+        self.btn_live.setText(strings.CAMERA_BTN_LIVE_STOP)
+        self._live_timer.start()
+        self._start_pending_reader()
+
+    def _start_pending_reader(self) -> None:
+        # An immediate restart must not revive a blocked open/read from the
+        # previous session. Its owner clears the thread only after release.
+        if self._live_reader_thread is not None or self._pending_live_index is None:
             return
-        self._live_cap = cap
+        idx, self._pending_live_index = self._pending_live_index, None
         with self._live_frame_lock:
             self._live_latest_frame = None
             self._live_frame_seq = 0
             self._live_shown_seq = 0
+            self._live_reader_error = ""
         self._live_running = True
         self._live_tick_count = 0
+        self._live_next_detection = 1
         self._live_last_ts = time.perf_counter()
         self._live_fps = 0.0
         self._live_face = None
+        self._live_face_frame = None
         reader = threading.Thread(
             target=self._live_reader_loop,
-            args=(cap,),
+            args=(idx,),
             name="CameraLiveReader",
             daemon=True,
         )
         self._live_reader_thread = reader
-        reader.start()
-        self.btn_live.setText(strings.CAMERA_BTN_LIVE_STOP)
-        self._live_timer.start()
+        try:
+            reader.start()
+        except RuntimeError as exc:
+            self._live_reader_thread = None
+            self.stop_live_preview()
+            self.lbl_err.setText(sanitize_exception_text(exc))
 
     def stop_live_preview(self) -> None:
         if self._live_timer.isActive():
             self._live_timer.stop()
-        self._live_running = False
-        reader = self._live_reader_thread
-        self._live_reader_thread = None
-        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
-            reader.join(timeout=0.4)
+        self._pending_live_index = None
+        if self._live_detector is not None:
+            self._live_detector.cancelled.set()
+            self._live_detector = None
         with self._live_frame_lock:
+            self._live_running = False
             self._live_latest_frame = None
             self._live_frame_seq = 0
             self._live_shown_seq = 0
-        if self._live_cap is not None:
-            try:
-                self._live_cap.release()
-            except Exception as exc:  # noqa: BLE001
-                logging.getLogger(__name__).debug("live_cap release ignored: %s", exc)
-            self._live_cap = None
+            self._live_reader_error = ""
         self._live_face = None
+        self._live_face_frame = None
+        if self.lbl_probe_info.text() == "Đang mở camera…":
+            self.lbl_probe_info.clear()
         if hasattr(self, "btn_live"):
             self.btn_live.setText(strings.CAMERA_BTN_LIVE_START)
 
     def _on_live_tick(self) -> None:
-        cap = self._live_cap
-        if cap is None or self._closed:
+        if self._closed:
             self.stop_live_preview()
             return
-        if self._live_reader_thread is not None:
-            with self._live_frame_lock:
-                seq = self._live_frame_seq
-                frame = self._live_latest_frame
-            if frame is None or seq == self._live_shown_seq:
-                return
+        if self._pending_live_index is not None:
+            self._start_pending_reader()
+            return
+        if not self._live_running:
+            return
+        with self._live_frame_lock:
+            seq = self._live_frame_seq
+            frame = self._live_latest_frame
+            reader_error = self._live_reader_error
+        if reader_error:
+            self.stop_live_preview()
+            self.lbl_err.setText(reader_error)
+            return
+        if frame is None or not _is_valid_bgr_frame(frame):
+            return
+        new_frame = seq != self._live_shown_seq
+        detector = self._live_detector
+        ready = detector is not None and detector.done.is_set()
+        if not new_frame and not ready:
+            return
+        if new_frame:
             self._live_shown_seq = seq
-        else:
-            ok, frame = cap.read()
-            if not ok or frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
-                return
-        self._live_tick_count += 1
-        now = time.perf_counter()
-        dt = now - self._live_last_ts
-        self._live_last_ts = now
-        if dt > 0:
-            inst = 1.0 / dt
-            self._live_fps = inst if self._live_fps <= 0 else 0.75 * self._live_fps + 0.25 * inst
+            self._live_tick_count += 1
+            now = time.perf_counter()
+            dt = now - self._live_last_ts
+            self._live_last_ts = now
+            if dt > 0:
+                inst = 1.0 / dt
+                self._live_fps = inst if self._live_fps <= 0 else 0.75 * self._live_fps + 0.25 * inst
 
-        if self._live_tick_count % 5 == 1:
-            try:
-                from imageguard.forensics.ml.face_detect import (
-                    detect_primary_face_details,
+        if ready:
+            self._live_detector = None
+            self._live_face = detector.face if 0 <= seq - detector.seq <= 5 else None
+            self._live_face_frame = detector.frame if self._live_face is not None else None
+        # If YuNet falls behind, skip missed scans and submit just the latest
+        # sample. Keep presenting camera frames while inference is in flight.
+        if self._live_detector is None and self._live_tick_count >= self._live_next_detection:
+            self._live_next_detection = self._live_tick_count + 5
+            self._live_detector = _LiveFaceDetection(frame, seq)
+            QThreadPool.globalInstance().start(self._live_detector.run)
+        if (
+            self._live_face is not None and self._live_face_frame is not None
+            and not (ready and detector.seq == seq)
+        ):
+            # Detection runs every fifth frame. Track its landmarks onto the
+            # displayed frame so the box cannot lag behind the face.
+            previous = self._live_face_frame
+            if previous.shape != frame.shape:
+                self._live_face = None
+                self._live_face_frame = None
+            else:
+                from imageguard.evaluation.tracker_compositor import (
+                    correct_stale_pose_transform,
                 )
 
-                det = detect_primary_face_details(frame, detect_max_side=640)
-                self._live_face = (det[0], det[2]) if det is not None else None
-            except Exception:  # noqa: BLE001
-                self._live_face = None
+                bbox, landmarks = self._live_face
+                try:
+                    corrected_pose = correct_stale_pose_transform(
+                        previous, frame, bbox, landmarks
+                    )
+                except Exception:  # noqa: BLE001 - overlay must not stop the preview
+                    corrected_pose = None
+                if corrected_pose is None:
+                    self._live_face = None
+                    self._live_face_frame = None
+                else:
+                    corrected, mat_full = corrected_pose
+                    x, y, w, h = bbox
+                    corners = np.array(
+                        [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+                        dtype=np.float32,
+                    )
+                    moved = cv2.transform(corners[None], mat_full)[0]
+                    bx0, bx1 = float(moved[:, 0].min()), float(moved[:, 0].max())
+                    by0, by1 = float(moved[:, 1].min()), float(moved[:, 1].max())
+                    self._live_face = (
+                        (
+                            round(bx0),
+                            round(by0),
+                            max(1, round(bx1 - bx0)),
+                            max(1, round(by1 - by0)),
+                        ),
+                        corrected,
+                    )
+                    self._live_face_frame = frame
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         luma = float(np.mean(gray))
@@ -661,7 +790,7 @@ class CameraCaptureDialog(QDialog):
         if self._worker is not None or self._closed:
             return
         self.lbl_err.setText("")
-        worker = _CameraWorker(task)
+        worker = _CameraWorker(task, self._live_reader_thread)
         self._worker, self._operation = worker, operation
         worker.signals.completed.connect(self._on_completed)
         self._set_busy(True)

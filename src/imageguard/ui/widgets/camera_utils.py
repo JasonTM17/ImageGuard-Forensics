@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from functools import lru_cache
 from pathlib import Path
 
@@ -18,6 +19,27 @@ def friendly_camera_names() -> list[str]:
         return [dev.description() for dev in QMediaDevices.videoInputs()]
     except Exception:  # noqa: BLE001 - fallback an toàn khi thiếu multimedia backend
         return []
+
+
+def _directshow_camera_names() -> list[str]:
+    """Match VideoCapture(CAP_DSHOW) without opening the devices."""
+    if sys.platform != "win32":
+        return []
+    try:
+        from cv2_enumerate_cameras import enumerate_cameras
+
+        devices = sorted(enumerate_cameras(cv2.CAP_DSHOW), key=lambda dev: dev.index)
+        # Never renumber a partial list or combine indices from two backends.
+        if any(dev.index != i or dev.backend != cv2.CAP_DSHOW for i, dev in enumerate(devices)):
+            return []
+        return [dev.name.strip() for dev in devices]
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def studio_camera_names() -> list[str]:
+    """Qt can omit DirectShow-only sources such as OBS Virtual Camera."""
+    return _directshow_camera_names() or friendly_camera_names()
 
 
 def format_camera_label(index: int, names: list[str] | None = None) -> str:

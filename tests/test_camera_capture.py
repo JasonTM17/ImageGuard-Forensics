@@ -82,6 +82,71 @@ def test_hd_capture_applies_mjpg_after_resolution() -> None:
     assert cap.fourcc == cv2.VideoWriter_fourcc(*"MJPG")
 
 
+def test_hd_capture_fast_order_and_legacy_fallback() -> None:
+    mjpg = cv2.VideoWriter_fourcc(*"MJPG")
+    yuy2 = cv2.VideoWriter_fourcc(*"YUY2")
+
+    class Cap:
+        def __init__(self, require_mjpg_first: bool) -> None:
+            self.require_mjpg_first = require_mjpg_first
+            self.mode_ready = not require_mjpg_first
+            self.fourcc = yuy2
+            self.width = 640
+            self.height = 480
+            self.fps = 15.0
+            self.writes = []
+
+        def set(self, prop, value) -> bool:
+            self.writes.append((prop, value))
+            if prop == cv2.CAP_PROP_FOURCC:
+                if self.mode_ready:
+                    self.fourcc = value
+                elif self.width == 640 and self.height == 480:
+                    self.fourcc = value
+                    self.mode_ready = True
+                return True
+            if prop == cv2.CAP_PROP_FRAME_WIDTH:
+                if self.mode_ready:
+                    self.width = int(value)
+            elif prop == cv2.CAP_PROP_FRAME_HEIGHT:
+                if self.mode_ready:
+                    self.height = int(value)
+            elif prop == cv2.CAP_PROP_FPS and self.mode_ready:
+                self.fps = float(value)
+            return True
+
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_FOURCC:
+                return self.fourcc
+            if prop == cv2.CAP_PROP_FRAME_WIDTH:
+                return self.width
+            if prop == cv2.CAP_PROP_FRAME_HEIGHT:
+                return self.height
+            if prop == cv2.CAP_PROP_FPS:
+                return self.fps
+            return 0.0
+
+    fast = Cap(require_mjpg_first=False)
+    camera_mod._configure_hd_capture(fast)
+    assert fast.fourcc == mjpg
+    assert [value for prop, value in fast.writes if prop == cv2.CAP_PROP_FOURCC] == [mjpg]
+    assert fast.writes[0] == (cv2.CAP_PROP_FRAME_WIDTH, 1280)
+
+    legacy = Cap(require_mjpg_first=True)
+    camera_mod._configure_hd_capture(legacy)
+    assert legacy.fourcc == mjpg
+    assert legacy.writes[:4] == [
+        (cv2.CAP_PROP_FRAME_WIDTH, 1280),
+        (cv2.CAP_PROP_FRAME_HEIGHT, 720),
+        (cv2.CAP_PROP_FPS, 30),
+        (cv2.CAP_PROP_FOURCC, mjpg),
+    ]
+    assert legacy.writes[4] == (cv2.CAP_PROP_FOURCC, mjpg)
+    assert [value for prop, value in legacy.writes if prop == cv2.CAP_PROP_FOURCC] == [
+        mjpg, mjpg, mjpg,
+    ]
+
+
 def test_capture_iot_http_frame_delegates_to_pull_due(tmp_path: Path, monkeypatch) -> None:
     seen: dict = {}
 

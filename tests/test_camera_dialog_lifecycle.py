@@ -337,5 +337,330 @@ def test_camera_dialog_hidpi_preview_and_background_reader(qtbot, monkeypatch, d
     finally:
         stop_evt.set()
         dialog.stop_live_preview()
+    qtbot.waitUntil(lambda: dialog._live_reader_thread is None, timeout=2000)
     assert fake_cap.released is True
     assert dialog._live_reader_thread is None
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_preview_open_does_not_block_gui_or_read_after_stop(qtbot, monkeypatch, tmp_path, opened):
+    dialog = camera.CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(dialog)
+    main = threading.get_ident()
+    entered, resume = threading.Event(), threading.Event()
+    threads, released, reads = [], [], []
+
+    class Fake:
+        def isOpened(self):
+            return opened
+
+        def read(self):
+            reads.append(True)
+            return False, None
+
+        def release(self):
+            released.append(threading.get_ident())
+
+    def open_camera(index):
+        threads.append((index, threading.get_ident()))
+        entered.set()
+        if threading.get_ident() != main:
+            resume.wait(5)
+        return Fake()
+
+    monkeypatch.setattr(camera, "_open_capture", open_camera)
+    dialog.start_live_preview()
+    try:
+        assert entered.wait(2)
+        assert threads[0][0] == 0 and threads[0][1] != main
+        heartbeat = []
+        QTimer.singleShot(0, lambda: heartbeat.append(True))
+        qtbot.waitUntil(lambda: bool(heartbeat))
+        assert dialog._live_timer.isActive() and not released
+        if opened:
+            dialog.stop_live_preview()
+            assert not released and not dialog._live_timer.isActive()
+    finally:
+        resume.set()
+    qtbot.waitUntil(lambda: dialog._live_reader_thread is None)
+    qtbot.waitUntil(lambda: not dialog._live_timer.isActive())
+    assert not reads
+    assert released == [threads[0][1]]
+    assert ("Không mở được" in dialog.lbl_err.text()) is (not opened)
+
+
+def test_preview_detector_latest_only_during_slow_inference(qtbot, monkeypatch, tmp_path):
+    from imageguard.forensics.ml import face_detect
+
+    dialog = camera.CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(dialog)
+    main = threading.get_ident()
+    entered, resume = threading.Event(), threading.Event()
+    seen, displays = [], []
+    pts = np.full((5, 2), 2, np.float32)
+
+    def blocked(image, *, detect_max_side):
+        seen.append((int(image[0, 0, 0]), threading.get_ident()))
+        entered.set()
+        if threading.get_ident() != main:
+            resume.wait(5)
+        return (1, 1, 10, 10), 0.95, pts
+
+    monkeypatch.setattr(face_detect, "detect_primary_face_details", blocked)
+    monkeypatch.setattr(camera, "draw_live_hud", lambda frame, **_kw: frame)
+    monkeypatch.setattr(dialog, "_set_preview_bgr", lambda img: displays.append(int(img[0, 0, 0])))
+    dialog._live_running = True
+
+    def tick(seq):
+        dialog._live_latest_frame = np.full((64, 64, 3), seq, dtype=np.uint8)
+        dialog._live_frame_seq = seq
+        dialog._on_live_tick()
+
+    try:
+        tick(1)
+        assert entered.wait(2)
+        assert seen[0][1] != main
+        first = dialog._live_detector
+        for seq in range(2, 14):
+            tick(seq)
+        assert len(seen) == 1 and displays == list(range(1, 14))
+        resume.set()
+        assert first.done.wait(2)
+        tick(14)
+        assert dialog._live_face is None
+        assert dialog._live_detector.done.wait(2)
+        dialog._on_live_tick()
+        assert dialog._live_face[0] == (1, 1, 10, 10)
+        assert [seq for seq, _ in seen] == [1, 14]
+        assert dialog._live_tick_count == 14
+    finally:
+        resume.set()
+        dialog.stop_live_preview()
+
+
+def test_stopped_detector_cannot_publish_on_reused_frame_number(qtbot, monkeypatch, tmp_path):
+    from imageguard.forensics.ml import face_detect
+
+    dialog = camera.CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(dialog)
+    entered, resume = threading.Event(), threading.Event()
+
+    def detect(image, **kwargs):
+        if image[0, 0, 0] == 40:
+            entered.set()
+            resume.wait(5)
+            return (1, 1, 10, 10), 0.9, np.ones((5, 2), np.float32)
+        return None
+
+    monkeypatch.setattr(face_detect, "detect_primary_face_details", detect)
+    dialog._live_running = True
+    dialog._live_frame_seq = 1
+    dialog._live_latest_frame = np.full((64, 64, 3), 40, np.uint8)
+    dialog._on_live_tick()
+    old = dialog._live_detector
+    try:
+        assert entered.wait(2)
+        dialog.stop_live_preview()
+        dialog._live_running = True
+        dialog._live_frame_seq = 1
+        dialog._live_tick_count = 0
+        dialog._live_next_detection = 1
+        dialog._live_latest_frame = np.full((64, 64, 3), 100, np.uint8)
+        dialog._on_live_tick()
+        current = dialog._live_detector
+        assert current is not old
+        resume.set()
+        assert old.done.wait(2) and current.done.wait(2)
+        assert old.face is not None
+        dialog._on_live_tick()
+        assert dialog._live_face is None
+        assert dialog._live_face_frame is None
+    finally:
+        resume.set()
+        dialog.stop_live_preview()
+
+
+def test_live_reader_releases_own_capture_and_reports_invalid_frames(qtbot, monkeypatch, tmp_path):
+    dialog = camera.CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(dialog)
+    released = []
+    bad = np.zeros((10, 10), dtype=np.uint8)  # grayscale, not a BGR camera frame
+
+    class _BadCap:
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            return True, bad
+
+        def release(self) -> None:
+            released.append(threading.get_ident())
+
+    monkeypatch.setattr(camera, "_open_capture", lambda _idx: _BadCap())
+    dialog._live_running = True
+    dialog._live_reader_loop(0)
+    dialog._live_running = False
+    assert released
+    assert "45" in dialog._live_reader_error
+
+    # Malformed frames must not reach cvtColor/draw_live_hud on the Qt thread.
+    dialog._live_running = True
+    with dialog._live_frame_lock:
+        dialog._live_latest_frame = bad
+        dialog._live_frame_seq = 1
+        dialog._live_reader_error = ""
+    dialog._on_live_tick()
+    assert dialog._live_tick_count == 0
+    dialog._live_running = False
+
+
+def test_live_stop_does_not_release_capture_while_reader_is_blocked(qtbot, monkeypatch, tmp_path):
+    dialog = camera.CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(dialog)
+    entered, unblock = threading.Event(), threading.Event()
+    released = []
+
+    class _BlockedCap:
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            entered.set()
+            unblock.wait(3)
+            return False, None
+
+        def release(self) -> None:
+            released.append(threading.get_ident())
+
+    cap = _BlockedCap()
+    monkeypatch.setattr(camera, "_open_capture", lambda _idx: cap)
+    dialog.start_live_preview()
+    try:
+        assert entered.wait(2)
+        dialog.stop_live_preview()
+        # The GUI must not call release() while the reader is inside read().
+        assert not released
+        assert dialog._live_reader_thread is not None
+    finally:
+        unblock.set()
+    qtbot.waitUntil(lambda: bool(released), timeout=2000)
+    qtbot.waitUntil(lambda: dialog._live_reader_thread is None, timeout=2000)
+    assert released[0] != threading.get_ident()
+
+
+@pytest.mark.parametrize("next_action", ["restart", "probe"])
+def test_live_camera_handoff_waits_for_reader_release_off_gui(
+    qtbot, monkeypatch, tmp_path, next_action,
+):
+    dialog = camera.CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(dialog)
+    entered, resume = threading.Event(), threading.Event()
+    calls = []
+
+    class Fake:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def isOpened(self):
+            return self.idx == 0
+
+        def read(self):
+            entered.set()
+            resume.wait(5)
+            return True, np.ones((32, 32, 3), np.uint8)
+
+        def release(self):
+            calls.append(("release", self.idx))
+
+    def open_camera(index):
+        calls.append(("open", index))
+        return Fake(index)
+
+    def probe(**kwargs):
+        calls.append(("probe", None))
+        return []
+
+    monkeypatch.setattr(camera, "_open_capture", open_camera)
+    monkeypatch.setattr(camera, "probe_camera_indices", probe)
+    dialog.start_live_preview()
+    try:
+        assert entered.wait(2)
+        # A join on the GUI thread would stall the window for a slow driver.
+        reader = dialog._live_reader_thread
+        real_join = reader.join
+        main = threading.get_ident()
+
+        def join(*args, **kwargs):
+            assert threading.get_ident() != main
+            return real_join(*args, **kwargs)
+
+        monkeypatch.setattr(reader, "join", join)
+        if next_action == "restart":
+            dialog.rad_usb.setChecked(True)
+            dialog.start_live_preview()
+            dialog._on_live_tick()
+        else:
+            dialog.probe_ports()
+        heartbeat = []
+        QTimer.singleShot(0, lambda: heartbeat.append(True))
+        qtbot.waitUntil(lambda: bool(heartbeat))
+        assert calls == [("open", 0)]
+    finally:
+        resume.set()
+    qtbot.waitUntil(lambda: not dialog._live_timer.isActive() and dialog._worker is None)
+    assert dialog._live_latest_frame is None
+    assert calls[:2] == [("open", 0), ("release", 0)]
+    if next_action == "restart":
+        assert calls[2:] == [("open", 1), ("release", 1)]
+    else:
+        assert calls[2:] == [("probe", None)]
+
+
+def test_live_face_overlay_tracks_between_detections(qtbot, monkeypatch, tmp_path):
+    from imageguard.evaluation import tracker_compositor
+    from imageguard.forensics.ml import face_detect
+
+    dialog = camera.CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(dialog)
+    dialog._live_running = True
+    dialog._set_preview_bgr = lambda _bgr: True
+    monkeypatch.setattr(camera, "detect_exposure_warning", lambda _f: None)
+    monkeypatch.setattr(camera, "draw_live_hud", lambda frame, **_kw: frame)
+    first = np.full((120, 160, 3), 100, dtype=np.uint8)
+    second = first.copy()
+    box = (20, 20, 40, 40)
+    pts = np.array([[30, 40], [50, 40], [40, 50], [34, 60], [46, 60]], np.float32)
+    monkeypatch.setattr(
+        face_detect, "detect_primary_face_details",
+        lambda _frame, detect_max_side=640: (box, 0.9, pts),
+    )
+    correction = [
+        (pts + np.float32((5, 3)), np.float32([[1, 0, 5], [0, 1, 3]])),
+        None,
+    ]
+    monkeypatch.setattr(
+        tracker_compositor, "correct_stale_pose_transform",
+        lambda *_args: correction.pop(0),
+    )
+    try:
+        dialog._live_latest_frame = first
+        dialog._live_frame_seq = 1
+        dialog._on_live_tick()
+        assert dialog._live_detector.done.wait(2)
+        dialog._on_live_tick()
+        assert dialog._live_face is not None
+        assert dialog._live_face[0] == box
+
+        dialog._live_latest_frame = second
+        dialog._live_frame_seq = 2
+        dialog._on_live_tick()
+        assert dialog._live_face is not None
+        assert dialog._live_face[0] == (25, 23, 40, 40)
+        np.testing.assert_allclose(dialog._live_face[1], pts + np.float32((5, 3)))
+
+        dialog._live_latest_frame = second
+        dialog._live_frame_seq = 3
+        dialog._on_live_tick()
+        assert dialog._live_face is None
+    finally:
+        dialog.stop_live_preview()

@@ -12,6 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "opencv-python>=4.10,<5",
+    "cv2-enumerate-cameras>=1.4,<2; sys_platform == 'win32'",
     "numpy>=2.0",
     "Pillow>=11.0",
     "SQLAlchemy>=2.0",
