@@ -479,6 +479,9 @@ def _live_yunet_stride() -> int:
     return max(1, min(4, value))
 
 
+_CAMERA_LABEL_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
 def _is_virtual_camera_name(name: str) -> bool:
     lower = str(name or "").strip().lower()
     return ("obs" in lower and "virtual" in lower) or "virtual camera" in lower
@@ -1639,6 +1642,9 @@ class LiveDemoStudioDialog(QDialog):
         self.lbl_telemetry.setText(f"Đang chuyển sang {self.cmb_camera.currentText()}…")
         if self._cam_reader_thread is None:
             self._resume_camera_switch()
+        else:
+            self.btn_live.setText("Hủy chuyển camera")
+            self.btn_live.setEnabled(True)
 
     def _resume_camera_switch(self) -> None:
         idx, self._pending_camera_index = self._pending_camera_index, None
@@ -1654,7 +1660,7 @@ class LiveDemoStudioDialog(QDialog):
 
     def _check_physical_camera(self, *, switching: bool = False) -> bool:
         idx = self._current_camera_index()
-        label = self.cmb_camera.currentText()
+        label = self.cmb_camera.currentData(_CAMERA_LABEL_ROLE) or self.cmb_camera.currentText()
         names = friendly_camera_names()
         name = names[idx].strip() if 0 <= idx < len(names) else ""
         if _is_virtual_camera_name(label) or _is_virtual_camera_name(name):
@@ -1663,12 +1669,10 @@ class LiveDemoStudioDialog(QDialog):
                 "Hãy chọn webcam tích hợp hoặc camera USB."
             )
             return False
-        # Probe results append resolution and luminance to the original label.
-        # Recheck after release in case an unplug changed the enumeration.
+        # Compare the original label, without probe annotations. Parentheses
+        # can be part of the actual device name, e.g. USB Camera (A).
         expected = format_camera_label(idx, names)
-        if (not name and (switching or idx != 0)) or not (
-            label == expected or label.startswith(expected + " (")
-        ):
+        if (not name and (switching or idx != 0)) or label != expected:
             self._show_error(
                 f"Không xác nhận được index camera [{idx}]. Hãy bấm Dò thiết bị "
                 "rồi chọn lại webcam tích hợp hoặc camera USB."
@@ -2435,7 +2439,7 @@ class LiveDemoStudioDialog(QDialog):
         self.lbl_vcam_check.setText(f"Tự kiểm tra lỗi: {message}")
 
     def _toggle_live(self) -> None:
-        if self._live_timer.isActive() or self._live_opening:
+        if self._live_timer.isActive() or self._live_opening or self._pending_camera_index is not None:
             self.stop_live_preview()
         else:
             self.start_live_preview()
@@ -2679,11 +2683,14 @@ class LiveDemoStudioDialog(QDialog):
             return
         if self.lbl_live.text() == strings.LIVE_DEMO_PREVIEW_STOPPING:
             self.lbl_live.setText(strings.LIVE_DEMO_PREVIEW_STOPPED)
+        self.btn_live.setText(strings.LIVE_DEMO_START)
         self.btn_live.setEnabled(self._worker is None)
         self.btn_meet_cam.setEnabled(True)
         self._resume_camera_switch()
 
     def stop_live_preview(self) -> None:
+        if self._pending_camera_index is not None:
+            self.lbl_telemetry.setText(strings.CAMERA_LIVE_IDLE)
         self._pending_camera_index = None
         self._idle_model_timer.stop()
         was_live = (
@@ -5968,6 +5975,7 @@ class LiveDemoStudioDialog(QDialog):
             else:
                 item_txt = f"{label} (Chưa có tín hiệu sáng)"
             self.cmb_camera.addItem(item_txt, info.index)
+            self.cmb_camera.setItemData(self.cmb_camera.count() - 1, label, _CAMERA_LABEL_ROLE)
             summary_parts.append(item_txt)
         if self.cmb_camera.count() == 0:
             self._populate_initial_cameras()

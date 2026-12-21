@@ -4623,6 +4623,7 @@ def test_live_preview_does_not_double_render_without_face_or_mesh(
 @pytest.mark.parametrize("publish", [False, True])
 def test_camera_switch_waits_for_release_and_starts_latest_usb(qtbot, services, monkeypatch, publish):
     import threading
+    from types import SimpleNamespace
 
     from imageguard.ui.widgets import live_demo_dialog as live
 
@@ -4636,6 +4637,11 @@ def test_camera_switch_waits_for_release_and_starts_latest_usb(qtbot, services, 
     started = []
     monkeypatch.setattr(dlg, "start_live_preview", lambda: started.append(dlg._current_camera_index()))
     try:
+        if publish:
+            dlg._apply_probe_details([
+                SimpleNamespace(index=i, opened=True, has_signal=True, width=1280, height=720, mean_luma=93)
+                for i in range(len(names))
+            ])
         dlg.chk_live_swap.setChecked(True)
         dlg.chk_virtual_cam.setChecked(publish)
         dlg._cam_reader_thread = threading.Thread()
