@@ -1,0 +1,135 @@
+"""Check actual pixel routing and the reveal control without using real cameras."""
+
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from imageguard.core.enums import Verdict
+from imageguard.evaluation import multicam_live as mc
+from imageguard.evaluation.live_comparison import FaceComparison
+from imageguard.forensics.ml import multi_camera_forensics as detector
+from imageguard.services.analysis_service import AnalysisService
+from imageguard.ui.widgets import live_demo_dialog as studio
+
+
+class Device:
+    def __init__(self, value):
+        self.value = value
+        self.released = 0
+
+    def isOpened(self):
+        return True
+
+    def read(self):
+        return True, np.full((120, 200, 3), self.value, dtype=np.uint8)
+
+    def release(self):
+        self.released += 1
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    devices = [Device(70), Device(120)]
+    opened, scans = [], []
+
+    def capture(idx):
+        opened.append(idx)
+        return devices[idx]
+
+    def analyze(left, right, cfg, cancel, **kwargs):
+        scans.append((left.mean(), right.mean()))
+        return {
+            "left": {},
+            "right": {},
+            "verdict": Verdict.INCONCLUSIVE,
+            "identity_status": "gray_zone",
+            "cos_id": 0.32,
+        }
+
+    monkeypatch.setattr(mc, "open_camera_capture", capture)
+    monkeypatch.setattr(detector, "analyze_dual_camera_pair", analyze)
+    monkeypatch.setattr(FaceComparison, "prepare", lambda self: None)
+    monkeypatch.setattr(FaceComparison, "generate", lambda self, target: object())
+    monkeypatch.setattr(
+        FaceComparison, "render", lambda self, target, texture: target + 80
+    )
+    return devices, opened, scans
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_comparison_controls(qtbot, monkeypatch, ts, tmp_path, rig, single):
+    devices, opened, scans = rig
+    monkeypatch.setattr(
+        studio, "friendly_camera_names", lambda: ["Integrated Webcam", "USB Camera"]
+    )
+    monkeypatch.setattr(studio, "load_preferred_camera", lambda _: 0)
+    monkeypatch.setattr(
+        studio.LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda self: None
+    )
+    d = studio.LiveDemoStudioDialog(AnalysisService(ts), out_dir=tmp_path)
+    qtbot.addWidget(d)
+    source = tmp_path / "source.png"
+    with source.open("xb") as f:
+        f.write(b"fixture")
+    d.cmb_donor.addItem("Demo", str(source))
+    d.cmb_donor.setCurrentIndex(d.cmb_donor.count() - 1)
+    d.show()
+    (d.act_compare_single if single else d.act_compare_pair).trigger()
+    m = d._pair_monitor
+    qtbot.waitUntil(lambda: len(scans) >= 2, timeout=6000)
+    assert sorted(opened) == ([1] if single else [0, 1])
+    assert m.labels[0] == "[1] USB Camera"
+    assert m.labels[1] == ("[1] USB Camera" if single else "[0] Integrated Webcam")
+    m.wipe.setValue(50)
+    qtbot.wait(150)
+    img = m.previews[1].pixmap().toImage()
+    assert img.pixelColor(5, 5).red() == (120 if single else 70)
+    assert img.pixelColor(img.width() - 6, 5).red() == (200 if single else 150)
+    m.wipe.setValue(100)
+    qtbot.waitUntil(lambda: len(scans) >= 3)
+    assert set(scans) == {(120, 200 if single else 150)}
+    m.expand.click()
+    assert m.isFullScreen()
+    m.stop_button.click()
+    qtbot.waitUntil(lambda: d._pair_monitor is None)
+    assert devices[1].released == 1 and devices[0].released == int(not single)
+
+
+def test_missing_target_does_not_show_or_scan_raw(ts, tmp_path, rig, monkeypatch):
+    _, _, scans = rig
+    attempted = threading.Event()
+
+    def no_face(self, target, texture):
+        attempted.set()
+
+    monkeypatch.setattr(FaceComparison, "render", no_face)
+    renderer = FaceComparison(tmp_path / "donor.png", single=False, goal="identity")
+    session = mc.LivePair((1, 0), ts, comparison=renderer)
+    session.start()
+    try:
+        assert attempted.wait(3)
+        time.sleep(0.12)
+        feeds, scan, _ = session.snapshot()
+        assert feeds[1].frame is None and scan is None and not scans
+    finally:
+        session.stop()
+        for thread in session._threads:
+            thread.join(timeout=2)
+    assert not session.running()
+
+
+def test_delayed_capture_drops_only_the_pair_until_signal_is_lost(ts, tmp_path):
+    renderer = FaceComparison(tmp_path / "donor.png", single=True, goal="identity")
+    session = mc.LivePair((1, 1), ts, comparison=renderer)
+    frame = np.full((20, 24, 3), 80, dtype=np.uint8)
+    old = mc.Feed(1, 1.0, frame, "")
+    session._publish(0, old)
+    texture = object()
+    session._texture = texture
+    session._rendered = (old, old)
+    session._publish(0, mc.Feed(2, 1.0 + mc.MAX_AGE + 0.1, frame, ""))
+    assert session._rendered is None and session._texture is texture
+    session._publish(0, mc.Feed(issue="Mất tín hiệu"))
+    assert session._texture is None

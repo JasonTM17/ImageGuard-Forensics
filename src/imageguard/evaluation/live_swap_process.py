@@ -1062,6 +1062,10 @@ class LiveSwapProcess:
             return float(_TRT_COMPILE_TIMEOUT_S)
         # Opening a cold CUDA session and loading the donor can exceed the
         # per-frame deadline. Keep the original startup budget for model loads.
+        # Startup prefetch opens the same cold CUDA session as prepare_realtime.
+        # Killing it at the frame deadline forces capture to start over.
+        if name == "warmup_hyperswap" and self._provider_choice in {"cuda", "auto"}:
+            return _MODEL_PREPARE_TIMEOUT_S
         if name in {"prepare_realtime", "prepare_full"}:
             return _MODEL_PREPARE_TIMEOUT_S
         return float(_REQUEST_TIMEOUT_S)

@@ -3212,11 +3212,13 @@ def test_live_close_while_model_loads_reaps_child(qtbot, services, monkeypatch, 
     dlg.chk_live_fast.setChecked(True)
     dlg._live_running.set()
     dlg._live_timer.start(60_000)
-    _seed_test_foreground(dlg, np.full((120, 160, 3), 90, dtype=np.uint8), 1)
     ui_pulses = []
 
     try:
         qtbot.mouseClick(dlg.chk_live_swap, Qt.MouseButton.LeftButton)
+        # Toggling swap resets cached detections from the previous provider;
+        # seed the foreground the detector would publish on its next frame.
+        _seed_test_foreground(dlg, np.full((120, 160, 3), 90, dtype=np.uint8), 1)
         dlg._on_live_tick()
         qtbot.waitUntil(donor.with_suffix(".started").exists, timeout=10_000)
         process = dlg._live_model_process._process
@@ -3425,6 +3427,8 @@ def test_live_render_keeps_gui_free_and_discards_retired_generation(qtbot, servi
         release.set()
         qtbot.waitUntil(lambda: dlg._live_render_job is None)
         assert presented == []
+        # Reset drops detections cached from the retired generation.
+        _seed_test_foreground(dlg, frame, 2)
         dlg._live_neural_result = frame
         dlg._on_live_tick()
         qtbot.waitUntil(lambda: presented == [True])
@@ -4109,6 +4113,9 @@ def test_det_worker_uses_optional_onnx_pose_with_dense_mesh(
     monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
     dlg = LiveDemoStudioDialog(services[0])
     qtbot.addWidget(dlg)
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
     yunet_pts = np.float32([[60, 50], [140, 50], [100, 80], [75, 105], [125, 105]])
     yunet_box = (50, 30, 100, 90)
     yunet_det = (yunet_box, 0.95, yunet_pts)
@@ -4144,9 +4151,13 @@ def test_det_worker_uses_optional_onnx_pose_with_dense_mesh(
     expected_anchors = anchors68(pts68)
     assert not np.array_equal(mesh_anchor_pts, expected_anchors)
 
+    class FakeSession:
+        def get_providers(self):
+            return ["CUDAExecutionProvider"]
+
     class FakeModels:
         def __init__(self) -> None:
-            self.sessions = {"scrfd": object(), "1k3d68": object(), "2d106det": object()}
+            self.sessions = {key: FakeSession() for key in ("scrfd", "1k3d68", "2d106det")}
 
         def close(self):
             captured["models_closed"] = True
@@ -4154,6 +4165,7 @@ def test_det_worker_uses_optional_onnx_pose_with_dense_mesh(
     class FakeModelsClass:
         @staticmethod
         def discover(*_a, **_k):
+            captured["factory"] = _k.get("session_factory")
             return FakeModels()
 
     class FakeOnnxTracker:
@@ -4195,6 +4207,9 @@ def test_det_worker_uses_optional_onnx_pose_with_dense_mesh(
         stats = dlg._det_worker_stats
         assert stats["pose_source"] == ("onnx_hybrid" if has_dense_pose else "yunet")
         assert stats["onnx_pose"] is True
+        assert callable(captured["factory"])
+        assert stats["onnx_graphs"] == 0  # Plain model doubles cannot claim capture.
+        assert stats["onnx_pose_ms"] >= 0
         assert captured["init"]["use_insightface"] is True
         assert captured["init"]["allow_mediapipe_fallback"] is False
         assert captured["called"] >= 1
@@ -5000,6 +5015,7 @@ def test_det_worker_survives_hybrid_combine_error(qtbot, services, monkeypatch) 
     monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
     dlg = LiveDemoStudioDialog(services[0])
     qtbot.addWidget(dlg)
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cpu")
     frame = np.full((120, 200, 3), 90, np.uint8)
     yunet_pts = np.float32([[60, 50], [140, 50], [100, 80], [75, 105], [125, 105]])
     yunet_box = (50, 30, 100, 90)
@@ -5031,9 +5047,13 @@ def test_det_worker_survives_hybrid_combine_error(qtbot, services, monkeypatch) 
         def close(self):
             pass
 
+    class FakeSession:
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
     class FakeModels:
         def __init__(self) -> None:
-            self.sessions = {"scrfd": object(), "1k3d68": object(), "2d106det": object()}
+            self.sessions = {key: FakeSession() for key in ("scrfd", "1k3d68", "2d106det")}
 
         def close(self):
             pass

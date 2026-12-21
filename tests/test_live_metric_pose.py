@@ -237,6 +237,34 @@ def test_cold_model_load_has_a_separate_budget_from_frame_processing(monkeypatch
     assert LiveSwapProcess()._request_timeout_s("prepare_realtime") == 600.0
 
 
+@pytest.mark.parametrize(("provider", "startup"), [("cuda", 45.0), ("auto", 45.0), ("cpu", 15.0)])
+@pytest.mark.parametrize("weights_only", [True, False])
+def test_cold_prefetch_deadline_is_scoped_to_loading(monkeypatch, provider, startup, weights_only):
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import live_swap_process as live
+
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", provider)
+    client = LiveSwapProcess()
+    clock = [100.0]
+    deadlines = []
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(client, "_start", lambda: object())
+
+    def reply(conn, name, args):
+        deadlines.append((name, client._deadline - clock[0]))
+        # Use an exact half second so subtraction preserves the next deadline.
+        clock[0] += 18.5 if name == "warmup_hyperswap" and provider != "cpu" else 0.5
+        return True, None
+
+    monkeypatch.setattr(client, "_send_request_roundtrip", reply)
+    client._call("warmup_hyperswap", weights_only)
+    assert client._deadline is None
+    client._call("swap_realtime_roi")
+    assert deadlines == [("warmup_hyperswap", startup), ("swap_realtime_roi", 15.0)]
+    assert client._deadline is None
+
+
 def test_low_alpha_reports_real_holes_and_excludes_glasses():
     from imageguard.evaluation.face_mesh import BROW_CONTOURS
     from imageguard.evaluation.tracker_compositor import _organ_alpha_ratio

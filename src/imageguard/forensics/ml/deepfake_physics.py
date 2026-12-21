@@ -259,26 +259,22 @@ def _analyze_420_resampling_cues(
     bh8, bw8 = gray_y.shape[0] // 8, gray_y.shape[1] // 8
     in_z: list[float] = []
     out_z: list[float] = []
-    for by_i in range(bh8):
-        for bx_i in range(bw8):
-            blk_sc = sc_mask[by_i * 8 : (by_i + 1) * 8, bx_i * 8 : (bx_i + 1) * 8]
-            blk_ou = ou_mask[by_i * 8 : (by_i + 1) * 8, bx_i * 8 : (bx_i + 1) * 8]
-            is_in = bool(np.all(blk_sc))
-            is_out = (not is_in) and bool(np.all(blk_ou))
-            if is_in or is_out:
-                dct = cv2.dct(
-                    gray_y[by_i * 8 : (by_i + 1) * 8, bx_i * 8 : (bx_i + 1) * 8] - 128.0
-                )
-                z_frac = float(np.mean(np.abs(dct).ravel()[1:] < 1.5))
-                if is_in:
-                    in_z.append(z_frac)
-                else:
-                    out_z.append(z_frac)
-    dct8_zero_deficit = (
-        float(np.mean(out_z) - np.mean(in_z))
-        if (len(in_z) >= 6 and len(out_z) >= 6)
-        else 0.0
-    )
+    # Select complete 8x8 blocks in bulk. Keep OpenCV's original 2-D DCT
+    # and row-major reduction order, including inner-mask precedence.
+    def full_blocks(mask: np.ndarray) -> np.ndarray:
+        blocks = mask[: bh8 * 8, : bw8 * 8].reshape(bh8, 8, bw8, 8)
+        return blocks.all(axis=(1, 3))
+
+    inside = full_blocks(sc_mask)
+    outside = full_blocks(ou_mask) & ~inside
+    if np.count_nonzero(inside) < 6 or np.count_nonzero(outside) < 6:
+        return dwt_hh_deficit, 0.0
+    for selected, values in ((inside, in_z), (outside, out_z)):
+        for row, col in np.argwhere(selected):
+            y, x = int(row) * 8, int(col) * 8
+            dct = cv2.dct(gray_y[y : y + 8, x : x + 8] - 128.0)
+            values.append(np.count_nonzero(np.abs(dct).ravel()[1:] < 1.5) / 63.0)
+    dct8_zero_deficit = float(np.mean(out_z) - np.mean(in_z))
     return dwt_hh_deficit, dct8_zero_deficit
 
 

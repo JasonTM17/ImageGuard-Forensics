@@ -257,6 +257,14 @@ tick **Gắn Deepfake trực tiếp lên khung Camera** + **Phát lên Virtual C
 Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, chọn camera
 **OBS Virtual Camera**.
 
+- Để đổi giữa camera laptop và USB, chọn đúng tên ở ô camera chính của Studio
+  (bản cũ ghi **Thiết bị Camera**). Số thứ tự có thể đổi sau khi rút cáp.
+  Giữ Meet ở **OBS Virtual Camera**.
+  Khi đang xem, Studio nhả thiết bị cũ rồi mở lựa chọn cuối. Hình có thể ngắt
+  trong lúc chuyển. Bấm **Hủy chuyển camera** hoặc F8 để hủy khi đang chờ.
+  Khi đang dừng, việc chọn tên chỉ đổi thiết bị, cần bấm mở camera để bắt đầu.
+  Nếu mới cắm USB hoặc tên thiết bị thay đổi, dừng camera, bấm **Dò thiết bị**
+  rồi chọn lại đúng tên. Tránh chọn đầu ra OBS làm đầu vào của Studio.
 - Để thử cục bộ, chỉ bật **Gắn Deepfake trực tiếp lên khung Camera** và giữ
   **Phát lên Virtual Camera cho Meet** tắt. Nếu có tệp `web_portrait_vn_01.png`
   trong `data/demo_output/sources/`, danh sách hiển thị **Nam Việt Nam · Ảnh AI (VN 01)**.
@@ -422,6 +430,11 @@ Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, ch�
 
 ### Thử căn mặt 3D bằng video cục bộ
 
+Khi chọn CUDA hoặc Auto, Studio dành tối đa 45 giây cho lần nạp
+trước HyperSwap. Trên máy đang bận, webcam có thể đã chạy trong khi
+mô hình vẫn đang nạp. Đây là thời hạn khởi động. Nếu đã hiện CUDA
+mà hình vẫn giật, hãy xem số khung ghép mới và độ trễ ở phần đo bên dưới.
+
 Ứng dụng mặc định dùng `v1`. Chế độ thử nghiệm `v2` dùng lưới mặt và tư thế
 đầu từ MediaPipe để căn vùng ảnh đưa vào HyperSwap. Bản này chưa dựng lưới
 3DMM dày trên GPU và chưa bảo đảm 30 khung hình/giây.
@@ -432,6 +445,14 @@ theo khung đang hiển thị. Nhờ vậy, một lần nhắm mắt ít ảnh h
 các khung sau. Nếu chính ảnh do mô hình tạo ra đã nhắm kín hoặc mất
 mốc, mắt vẫn có thể mở trễ. Khi thử với kính trong, hãy so cả lúc
 nhắm và ngay sau khi mở mắt. Giữ chế độ ghép mắt và giữ gọng thật.
+
+Studio mặc định dò lưới và tư thế lần lượt. Khi thử V2 với ba CUDA
+Graph đã sẵn sàng, đặt `IMAGEGUARD_LIVE_PARALLEL_MESH=1` trước khi
+mở Studio để so sánh hai bộ dò chạy cùng lúc. Đặt lại `0` để trở về
+mặc định. Cách này giảm số lượt quá hạn trong video quay đầu thử
+nghiệm, nhưng làm giảm số khung ghép mỗi giây trên video có kính.
+Nếu đổi camera, mô hình hoặc chế độ ghép giữa lúc dò, Studio sẽ đợi
+kết quả của phiên mới.
 
 Trước khi bật webcam, hãy thử đoạn nói và quay đầu trên máy có CUDA. Mở
 PowerShell tại thư mục dự án. [Bộ đo](../tools/benchmark.py) dùng ảnh và video
@@ -484,7 +505,19 @@ Biến `IMAGEGUARD_LIVE_3D_PIPELINE` quyết định cách căn mặt. Ở `v2`,
 weights ONNX cục bộ `scrfd_2.5g_bnkps.onnx`, `1k3d68.onnx` và `2d106det.onnx` trong
 `models/` (hoặc thư mục `IMAGEGUARD_3DMM_MODEL_DIR`), CLI và Studio dùng pose/anchors
 ONNX kết hợp lưới dày MediaPipe; thiếu weights sẽ tự về MediaPipe. Đặt
-`IMAGEGUARD_LIVE_ONNX_TRACKER=0` để tắt nhánh ONNX trong Studio. Khi thiếu TensorRT EP
+`IMAGEGUARD_LIVE_ONNX_TRACKER=0` để tắt nhánh ONNX trong Studio.
+
+Khi chọn CUDA bắt buộc và V2, Studio có thể dùng CUDA Graph để giảm thời gian
+chạy ba model theo dõi trên cùng khung. Cần bật I/O Binding (mặc định).
+Nếu không tạo được đồ thị cho một model, Studio thử phiên thông thường theo
+lựa chọn GPU. Nếu lỗi xảy ra khi chạy đồ thị, Studio giữ kết quả của lưới
+hiện tại nếu hợp lệ, đóng nhóm phiên và thử lại một lần với các phiên
+thông thường ở khung sau. Khi bạn đổi giữa CPU và CUDA, bộ dò kiểm tra
+lại cả ba model và bỏ kết quả đang tính bằng lựa chọn cũ. Đặt
+`IMAGEGUARD_LIVE_CUDA_GRAPH=0` cho lần mở tiếp theo nếu cần đối chiếu
+với chế độ thông thường. Tùy chọn này cũng tắt đồ thị của bộ sinh ảnh.
+
+Khi thiếu TensorRT EP
 hoặc thư viện `nvinfer`, Studio khóa mục **TensorRT FP16 (chưa khả dụng)**.
 Nếu thư viện mất sau khi mở cửa sổ, thao tác chọn TensorRT sẽ giữ nguyên
 mô hình đang chạy. Cấu hình bắt buộc qua biến môi trường vẫn báo lỗi nếu

@@ -34,6 +34,185 @@ def _setup_neural(dlg) -> None:
     dlg._live_effective_engine = "neural"
 
 
+@pytest.mark.parametrize("case", [
+    "matched", "onnx_error", "dense_error", "wrong_box", "switch", "stop",
+    "provider", "provider_back", "disabled", "partial", "thread_error", "switch_before_mesh",
+    "switch_in_combine", "serial_switch_in_combine", "switch_at_publish", "default",
+])
+def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Condition, Event, Lock, Thread, get_ident
+
+    from imageguard.evaluation import face_3dmm, insight_tracker
+    from imageguard.forensics.ml import face_detect
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v2")
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    disabled = case in {"disabled", "serial_switch_in_combine"}
+    monkeypatch.setenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "0" if disabled else "1")
+    if case == "default":
+        monkeypatch.delenv("IMAGEGUARD_LIVE_PARALLEL_MESH")
+    frame = np.full((120, 200, 3), 90, np.uint8)
+    box = (50, 30, 100, 90)
+    det = (box, 0.95, np.full((5, 2), 50, np.float32))
+    mesh = np.zeros((478, 2), np.float32)
+    entered, release, sparse_done, closed = Event(), Event(), Event(), Event()
+    calls, reports, failures, owners, combines = [], [], [], [], []
+
+    class Dense:
+        observation_3d = object()
+        depth = np.ones(478, np.float32)
+        view_direction = (0.0, 0.0, 1.0)
+
+        def detect(self, image, *, foreground, timestamp_ms):
+            calls.append((image is frame, foreground, timestamp_ms, get_ident()))
+            entered.set()
+            if not release.wait(6):
+                failures.append("mesh hung")
+            if case == "dense_error":
+                raise ValueError("bad mesh")
+            found = ((1, 1, 5, 5), *det[1:]) if case == "wrong_box" else det
+            return found, mesh
+
+        def close(self):
+            closed.set()
+
+    class Sparse:
+        ready = True
+        graph_count = 2 if case == "partial" else 3
+
+        def ensure(self):
+            owners.append(get_ident())
+
+        def detect_observation(self, image, *, foreground):
+            owners.append(get_ident())
+            if image is not frame or foreground != box:
+                failures.append("wrong observation")
+            sparse_done.set()
+            if case == "onnx_error":
+                raise ValueError("pose unavailable")
+            return object()
+
+        def close(self):
+            owners.append(get_ident())
+
+    def publish(*args, **kwargs):
+        reports.append((args, kwargs))
+        if case == "switch_at_publish":
+            dlg._live_swap_gen += 1
+        LiveDemoStudioDialog._publish_live_detection(dlg, *args, **kwargs)
+        dlg._live_running.clear()
+
+    def detect(*_):
+        if case == "switch_before_mesh":
+            dlg._live_open_gen += 1
+        return [det]
+
+    def combine(sparse, dense, landmarks):
+        combines.append(landmarks is mesh)
+        if case.endswith("switch_in_combine"):
+            dlg._live_swap_gen += 1
+
+    tracker = Dense()
+    dlg = SimpleNamespace(
+        _closed=False, _det_latest=None, _live_det_wakeup_pending=True, _live_metric_pose=None,
+        _live_running=Event(), _live_open_gen=2, _live_swap_gen=2, _cam_frame_lock=Lock(),
+        _cam_frame_cond=Condition(), _cam_latest_frame=frame, _cam_frame_seq=8,
+        _cam_latest_at=12.25, _det_lock=Lock(), _mesh_prewarm_lock=Lock(),
+        _mesh_prewarmed_video=tracker, _live_mesh_requested=True,
+        _publish_live_detection=publish, _live_cam_failed=SimpleNamespace(emit=lambda *_: failures.append("fatal")),
+    )
+    monkeypatch.setattr(insight_tracker, "StudioPoseTracker", Sparse)
+    monkeypatch.setattr(face_detect, "detect_faces_details", detect)
+    monkeypatch.setattr(face_3dmm, "combine_hybrid_observation", combine)
+    monkeypatch.setattr(live, "matched_pose", lambda dense, _: dense)
+    if case == "thread_error":
+        def fail_launch(self):
+            raise RuntimeError("cannot start a thread")
+
+        monkeypatch.setattr(ThreadPoolExecutor, "_adjust_thread_count", fail_launch)
+    serial = disabled or case in {"partial", "thread_error", "default"}
+    dlg._live_running.set()
+    worker = Thread(target=LiveDemoStudioDialog._det_worker, args=(dlg, 2), daemon=True)
+    worker.start()
+    try:
+        if case == "switch_before_mesh":
+            release.set()
+            worker.join(3)
+            assert not worker.is_alive() and not reports and not calls
+            assert dlg._mesh_prewarmed_video is tracker and not closed.is_set()
+            return
+        assert entered.wait(3)
+        if not serial:
+            assert sparse_done.wait(2), "ONNX did not run while the mesh was blocked"
+        assert not reports and not closed.is_set()
+        if case == "switch":
+            dlg._live_open_gen += 1
+            dlg._det_active_seq = 45
+            dlg._det_last_yunet_frame_ms = 18.0
+        if case == "stop":
+            dlg._live_running.clear()
+        if case == "provider":
+            monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cpu")
+        if case == "provider_back":
+            # Switching away and back keeps the final provider name unchanged.
+            dlg._live_swap_gen += 2
+        release.set()
+        worker.join(3)
+        assert not worker.is_alive() and closed.is_set() and not failures
+        assert owners and set(owners) == {worker.ident}
+        assert len(calls) == 1 and calls[0][:3] == (True, box, 12250)
+        assert (calls[0][3] == worker.ident) == serial
+        if case == "switch":
+            assert dlg._det_active_seq == 45 and dlg._det_last_yunet_frame_ms == 18.0
+        if case in {"switch", "stop"}:
+            assert not reports
+            return
+        assert len(reports) == 1
+        args, info = reports[0]
+        assert args[:2] == (2, 8) and args[2] is frame and info["captured_at"] == 12.25
+        missing = case in {"wrong_box", "dense_error"}
+        assert args[4] is (None if missing else mesh)
+        assert combines == ([] if missing or case in {"provider", "provider_back", "onnx_error"} else [True])
+        assert info["worker_stats"]["mesh_parallel"] is (not serial)
+        if case.endswith("switch_in_combine") or case in {"switch_at_publish", "provider_back"}:
+            assert dlg._det_latest is None and dlg._live_metric_pose is None
+        else:
+            assert dlg._det_latest[1] is frame
+    finally:
+        dlg._live_running.clear()
+        release.set()
+        worker.join(3)
+
+
+def test_parallel_mesh_reset_drops_previously_published_pose(qtbot, services, monkeypatch):
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    frame = np.full((120, 200, 3), 110, np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+    old = dlg._live_swap_gen
+    dlg._publish_live_detection(
+        dlg._live_open_gen, 5, frame, object(), mesh, captured_at=10.0,
+        worker_stats={"swap_generation": old}, metric_pose=object(),
+    )
+    assert dlg._live_metric_pose is not None
+    dlg._reset_live_swap()
+    assert dlg._det_latest is None and dlg._live_mesh_latest is None
+    assert dlg._live_metric_pose is None and not dlg._live_det_wakeup_pending
+    dlg._publish_live_detection(
+        dlg._live_open_gen, 6, frame, object(), mesh, captured_at=10.04,
+        worker_stats={"swap_generation": dlg._live_swap_gen}, metric_pose=object(),
+    )
+    dlg._publish_live_detection(
+        dlg._live_open_gen, 7, frame, object(), mesh, captured_at=10.08,
+        worker_stats={"swap_generation": old}, metric_pose=object(),
+    )
+    assert dlg._det_latest[0] == 6 and dlg._live_mesh_captured_at == 10.04
+    dlg.close()
+
+
 @pytest.fixture()
 def delayed_detector(qtbot, services, tmp_path, monkeypatch):
     from imageguard.ui.widgets import live_demo_dialog as live
@@ -95,10 +274,12 @@ def test_late_mesh_dispatch_without_another_capture(delayed_detector, qtbot, bus
     qtbot.waitUntil(lambda: not dlg._live_neural_busy)
     assert dlg._live_render_input_seq == 12 and not calls
 
-    expected = publish(seq)
+    age = 0.05 if seq == 11 else 0.01
+    expected = publish(seq, age=age)
     assert len(calls) == 1
     assert all(got is want for got, want in zip(calls[0], expected, strict=True))
     assert dlg._live_neural_meta["source_seq"] == seq
+    assert dlg._live_neural_meta["source_captured_at"] == pytest.approx(100.0 - age)
     # A fast model completion also wakes this slot, without a new detection.
     dlg._on_live_det_ready(dlg._live_open_gen)
     qtbot.waitUntil(lambda: not dlg._live_neural_busy)
@@ -182,12 +363,13 @@ def test_queued_observation_during_preparation(delayed_detector, monkeypatch, qt
     assert not dlg._live_preparing_model
 
 
+@pytest.mark.parametrize("metric", [False, True])
 @pytest.mark.parametrize(
     "pasted,reset,exact_seq,expected",
     [(True, False, 8, []), (True, False, 10, [10]), (False, False, 8, [8]), (True, True, 8, [8])],
 )
 def test_pasted_sequence_blocks_rewind_but_allows_recovery(
-    qtbot, services, monkeypatch, pasted, reset, exact_seq, expected,
+    qtbot, services, monkeypatch, metric, pasted, reset, exact_seq, expected,
 ):
     monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
     dlg = LiveDemoStudioDialog(services[0])
@@ -219,6 +401,7 @@ def test_pasted_sequence_blocks_rewind_but_allows_recovery(
         now = time.perf_counter()
         dlg._cam_latest_frame, dlg._cam_frame_seq, dlg._cam_latest_at = latest, 10, now
         dlg._live_neural_result = observed
+        dlg._live_metric_pose = object() if metric else None
         dlg._det_latest = (exact_seq, observed, ((5, 5, 15, 15), 1.0, np.zeros((5, 2), np.float32)))
         dlg._live_mesh_latest = (exact_seq, observed, np.zeros((478, 2), np.float32))
         dlg._live_mesh_captured_at = now - 0.08
@@ -342,7 +525,8 @@ def test_render_cadence_keeps_only_remaining_mesh_wait(qtbot, services, monkeypa
         dlg.close()
 
 
-def test_exact_mesh_is_rendered_after_stale_camera_watermark(qtbot, services, monkeypatch):
+@pytest.mark.parametrize("metric", [False, True])
+def test_exact_mesh_is_rendered_after_stale_camera_watermark(qtbot, services, monkeypatch, metric):
     import time
 
     monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
@@ -360,6 +544,7 @@ def test_exact_mesh_is_rendered_after_stale_camera_watermark(qtbot, services, mo
         view = (0.0, 0.0, 1.0)
         now = time.perf_counter()
         dlg._live_neural_result = observed
+        dlg._live_metric_pose = object() if metric else None
         dlg._det_latest = (8, observed, det)
         dlg._live_mesh_latest = (8, observed, mesh)
         dlg._live_mesh_captured_at = now - 0.08
@@ -388,6 +573,8 @@ def test_exact_mesh_is_rendered_after_stale_camera_watermark(qtbot, services, mo
         assert dlg._live_rendered_det_seq == 8
         # Watermark never moves backwards even though the exact frame is older.
         assert dlg._live_processed_seq == 10
+        dlg._on_live_tick()
+        assert len(submitted) == 1
     finally:
         dlg.close()
 
@@ -580,6 +767,75 @@ def crop_gap(qtbot, services, monkeypatch):
     finally:
         comp.reset()
         dlg.close()
+
+
+def test_texture_clock_uses_source_capture_even_after_rejection_or_future_reply(crop_gap):
+    dlg, clock, render = crop_gap
+    first, info = render(10, source_captured_at=99.83)
+    assert first[2] and info["texture_age_ms"] == 170.0
+    clock[0] += 0.03
+    held, info = render(11, source_captured_at=100.02, generated_mesh=None)
+    assert held[2] and info["texture_age_ms"] == 200.0
+    clock[0] += 0.02
+    held, info = render(12, source_seq=15, source_captured_at=100.03)
+    assert held[2] and info["seq_gap"] == 2 and info["texture_age_ms"] == 220.0
+    assert dlg._live_swap_fresh
+    replaced, info = render(15, submit=False)
+    assert replaced[2] and info["texture_age_ms"] == 20.0
+
+
+def test_texture_clock_rejects_expired_capture_despite_recent_completion(crop_gap):
+    dlg, clock, render = crop_gap
+    output, decision = render(10, hand=True, source_captured_at=clock[0] - 1.01)
+    assert not output[2] and decision["reason"] == "stale_profile"
+    assert decision["texture_age_ms"] == 1010.0
+    assert render(11, source_captured_at=clock[0] - 0.02)[0][2]
+    assert dlg._profile_hold is None
+
+
+def test_texture_clock_frozen_frame_cannot_borrow_new_crop_timestamp(crop_gap, monkeypatch):
+    dlg, clock, render = crop_gap
+    output, decision = render(10, source_captured_at=99.15)
+    assert output[2]
+    gen = dlg._live_swap_gen
+    raw = np.zeros_like(output[0])
+    dlg._live_running.set()
+    dlg._live_render_job = (object(), gen, raw, clock[0])
+    monkeypatch.setattr(dlg, "_send_virtual_camera", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dlg, "_live_preview_throttled", lambda: True)
+    clock[0] += 0.02
+    result = _LiveRenderResult(raw, output, decision, 100.0, 20.0, frame_seq=10)
+    dlg._on_live_render_done("live-render", result, "")
+    assert decision["texture_age_ms"] == 870.0
+    assert dlg._frozen_live_frame(gen, 11, allow_guard_holds=True) is output[0]
+    clock[0] += 0.15
+    # The next crop has reached the compositor but has not been shown.
+    render(12, source_captured_at=100.12)
+    assert dlg._frozen_live_frame(gen, 12, allow_guard_holds=True) is None
+
+
+def test_texture_clock_expires_in_queue_before_virtual_camera(crop_gap, monkeypatch):
+    dlg, clock, render = crop_gap
+    output, decision = render(10, source_captured_at=99.2)
+    assert output[2]
+    raw = np.full_like(output[0], 137)
+    sent = []
+    dlg._live_running.set()
+    dlg._live_render_job = (object(), dlg._live_swap_gen, raw, clock[0])
+    monkeypatch.setattr(dlg, "_live_preview_throttled", lambda: True)
+    monkeypatch.setattr(dlg.chk_virtual_cam, "isChecked", lambda: True)
+    dlg._vcam = SimpleNamespace(submit=lambda frame, *, waiting: sent.append((frame, waiting)))
+    try:
+        clock[0] += 0.21
+        result = _LiveRenderResult(raw, output, decision, 100.0, 210.0, frame_seq=10)
+        dlg._on_live_render_done("live-render", result, "")
+        assert not dlg._live_swap_ready and dlg._last_pasted_seq == -1
+        assert decision["reason"] == "expired_render" and decision["texture_age_ms"] == 1010.0
+        assert len(sent) == 1 and sent[0][1]
+        assert not np.shares_memory(sent[0][0], raw)
+        assert not np.shares_memory(sent[0][0], output[0])
+    finally:
+        dlg._vcam = None
 
 
 @pytest.mark.parametrize("missing", [
@@ -895,6 +1151,131 @@ def test_guard_hold_sends_frozen_swapped_frame_and_expires_at_250ms(
         assert result.decision["hold_frozen"] is True
         assert dlg._live_swap_ready is False
     finally:
+        dlg.close()
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_texture_clock_slow_preview_cannot_republish_after_marker_eviction(crop_gap, monkeypatch, expired):
+    from threading import Event
+
+    from imageguard.ui.widgets.live_demo_dialog import _LivePreview
+
+    dlg, clock, render = crop_gap
+    output, decision = render(10, source_captured_at=99.1 if expired else 99.9)
+    assert output[2]
+    raw = np.zeros_like(output[0])
+    gen = dlg._live_swap_gen
+    sent, displayed, started = [], [], []
+    dlg._live_running.set()
+    monkeypatch.setattr(dlg, "_send_virtual_camera", lambda frame, **kw: sent.append(frame))
+    monkeypatch.setattr(dlg, "_live_preview_throttled", lambda: False)
+    monkeypatch.setattr(dlg, "isMinimized", lambda: True)
+    monkeypatch.setattr(dlg, "_start_live_preview_job", lambda result, meta: started.append(result.frame_seq))
+    present = dlg._present_live_frame_impl
+
+    def show(*args, **kwargs):
+        displayed.append(True)
+        return present(*args, **kwargs)
+
+    monkeypatch.setattr(dlg, "_present_live_frame_impl", show)
+    first = _LiveRenderResult(raw, output, decision, clock[0], 1.0, frame_seq=10)
+    dlg._live_render_job = (object(), gen, raw, clock[0])
+    dlg._on_live_render_done("live-render", first, "")
+    dlg._live_preview_job = SimpleNamespace(cancelled=Event()), gen, 17
+    for seq in range(11, 20):
+        clock[0] += 0.04
+        other = _LiveRenderResult(
+            raw, (np.full_like(raw, seq), "", True), {"texture_origin": clock[0] - 0.03},
+            clock[0], 1.0, frame_seq=seq,
+        )
+        dlg._live_render_job = (object(), gen, raw, clock[0])
+        dlg._on_live_render_done("live-render", other, "")
+    assert len(sent) == 10 and not any(image is output[0] for image in dlg._live_vcam_early_sent)
+    dlg._on_live_preview_done("live-preview:17", (gen, first, _LivePreview(None)), "")
+    assert len(sent) == 10 and sent[-1] is dlg._last_pasted_frame
+    assert len(displayed) == int(not expired)
+    assert started == [10, 19] and dlg._last_pasted_seq == 19
+
+
+@pytest.mark.parametrize("change", [
+    "same", "bounds", "dpr", "hud", "old_hud", "telemetry", "label", "other", "expired", "reset",
+])
+def test_frozen_preview_reuses_only_the_same_displayed_paste(
+    qtbot, services, monkeypatch, change,
+):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    clock = [20.0]
+    monkeypatch.setattr(live, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    raw = np.zeros((48, 64, 3), np.uint8)
+    paste = np.full_like(raw, 92)
+    sent, jobs = [], []
+    monkeypatch.setattr(dlg, "_send_virtual_camera", lambda img, **kw: sent.append((img, kw)))
+    monkeypatch.setattr(dlg, "_maybe_kick_next_live_tick", lambda: None)
+    monkeypatch.setattr(dlg, "_live_preview_throttled", lambda: False)
+    monkeypatch.setattr(dlg, "_live_preview_bounds", lambda: (320, 240))
+    monkeypatch.setattr(dlg._live_preview_pool, "start", jobs.append)
+    dlg.chk_hud.setChecked(False)
+    dlg._live_tick_count = 2
+    gen = dlg._live_swap_gen
+    dlg._live_comp_texture = gen, 10, 19.9
+    try:
+        first = _LiveRenderResult(
+            raw, (paste, "", True), {"texture_origin": 19.9}, 20.0, 1.0, frame_seq=10,
+        )
+        dlg._live_render_job = object(), gen, raw, 20.0
+        dlg._on_live_render_done("live-render", first, "")
+        assert len(jobs) == 1
+        preview = dlg._build_live_preview(
+            raw, paste, bounds=(320, 240), tag="status" if change == "old_hud" else "",
+            face=None, fps=30.0, refresh_telemetry=False,
+            last_telemetry=(0., 0., 0., ""), pixel_ratio=1.0,
+        )
+        token = dlg._live_preview_job[2]
+        dlg._on_live_preview_done(f"live-preview:{token}", (gen, first, preview), "")
+        assert not dlg.lbl_live.pixmap().isNull()
+        key = dlg.lbl_live.pixmap().cacheKey()
+        if change == "bounds":
+            monkeypatch.setattr(dlg, "_live_preview_bounds", lambda: (280, 210))
+        elif change == "dpr":
+            monkeypatch.setattr(dlg, "isVisible", lambda: True)
+            monkeypatch.setattr(dlg.lbl_live, "devicePixelRatioF", lambda: 1.5)
+        elif change == "hud":
+            dlg.chk_hud.setChecked(True)
+        elif change == "telemetry":
+            dlg._live_tick_count = 6
+        elif change == "label":
+            dlg.lbl_live.setText("waiting")
+        elif change == "other":
+            dlg._last_pasted_frame = paste.copy()
+        elif change == "reset":
+            dlg._reset_live_swap()
+            gen = dlg._live_swap_gen
+            dlg._last_pasted_frame = paste
+            dlg._last_pasted_gen, dlg._last_pasted_at = gen, 20.0
+            dlg._live_comp_texture = gen, 10, 19.9
+
+        clock[0] += 0.26 if change == "expired" else 0.04
+        held = _LiveRenderResult(
+            raw, (raw, "holding", False), {"compositor_state": "held"}, 20.0, 1.0, frame_seq=11,
+        )
+        dlg._live_render_job = object(), gen, raw, 20.0
+        dlg._on_live_render_done("live-render", held, "")
+        assert len(sent) == 2
+        assert sent[-1][0] is (raw if change == "expired" else dlg._last_pasted_frame)
+        assert dlg._last_pasted_at == 20.0
+        if change == "same":
+            assert len(jobs) == 1 and dlg._live_preview_job is None
+            assert dlg.lbl_live.pixmap().cacheKey() == key
+            assert dlg.lbl_warning.text() == "holding"
+            assert not dlg._live_vcam_early_sent
+        else:
+            assert len(jobs) == 2
+    finally:
+        dlg._live_preview_job = None
         dlg.close()
 
 

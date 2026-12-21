@@ -199,6 +199,26 @@ _SCREEN_SHORT = (
 )
 
 
+def _texture_origin(meta: dict[str, Any]) -> float | None:
+    """Use the timestamp of the camera frame that entered the generator."""
+    finished = meta.get("inference_finished_at")
+    captured = meta.get("source_captured_at")
+    if (
+        isinstance(captured, (int, float)) and math.isfinite(captured) and captured > 0.0
+        and (not isinstance(finished, (int, float)) or captured <= finished)
+    ):
+        return captured
+    # Older packets without an acquisition timestamp only provide a lower bound.
+    return finished if isinstance(finished, (int, float)) and math.isfinite(finished) else None
+
+
+def _refresh_texture_age(decision: dict[str, Any], now: float) -> None:
+    """A queued preview owns its clock even after the next crop is installed."""
+    origin = decision.get("texture_origin")
+    if isinstance(origin, (int, float)):
+        decision["texture_age_ms"] = round((now - origin) * 1000.0, 1)
+
+
 def _complete_live_3d_crop(meta: dict[str, Any]) -> bool:
     """Reject incomplete source or generated geometry before replacing the live patch."""
     from imageguard.evaluation.tracker_compositor import LIVE_MOTION_SIZE
@@ -242,6 +262,10 @@ class _LiveProfileGuard:
     use_late_mesh: bool = True
     guard_extreme_turn: bool = True
     hard_max_age_s: float = 1.0
+
+    def expired_in_queue(self, decision: dict[str, Any], now: float) -> bool:
+        origin = decision.get("texture_origin")
+        return self.enabled and origin is not None and now - origin >= self.hard_max_age_s
 
     def extreme_turn(self, points: np.ndarray) -> bool:
         """A profile can lose 3D tracking before the normal crop timeout."""
@@ -288,6 +312,7 @@ class _LivePreview:
     telemetry_ms: float = 0.0
     image_ms: float = 0.0
     decision: dict[str, Any] | None = None
+    plain_view: tuple[tuple[int, int], float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,6 +510,19 @@ _CAMERA_LABEL_ROLE = Qt.ItemDataRole.UserRole + 1
 def _is_virtual_camera_name(name: str) -> bool:
     lower = str(name or "").strip().lower()
     return ("obs" in lower and "virtual" in lower) or "virtual camera" in lower
+
+
+def _pair_timing(path: str | Path | None) -> str:
+    if not path:
+        return ""
+    try:
+        with Image.open(path) as image:
+            info = json.loads(image.info["ImageGuard.PairInfo"])
+        gap = int(info["completion_gap_ms"])
+        mode = {"parallel": "song song", "sequential": "tuần tự"}[info["mode"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return f"Thu {mode} · Hai lượt đọc hoàn tất cách nhau {gap} ms trên máy. "
 
 
 def _physical_camera_count() -> int:
@@ -805,6 +843,9 @@ class LiveDemoStudioDialog(QDialog):
         self._live_render_job: tuple[_StudioWorker, int, np.ndarray, float] | None = None
         self._live_preview_job: tuple[_StudioWorker, int, int] | None = None
         self._live_preview_pending: tuple[int, _LiveRenderResult, dict[str, Any]] | None = None
+        self._live_plain_preview: tuple[
+            weakref.ReferenceType[np.ndarray], tuple[tuple[int, int], float], int,
+        ] | None = None
         self._live_preview_seq = 0
         self._live_render_input_seq = -1
         self._closed = False
@@ -909,6 +950,7 @@ class LiveDemoStudioDialog(QDialog):
         self._live_apply_ewma_ms = 0.0
         self._last_pasted_frame: np.ndarray | None = None
         self._last_pasted_at = 0.0
+        self._last_pasted_texture_origin: float | None = None
         self._last_pasted_gen = -1
         self._last_pasted_seq = -1
         self._det_active_seq = -1
@@ -1004,7 +1046,7 @@ class LiveDemoStudioDialog(QDialog):
 
         # Hàng 1: chọn camera + live + dual camera
         cam_row = QHBoxLayout()
-        cam_row.addWidget(QLabel("Thiết bị Camera:"))
+        cam_row.addWidget(QLabel("Camera chính"))
         self.cmb_camera = QComboBox()
         self.cmb_camera.setToolTip(
             "Chọn webcam tích hợp hoặc camera USB. Khi đang chạy, Studio sẽ chuyển "
@@ -1022,19 +1064,60 @@ class LiveDemoStudioDialog(QDialog):
         self.btn_live.setToolTip("Phím tắt: F8")
         self.btn_live.clicked.connect(self._toggle_live)
         cam_row.addWidget(self.btn_live)
+        from PySide6.QtWidgets import QMenu
+
+        self.btn_comparison = QPushButton("Trình diễn gốc / ghép")
+        self.btn_comparison.setStyleSheet(
+            "QPushButton {background:#174873;color:white;font-weight:600;"
+            "border-radius:6px;padding:7px 22px 7px 12px;} QPushButton:hover{background:#226298;}"
+        )
+        menu = QMenu(self.btn_comparison)
+        self.act_compare_pair = menu.addAction("Hai camera  ·  USB gốc + laptop ghép mặt")
+        self.act_compare_pair.triggered.connect(lambda: self._open_pair_monitor(demo="pair"))
+        self.act_compare_single = menu.addAction("Một camera  ·  USB gốc + bản ghép cùng khung")
+        self.act_compare_single.triggered.connect(lambda: self._open_pair_monitor(demo="single"))
+        self.btn_comparison.setMenu(menu)
+        cam_row.addWidget(self.btn_comparison)
+        root.addLayout(cam_row)
+
+        pair_row = QHBoxLayout()
+        pair_row.addWidget(QLabel("Camera phụ"))
+        self.cmb_secondary = QComboBox()
+        self.cmb_secondary.setAccessibleName("Camera phụ để đối chiếu")
+        self.cmb_secondary.setToolTip(
+            "Chọn nguồn thứ hai cho ảnh bên phải. F10 chỉ thay mặt trên ảnh này. "
+            "Nếu vừa cắm USB, nhấn Dò thiết bị."
+        )
+        pair_row.addWidget(self.cmb_secondary, 1)
 
         self.btn_dual_demo = QPushButton(strings.LIVE_DEMO_DUAL_BTN)
+        self.btn_dual_demo.setToolTip(
+            "Hướng webcam và camera USB về cùng một người. Mỗi lần bấm sẽ chụp "
+            "một cặp ảnh và đối chiếu danh tính, biểu cảm cùng dấu hiệu từng nguồn. "
+            "Không cần chọn ảnh ghép. Chớp mắt hoặc lệch thời điểm thu có thể làm "
+            "thay đổi EAR và MAR. ArcFace đo độ giống khuôn mặt, không phải xác suất giả mạo."
+        )
         self.btn_dual_demo.clicked.connect(self.run_dual_camera_capture)
-        cam_row.addWidget(self.btn_dual_demo)
+        pair_row.addWidget(self.btn_dual_demo)
+
+        self._pair_monitor = None
+        self.btn_pair_live = QPushButton("Quét liên tục 2 camera")
+        self.btn_pair_live.setToolTip(
+            "Mở hai nguồn đã chọn, liên tục lấy cặp ảnh mới và sàng lọc Deepfake. "
+            "Dừng phiên xem trực tiếp hiện tại. Không ghi hình hoặc phát sang OBS."
+        )
+        self.btn_pair_live.clicked.connect(self._open_pair_monitor)
+        pair_row.addWidget(self.btn_pair_live)
 
         self.btn_cross_cam_demo = QPushButton(strings.LIVE_DEMO_CROSS_CAM_BTN)
         self.btn_cross_cam_demo.setToolTip(
-            "Phím tắt: F10 — chụp đồng bộ 2 camera, tráo mặt Camera phụ rồi "
+            "Phím tắt: F10 — chụp hai nguồn, tráo mặt Camera phụ rồi "
             "đối chiếu danh tính ArcFace + Physics CFA/SRM."
         )
         self.btn_cross_cam_demo.clicked.connect(self.run_cross_camera_tamper_demo)
-        cam_row.addWidget(self.btn_cross_cam_demo)
-        root.addLayout(cam_row)
+        pair_row.addWidget(self.btn_cross_cam_demo)
+        root.addLayout(pair_row)
+        self._refresh_secondary()
 
         # Hàng 2: cấu hình Face-Swap trực tiếp + preview mặt nguồn + HUD
         swap_row = QHBoxLayout()
@@ -1605,7 +1688,7 @@ class LiveDemoStudioDialog(QDialog):
     def _populate_initial_cameras(self) -> None:
         self.cmb_camera.clear()
         names = friendly_camera_names()
-        indices = list(range(max(2, len(names))))[:4]
+        indices = list(range(len(names) or 2))
         for idx in indices:
             self.cmb_camera.addItem(format_camera_label(idx, names), idx)
         # Khôi phục lựa chọn đã lưu; fallback tử tế nếu thiết bị vắng mặt.
@@ -1629,7 +1712,53 @@ class LiveDemoStudioDialog(QDialog):
         data = self.cmb_camera.currentData()
         return int(data) if isinstance(data, int) else 0
 
+    def _refresh_secondary(self, *, no_devices: bool = False) -> None:
+        previous = self.cmb_secondary.currentData()
+        self.cmb_secondary.clear()
+        main = self.cmb_camera
+        label = main.currentData(_CAMERA_LABEL_ROLE) or main.currentText()
+        if no_devices:
+            hint = "Chưa mở được camera. Kiểm tra kết nối rồi dò lại."
+        elif _is_virtual_camera_name(label):
+            hint = "Chọn camera chính vật lý để đối chiếu."
+        else:
+            hint = "Cắm thêm camera USB rồi nhấn Dò thiết bị."
+            for pos in range(main.count()):
+                idx = main.itemData(pos)
+                name = main.itemData(pos, _CAMERA_LABEL_ROLE) or main.itemText(pos)
+                if idx != main.currentData() and not _is_virtual_camera_name(name):
+                    self.cmb_secondary.addItem(name, idx)
+        if not self.cmb_secondary.count():
+            self.cmb_secondary.addItem(hint, None)
+        elif previous is not None:
+            self.cmb_secondary.setCurrentIndex(max(0, self.cmb_secondary.findData(previous)))
+        self._enable_pair_controls(self._worker is None)
+
+    def _enable_pair_controls(self, idle: bool) -> None:
+        enabled = idle and self.cmb_secondary.currentData() is not None
+        self.btn_comparison.setEnabled(idle)
+        self.act_compare_pair.setEnabled(enabled)
+        for control in (
+            self.cmb_secondary, self.btn_dual_demo, self.btn_pair_live, self.btn_cross_cam_demo
+        ):
+            control.setEnabled(enabled)
+
+    def _selected_pair(self) -> tuple[int, int] | None:
+        primary = self._current_camera_index()
+        secondary = self.cmb_secondary.currentData()
+        if not isinstance(secondary, int) or secondary == primary:
+            self._show_error("Cần hai camera khác nhau. Cắm camera USB và nhấn Dò thiết bị.")
+            return None
+        names = friendly_camera_names()
+        main_label = self.cmb_camera.currentData(_CAMERA_LABEL_ROLE) or self.cmb_camera.currentText()
+        for idx, label in ((primary, main_label), (secondary, self.cmb_secondary.currentText())):
+            if (names and idx >= len(names)) or label != format_camera_label(idx, names):
+                self._show_error("Danh sách camera đã thay đổi. Nhấn Dò thiết bị và chọn lại.")
+                return None
+        return primary, secondary
+
     def _on_camera_changed(self, *_args) -> None:
+        self._refresh_secondary()
         idx = self._current_camera_index()
         save_preferred_camera(idx)
         resume = self._live_running.is_set() or self._pending_camera_index is not None
@@ -1892,6 +2021,7 @@ class LiveDemoStudioDialog(QDialog):
             # completion chạy; chỉ bật cờ cancelled để bỏ kết quả cũ.
             self._live_preview_job[0].cancelled.set()
         self._live_preview_pending = None
+        self._live_plain_preview = None
         self._live_render_input_seq = -1
         self._sync_timer.stop()
         self._sync_until = 0.0
@@ -1901,6 +2031,7 @@ class LiveDemoStudioDialog(QDialog):
         self._live_apply_ewma_ms = 0.0
         self._last_pasted_frame = None
         self._last_pasted_at = 0.0
+        self._last_pasted_texture_origin = None
         self._last_pasted_gen = -1
         self._last_pasted_seq = -1
         self._live_mesh_wait_until = 0.0
@@ -1927,6 +2058,17 @@ class LiveDemoStudioDialog(QDialog):
             self._live_model_failure = ""
             self._live_swap_fresh = False
             self._live_swap_ready = False
+        # A detector that published just before the reset may have cached
+        # anchors from the previous provider. Do not erase a newer result.
+        with self._det_lock:
+            if getattr(self, "_det_worker_stats", {}).get("swap_generation") != self._live_swap_gen:
+                self._det_latest = None
+                self._live_mesh_latest = None
+                self._live_metric_pose = None
+                self._live_mesh_depth = None
+                self._live_mesh_view = None
+                self._live_mesh_captured_at = 0.0
+                self._live_det_wakeup_pending = False
         # The in-flight render keeps its own compositor until it finishes.
         self._live_comp = None
         self._live_comp_view = None
@@ -2759,12 +2901,12 @@ class LiveDemoStudioDialog(QDialog):
         if not self._live_hand_blocks_model or self._live_neural_result is None:
             return False
         # A rejected reply must not restart the pause for an older face.
-        texture_gen, _, finished_at = self._live_comp_texture
+        texture_gen, _, origin = self._live_comp_texture
         if texture_gen != self._live_swap_gen:
-            finished_at = self._live_neural_meta.get("inference_finished_at")
+            origin = _texture_origin(self._live_neural_meta)
         return (
-            isinstance(finished_at, (int, float))
-            and time.perf_counter() - float(finished_at) < _live_hand_pause_max_s()
+            origin is not None
+            and time.perf_counter() - origin < _live_hand_pause_max_s()
         )
 
     def _schedule_live_neural_swap(
@@ -2949,6 +3091,9 @@ class LiveDemoStudioDialog(QDialog):
                     swapped_out, meta_out = model_process.swap_full(snap, face_detection)
                 if swapped_out is not None:
                     meta_out["source_seq"] = snap_seq
+                    # The selected detection and timestamp were published together
+                    # under _det_lock. The camera can advance during the swap.
+                    meta_out["source_captured_at"] = mesh_captured_at
                     meta_out["inference_finished_at"] = time.perf_counter()
                 if swapped_out is not None and new_pts is None and meta_out.get("landmarks"):
                     new_pts = np.asarray(meta_out["landmarks"], dtype=np.float32)
@@ -3220,12 +3365,12 @@ class LiveDemoStudioDialog(QDialog):
             if fresh and waiting and hold is not None:
                 # A result can predate the turn, or sit pending through a long
                 # tracking gap. A frontal mesh at recovery cannot date the crop.
-                finished = meta.get("inference_finished_at")
+                origin = _texture_origin(meta)
                 if not isinstance(src_seq, int) or src_seq < hold[1] or (
                     mesh_current and mesh is not None and meta.get("mesh_depth") is not None
                     and frame_seq - src_seq > self._profile_guard.max_untracked_frames
-                    and isinstance(finished, (int, float))
-                    and time.perf_counter() - finished >= self._profile_guard.max_reuse_s
+                    and origin is not None
+                    and time.perf_counter() - origin >= self._profile_guard.max_reuse_s
                 ):
                     fresh = False
             if fresh and require_3d and not _complete_live_3d_crop(meta):
@@ -3265,7 +3410,7 @@ class LiveDemoStudioDialog(QDialog):
                     mesh_view=meta.get("mesh_view"),
                     mesh_depth=meta.get("mesh_depth"),
                 )
-                self._live_comp_texture = generation, src_seq, meta.get("inference_finished_at")
+                self._live_comp_texture = generation, src_seq, _texture_origin(meta)
                 self._live_gap_generation = -1
                 direct = (
                     src_seq == frame_seq and frame_seq >= 0 and mesh_current and not hand_covering_face
@@ -3282,7 +3427,7 @@ class LiveDemoStudioDialog(QDialog):
                 waiting = False
             # Retire the actual displayed crop, not an inference result that
             # belongs to a future camera frame. Re-enter only after comp.update.
-            texture_generation, src_seq, fin = self._live_comp_texture
+            texture_generation, src_seq, origin = self._live_comp_texture
             gap = require_3d and (
                 self._live_gap_generation == generation
                 or (
@@ -3330,8 +3475,8 @@ class LiveDemoStudioDialog(QDialog):
                         }
                     # Bàn tay che kính/mặt: không drop cả khung về camera raw nhòe;
                     # tiếp tục ghép texture sạch bằng 5 điểm + preserve_hand phủ tay.
-            if texture_generation == generation and isinstance(fin, (int, float)):
-                age = time.perf_counter() - fin
+            if texture_generation == generation and origin is not None:
+                age = time.perf_counter() - origin
                 frame_gap = frame_seq - src_seq if isinstance(src_seq, int) and frame_seq >= 0 else None
                 # After an obstruction the current view can be frontal again
                 # while the active texture still predates mesh recovery.
@@ -3431,8 +3576,9 @@ class LiveDemoStudioDialog(QDialog):
         if texture_generation == generation:
             if isinstance(src_seq, int) and frame_seq >= 0:
                 decision["seq_gap"] = frame_seq - src_seq
-            if isinstance(fin, (int, float)):
-                decision["texture_age_ms"] = round((time.perf_counter() - fin) * 1000.0, 1)
+            if origin is not None:
+                decision["texture_origin"] = origin
+                _refresh_texture_age(decision, time.perf_counter())
         return (shown, err, state == "pasted"), decision
 
     def _submit_live_render(
@@ -3623,6 +3769,7 @@ class LiveDemoStudioDialog(QDialog):
         if bounds is None:
             return _LivePreview(None)
         cls = LiveDemoStudioDialog
+        plain_view = None if tag else (bounds, pixel_ratio)
         tele_start = time.perf_counter()
         telemetry = cls._measure_live_telemetry(raw_frame) if refresh_telemetry else None
         telemetry_ms = (time.perf_counter() - tele_start) * 1000.0
@@ -3653,6 +3800,7 @@ class LiveDemoStudioDialog(QDialog):
             image.setDevicePixelRatio(pixel_ratio)
         return _LivePreview(
             image, telemetry, telemetry_ms, (time.perf_counter() - image_start) * 1000.0,
+            plain_view=plain_view,
         )
 
     def _discard_live_preview(self) -> None:
@@ -3666,6 +3814,23 @@ class LiveDemoStudioDialog(QDialog):
         self, result: _LiveRenderResult, meta: dict[str, Any],
     ) -> None:
         generation = self._live_swap_gen
+        # Only skip drawing a held paste already on this label. A pending
+        # preview may have waited behind another image, or outlived the hold.
+        shown = self._live_plain_preview
+        if (
+            shown is not None and not result.output[2] and result.decision.get("hold_frozen")
+            and not meta["tag"] and not meta["refresh_telemetry"]
+            and shown[0]() is result.output[0]
+            and shown[1] == (meta["bounds"], meta["pixel_ratio"])
+            and shown[2] == self.lbl_live.pixmap().cacheKey()
+            and result.output[0] is self._frozen_live_frame(
+                generation, self._live_processed_seq, allow_guard_holds=True,
+            )
+        ):
+            # OBS has already received this frame. Consume its marker and
+            # refresh the warning banner without converting pixels again.
+            self._present_live_frame(result.raw, result.output, result.started_at, _LivePreview(None))
+            return
         self._live_preview_seq += 1
         token = self._live_preview_seq
 
@@ -3719,9 +3884,16 @@ class LiveDemoStudioDialog(QDialog):
                         build_ms if prev_preview <= 0.0
                         else 0.7 * prev_preview + 0.3 * build_ms
                     )
-                    if not result.decision.get("hold_frozen") or result.output[0] is self._frozen_live_frame(
-                        generation, self._live_processed_seq, allow_guard_holds=True,
+                    now = time.perf_counter()
+                    expired = result.output[2] and self._profile_guard.expired_in_queue(result.decision, now)
+                    if not expired and (
+                        not result.decision.get("hold_frozen")
+                        or result.output[0] is self._frozen_live_frame(
+                            generation, self._live_processed_seq, allow_guard_holds=True,
+                        )
                     ):
+                        if result.output[2]:
+                            _refresh_texture_age(result.decision, now)
                         if preview.telemetry is not None:
                             preview = replace(preview, decision=result.decision)
                         self._present_live_frame(
@@ -3773,10 +3945,20 @@ class LiveDemoStudioDialog(QDialog):
             self._maybe_kick_next_live_tick()
             return
         if result.output[2]:
-            self._last_pasted_frame = result.output[0]
-            self._last_pasted_at = time.perf_counter()
-            self._last_pasted_gen = self._live_swap_gen
-            self._last_pasted_seq = max(self._last_pasted_seq, result.frame_seq)
+            now = time.perf_counter()
+            _refresh_texture_age(result.decision, now)
+            origin = result.decision.get("texture_origin")
+            if self._profile_guard.expired_in_queue(result.decision, now):
+                # Composition and the Qt queue can outlast the crop. Follow the
+                # existing waiting-frame path without marking this capture shown.
+                result.decision.update(compositor_state="held", reason="expired_render")
+                result = replace(result, output=(result.raw, "Đang căn mặt theo camera…", False))
+            else:
+                self._last_pasted_frame = result.output[0]
+                self._last_pasted_at = now
+                self._last_pasted_texture_origin = origin
+                self._last_pasted_gen = self._live_swap_gen
+                self._last_pasted_seq = max(self._last_pasted_seq, result.frame_seq)
         # Snapshot preview inputs for THIS frame before the next tick mutates state.
         bounds = self._live_preview_bounds()
         tag = self._live_preview_tag() if bounds and self.chk_hud.isChecked() else ""
@@ -3863,12 +4045,17 @@ class LiveDemoStudioDialog(QDialog):
                 return None
             if self._lens_hold is not None and self._lens_hold[0] == generation:
                 return None
-        tex_gen, src_seq, fin = self._live_comp_texture
+        # A held render may already have installed a newer crop. It cannot
+        # renew the age of the previous image still on screen.
+        pasted_origin = self._last_pasted_texture_origin
+        if pasted_origin is not None and now - pasted_origin >= self._profile_guard.hard_max_age_s:
+            return None
+        tex_gen, src_seq, origin = self._live_comp_texture
         if tex_gen != generation:
             return None
-        if isinstance(fin, (int, float)):
-            age = now - fin
-            if age > self._profile_guard.hard_max_age_s:
+        if origin is not None:
+            age = now - origin
+            if age >= self._profile_guard.hard_max_age_s:
                 return None
             if not allow_guard_holds:
                 guard_view = (
@@ -3941,6 +4128,9 @@ class LiveDemoStudioDialog(QDialog):
 
     def _det_worker(self, gen: int) -> None:
         """Run the selected detector off the Qt thread and publish frame-tagged results."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from imageguard.evaluation.insight_tracker import StudioPoseTracker
         from imageguard.evaluation.live_3d_frame import foreground_region_overlap
         from imageguard.evaluation.tracker_compositor import (
             correct_stale_pose_transform,
@@ -3961,46 +4151,23 @@ class LiveDemoStudioDialog(QDialog):
         last_anchor_frame: np.ndarray | None = None
         last_anchor_det: tuple[FaceBox, float, np.ndarray] | None = None
         frames_since_yunet = 0
-        onnx_pose_tracker = None
-        onnx_pose_attempted = False
-
-        def ensure_onnx_pose_tracker():
-            nonlocal onnx_pose_tracker, onnx_pose_attempted
-            if onnx_pose_tracker is not None or onnx_pose_attempted:
-                return onnx_pose_tracker
-            onnx_pose_attempted = True
-            if os.environ.get("IMAGEGUARD_LIVE_ONNX_TRACKER", "1") == "0":
-                return None
-            try:
-                from imageguard.evaluation.face_3dmm import (
-                    Onnx3DModels,
-                    Unified3DTracker,
-                )
-
-                models = Onnx3DModels.discover()
-                if {"scrfd", "1k3d68", "2d106det"} <= set(models.sessions):
-                    onnx_pose_tracker = Unified3DTracker(
-                        models=models,
-                        use_insightface=True,
-                        allow_mediapipe_fallback=False,
-                    )
-                else:
-                    models.close()
-            except Exception:  # optional ONNX pose must not break Studio
-                logging.getLogger(__name__).debug(
-                    "Optional ONNX pose tracker unavailable", exc_info=True
-                )
-                onnx_pose_tracker = None
-            return onnx_pose_tracker
+        onnx_pose_tracker = StudioPoseTracker()
+        mesh_pool: ThreadPoolExecutor | None = None
+        # Opt in for comparisons. Faster detections can starve rendering
+        # when the machine is already saturated.
+        parallel_mesh = os.getenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "0") == "1"
 
         if metric_pose_enabled():
-            ensure_onnx_pose_tracker()
+            onnx_pose_tracker.ensure()
 
-        def matched_mesh(image: np.ndarray, box: FaceBox):
+        def current_camera() -> bool:
+            return self._live_running.is_set() and gen == self._live_open_gen
+
+        def matched_mesh(image: np.ndarray, box: FaceBox, stamp: float):
             nonlocal mesh_failed, mesh_errors
             try:
-                if captured_at > 0 and math.isfinite(captured_at):
-                    result = tracker.detect(image, foreground=box, timestamp_ms=round(captured_at * 1000))
+                if stamp > 0 and math.isfinite(stamp):
+                    result = tracker.detect(image, foreground=box, timestamp_ms=round(stamp * 1000))
                 else:
                     result = tracker.detect(image, foreground=box)
                 mesh_errors = 0
@@ -4019,6 +4186,19 @@ class LiveDemoStudioDialog(QDialog):
                     "MediaPipe tracker frame failed", exc_info=True
                 )
                 return None, "error"
+
+        def measure_mesh(image: np.ndarray, box: FaceBox, stamp: float):
+            start = time.perf_counter()
+            result, status = matched_mesh(image, box, stamp)
+            return result, status, (time.perf_counter() - start) * 1000.0
+
+        def measure_pose(image: np.ndarray, box: FaceBox):
+            start = time.perf_counter()
+            try:
+                obs = onnx_pose_tracker.detect_observation(image, foreground=box)
+            except Exception:  # noqa: BLE001 - keep dense pose on ONNX failure
+                obs = None
+            return obs, (time.perf_counter() - start) * 1000.0
 
         try:
             while self._live_running.is_set() and gen == self._live_open_gen:
@@ -4049,9 +4229,12 @@ class LiveDemoStudioDialog(QDialog):
                     and last_anchor_frame is not None
                     and frames_since_yunet + 1 < yunet_stride
                 )
-                self._det_active_seq = seq
-                self._det_active_started = _det_t0
-                self._det_active_yunet = not will_track_anchors
+                with self._det_lock:
+                    if not current_camera():
+                        break
+                    self._det_active_seq = seq
+                    self._det_active_started = _det_t0
+                    self._det_active_yunet = not will_track_anchors
                 # Adaptive YuNet stride: khung xen kẽ theo dõi chính anchor YuNet
                 # của lần detect trước bằng optical-flow (vẫn semantics YuNet, không
                 # dùng mesh_anchors); flow fail → chạy YuNet ngay trong khung đó.
@@ -4119,7 +4302,15 @@ class LiveDemoStudioDialog(QDialog):
                                     last_anchor_det = None
                         else:
                             foreground_mismatches = 0
-                _mesh_t0 = time.perf_counter()
+                if not current_camera():
+                    break
+                pose_generation = self._live_swap_gen
+                use_metric_pose = metric_pose_enabled()
+                if use_metric_pose:
+                    onnx_pose_tracker.ensure()
+                onnx_obs = None
+                onnx_pose_ms = 0.0
+                mesh_job = None
                 mesh_requested = self._live_mesh_requested
                 mesh_status = "failed" if mesh_failed else "off"
                 if mesh_requested and not mesh_failed:
@@ -4128,6 +4319,8 @@ class LiveDemoStudioDialog(QDialog):
                         # trong worker thread (starvation/deadlock evidence ở trên).
                         # Trong lúc prewarm chưa xong thì rơi xuống YuNet fallback.
                         with self._mesh_prewarm_lock:
+                            if not current_camera():
+                                break
                             if self._mesh_prewarmed_video is not None:
                                 tracker = self._mesh_prewarmed_video
                                 self._mesh_prewarmed_video = None
@@ -4138,8 +4331,36 @@ class LiveDemoStudioDialog(QDialog):
                     elif det is None:
                         mesh_status = "no_face"
                     else:
-                        mesh_result, mesh_status = matched_mesh(frame, det[0])
-                mesh_ms = (time.perf_counter() - _mesh_t0) * 1000.0
+                        # Graphs stay on their owner thread. Only the dense
+                        # read can overlap, and never across two captures.
+                        if (
+                            parallel_mesh and use_metric_pose and onnx_pose_tracker.ready
+                            and onnx_pose_tracker.graph_count == 3
+                        ):
+                            try:
+                                if mesh_pool is None:
+                                    mesh_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LiveDense")
+                                mesh_job = mesh_pool.submit(measure_mesh, frame, det[0], captured_at)
+                            except (RuntimeError, OSError):
+                                # submit may enqueue work before thread creation fails.
+                                if mesh_pool is not None:
+                                    mesh_pool.shutdown(wait=True, cancel_futures=True)
+                                    mesh_pool = None
+                                parallel_mesh = False
+                        if mesh_job is None:
+                            mesh_result, mesh_status, mesh_ms = measure_mesh(frame, det[0], captured_at)
+                        else:
+                            onnx_obs, onnx_pose_ms = measure_pose(frame, det[0])
+                            mesh_result, mesh_status, mesh_ms = mesh_job.result()
+                            # A provider can switch away and back while the
+                            # dense read is still in progress.
+                            if (
+                                self._live_swap_gen != pose_generation
+                                or os.getenv("IMAGEGUARD_SWAP_PROVIDER", "").strip().lower() != "cuda"
+                            ):
+                                onnx_obs = None
+                if not current_camera():
+                    break
                 if det is not None:
                     foreground = det[0]
                     lost_face_frames = 0
@@ -4159,19 +4380,12 @@ class LiveDemoStudioDialog(QDialog):
                             lost_face_frames = 0
                 pose = None
                 pose_source = "yunet"
-                use_metric_pose = metric_pose_enabled()
-                if use_metric_pose:
-                    ensure_onnx_pose_tracker()
-                if use_metric_pose and mesh_result is not None and det is not None:
+                if use_metric_pose and mesh_result is not None and det is not None and metric_pose_enabled():
                     dense_observation = getattr(tracker, "observation_3d", None)
                     used_onnx_pose = False
-                    if onnx_pose_tracker is not None:
-                        try:
-                            onnx_obs = onnx_pose_tracker.detect_observation(
-                                frame, foreground=foreground
-                            )
-                        except Exception:  # noqa: BLE001 - keep dense pose on ONNX failure
-                            onnx_obs = None
+                    if onnx_pose_tracker.ready:
+                        if mesh_job is None:
+                            onnx_obs, onnx_pose_ms = measure_pose(frame, det[0])
                         if onnx_obs is not None:
                             try:
                                 from imageguard.evaluation.face_3dmm import (
@@ -4203,9 +4417,11 @@ class LiveDemoStudioDialog(QDialog):
                 # Telemetry detection worker (plan invariant observability): chẩn đoán
                 # trực tiếp starvation/latency thay vì suy đoán từ phía render.
                 worker_stats = {
+                    "swap_generation": pose_generation,
                     "ms": round((time.perf_counter() - _det_t0) * 1000.0, 1),
                     "yunet_ms": round(yunet_ms, 1),
                     "mesh_ms": round(mesh_ms, 1),
+                    "mesh_parallel": mesh_job is not None,
                     "flow_ms": round(flow_ms, 1),
                     "tracked_anchors": tracked_anchors,
                     "mesh": mesh_result is not None,
@@ -4215,16 +4431,21 @@ class LiveDemoStudioDialog(QDialog):
                     "has_tracker": tracker is not None,
                     "anchors": "mesh_3d" if pose is not None else "yunet",
                     "pose_source": pose_source,
-                    "onnx_pose": onnx_pose_tracker is not None,
+                    "onnx_pose": onnx_pose_tracker.ready,
+                    "onnx_pose_ms": round(onnx_pose_ms, 2),
+                    "onnx_graphs": onnx_pose_tracker.graph_count,
                 }
-                self._det_active_seq = -1
-                self._det_active_started = 0.0
-                self._det_active_yunet = False
                 frame_total_ms = (time.perf_counter() - _det_t0) * 1000.0
-                if yunet_ms > 0.0:
-                    self._det_last_yunet_frame_ms = frame_total_ms
-                else:
-                    self._det_last_track_frame_ms = frame_total_ms
+                with self._det_lock:
+                    if not current_camera():
+                        break
+                    self._det_active_seq = -1
+                    self._det_active_started = 0.0
+                    self._det_active_yunet = False
+                    if yunet_ms > 0.0:
+                        self._det_last_yunet_frame_ms = frame_total_ms
+                    else:
+                        self._det_last_track_frame_ms = frame_total_ms
                 try:
                     self._publish_live_detection(
                         gen, seq, frame, det, mesh_result[1] if mesh_result is not None else None,
@@ -4238,20 +4459,24 @@ class LiveDemoStudioDialog(QDialog):
                         "Live detection publish failed (seq=%s)", seq
                     )
         except Exception as exc:  # surface fatal detector errors
-            if self._live_running.is_set() and gen == self._live_open_gen:
-                logging.getLogger(__name__).exception("Live detector worker stopped")
+            with self._det_lock:
+                if not current_camera():
+                    return
                 self._det_active_seq = -1
                 self._det_active_started = 0.0
                 self._det_active_yunet = False
-                with contextlib.suppress(Exception):
-                    self._live_cam_failed.emit(
-                        gen,
-                        f"Bộ dò khuôn mặt gặp lỗi: {type(exc).__name__}: {exc}",
-                    )
+            logging.getLogger(__name__).exception("Live detector worker stopped")
+            with contextlib.suppress(Exception):
+                self._live_cam_failed.emit(
+                    gen,
+                    f"Bộ dò khuôn mặt gặp lỗi: {type(exc).__name__}: {exc}",
+                )
         finally:
+            if mesh_pool is not None:
+                mesh_pool.shutdown(wait=True, cancel_futures=True)
             if tracker is not None:
                 tracker.close()
-            if onnx_pose_tracker is not None:
+            if onnx_pose_tracker.ready:
                 with contextlib.suppress(Exception):
                     onnx_pose_tracker.close()
 
@@ -4267,6 +4492,10 @@ class LiveDemoStudioDialog(QDialog):
             # A detector from a previous camera may finish late with the
             # same sequence number. Publish stats only with its observation.
             if worker_stats is not None:
+                # A provider change can finish during the hybrid fit itself.
+                # Check at the publication boundary for both scheduling modes.
+                if worker_stats.get("swap_generation", self._live_swap_gen) != self._live_swap_gen:
+                    return
                 count = int(getattr(self, "_det_worker_stats", {}).get("count", 0)) + 1
                 self._det_worker_stats = dict(worker_stats, generation=gen, seq=seq, count=count)
             self._det_latest = (seq, frame, det)
@@ -4447,15 +4676,14 @@ class LiveDemoStudioDialog(QDialog):
                 or now - self._live_last_submit_at <= _LIVE_EXACT_WAIT_BUDGET_S
             )
         )
-        # A late mesh can rescue a hold or refine the latest capture. Once
-        # the camera advances, rendering a successful paste a second time
-        # freezes the background while only the swapped features move.
+        # Both modes can recover a held capture. A wait can advance the
+        # attempted sequence without showing anything. Only a successful
+        # paste and an already consumed detection must prevent a rewind.
         exact_obs_ready = bool(
             self._live_mesh_requested and not mesh_failed
             and not active_newer_pending
             and mesh_seq > self._live_rendered_det_seq
             and (mesh_seq > self._last_pasted_seq or mesh_seq == self._last_pasted_seq == seq)
-            and (not has_metric_pose or mesh_seq >= self._live_processed_seq)
             and observation is not None and observation[2] is not None
             and mesh_seq == det_seq
             and 0 <= seq - mesh_seq <= _LIVE_MAX_DET_LAG_FRAMES
@@ -4758,7 +4986,10 @@ class LiveDemoStudioDialog(QDialog):
     ) -> None:
         with self._live_neural_lock:
             model_failure = self._live_model_failure
-        early_sent = False
+        # Every async preview is queued *after* the render's camera submission.
+        # A slow preview can outlive every marker in the bounded history. It
+        # may still update the label but must never publish or overwrite state.
+        early_sent = preview is not None and not model_failure
         if not model_failure:
             for early_idx, early_frame in enumerate(self._live_vcam_early_sent):
                 if early_frame is rendered[0]:
@@ -4899,7 +5130,13 @@ class LiveDemoStudioDialog(QDialog):
             if preview.image is None:
                 return
             self.lbl_live.setPixmap(QPixmap.fromImage(preview.image))
+            self._live_plain_preview = None
+            if preview.plain_view is not None and display_bgr is self._last_pasted_frame:
+                self._live_plain_preview = (
+                    weakref.ref(display_bgr), preview.plain_view, self.lbl_live.pixmap().cacheKey(),
+                )
         else:
+            self._live_plain_preview = None
             if self.chk_hud.isChecked():
                 display_bgr = self._draw_live_preview_hud(
                     display_bgr, self._live_face, self._live_preview_tag(), self._live_fps,
@@ -4943,12 +5180,11 @@ class LiveDemoStudioDialog(QDialog):
 
     # --- Background tasks ---
     def _set_busy(self, busy: bool) -> None:
+        self._enable_pair_controls(not busy)
         for w in (
             self.cmb_camera,
             self.btn_refresh_cams,
             self.btn_live,
-            self.btn_dual_demo,
-            self.btn_cross_cam_demo,
             self.btn_compare,
             self.btn_screen_recap,
             self.btn_live_copymove,
@@ -5347,13 +5583,14 @@ class LiveDemoStudioDialog(QDialog):
         source_path = Path(donor_str)
         engine = self._selected_engine()
         swap_goal = self._selected_swap_goal()
-        usb_idx = self._current_camera_index()
-        if usb_idx == 0:
-            usb_idx = 1
+        pair = self._selected_pair()
+        if pair is None:
+            return
+        primary, secondary = pair
         self.stop_live_preview()
         self.progress.setValue(5)
         self.lbl_compare_status.setText(
-            f"Đang chạy đối chứng tráo mặt 2 camera (Webcam 0 vs Camera {usb_idx})…"
+            f"Đang đối chứng camera [{primary}] với ảnh ghép từ camera [{secondary}]…"
         )
 
         def _task(
@@ -5369,8 +5606,8 @@ class LiveDemoStudioDialog(QDialog):
                 raise ValueError("Không giải mã được ảnh mặt nguồn.")
             out_dir = data_root() / "camera_demo" / "cross_camera"
             payload = run_cross_camera_deepfake_control(
-                0,
-                usb_idx,
+                primary,
+                secondary,
                 donor_bgr,
                 out_dir,
                 engine=engine,
@@ -5389,16 +5626,81 @@ class LiveDemoStudioDialog(QDialog):
 
         self._start_worker("cross", _task)
 
+    def _comparison_sources(self, single: bool):
+        names = friendly_camera_names()
+        if single:
+            selected = [self._current_camera_index()]
+            if isinstance(self.cmb_secondary.currentData(), int):
+                selected.append(self.cmb_secondary.currentData())
+        else:
+            selected = list(self._selected_pair() or ())
+        if not selected:
+            return None
+        labels = {i: format_camera_label(i, names) for i in selected}
+        usb = next((i for i in selected if "usb" in labels[i].lower()), selected[0])
+        if single:
+            expected = (
+                self.cmb_camera.currentData(_CAMERA_LABEL_ROLE) or self.cmb_camera.currentText()
+                if usb == self._current_camera_index() else self.cmb_secondary.currentText()
+            )
+            if _is_virtual_camera_name(labels[usb]) or labels[usb] != expected:
+                self._show_error("Chọn camera vật lý và dò lại thiết bị trước khi trình diễn.")
+                return None
+            return (usb, usb), (labels[usb], labels[usb])
+        other = next(i for i in selected if i != usb)
+        return (usb, other), (labels[usb], labels[other])
+
+    def _open_pair_monitor(self, *, demo: str = "") -> None:
+        if self._closed or self._worker is not None or self._pair_monitor is not None:
+            return
+        from imageguard.evaluation.live_comparison import FaceComparison
+        from imageguard.evaluation.multicam_live import LivePair
+        from imageguard.ui.widgets.multicam_live_dialog import MultiCamLiveDialog
+
+        comparison = None
+        if demo:
+            sources = self._comparison_sources(demo == "single")
+            if not sources:
+                return
+            pair, labels = sources
+            donor = self.cmb_donor.currentData()
+            if not isinstance(donor, str) or not Path(donor).is_file():
+                self._show_error("Hãy chọn ảnh khuôn mặt nguồn trước khi trình diễn.")
+                return
+            comparison = FaceComparison(
+                Path(donor), single=demo == "single", goal=self._selected_swap_goal()
+            )
+        else:
+            pair = self._selected_pair()
+            if pair is None:
+                return
+            labels = (
+                self.cmb_camera.currentData(_CAMERA_LABEL_ROLE) or self.cmb_camera.currentText(),
+                self.cmb_secondary.currentText(),
+            )
+        self.stop_live_preview()
+        session = LivePair(pair, self._demo_svc.cfg, comparison=comparison)
+        monitor = MultiCamLiveDialog(self, session, labels)
+        self._pair_monitor = monitor
+        monitor.finished.connect(self._pair_monitor_finished)
+        monitor.open()
+
+    def _pair_monitor_finished(self, _result: int) -> None:
+        monitor, self._pair_monitor = self._pair_monitor, None
+        if monitor is not None:
+            monitor.deleteLater()
+
     def run_dual_camera_capture(self) -> None:
         if self._worker is not None or self._closed:
             return
         self.stop_live_preview()
-        usb_idx = self._current_camera_index()
-        if usb_idx == 0:
-            usb_idx = 1
+        pair = self._selected_pair()
+        if pair is None:
+            return
+        primary, secondary = pair
         self.progress.setValue(10)
         self.lbl_compare_status.setText(
-            f"Đang chụp đồng bộ 2 camera (Webcam 0 + Camera {usb_idx})…"
+            f"Đang chụp camera chính [{primary}] và camera phụ [{secondary}]…"
         )
 
         def _task(
@@ -5408,8 +5710,8 @@ class LiveDemoStudioDialog(QDialog):
                 analyze_dual_camera_pair,
             )
 
-            emit_prog(35, f"Đang thu khung hình đồng bộ Webcam 0 và Camera {usb_idx}…")
-            dual_path = capture_dual_device_frames(0, usb_idx, out_dir=self._out_dir)
+            emit_prog(35, f"Đang thu hình từ camera [{primary}] và [{secondary}]…")
+            dual_path = capture_dual_device_frames(primary, secondary, out_dir=self._out_dir)
             self._track_temp_path(dual_path)
             raw = dual_path.read_bytes()
             bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
@@ -5434,8 +5736,8 @@ class LiveDemoStudioDialog(QDialog):
                 right_bgr,
                 self._demo_svc.cfg,
                 cancel_ev,
-                left_label="Camera 0",
-                right_label=f"Camera {usb_idx}",
+                left_label=f"Chính [{primary}]",
+                right_label=f"Phụ [{secondary}]",
             )
             emit_prog(100, "Đã chụp & đối chiếu xong 2 Camera.")
             return {
@@ -5665,16 +5967,26 @@ class LiveDemoStudioDialog(QDialog):
                 left_label=str(left_i.get("label") or ""),
                 right_label=str(right_i.get("label") or ""),
             )
+            pose = mc.get("pose_sync")
+            expression = "Chưa đủ dữ liệu so sánh mắt và miệng"
+            if pose and pose.get("ear_diff") is not None and pose.get("mar_diff") is not None:
+                expression = (
+                    f"Chênh lệch độ mở mắt (ΔEAR) {pose['ear_diff']:.3f} · "
+                    f"miệng (ΔMAR) {pose['mar_diff']:.3f}"
+                ).replace(".", ",")
             self.lbl_delta.setText(
-                f"<b>Đối chiếu Đa Camera:</b> {v_txt} · ArcFace Cosine = "
-                f"<b>{cos_txt}</b> · Nghi vấn cảm biến: "
-                f"<b>{suspect_vi}</b>"
+                f"<b>Deepfake 2 camera</b> · {v_txt} · ArcFace {cos_txt} · "
+                f"Nguồn nghi vấn <b>{suspect_vi}</b><br>{expression}"
             )
             self.lbl_delta.show()
-        self.lbl_compare_status.setText(
-            f"Đã chụp ảnh Dual-Camera ({self._dual_result_path.name}). "
-            "Đã chấm đối chiếu ArcFace + CFA/SRM 2 cảm biến; có thể mở vào Phân tích."
-        )
+        status = mc.get("identity_status") if isinstance(mc, dict) else None
+        advice = {
+            "missing_face": "Đưa mặt vào cả hai khung rồi chụp lại.",
+            "no_arcface": "Chưa so được danh tính. Kiểm tra mô hình ArcFace.",
+            "gray_zone": "Chưa đủ căn cứ. Giữ yên mặt và chụp lại.",
+            "identity_mismatch": "Kiểm tra góc mặt, ánh sáng và chụp lại trước khi kết luận.",
+        }.get(status, "Đối chiếu từng ảnh trong mục Phân tích.")
+        self.lbl_compare_status.setText(_pair_timing(self._dual_result_path) + advice)
         self.btn_open_orig.setText("Mở ảnh Dual-Camera vào Phân tích")
         self.btn_open_enhance.setVisible(True)
         self._set_busy(False)
@@ -5821,8 +6133,8 @@ class LiveDemoStudioDialog(QDialog):
         )
         self.lbl_delta.show()
         self.lbl_compare_status.setText(
-            "Hoàn tất đối chứng tráo mặt 2 Camera — "
-            f"bằng chứng lưu tại {out_dir.name}/."
+            _pair_timing(payload.get("real_dual_path"))
+            + f"Chỉ ảnh camera phụ được ghép mặt. Kết quả lưu tại {out_dir.name}/."
         )
         self._remember_results_dir(out_dir)
         self.btn_open_orig.setText("Mở cặp 2 Camera thật vào Phân tích")
@@ -5986,6 +6298,7 @@ class LiveDemoStudioDialog(QDialog):
             elif len(active_indices) >= 1:
                 self.cmb_camera.setCurrentIndex(0)
         self.cmb_camera.blockSignals(False)
+        self._refresh_secondary(no_devices=not active_indices)
         self.lbl_telemetry.setText(
             "Thiết bị phát hiện: "
             + (" | ".join(summary_parts) if summary_parts else "Không tìm thấy camera.")
@@ -6586,6 +6899,8 @@ class LiveDemoStudioDialog(QDialog):
             return
         self._shutting_down = True
         self._closed = True
+        if self._pair_monitor is not None:
+            self._pair_monitor.reject()
         self._trt_progress_timer.stop()
         model_failed = bool(self._live_model_failure)
         self._live_running.clear()

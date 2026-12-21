@@ -228,6 +228,24 @@ python -m venv .venv
 
 ### Trình diễn trực tiếp Camera USB & Đối chứng khép kín (`LiveDemoStudioDialog`)
 
+**Dùng riêng camera USB.** Mở tab Phân tích, nhấn `Ctrl+Shift+D`, chọn **USB Camera** ở **Camera chính** rồi nhấn `F8`. Nếu vừa cắm USB, nhấn **Dò thiết bị** trước khi chọn. Nhấn lại `F8` để dừng.
+
+**Quét Deepfake 2 camera (`deepfake_multicam`).** Chọn webcam ở **Camera chính** và USB ở **Camera phụ** hoặc đảo lại. Đặt cả hai hướng về cùng một người, giữ yên rồi nhấn **Quét Deepfake 2 camera**. Mỗi lần bấm phân tích một cặp ảnh. Ảnh bên trái đến từ camera chính. ArcFace đo độ giống khuôn mặt. Khi có đủ điểm mốc, ΔEAR và ΔMAR cho biết độ mở mắt và miệng chênh nhau bao nhiêu giữa hai ảnh.
+
+**Quét liên tục 2 camera.** Chọn hai thiết bị vật lý rồi nhấn **Quét liên tục 2 camera**. Cửa sổ riêng hiển thị hai luồng, tự chọn cặp ảnh mới và chạy lại bộ dò khi lượt trước hoàn tất. Chế độ này dừng phiên F8, không ghi hình và không phát sang OBS. Nhấn **Dừng quét** hoặc Esc để nhả thiết bị trước khi đổi nguồn.
+
+Ảnh xem trước có thể mới hơn kết quả. Xem số thứ tự cặp, thời gian phân tích và tuổi ảnh dưới kết quả. Ứng dụng bỏ qua lượt đọc lệch quá 150 ms hoặc ảnh cũ hơn 1 giây tại lúc chọn cặp. Đây là ngưỡng vận hành theo đồng hồ máy tính. Nếu một camera đen hoặc mất tín hiệu, hãy kiểm tra nắp che, ánh sáng và kết nối. Nếu thiết bị đã ngắt, dừng quét rồi dò lại. Dấu gạch ngang biểu thị chỉ số chưa có. Cảnh báo chỉ hỗ trợ sàng lọc.
+
+**Kiểm tra tốc độ và tín hiệu.** FPS dưới từng khung đo số ảnh khác nhau đã đưa lên màn hình mỗi giây. Thời gian phân tích ghi riêng ở dòng kết quả. Nếu một nguồn chỉ trả ảnh đen, mở nắp che, kiểm tra ánh sáng và thử lại bằng **Dò thiết bị**. Nếu vẫn đen, dừng phiên rồi kiểm tra đúng nguồn trong ứng dụng Camera của Windows. Một vài điểm sáng trên ảnh đen không đủ để xác nhận có hình.
+
+**Trình diễn gốc / ghép.** Chọn ảnh khuôn mặt nguồn và mô hình ghép trong Studio rồi mở **Trình diễn gốc / ghép**. Chọn **Hai camera** để so USB gốc bên trái với ảnh ghép từ laptop bên phải. Nếu tên thiết bị không có chữ USB, hãy chọn nguồn gốc ở ô Camera chính. Kiểm tra tên ở đầu hai khung. Khi webcam laptop bị che, chọn **Một camera** để xem cùng một ảnh USB trước và sau khi ghép. Chế độ này chỉ có một góc nhìn.
+
+Nhấn **F11** để trình chiếu. Kéo thanh bên dưới để lộ một phần ảnh trước khi ghép trên khung bên phải. **Đặt lại** đưa khung phải về toàn ảnh ghép. Bộ dò luôn nhận bản ghép đầy đủ. Mô hình tạo khuôn mặt ở nền, bộ theo dõi căn chỉnh khuôn mặt đó lên các khung hình mới giữa hai lượt tạo. Tốc độ phụ thuộc thiết bị và mô hình. Khi chưa có mặt phù hợp, khung ghép sẽ chờ. Dùng **Dừng quét** hoặc **Esc** để kết thúc. Đây là mô phỏng cục bộ có chủ đích. Nhãn mô phỏng độc lập với nhận định của bộ dò.
+
+**Mô phỏng bằng F10.** Chọn thêm ảnh nguồn rồi nhấn `F10` để ghép mặt trên ảnh phụ và so với cặp ban đầu. Khi chỉ cần sàng lọc hình thu trực tiếp, dùng nút quét phía trên.
+
+Số mili giây hiển thị là khoảng cách giữa hai lần máy hoàn tất đọc hình. Hai cảm biến có thể phơi sáng ở các thời điểm khác nhau. Khi thu tuần tự hoặc người trong ảnh đang chuyển động, hãy chụp lại trước khi diễn giải khác biệt về biểu cảm. Nếu một nguồn trả ảnh đen, kiểm tra nắp che và phím khóa webcam hoặc chuyển sang xem riêng nguồn còn lại.
+
 Nút **Trình diễn trực tiếp (Camera & Deepfake)…** (`Ctrl+Shift+D`) trên tab Phân tích mở phòng trình diễn hai khung dành cho phần cứng Camera USB gắn ngoài và Webcam tích hợp:
 - **Xem trực tiếp (`F8`):** Quét tên thiết bị hệ thống qua `QMediaDevices`, đọc tuần tự bằng `CAP_DSHOW`, hiển thị khung mặt + 5 điểm mốc `YuNet`, chỉ số `FPS / Luma / Độ nét Laplacian` và cảnh báo phơi sáng bão hòa (`>= 5%`) hoặc quá tối/mờ.
 - **Đối chứng Face-Swap (`F5`):** Chụp khung gốc trực tiếp từ camera, tổng hợp ghép mặt (`YuNet + CIELab + Poisson Seamless Cloning`) trên chính khung đó và chạy đối chứng 4 bộ dò trước/sau kèm lớp phủ vùng mặt nghi vấn và xuất ảnh `.png`.

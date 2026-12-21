@@ -110,6 +110,57 @@ def test_closeup_expansion_matches_pixel_centres_without_bicubic_affine(monkeypa
     assert 3 not in operations
 
 
+def test_forehead_feather_evaluates_only_the_transition_rows(monkeypatch):
+    from imageguard.evaluation import tracker_compositor as tc
+
+    mesh = np.zeros((478, 2), np.float32)
+    indices = list(tc.BROW_CONTOURS[0] + tc.BROW_CONTOURS[1])
+    mesh[indices, 0] = np.linspace(60, 220, len(indices))
+    mesh[indices, 1] = 180
+    mask = np.ones((300, 280), np.float32)
+    lines = []
+    arange = np.arange
+
+    def record(*args, **kwargs):
+        coords = arange(*args, **kwargs)
+        if coords.dtype == np.float32:
+            lines.append(coords.size)
+        return coords
+
+    monkeypatch.setattr(np, "arange", record)
+    assert tc._keep_camera_forehead(mask, mesh, 0, 0, 100.0)
+    expected = np.clip((arange(300, dtype=np.float32) - 178) / 10 + 1, 0, 1)
+    np.testing.assert_array_equal(mask[:, 90], expected * expected * (3 - 2 * expected))
+    assert all(size <= 12 or size == mask.shape[1] for size in lines)
+
+
+@pytest.mark.parametrize("slope", [-0.25, 0.25])
+@pytest.mark.parametrize("top", [80, 140, 175])
+def test_forehead_feather_matches_sloped_brows_clipped_by_roi(slope, top):
+    from imageguard.evaluation import tracker_compositor as tc
+
+    # Six anchors on a straight line give an analytic curve even when
+    # one side is beyond the top or bottom of the camera crop.
+    mesh = np.zeros((478, 2), np.float32)
+    indices = list(tc.BROW_CONTOURS[0] + tc.BROW_CONTOURS[1])
+    anchors = np.resize(np.arange(60, 221, 32), len(indices))
+    mesh[indices, 0] = anchors
+    mesh[indices, 1] = 180 + slope * (anchors - 140)
+    left = 21
+    source = np.random.default_rng(29).random((97, 478), dtype=np.float32)
+    before = source.copy()
+    mask = source[:, ::2]
+    cols = np.clip(left + np.arange(mask.shape[1], dtype=np.float32), 60, 220)
+    end = 178 + slope * (cols - 140) - top
+    rows = np.arange(mask.shape[0], dtype=np.float32)[:, None]
+    t = np.clip((rows - end) / 10 + 1, 0, 1)
+    expected = before[:, ::2] * (t * t * (3 - 2 * t))
+
+    assert tc._keep_camera_forehead(mask, mesh, left, top, 100.0)
+    np.testing.assert_allclose(mask, expected, rtol=0, atol=1e-6)
+    np.testing.assert_array_equal(source[:, 1::2], before[:, 1::2])
+
+
 def test_full_face_motion_limits_dense_maps_to_current_oval(monkeypatch):
     from imageguard.evaluation import tracker_compositor as tc
 

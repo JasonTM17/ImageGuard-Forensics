@@ -63,6 +63,42 @@ def test_surface_raster_clipped_non_square_box_and_front_depth():
     np.testing.assert_array_equal(projected[:, 2], expected.ravel()[pixels])
 
 
+def test_surface_neighbors_follow_topology_not_pixel_proximity():
+    # Three faces share an edge, one touches only its endpoint. -1
+    # denotes a reference pixel with no visible triangle.
+    triangles = np.array([[7, 3, 2], [4, 3, 7], [3, 5, 7], [7, 6, 8]], dtype=np.intp)
+    neighbors = face_surface._surface_neighbors(triangles.tobytes())
+    assert not neighbors.flags.writeable
+    assert neighbors is face_surface._surface_neighbors(triangles.copy().tobytes())
+    for i, face in enumerate(triangles):
+        assert not neighbors[i, -1]
+        for j, other in enumerate(triangles):
+            assert neighbors[i, j] == (len(set(face) & set(other)) >= 2)
+    triangles[3, 1] = 3
+    assert face_surface._surface_neighbors(triangles.tobytes())[0, 3]
+    assert not neighbors[0, 3]
+
+
+def test_surface_raster_keeps_ties_without_repeating_box_origins(monkeypatch):
+    face = np.float32([[1, 1, 1], [1, 6, 1], [5, 1, 1]])
+    triangles = np.stack((face, face[::-1], face + 100, face))
+    repeat = np.repeat
+    calls = []
+
+    def count(*args, **kwargs):
+        calls.append(1)
+        return repeat(*args, **kwargs)
+
+    monkeypatch.setattr(np, "repeat", count)
+    pixels, owners, weights, depth = face_surface._raster(triangles)
+    expected = np.flatnonzero(np.isfinite(depth))
+    assert expected.size > 0
+    np.testing.assert_array_equal(pixels, np.tile(expected, 2))
+    np.testing.assert_array_equal(owners, [0] * len(expected) + [3] * len(expected))
+    np.testing.assert_array_equal(weights[:len(expected)], weights[len(expected):])
+    assert len(calls) <= 1
+
+
 @pytest.mark.parametrize("move", [-4.0, 4.0])
 @pytest.mark.parametrize("separation", [1.0, 4.0])
 def test_surface_remap_uses_only_texels_visible_in_both_observations(

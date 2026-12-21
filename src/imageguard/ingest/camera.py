@@ -108,6 +108,31 @@ def _is_valid_bgr_frame(candidate: object) -> bool:
     )
 
 
+def has_camera_signal(frame: np.ndarray) -> bool:
+    """A few hot pixels on a black sensor do not constitute a usable image."""
+    b, g, r, _ = cv2.mean(frame)
+    return 0.114 * b + 0.587 * g + 0.299 * r >= 2.0
+
+
+def _warm_frame(cap: Any, warmup: int, retries: int) -> np.ndarray | None:
+    # A closed shutter can produce just one frame per second. Bound retries
+    # between reads, without releasing the native handle from a second thread.
+    deadline = time.monotonic() + 2.0
+    frame = None
+    for n in range(warmup + retries):
+        ok, candidate = cap.read()
+        if ok and _is_valid_bgr_frame(candidate):
+            frame = candidate
+        if time.monotonic() >= deadline and frame is not None and not has_camera_signal(frame):
+            break
+        if n + 1 >= warmup:
+            if frame is None or has_camera_signal(frame):
+                break
+            if n >= warmup:
+                time.sleep(0.025)
+    return frame
+
+
 def _read_frame_from_device(device_index: int, warmup_frames: int) -> np.ndarray:
     """Đọc ``warmup_frames`` để ổn định phơi sáng rồi trả frame BGR uint8."""
     idx = _validate_non_negative_int(device_index, "device_index", minimum=0)
@@ -121,20 +146,7 @@ def _read_frame_from_device(device_index: int, warmup_frames: int) -> np.ndarray
                 f"Không mở được thiết bị camera (index={idx}). "
                 "Kiểm tra kết nối webcam/camera ngoài."
             )
-        for _ in range(warmup):
-            ok, candidate = cap.read()
-            if ok and _is_valid_bgr_frame(candidate):
-                frame = candidate
-        if frame is not None and int(frame.max()) <= 8 and float(frame.mean()) < 2.0:
-            # Một số camera USB DirectShow trả khung đen trước khi tự cân sáng xong.
-            for _ in range(12):
-                ok, candidate = cap.read()
-                if not ok or not _is_valid_bgr_frame(candidate):
-                    break
-                frame = candidate
-                if float(candidate.mean()) >= 2.0 or int(candidate.max()) > 8:
-                    break
-                time.sleep(0.03)
+        frame = _warm_frame(cap, warmup, 12)
         if frame is None:
             raise RuntimeError(
                 f"Không đọc được khung hình hợp lệ từ camera (index={idx})."
@@ -209,6 +221,7 @@ def _save_lossless_png(
     *,
     capture_layout: str = "single",
     capture_split_x: int | None = None,
+    pair_info: str | None = None,
 ) -> Path:
     if capture_layout not in {"single", "dual_side_by_side"}:
         raise ValueError("capture_layout không hỗ trợ")
@@ -226,6 +239,8 @@ def _save_lossless_png(
         # Explicit, dimension-bound layout survives renames and reopening. This
         # records how the app assembled the image, not proof of sensor identity.
         info = PngImagePlugin.PngInfo()
+        if pair_info:
+            info.add_text("ImageGuard.PairInfo", pair_info)
         info.add_text(
             CAPTURE_LAYOUT_KEY,
             json.dumps(
@@ -263,6 +278,30 @@ def capture_device_frame(
     return _save_lossless_png(frame, target_dir, f"camera_dev{int(device_index)}")
 
 
+def _read_pair(a: int, b: int, warmup: int) -> tuple[np.ndarray, np.ndarray, str]:
+    """Measure host completion times, never sensor exposure or hardware sync."""
+    def read(index: int) -> tuple[np.ndarray, int]:
+        frame = _read_frame_from_device(index, warmup)
+        return frame, time.monotonic_ns()
+
+    mode = "parallel"
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(read, a)
+            second = pool.submit(read, b)
+            left, t1 = first.result()
+            right, t2 = second.result()
+    except Exception:
+        logging.getLogger(__name__).debug(
+            "dual capture song song thất bại, thử tuần tự", exc_info=True
+        )
+        mode = "sequential"
+        left, t1 = read(a)
+        right, t2 = read(b)
+    gap = round(abs(t1 - t2) / 1_000_000)
+    return left, right, json.dumps({"mode": mode, "completion_gap_ms": gap})
+
+
 def capture_dual_device_frames(
     primary_index: int = 0,
     secondary_index: int = 1,
@@ -277,18 +316,13 @@ def capture_dual_device_frames(
         raise ValueError("primary_index và secondary_index phải khác nhau.")
 
     target_dir = Path(out_dir) if out_dir is not None else data_root() / "captures"
-    try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_a = pool.submit(_read_frame_from_device, idx_a, warmup_frames)
-            fut_b = pool.submit(_read_frame_from_device, idx_b, warmup_frames)
-            frame_a = fut_a.result()
-            frame_b = fut_b.result()
-    except Exception:
-        logging.getLogger(__name__).debug(
-            "dual capture song song thất bại, thử tuần tự", exc_info=True
-        )
-        frame_a = _read_frame_from_device(idx_a, warmup_frames)
-        frame_b = _read_frame_from_device(idx_b, warmup_frames)
+    frame_a, frame_b, pair_info = _read_pair(idx_a, idx_b, warmup_frames)
+    for idx, frame in ((idx_a, frame_a), (idx_b, frame_b)):
+        if not has_camera_signal(frame):
+            raise RuntimeError(
+                f"Camera [{idx}] trả ảnh đen. Kiểm tra nắp che, phím khóa và ánh sáng. "
+                "Có thể chọn camera còn lại làm nguồn chính để xem trực tiếp."
+            )
     if frame_b.shape[0] != frame_a.shape[0]:
         target_h = frame_a.shape[0]
         target_w = max(1, round(frame_b.shape[1] * target_h / max(1, frame_b.shape[0])))
@@ -302,6 +336,7 @@ def capture_dual_device_frames(
         f"camera_dual_dev{idx_a}_dev{idx_b}",
         capture_layout="dual_side_by_side",
         capture_split_x=int(frame_a.shape[1]),
+        pair_info=pair_info,
     )
 
 
@@ -716,24 +751,7 @@ def probe_camera_details(
                     )
                 )
                 continue
-            frame: np.ndarray | None = None
-            for _ in range(warmup):
-                ok, cand = cap.read()
-                if ok and _is_valid_bgr_frame(cand):
-                    frame = cand
-            if (
-                frame is not None
-                and int(frame.max()) <= 8
-                and float(frame.mean()) < 2.0
-            ):
-                for _ in range(6):
-                    ok, cand = cap.read()
-                    if not ok or not _is_valid_bgr_frame(cand):
-                        break
-                    frame = cand
-                    if float(cand.mean()) >= 2.0 or int(cand.max()) > 8:
-                        break
-                    time.sleep(0.025)
+            frame = _warm_frame(cap, warmup, 6)
             if frame is None:
                 results.append(
                     CameraProbeInfo(
@@ -754,7 +772,7 @@ def probe_camera_details(
             luma = float(np.mean(gray))
             clip_hi = float(np.mean(gray >= 240) * 100.0)
             sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-            has_signal = luma >= 2.0 or int(frame.max()) > 8
+            has_signal = has_camera_signal(frame)
             results.append(
                 CameraProbeInfo(
                     index=idx,

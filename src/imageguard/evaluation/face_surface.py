@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache
 
 import cv2
 import numpy as np
 
 _SIZE = 80
+_PIXEL_XY = np.indices((_SIZE, _SIZE), dtype=np.float32)[::-1].reshape(2, -1).T.copy()
+_PIXEL_XY.flags.writeable = False
 
 
 @cache
@@ -26,6 +28,25 @@ def _triangles() -> np.ndarray | None:
 
 def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+
+
+@lru_cache(maxsize=1)
+def _surface_neighbors(topology: bytes) -> np.ndarray:
+    """Same face or shared edge in the fixed landmark mesh, independent of pose."""
+    triangles = np.frombuffer(topology, dtype=np.intp).reshape(-1, 3)
+    # One extra column handles owner -1 (no surface) without ever treating
+    # the final triangle as visible. Vertex-only contact is not an edge.
+    table = np.zeros((len(triangles), len(triangles) + 1), dtype=bool)
+    np.fill_diagonal(table, True)
+    incident: dict[tuple[int, int], list[int]] = {}
+    for face, (a, b, c) in enumerate(np.sort(triangles, axis=1).tolist()):
+        for edge in ((a, b), (a, c), (b, c)):
+            previous = incident.setdefault(edge, [])
+            for other in previous:
+                table[face, other] = table[other, face] = True
+            previous.append(face)
+    table.flags.writeable = False
+    return table
 
 
 def _raster(
@@ -47,7 +68,7 @@ def _raster(
         counts.fill(0)
 
     face = np.repeat(np.arange(len(triangles)), counts)
-    offset = np.arange(len(face)) - np.repeat(np.cumsum(counts) - counts, counts)
+    offset = np.arange(len(face)) - (np.cumsum(counts) - counts)[face]
     # Only nonempty boxes occur in face. Gather one coordinate at a
     # time to avoid materializing a pair of edge vectors per pixel.
     row, col = np.divmod(offset, size[:, 0][face])
@@ -58,14 +79,17 @@ def _raster(
     denominator = area[face]
     u = (dx * v_edge[:, 1][face] - dy * v_edge[:, 0][face]) / denominator
     v = (u_edge[:, 0][face] * dy - u_edge[:, 1][face] * dx) / denominator
-    inside = (u >= -1e-5) & (v >= -1e-5) & (u + v <= 1.00001)
+    inside = np.flatnonzero((u >= -1e-5) & (v >= -1e-5) & (u + v <= 1.00001))
     face = face[inside]
     pixel = row[inside] * _SIZE + col[inside]
-    weights = np.column_stack((1.0 - u[inside] - v[inside], u[inside], v[inside]))
+    u, v = u[inside], v[inside]
+    weights = np.column_stack((1.0 - u - v, u, v))
     depth = np.einsum("ij,ij->i", np.take(triangles[:, :, 2], face, axis=0), weights)
     nearest = np.full(_SIZE**2, np.inf, dtype=np.float32)
     np.minimum.at(nearest, pixel, depth)
     visible = depth == nearest[pixel]
+    if visible.all():
+        return pixel, face, weights, nearest.reshape(_SIZE, _SIZE)
     return pixel[visible], face[visible], weights[visible], nearest.reshape(_SIZE, _SIZE)
 
 
@@ -113,8 +137,7 @@ class FaceSurfaceReference:
         if not len(pixels):
             return None
         source = np.einsum("ijk,ij->ik", np.take(self.faces, faces, axis=0), weights)
-        current_xy = np.column_stack((pixels % _SIZE, pixels // _SIZE)).astype(np.float32)
-        shift = source[:, :2] - current_xy
+        shift = source[:, :2] - np.take(_PIXEL_XY, pixels, axis=0)
 
         # MediaPipe Z is relative. Compare source samples only within the source
         # observation, allowing a small tolerance for quantizing the depth grid.
@@ -123,16 +146,14 @@ class FaceSurfaceReference:
         source_pixel = sy.clip(0, _SIZE - 1), sx.clip(0, _SIZE - 1)
         depth = self.depth[source_pixel]
         owners = self.owners[source_pixel]
-        same_surface = owners == faces
         # A rounded coordinate may land on the triangle across a shared edge.
         # Nearby but disconnected surfaces must still count as occluders.
-        edge = in_bounds & (owners >= 0) & ~same_surface
-        unique_vertices = indices[faces[edge], :, None] == indices[owners[edge], None, :]
-        same_surface[edge] = np.count_nonzero(unique_vertices.any(axis=2), axis=1) >= 2
+        neighbors = _surface_neighbors(np.asarray(indices, dtype=np.intp).tobytes())
+        same_surface = neighbors[faces, owners]
         keep = (
             self.front[faces] & in_bounds & same_surface & np.isfinite(depth)
             & (source[:, 2] <= depth + 1.5)
-            & (np.abs(shift).max(axis=1) <= 0.14 * _SIZE)
+            & (np.maximum(np.abs(shift[:, 0]), np.abs(shift[:, 1])) <= 0.14 * _SIZE)
         )
         visible = np.zeros((_SIZE, _SIZE), np.uint8)
         visible.flat[pixels[keep]] = 255

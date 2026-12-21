@@ -30,6 +30,7 @@ from imageguard.core.paths import model_root
 
 _LOGGER = logging.getLogger(__name__)
 _DETECTOR_LOCK = threading.RLock()
+_PREVIEW_LOCK = threading.RLock()
 
 YUNET_MODEL_PATH = model_root() / "models" / "face_detection_yunet_2023mar.onnx"
 YUNET_MODEL_BYTES = 232_589
@@ -191,7 +192,10 @@ def _detect_once(
     else:
         dw, dh, work = w, h, bgr
 
-    with _DETECTOR_LOCK:
+    # Match the actual cache key even when multiple callers use different caps.
+    # Small preview nets can run while the full-size scan owns its own net.
+    lock = _PREVIEW_LOCK if max(dw, dh) <= 480 else _DETECTOR_LOCK
+    with lock:
         _, faces = _detector(dw, dh).detect(work)
     if faces is None or len(faces) == 0:
         return []
