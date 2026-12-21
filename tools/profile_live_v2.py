@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 _SRC = ROOT / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import cv2
 import numpy as np
@@ -887,10 +889,11 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
     import onnxruntime as ort
 
     from imageguard.evaluation import live_3d_frame, live_swap_process
-    from imageguard.evaluation.face_3dmm import Onnx3DModels, Unified3DTracker
+    from imageguard.evaluation.face_3dmm import Unified3DTracker
     from imageguard.evaluation.live_3d_frame import LiveForeground, render_metric_frame
     from imageguard.evaluation.live_swap_process import LiveSwapProcess
     from imageguard.evaluation.tracker_compositor import FaceTrackerCompositor
+    from scripts.send_live_deepfake_camera import tracker_session_factory
 
     output_path = args.output_path
     clip_path = args.clip_path
@@ -974,13 +977,16 @@ def run_profile(args: argparse.Namespace) -> dict[str, Any]:
                     f"(warmup {args.warmup} + steady {args.frames})"
                 )
 
-        models = time_setup("models_discover", Onnx3DModels.discover)
         tracker = time_setup(
             "tracker_init",
             lambda: Unified3DTracker(
-                models=models, use_insightface=True, hybrid_dense=True
+                model_dir=None,
+                use_insightface=True,
+                hybrid_dense=True,
+                session_factory=tracker_session_factory,
             ),
         )
+        models = tracker.models
         dense_tracker = time_setup("dense_tracker_init", tracker._get_mediapipe_tracker)
         tracker_info = _tracker_info(tracker, models)
 

@@ -155,6 +155,8 @@ def test_sender_publishes_waiting_on_camera_loss(monkeypatch, tmp_path, pipeline
         assert timestamps and timestamps[0] > 0 and "tracker" in closed
         assert tracker_kwargs[0]["use_insightface"] is True
         assert tracker_kwargs[0]["hybrid_dense"] is True
+        assert tracker_kwargs[0]["model_dir"] is None
+        assert tracker_kwargs[0]["session_factory"] is sender.tracker_session_factory
     else:
         assert tracker_kwargs == []
 
@@ -763,3 +765,416 @@ def test_foreground_reseeds_after_sustained_box_mismatch():
     assert track.box == first
     assert track.accept(second, shape)
     assert track.box == second
+
+
+class _FakeTrackerSession:
+    def __init__(self, providers=("CUDAExecutionProvider",)):
+        self._providers = list(providers)
+
+    def get_providers(self):
+        return list(self._providers)
+
+
+def _fake_model_paths(tmp_path):
+    from imageguard.evaluation import face_3dmm
+
+    paths = {spec.key: tmp_path / spec.filename for spec in face_3dmm.MODEL_3D_SPECS}
+    for key in ("scrfd", "1k3d68", "2d106det"):
+        paths[key].write_bytes(b"fake-model")
+    return paths
+
+
+def _registered_tracker_sessions():
+    from imageguard.evaluation import face_3dmm
+
+    return [
+        session
+        for entries in face_3dmm._ACTIVE_3D_SESSIONS.values()
+        for _model, session in entries
+    ]
+
+
+def test_tracker_session_factory_prefers_cuda_graph_with_ordinary_fallback(
+    monkeypatch, tmp_path,
+):
+    from imageguard.evaluation import face_3dmm, insight_tracker
+
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "auto")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+    graph_calls, ordinary_calls = [], []
+    graph, ordinary = object(), object()
+
+    def graph_session(key, path):
+        graph_calls.append((key, path))
+        return graph
+
+    def ordinary_session(path, *, prefer_gpu=True):
+        ordinary_calls.append((path, prefer_gpu))
+        return ordinary
+
+    monkeypatch.setattr(insight_tracker, "tracker_graph_session", graph_session)
+    monkeypatch.setattr(face_3dmm, "_create_onnx_session", ordinary_session)
+    assert sender.tracker_session_factory("1k3d68", tmp_path) is graph
+    assert graph_calls == [("1k3d68", tmp_path)]
+    assert ordinary_calls == []
+
+    def failing_graph(key, path):
+        graph_calls.append((key, path))
+        raise RuntimeError("capture unsupported")
+
+    monkeypatch.setattr(insight_tracker, "tracker_graph_session", failing_graph)
+    graph_calls.clear()
+    assert sender.tracker_session_factory("2d106det", tmp_path) is ordinary
+    assert graph_calls == [("2d106det", tmp_path)]
+    assert ordinary_calls == [(tmp_path, True)]
+
+
+@pytest.mark.parametrize("provider", ["cpu", "dml", "tensorrt"])
+def test_tracker_session_factory_respects_explicit_non_cuda_provider(
+    monkeypatch, tmp_path, provider,
+):
+    import os
+
+    from imageguard.evaluation import face_3dmm, insight_tracker
+
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", provider)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+
+    def unexpected_graph(_key, _path):
+        raise AssertionError("graph capture must not start for explicit non-CUDA")
+
+    calls = []
+    ordinary = object()
+
+    def ordinary_session(path, *, prefer_gpu=True):
+        calls.append((path, prefer_gpu))
+        return ordinary
+
+    monkeypatch.setattr(insight_tracker, "tracker_graph_session", unexpected_graph)
+    monkeypatch.setattr(face_3dmm, "_create_onnx_session", ordinary_session)
+    assert sender.tracker_session_factory("scrfd", tmp_path) is ordinary
+    assert calls == [(tmp_path, True)]
+    assert os.environ["IMAGEGUARD_SWAP_PROVIDER"] == provider
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("IMAGEGUARD_LIVE_CUDA_GRAPH", "0"),
+        ("IMAGEGUARD_ORT_IO_BINDING", "0"),
+    ],
+)
+def test_tracker_session_factory_honors_graph_disable_switches(
+    monkeypatch, tmp_path, name, value,
+):
+    from imageguard.evaluation import face_3dmm, insight_tracker
+
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "auto")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+    monkeypatch.setenv(name, value)
+
+    def unexpected_graph(_key, _path):
+        raise AssertionError("graph capture must be disabled")
+
+    ordinary = object()
+    calls = []
+
+    def ordinary_session(path, *, prefer_gpu=True):
+        calls.append((path, prefer_gpu))
+        return ordinary
+
+    monkeypatch.setattr(insight_tracker, "tracker_graph_session", unexpected_graph)
+    monkeypatch.setattr(face_3dmm, "_create_onnx_session", ordinary_session)
+    assert sender.tracker_session_factory("1k3d68", tmp_path) is ordinary
+    assert calls == [(tmp_path, True)]
+
+
+@pytest.mark.parametrize("mode", ["graph", "ordinary", "mediapipe"])
+def test_cli_v2_uses_graph_preferred_tracker_and_cleans_up(
+    monkeypatch, tmp_path, mode,
+):
+    import cv2
+
+    from imageguard.evaluation import (
+        face_3dmm,
+        insight_tracker,
+        live_3d_frame,
+        live_swap_process,
+    )
+
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "auto")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+    paths = _fake_model_paths(tmp_path)
+    monkeypatch.setattr(
+        face_3dmm,
+        "resolve_3d_model_paths",
+        lambda _model_dir=None: paths,
+    )
+    graph_calls, ordinary_calls = [], []
+    graph_sessions, ordinary_sessions = {}, {}
+
+    def graph_session(key, path):
+        graph_calls.append((key, path))
+        if mode == "graph":
+            session = _FakeTrackerSession()
+            graph_sessions[key] = session
+            return session
+        raise RuntimeError("graph capture unavailable")
+
+    def ordinary_session(path, *, prefer_gpu=True):
+        ordinary_calls.append((path, prefer_gpu))
+        if mode == "ordinary":
+            session = _FakeTrackerSession()
+            ordinary_sessions[path] = session
+            return session
+        raise RuntimeError("ordinary CUDA unavailable")
+
+    monkeypatch.setattr(insight_tracker, "tracker_graph_session", graph_session)
+    monkeypatch.setattr(face_3dmm, "_create_onnx_session", ordinary_session)
+
+    raw = np.full((60, 80, 3), 187, np.uint8)
+    generated = np.full_like(raw, 66)
+    face = tmp_path / "tracker_face.png"
+    with face.open("xb") as stream:
+        stream.write(cv2.imencode(".png", raw)[1].tobytes())
+    sent, closed, seen = [], [], []
+    lost = False
+
+    def read():
+        nonlocal lost
+        if lost:
+            raise KeyboardInterrupt
+        if sent and sent[-1] is generated:
+            lost = True
+            return False, None
+        return True, raw
+
+    def render(_image, tracker, *_args, timestamp_ms, foreground):
+        seen.append((tracker.backend, tracker.using_fallback, tracker.models))
+        return generated
+
+    cap = SimpleNamespace(
+        isOpened=lambda: True,
+        read=read,
+        release=lambda: closed.append("camera"),
+    )
+    sink = SimpleNamespace(
+        device="virtual",
+        backend="fake",
+        send=lambda img, **kw: sent.append(img),
+        close=lambda: closed.append("sink"),
+    )
+    model = SimpleNamespace(
+        prepare_realtime=lambda *_: None,
+        close=lambda **kw: closed.append("model"),
+    )
+    comp = SimpleNamespace(
+        reset=lambda: None,
+        update=lambda *_a, **_kw: None,
+        composite=lambda *_a, **_kw: (generated, "pasted"),
+    )
+    monkeypatch.setattr(sender, "open_camera_capture", lambda _: cap)
+    monkeypatch.setattr(sender, "VirtualCameraSender", lambda *_: sink)
+    monkeypatch.setattr(sender, "neural_swap_error", lambda _: None)
+    monkeypatch.setattr(sender, "FaceTrackerCompositor", lambda **_: comp)
+    monkeypatch.setattr(sender, "_placeholder", lambda *_: np.zeros_like(raw))
+    monkeypatch.setattr(live_swap_process, "LiveSwapProcess", lambda: model)
+    monkeypatch.setattr(live_3d_frame, "LiveForeground", lambda: SimpleNamespace(box=None))
+    monkeypatch.setattr(live_3d_frame, "render_metric_frame", render)
+
+    assert sender.main(["--pipeline", "v2", "--face", str(face), "--seconds", "2"]) == 0
+    keys = ["scrfd", "1k3d68", "2d106det"]
+    assert graph_calls == [(key, paths[key]) for key in keys]
+    if mode == "graph":
+        assert ordinary_calls == []
+        expected_backend, expected_fallback = "hybrid_onnx_mediapipe", False
+        sessions = list(graph_sessions.values())
+    elif mode == "ordinary":
+        assert ordinary_calls == [(paths[key], True) for key in keys]
+        expected_backend, expected_fallback = "hybrid_onnx_mediapipe", False
+        sessions = list(ordinary_sessions.values())
+    else:
+        assert ordinary_calls == [(paths[key], True) for key in keys]
+        expected_backend, expected_fallback = "mediapipe_fallback", True
+        sessions = []
+    assert sent and sent[-1] is not None and sent[-2] is generated
+    assert any(img is generated for img in sent)
+    assert seen and seen[0][0] == expected_backend
+    assert seen[0][1] is expected_fallback
+    tracked_models = seen[0][2]
+    assert tracked_models.sessions == {}
+    assert not any(session in _registered_tracker_sessions() for session in sessions)
+    assert {"camera", "sink", "model"}.issubset(closed)
+
+
+@pytest.mark.parametrize("mode", ["graph", "ordinary", "mediapipe"])
+def test_profile_live_v2_uses_graph_preferred_tracker_and_closes_sessions(
+    monkeypatch, tmp_path, mode,
+):
+    import os
+
+    import cv2
+
+    from imageguard.evaluation import (
+        face_3dmm,
+        insight_tracker,
+        live_3d_frame,
+        live_swap_process,
+        neural_swap,
+        tracker_compositor,
+    )
+    from tools import profile_live_v2 as profile
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "auto")
+    paths = _fake_model_paths(tmp_path)
+    monkeypatch.setattr(
+        face_3dmm,
+        "resolve_3d_model_paths",
+        lambda _model_dir=None: paths,
+    )
+    graph_calls, ordinary_calls = [], []
+    graph_sessions, ordinary_sessions = {}, {}
+
+    def graph_session(key, path):
+        graph_calls.append((key, path))
+        if mode == "graph":
+            session = _FakeTrackerSession()
+            graph_sessions[key] = session
+            return session
+        raise RuntimeError("graph capture unavailable")
+
+    def ordinary_session(path, *, prefer_gpu=True):
+        ordinary_calls.append((path, prefer_gpu))
+        if mode == "ordinary":
+            session = _FakeTrackerSession()
+            ordinary_sessions[path] = session
+            return session
+        raise RuntimeError("ordinary CUDA unavailable")
+
+    monkeypatch.setattr(insight_tracker, "tracker_graph_session", graph_session)
+    monkeypatch.setattr(face_3dmm, "_create_onnx_session", ordinary_session)
+    created = []
+    original_init = face_3dmm.Unified3DTracker.__init__
+
+    def recording_init(self, **kwargs):
+        created.append((self, kwargs))
+        original_init(self, **kwargs)
+
+    monkeypatch.setattr(face_3dmm.Unified3DTracker, "__init__", recording_init)
+    dense_tracker = SimpleNamespace(detect=lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        face_3dmm.Unified3DTracker,
+        "_get_mediapipe_tracker",
+        lambda self: dense_tracker,
+    )
+    monkeypatch.setattr(neural_swap, "neural_swap_error", lambda _: None)
+
+    class FakeProcess:
+        provider_choice = "auto"
+        _shm_failed = False
+        _arena = None
+        _transport = None
+
+        def __init__(self):
+            self.prepared = None
+            self.closed = None
+
+        def prepare_realtime(self, *args):
+            self.prepared = args
+
+        def swap(self, frame, **kwargs):
+            return frame, {}
+
+        def close(self, *, wait=False):
+            self.closed = wait
+
+    processes = []
+
+    def make_process():
+        process = FakeProcess()
+        processes.append(process)
+        return process
+
+    class FakeCompositor:
+        def __init__(self, **kwargs):
+            self.last_decision = {}
+
+        def update(self, *args, **kwargs):
+            pass
+
+        def composite(self, *args, **kwargs):
+            return None, "none"
+
+        def reset(self):
+            pass
+
+    class FakeForeground:
+        def accept(self, box, shape):
+            return True
+
+    monkeypatch.setattr(live_swap_process, "LiveSwapProcess", make_process)
+    monkeypatch.setattr(tracker_compositor, "FaceTrackerCompositor", FakeCompositor)
+    monkeypatch.setattr(live_3d_frame, "LiveForeground", FakeForeground)
+    rendered = []
+
+    def render(frame, tracker, process, compositor, *, timestamp_ms=None, foreground=None):
+        rendered.append((tracker.backend, tracker.using_fallback))
+        return frame.copy()
+
+    monkeypatch.setattr(live_3d_frame, "render_metric_frame", render)
+
+    raw = np.full((60, 80, 3), 99, np.uint8)
+    frame_path = tmp_path / "still.png"
+    with frame_path.open("xb") as stream:
+        stream.write(cv2.imencode(".png", raw)[1].tobytes())
+    donor = tmp_path / "donor.png"
+    donor.write_bytes(b"fake-donor")
+    args = SimpleNamespace(
+        frame_path=frame_path,
+        clip_path=None,
+        donor_path=donor,
+        output_path=None,
+        frames=1,
+        warmup=0,
+        model="hyperswap",
+        provider="auto",
+    )
+    previous_provider = os.environ.get("IMAGEGUARD_SWAP_PROVIDER")
+    report = profile.run_profile(args)
+
+    keys = ["scrfd", "1k3d68", "2d106det"]
+    assert graph_calls == [(key, paths[key]) for key in keys]
+    assert len(created) == 1
+    tracker, kwargs = created[0]
+    assert kwargs == {
+        "model_dir": None,
+        "use_insightface": True,
+        "hybrid_dense": True,
+        "session_factory": sender.tracker_session_factory,
+    }
+    if mode == "graph":
+        assert ordinary_calls == []
+        expected_backend, expected_fallback = "hybrid_onnx_mediapipe", False
+        sessions = list(graph_sessions.values())
+    elif mode == "ordinary":
+        assert ordinary_calls == [(paths[key], True) for key in keys]
+        expected_backend, expected_fallback = "hybrid_onnx_mediapipe", False
+        sessions = list(ordinary_sessions.values())
+    else:
+        assert ordinary_calls == [(paths[key], True) for key in keys]
+        expected_backend, expected_fallback = "mediapipe_fallback", True
+        sessions = []
+    assert report["cleanup_errors"] == []
+    assert report["tracker"]["backend"] == expected_backend
+    assert report["tracker"]["using_fallback"] is expected_fallback
+    assert rendered and rendered[0] == (expected_backend, expected_fallback)
+    assert tracker.models.sessions == {}
+    assert not any(session in _registered_tracker_sessions() for session in sessions)
+    assert processes and processes[0].closed is True
+    assert os.environ.get("IMAGEGUARD_SWAP_PROVIDER") == previous_provider

@@ -33,6 +33,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC = REPO_ROOT / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_CLIP_REL = (
     "data/live_benchmark/model-dispatch/capture-clock/motion-control/glasses/source.mkv"
@@ -762,11 +764,12 @@ def _build_real_components(config: ReplayConfig) -> ReplayComponents:
         import cv2
     except (ImportError, OSError) as exc:
         raise ReplaySetupError(f"OpenCV unavailable: {exc}") from exc
-    from imageguard.evaluation.face_3dmm import Onnx3DModels, Unified3DTracker
+    from imageguard.evaluation.face_3dmm import Unified3DTracker
     from imageguard.evaluation.live_3d_frame import LiveForeground, render_metric_frame
     from imageguard.evaluation.live_swap_process import LiveSwapProcess
     from imageguard.evaluation.neural_swap import neural_swap_error
     from imageguard.evaluation.tracker_compositor import FaceTrackerCompositor
+    from scripts.send_live_deepfake_camera import tracker_session_factory
 
     error = neural_swap_error(config.model)
     if error is not None:
@@ -794,12 +797,13 @@ def _build_real_components(config: ReplayConfig) -> ReplayComponents:
     try:
         process = LiveSwapProcess()
         process.prepare_realtime(config.donor, config.model, False, 1)
-        models = Onnx3DModels.discover()
         tracker = Unified3DTracker(
-            models=models,
+            model_dir=None,
             use_insightface=True,
             hybrid_dense=True,
+            session_factory=tracker_session_factory,
         )
+        models = tracker.models
         compositor = FaceTrackerCompositor(
             max_jump=1.15,
             smooth=True,

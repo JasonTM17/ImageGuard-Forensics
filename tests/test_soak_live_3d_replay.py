@@ -974,3 +974,175 @@ def test_fake_clock_sanity():
     clock.sleep(0.5)
     assert clock.now() == 0.5
     assert clock.t == 0.5
+
+
+class _FakeTrackerSession:
+    def __init__(self, providers=("CUDAExecutionProvider",)):
+        self._providers = list(providers)
+
+    def get_providers(self):
+        return list(self._providers)
+
+
+def _write_fake_model_paths(tmp_path):
+    from imageguard.evaluation import face_3dmm
+
+    paths = {spec.key: tmp_path / spec.filename for spec in face_3dmm.MODEL_3D_SPECS}
+    for key in ("scrfd", "1k3d68", "2d106det"):
+        paths[key].write_bytes(b"fake-model")
+    return paths
+
+
+def _registered_tracker_sessions():
+    from imageguard.evaluation import face_3dmm
+
+    return [
+        session
+        for entries in face_3dmm._ACTIVE_3D_SESSIONS.values()
+        for _model, session in entries
+    ]
+
+
+@pytest.mark.parametrize("mode", ["graph", "ordinary", "mediapipe"])
+def test_build_real_components_uses_graph_preferred_tracker_and_closes_sessions(
+    monkeypatch, tmp_path, mode,
+):
+    import cv2
+
+    from imageguard.evaluation import (
+        face_3dmm,
+        insight_tracker,
+        live_3d_frame,
+        live_swap_process,
+        neural_swap,
+        tracker_compositor,
+    )
+
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "auto")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+    paths = _write_fake_model_paths(tmp_path)
+    monkeypatch.setattr(
+        face_3dmm,
+        "resolve_3d_model_paths",
+        lambda _model_dir=None: paths,
+    )
+    keys = ["scrfd", "1k3d68", "2d106det"]
+    graph_calls, ordinary_calls = [], []
+    graph_sessions, ordinary_sessions = {}, {}
+
+    def graph_session(key, path):
+        graph_calls.append((key, path))
+        if mode == "graph":
+            session = _FakeTrackerSession()
+            graph_sessions[key] = session
+            return session
+        raise RuntimeError("graph capture unavailable")
+
+    def ordinary_session(path, *, prefer_gpu=True):
+        ordinary_calls.append((path, prefer_gpu))
+        if mode == "ordinary":
+            session = _FakeTrackerSession()
+            ordinary_sessions[path] = session
+            return session
+        raise RuntimeError("ordinary CUDA unavailable")
+
+    monkeypatch.setattr(insight_tracker, "tracker_graph_session", graph_session)
+    monkeypatch.setattr(face_3dmm, "_create_onnx_session", ordinary_session)
+    monkeypatch.setattr(neural_swap, "neural_swap_error", lambda _model: None)
+
+    class FakeProcess:
+        def __init__(self):
+            self.prepared = None
+            self.closed = None
+
+        def prepare_realtime(self, *args):
+            self.prepared = args
+
+        def swap(self, frame, **kwargs):
+            return frame, {}
+
+        def close(self, *, wait=False):
+            self.closed = wait
+
+    processes = []
+
+    def make_process():
+        process = FakeProcess()
+        processes.append(process)
+        return process
+
+    class FakeCompositor:
+        def __init__(self, **kwargs):
+            self.reset_calls = 0
+
+        def reset(self):
+            self.reset_calls += 1
+
+    class FakeForeground:
+        pass
+
+    class FakeCapture:
+        def __init__(self, _path):
+            self.released = False
+
+        def isOpened(self):
+            return True
+
+        def get(self, _prop):
+            return 0
+
+        def set(self, _prop, _value):
+            return True
+
+        def release(self):
+            self.released = True
+
+    captures = []
+
+    def make_capture(path):
+        capture = FakeCapture(path)
+        captures.append(capture)
+        return capture
+
+    monkeypatch.setattr(cv2, "VideoCapture", make_capture)
+    monkeypatch.setattr(live_swap_process, "LiveSwapProcess", make_process)
+    monkeypatch.setattr(tracker_compositor, "FaceTrackerCompositor", FakeCompositor)
+    monkeypatch.setattr(live_3d_frame, "LiveForeground", FakeForeground)
+    monkeypatch.setattr(live_3d_frame, "render_metric_frame", lambda *a, **k: None)
+
+    clip = tmp_path / "clip.mkv"
+    clip.write_bytes(b"fake-clip")
+    donor = tmp_path / "donor.png"
+    donor.write_bytes(b"fake-donor")
+    config = soak.ReplayConfig(clip=clip, donor=donor, seconds=1.0, max_frames=1)
+
+    components = soak._build_real_components(config)
+    assert graph_calls == [(key, paths[key]) for key in keys]
+    expected_providers = {key: ["CUDAExecutionProvider"] for key in keys}
+    if mode == "graph":
+        assert ordinary_calls == []
+        assert components.tracker.backend == "hybrid_onnx_mediapipe"
+        assert components.providers["tracker"] == expected_providers
+        sessions = list(graph_sessions.values())
+    elif mode == "ordinary":
+        assert ordinary_calls == [(paths[key], True) for key in keys]
+        assert components.tracker.backend == "hybrid_onnx_mediapipe"
+        assert components.providers["tracker"] == expected_providers
+        sessions = list(ordinary_sessions.values())
+    else:
+        assert ordinary_calls == [(paths[key], True) for key in keys]
+        assert components.tracker.backend == "mediapipe_fallback"
+        assert components.tracker.using_fallback is True
+        assert components.providers["tracker"] is None
+        sessions = []
+    assert all(session in _registered_tracker_sessions() for session in sessions)
+
+    cleanup_errors = []
+    soak._cleanup_components(components, cleanup_errors)
+    assert cleanup_errors == []
+    assert processes[0].closed is True
+    assert components.tracker.models.sessions == {}
+    assert captures[0].released is True
+    assert components.compositor.reset_calls == 1
+    assert not any(session in _registered_tracker_sessions() for session in sessions)

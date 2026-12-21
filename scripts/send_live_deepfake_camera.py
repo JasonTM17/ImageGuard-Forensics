@@ -38,6 +38,35 @@ from imageguard.ingest.camera import open_camera_capture
 
 _DEFAULT_FACE = data_root() / "deepfake-coc-pilot" / "case-04.png"
 _DONOR_BANK_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp"})
+_GRAPH_SESSION_PROVIDERS = frozenset({"", "auto", "cuda"})
+
+
+def tracker_session_factory(key: str, path: Path):
+    """Prefer a fixed CUDA graph tracker session with an ordinary fallback.
+
+    Explicit non-CUDA provider selections skip capture and keep the provider's
+    fail-closed ordinary session. Capture failures or disabled graph/binding
+    settings also fall back to an ordinary session with the same selection.
+    """
+    from imageguard.evaluation.face_3dmm import _create_onnx_session
+    from imageguard.evaluation.insight_tracker import tracker_graph_session
+    from imageguard.evaluation.neural_swap import (
+        SWAP_PROVIDER_ENV,
+        _io_binding_enabled,
+    )
+
+    provider = os.environ.get(SWAP_PROVIDER_ENV, "").strip().lower()
+    graph_enabled = (
+        provider in _GRAPH_SESSION_PROVIDERS
+        and os.environ.get("IMAGEGUARD_LIVE_CUDA_GRAPH", "1").strip() == "1"
+        and _io_binding_enabled()
+    )
+    if graph_enabled:
+        try:
+            return tracker_graph_session(key, path)
+        except Exception:  # noqa: BLE001 - capture support varies; keep ordinary sessions
+            return _create_onnx_session(path, prefer_gpu=True)
+    return _create_onnx_session(path, prefer_gpu=True)
 
 
 def _donor_files(path: Path) -> list[Path]:
@@ -293,7 +322,7 @@ def _run(args: argparse.Namespace) -> int:
     def metric_loop() -> None:
         nonlocal latest
         try:
-            from imageguard.evaluation.face_3dmm import Onnx3DModels, Unified3DTracker
+            from imageguard.evaluation.face_3dmm import Unified3DTracker
             from imageguard.evaluation.live_3d_frame import (
                 LiveForeground,
                 render_metric_frame,
@@ -301,14 +330,16 @@ def _run(args: argparse.Namespace) -> int:
 
             model_process.prepare_realtime(face_path, args.model, False, 1)
             foreground = LiveForeground()
-            # Discover local ONNX weights: when the InsightFace stack exists,
-            # combine its pose with MediaPipe's dense 478-point surface; when
-            # missing, Unified3DTracker degrades to the MediaPipe fallback.
-            models = Onnx3DModels.discover()
+            # Discover local ONNX weights through a graph-preferred session
+            # factory: when the InsightFace stack exists, combine its pose with
+            # MediaPipe's dense 478-point surface; when weights or graph
+            # sessions are unavailable, fall back to ordinary sessions and then
+            # to Unified3DTracker's MediaPipe fallback.
             with Unified3DTracker(
-                models=models,
+                model_dir=None,
                 use_insightface=True,
                 hybrid_dense=True,
+                session_factory=tracker_session_factory,
             ) as tracker:
                 while not stop.is_set():
                     try:
