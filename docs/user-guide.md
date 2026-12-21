@@ -257,6 +257,14 @@ tick **Gắn Deepfake trực tiếp lên khung Camera** + **Phát lên Virtual C
 Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, chọn camera
 **OBS Virtual Camera**.
 
+- Trên Windows, ô **Camera chính** dùng danh sách DirectShow khi có
+  `cv2-enumerate-cameras`. Khi đã cài driver OBS, danh sách có thể gồm
+  **Integrated Webcam**, **USB Camera** và **OBS Virtual Camera**.
+  Để **xem đầu vào OBS**, bật Virtual Camera trong ứng dụng OBS, chọn
+  **OBS Virtual Camera** trong Studio rồi bấm **F8**. Nếu Studio đang
+  phát, chọn đầu vào này trước để nhả thiết bị rồi mới bật phát trong OBS.
+  Studio chặn việc phát ngược vào cùng camera ảo. **Camera phụ** dành
+  cho phép đối chiếu giữa hai camera vật lý.
 - Để đổi giữa camera laptop và USB, chọn đúng tên ở ô camera chính của Studio
   (bản cũ ghi **Thiết bị Camera**). Số thứ tự có thể đổi sau khi rút cáp.
   Giữ Meet ở **OBS Virtual Camera**.
@@ -283,6 +291,14 @@ Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, ch�
   không dùng tối ưu này.
 - **Dừng Camera** xóa ngay ảnh xem trước và thông tin của khung cuối.
   Ô xem trước hiện **Camera đã tắt.** sau khi thiết bị được nhả.
+- Nếu Studio báo **Camera trả ảnh đen**, hãy kiểm tra nắp che và ánh sáng.
+  Studio bỏ qua các khung đen khi đếm FPS và dò mặt. Khi mất tín hiệu kéo dài,
+  OBS hiện bảng chờ và nút **Kiểm tra Deepfake bằng model** tạm khóa.
+  Giữ camera đang mở. Studio tự nhận lại hình khi có tín hiệu và chỉ gửi
+  ảnh ghép sau khi đã căn lại khuôn mặt.
+- Khi đối chiếu hai camera, một lần tối thoáng qua sẽ ẩn kết quả đối chiếu.
+  Ứng dụng có thể dùng lại phần mặt đã sinh nếu hình trở lại trong chưa đầy
+  150 ms và có dưới ba khung đen liên tiếp trên thiết bị đó.
 - FPS trong phòng trình diễn tính theo khung camera mới đã xử lý. Luồng OBS tiếp
   tục phát khi thu nhỏ cửa sổ. Khi chưa ghép được mặt vào khung hiện tại, preview
   vẫn hiển thị camera trực tiếp và OBS hiển thị khung chờ. Nếu detector chỉ trễ
@@ -428,6 +444,18 @@ Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, ch�
   khung đã ghép gần nhất (không chớp bảng chờ và không lộ raw); quá 250 ms vẫn fail-closed về
   bảng chờ. Scheduler ưu tiên mesh exact cùng khung để căn 3D thay vì warp 2D stale.
 
+- **Đọc tốc độ trong Studio.** Mỗi giây, **Thu** đếm khung camera hợp lệ.
+  **Ghép mới** chỉ đếm ảnh ghép được chấp nhận trên khung camera mới,
+  bỏ qua lần dựng lại cùng khung, ảnh giữ và bảng chờ. Khung đã thu có
+  thể bị bỏ qua nếu bộ xử lý đang bận. Số này đo tại Studio, trước khi
+  gửi OBS. Độ trễ cạnh chữ CUDA chỉ tính bước sinh ảnh.
+- Khi đang ghép, Studio đợi cùng một trạng thái căn mặt kéo dài 0,75 giây
+  mới hiện thông báo. Dòng cập nhật có nền xám. Hướng dẫn quay về camera
+  hoặc để lộ rõ mặt chỉ hiện vàng khi tình trạng kéo dài. Khi hình ghép trở
+  lại, Studio đợi nhịp ghép ổn định rồi xóa thông báo. Lỗi GPU và mất
+  tín hiệu camera luôn báo ngay. Mốc 0,75 giây chỉ áp dụng cho thông báo,
+  không kéo dài thời gian giữ hình trên OBS.
+
 ### Thử căn mặt 3D bằng video cục bộ
 
 Khi chọn CUDA hoặc Auto, Studio dành tối đa 45 giây cho lần nạp
@@ -453,6 +481,15 @@ mặc định. Cách này giảm số lượt quá hạn trong video quay đầu
 nghiệm, nhưng làm giảm số khung ghép mỗi giây trên video có kính.
 Nếu đổi camera, mô hình hoặc chế độ ghép giữa lúc dò, Studio sẽ đợi
 kết quả của phiên mới.
+
+Để thử chạy song song riêng trên các khung đã trễ, dùng
+`$env:IMAGEGUARD_LIVE_PARALLEL_MESH = "deadline"` trong cửa sổ
+PowerShell mở Studio. Ở V2, khi đủ ba CUDA Graph, Studio đọc tuổi khung
+ngay trước khi dò lưới. Nếu tuổi khung lớn hơn 90 ms và nhỏ hơn 180 ms,
+Studio có thể dò lưới và ước lượng tư thế đồng thời trên cùng ảnh.
+Các khung khác chạy tuần tự. Giới hạn tuổi đầu vào mô hình vẫn là
+180 ms. Khi so sánh, xem số **Ghép mới** và các lần giữ hình.
+Đặt giá trị về `"0"` trước lần mở sau để dùng cách chạy tuần tự.
 
 Trước khi bật webcam, hãy thử đoạn nói và quay đầu trên máy có CUDA. Mở
 PowerShell tại thư mục dự án. [Bộ đo](../tools/benchmark.py) dùng ảnh và video
@@ -516,6 +553,15 @@ thông thường ở khung sau. Khi bạn đổi giữa CPU và CUDA, bộ dò k
 lại cả ba model và bỏ kết quả đang tính bằng lựa chọn cũ. Đặt
 `IMAGEGUARD_LIVE_CUDA_GRAPH=0` cho lần mở tiếp theo nếu cần đối chiếu
 với chế độ thông thường. Tùy chọn này cũng tắt đồ thị của bộ sinh ảnh.
+
+Để thử tăng tốc riêng bước dò lại khuôn mặt, đặt
+`$env:IMAGEGUARD_LIVE_YUNET_CUDA = "1"` trước khi mở Studio. Tùy chọn này
+mặc định tắt, dùng cho V2 ở chế độ Nhanh với CUDA bắt buộc, ba đồ thị
+theo dõi, ảnh 1280×720 và cạnh dò 640. Lần đầu mở camera có thể lâu hơn
+do khởi tạo thêm một đồ thị. OpenCV vẫn chọn mặt ban đầu và dò lại trên
+cùng khung khi có nhiều mặt, kết quả không chắc chắn hoặc CUDA gặp lỗi.
+Muốn đối chiếu tốc độ, đặt biến trên thành `"0"` rồi mở lại Studio.
+Tùy chọn này không thay đổi bộ kiểm tra Deepfake.
 
 Khi thiếu TensorRT EP
 hoặc thư viện `nvinfer`, Studio khóa mục **TensorRT FP16 (chưa khả dụng)**.
