@@ -204,6 +204,7 @@ class AnalyzeScreen(QWidget):
         ref_row = QHBoxLayout()
         self.btn_set_ref = QPushButton(strings.ANALYZE_BTN_SET_REFERENCE)
         apply_a11y(self.btn_set_ref, strings.ANALYZE_BTN_SET_REFERENCE)
+        self.btn_set_ref.setToolTip(strings.ANALYZE_CAMERA_NEXT_STEP)
         self.btn_set_ref.clicked.connect(self._set_reference)
         self.btn_clear_ref = QPushButton(strings.ANALYZE_BTN_CLEAR_REFERENCE)
         apply_a11y(self.btn_clear_ref, strings.ANALYZE_BTN_CLEAR_REFERENCE)
@@ -215,7 +216,9 @@ class AnalyzeScreen(QWidget):
         self.lbl_ref.setWordWrap(True)
         rl.addWidget(self.lbl_ref)
 
-        self.lbl_file = QLabel(strings.FMT_HINT)
+        self.btn_open.setToolTip(strings.FMT_HINT)
+        self.lbl_file = QLabel()
+        self.lbl_file.hide()
         self.lbl_file.setWordWrap(True)
         rl.addWidget(self.lbl_file)
         self.lbl_meta = QLabel("")
@@ -340,6 +343,7 @@ class AnalyzeScreen(QWidget):
         self.lbl_deepfake_model = QLabel(strings.DEEPFAKE_MODEL_DEFAULT)
         self.lbl_deepfake_model.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_deepfake_model.setWordWrap(True)
+        self.lbl_deepfake_model.hide()
         methods_outer.addWidget(self.lbl_deepfake_model)
         self.chk_corroborated_fusion = QCheckBox(strings.CHK_CORROBORATED_FUSION)
         self.chk_corroborated_fusion.setChecked(False)
@@ -465,15 +469,11 @@ class AnalyzeScreen(QWidget):
     def _refresh_ref_status(self) -> None:
         has_ref = self._ref_store.get_reference() is not None
         single_layout = self._doc is None or self._doc.capture_layout == "single"
-        self.lbl_ref.setText(
-            strings.ANALYZE_REFERENCE_DUAL_UNSUPPORTED
-            if not single_layout
-            else (
-                strings.ANALYZE_REFERENCE_READY
-                if has_ref
-                else strings.ANALYZE_REFERENCE_MISSING
-            )
-        )
+        if not single_layout:
+            self.lbl_ref.setText(strings.ANALYZE_REFERENCE_DUAL_UNSUPPORTED)
+        else:
+            self.lbl_ref.setText(strings.ANALYZE_REFERENCE_READY if has_ref else "")
+        self.lbl_ref.setVisible(not single_layout or has_ref)
         idle = self._worker is None
         self.btn_set_ref.setEnabled(idle and self._path is not None and single_layout)
         self.btn_clear_ref.setEnabled(idle and has_ref)
@@ -482,7 +482,7 @@ class AnalyzeScreen(QWidget):
         if self._worker is not None or self._path is None:
             return
         if self._doc is not None and self._doc.capture_layout != "single":
-            self.lbl_ref.setText(strings.ANALYZE_REFERENCE_DUAL_UNSUPPORTED)
+            self._refresh_ref_status()
             return
         try:
             self._ref_store.set_reference(self._path)
@@ -536,6 +536,7 @@ class AnalyzeScreen(QWidget):
         self.lbl_deepfake_model.setText(
             strings.DEEPFAKE_MODEL_SELECTED.format(name=path.name)
         )
+        self.lbl_deepfake_model.show()
         self.btn_deepfake_model_clear.setEnabled(True)
         self.chk_df.setChecked(True)
         self.lbl_err.setText("")
@@ -547,6 +548,7 @@ class AnalyzeScreen(QWidget):
         self._deepfake_model_path = None
         self._deepfake_model_sha256 = None
         self.lbl_deepfake_model.setText(strings.DEEPFAKE_MODEL_DEFAULT)
+        self.lbl_deepfake_model.hide()
         self.btn_deepfake_model_clear.setEnabled(False)
         self._clear_results()
 
@@ -573,13 +575,6 @@ class AnalyzeScreen(QWidget):
             # Camera frames run the Camera/AI screening set (includes ML detectors).
             self._apply_method_preset(list(CAMERA_AI_METHODS))
             self.load_path(dlg.captured_path)
-            if (
-                self._path is not None
-                and self._doc is not None
-                and self._doc.capture_layout == "single"
-                and self._ref_store.get_reference() is None
-            ):
-                self.lbl_ref.setText(strings.ANALYZE_CAMERA_NEXT_STEP)
 
     def _open_demo_sample(self) -> None:
         if self._worker is not None:
@@ -858,6 +853,7 @@ class AnalyzeScreen(QWidget):
         self.lbl_err.setText("")
         self.lbl_status.setText("")
         self.lbl_file.setText(path.name)
+        self.lbl_file.show()
         self.lbl_meta.setText("")
         # Preview nhanh qua safe_open (header probe + decode đã chặn bomb).
         from imageguard.core.io import safe_open

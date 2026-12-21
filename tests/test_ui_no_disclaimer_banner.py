@@ -72,6 +72,47 @@ def test_no_removed_disclaimer_text_anywhere_in_main_window(qtbot, services):
     assert _REMOVED_MAIN_DISCLAIMER not in blob
 
 
+def test_auxiliary_text_stays_out_of_camera_status(qtbot, tmp_path, monkeypatch):
+    from imageguard.ui.widgets import camera_dialog
+
+    monkeypatch.setattr(camera_dialog, "friendly_camera_names", lambda: ["Webcam", "USB"])
+    camera = camera_dialog.CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(camera)
+    assert strings.CAMERA_FORENSIC_RULE_NOTE not in _widget_texts(camera)
+    camera._show_ports([0, 1])
+    status = camera.lbl_probe_info.text()
+    assert "[0, 1]" in status and strings.CAMERA_DUAL_HINT not in status
+    camera.chk_burst.setChecked(False)
+    camera.chk_burst.setChecked(True)
+    assert camera.lbl_probe_info.text() == status
+    assert camera.chk_burst.toolTip() == strings.CAMERA_BURST_HINT
+    camera._show_ports([0])
+    assert strings.CAMERA_SINGLE_LIMIT in camera.lbl_probe_info.text()
+
+
+def test_meeting_hints_follow_source_without_duplicate_labels(qtbot, services, monkeypatch):
+    from PySide6.QtWidgets import QLabel
+
+    from imageguard.ui.widgets import meeting_guard_dialog as meeting
+
+    monkeypatch.setattr(meeting, "list_visible_windows", lambda: [])
+    monkeypatch.setattr(meeting, "friendly_camera_names", lambda: [])
+    dialog = meeting.MeetingGuardDialog(services[0].cfg)
+    qtbot.addWidget(dialog)
+    for source, hint in (
+        ("camera", strings.MEETING_GUARD_CAMERA_HINT),
+        ("window", strings.MEETING_GUARD_WINDOW_HINT),
+        ("screen", ""),
+    ):
+        dialog.cmb_source.setCurrentIndex(dialog.cmb_source.findData(source))
+        labels = [label.text() for label in dialog.findChildren(QLabel)]
+        assert labels.count(strings.MEETING_GUARD_IDLE) == 1
+        assert strings.MEETING_GUARD_LIMITS in labels
+        assert strings.MEETING_GUARD_CAMERA_HINT not in labels
+        assert strings.MEETING_GUARD_WINDOW_HINT not in labels
+        assert dialog.cmb_target.toolTip() == hint
+
+
 def test_analyze_verdict_banner_still_uses_integrity_wording(qtbot, services):
     from imageguard.core.enums import Verdict
     from imageguard.ui.main_window import MainWindow

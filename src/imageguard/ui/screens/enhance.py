@@ -182,7 +182,9 @@ class EnhanceScreen(QWidget):
         file_row.addWidget(self.btn_camera, 1)
         rl.addLayout(file_row)
 
-        self.lbl_file = QLabel(strings.FMT_HINT)
+        self.btn_open.setToolTip(strings.FMT_HINT)
+        self.lbl_file = QLabel()
+        self.lbl_file.hide()
         self.lbl_file.setWordWrap(True)
         rl.addWidget(self.lbl_file)
         self.lbl_meta = QLabel("")
@@ -332,6 +334,7 @@ class EnhanceScreen(QWidget):
         self.lbl_err.setText("")
         self.lbl_status.setText("")
         self.lbl_file.setText(path.name)
+        self.lbl_file.show()
         self.lbl_meta.setText("")
         # safe_open: header probe + decode đã chặn bomb; ảnh hỏng trả ErrorResult.
         from imageguard.core.config import load_thresholds

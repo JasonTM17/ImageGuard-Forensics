@@ -241,7 +241,7 @@ class MeetingGuardDialog(QDialog):
         root.addLayout(body, 1)
 
         left = QVBoxLayout()
-        self.lbl_preview = QLabel(strings.MEETING_GUARD_IDLE)
+        self.lbl_preview = QLabel()
         self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_preview.setMinimumSize(_PREVIEW_MIN_W, 320)
         self.lbl_preview.setWordWrap(True)
@@ -249,7 +249,7 @@ class MeetingGuardDialog(QDialog):
             "background: #111827; color: #9ca3af; border: 1px solid #374151;"
         )
         left.addWidget(self.lbl_preview, 1)
-        self.lbl_status = QLabel(strings.MEETING_GUARD_IDLE)
+        self.lbl_status = QLabel()
         self.lbl_status.setWordWrap(True)
         left.addWidget(self.lbl_status)
         body.addLayout(left, 3)
@@ -278,11 +278,6 @@ class MeetingGuardDialog(QDialog):
         self.btn_refresh_windows.setVisible(False)
         target_row.addWidget(self.btn_refresh_windows)
         right.addLayout(target_row)
-        self.lbl_camera_hint = QLabel(strings.MEETING_GUARD_CAMERA_HINT)
-        self.lbl_camera_hint.setWordWrap(True)
-        self.lbl_camera_hint.setStyleSheet("color: #6b7280; font-size: 12px;")
-        self.lbl_camera_hint.hide()
-        right.addWidget(self.lbl_camera_hint)
         self._populate_targets()
 
         methods_box = QGroupBox(strings.MEETING_GUARD_METHODS)
@@ -431,8 +426,7 @@ class MeetingGuardDialog(QDialog):
                 self.cmb_target.addItem(label, idx)
             apply_a11y(self.cmb_target, strings.A11Y_MEETING_GUARD_CAMERA)
             self.lbl_target.setText(strings.MEETING_GUARD_CAMERA)
-            self.lbl_camera_hint.setText(strings.MEETING_GUARD_CAMERA_HINT)
-            self.lbl_camera_hint.show()
+            self.cmb_target.setToolTip(strings.MEETING_GUARD_CAMERA_HINT)
             self.btn_refresh_windows.hide()
         elif source == "window":
             self._windows = sort_windows_for_meeting(list_visible_windows())
@@ -443,8 +437,7 @@ class MeetingGuardDialog(QDialog):
                 self.cmb_target.addItem(label, win.window_id)
             apply_a11y(self.cmb_target, strings.A11Y_MEETING_GUARD_WINDOW)
             self.lbl_target.setText(strings.MEETING_GUARD_WINDOW)
-            self.lbl_camera_hint.setText(strings.MEETING_GUARD_WINDOW_HINT)
-            self.lbl_camera_hint.show()
+            self.cmb_target.setToolTip(strings.MEETING_GUARD_WINDOW_HINT)
             self.btn_refresh_windows.show()
         else:
             if not self._screens:
@@ -456,7 +449,7 @@ class MeetingGuardDialog(QDialog):
                 )
             apply_a11y(self.cmb_target, strings.A11Y_MEETING_GUARD_SCREEN)
             self.lbl_target.setText(strings.MEETING_GUARD_SCREEN)
-            self.lbl_camera_hint.hide()
+            self.cmb_target.setToolTip("")
             self.btn_refresh_windows.hide()
         self.cmb_target.blockSignals(False)
 
@@ -466,7 +459,6 @@ class MeetingGuardDialog(QDialog):
         self._release_camera()
         self._populate_targets()
         self.lbl_preview.clear()
-        self.lbl_preview.setText(strings.MEETING_GUARD_IDLE)
         self._set_banner(strings.MEETING_GUARD_IDLE, "idle")
 
     def _current_screen(self) -> QScreen | None:

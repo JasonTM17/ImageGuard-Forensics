@@ -81,13 +81,6 @@ class MultiCamLiveDialog(QDialog):
         self.stop_button.clicked.connect(self.reject)
         top.addWidget(self.stop_button)
         root.addLayout(top)
-        if self.demo:
-            mode = (
-                "MỘT CAMERA   /   Cùng khung hình trước và sau khi ghép"
-                if session.single
-                else "HAI CAMERA   /   Chỉ ghép mặt trên nguồn bên phải"
-            )
-            root.addWidget(self._label(mode, "hint"))
         self.status = self._label("Đang chờ phiên camera trước kết thúc…", "status")
         root.addWidget(self.status)
         row = QHBoxLayout()
@@ -133,21 +126,13 @@ class MultiCamLiveDialog(QDialog):
             tools.addWidget(reset)
             root.addLayout(tools)
         self.verdict = self._label("Chưa có kết quả", "title")
-        self.metrics = self._label("Hướng cả hai camera về cùng một người.")
+        self.metrics = self._label("")
         self.timing = self._label("", "hint")
         for label in (self.verdict, self.metrics, self.timing):
             root.addWidget(label)
-        root.addWidget(
-            self._label(
-                (
-                    "Bộ dò luôn so ảnh gốc với toàn ảnh ghép. Thanh kéo chỉ đổi hình xem. "
-                    if self.demo
-                    else "Chỉ sàng lọc · Độ lệch tính theo lúc máy đọc xong hình. "
-                )
-                + "ArcFace đo độ giống khuôn mặt. Phiên này không ghi hình.",
-                "hint",
-            )
-        )
+        if self.demo:
+            self.wipe.setToolTip("Thanh kéo chỉ đổi hình xem. Bộ dò so toàn bộ hai ảnh.")
+        self.metrics.setToolTip("ArcFace đo độ giống khuôn mặt. Phiên này không ghi hình.")
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(33)
@@ -275,13 +260,7 @@ class MultiCamLiveDialog(QDialog):
                 if processing
                 else "Chưa đủ dữ liệu để đối chiếu"
             )
-            self.metrics.setText(
-                "Kết quả sẽ cập nhật tự động."
-                if processing
-                else "Nhìn vào camera để bắt đầu."
-                if self.session.single
-                else "Hướng cả hai camera về cùng một người."
-            )
+            self.metrics.clear()
             self.timing.clear()
             for label in self.scores:
                 label.clear()

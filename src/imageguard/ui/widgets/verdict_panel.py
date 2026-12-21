@@ -113,7 +113,9 @@ class MethodCard(QFrame):
                         f"{score_text} (tổng hợp ML; đẩy nghi vấn bởi "
                         f"Vật lý CFA/SRM = {float(phys_sc):.2f})"
                     )
-            score_lbl = QLabel(f"{score_text}\n({result.score_definition})")
+            score_lbl = QLabel(score_text)
+            score_lbl.setToolTip(result.score_definition)
+            score_lbl.setAccessibleDescription(result.score_definition)
             score_lbl.setWordWrap(True)
             lay.addWidget(score_lbl)
         for text in _method_context_lines(result):

@@ -21,7 +21,6 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -284,16 +283,6 @@ class CameraCaptureDialog(QDialog):
     def _build(self) -> None:
         lay = QVBoxLayout(self)
 
-        note_box = QFrame()
-        note_box.setFrameShape(QFrame.Shape.StyledPanel)
-        note_box.setStyleSheet("background:#eff6ff; color:#1e3a8a; padding:6px;")
-        note_lay = QVBoxLayout(note_box)
-        note_lay.setContentsMargins(8, 6, 8, 6)
-        self.lbl_note = QLabel(strings.CAMERA_FORENSIC_RULE_NOTE)
-        self.lbl_note.setWordWrap(True)
-        note_lay.addWidget(self.lbl_note)
-        lay.addWidget(note_box)
-
         self.rad_webcam = QRadioButton(strings.CAMERA_SOURCE_WEBCAM)
         self.rad_webcam.setChecked(True)
         lay.addWidget(self.rad_webcam)
@@ -396,24 +385,15 @@ class CameraCaptureDialog(QDialog):
         names = friendly_camera_names()
         labeled = ", ".join(format_camera_label(idx, names) for idx in found)
         lines = [
-            f"Thiết bị phát hiện: {found}"
-            + (f" · Cổng camera ngoài gợi ý: {ext[0]}" if ext else " · Chỉ thấy Webcam 0"),
+            f"Thiết bị phát hiện: {found}",
             f"Tên thiết bị hệ thống: {labeled}",
         ]
-        if 0 in found and ext:
-            lines.append(strings.CAMERA_DUAL_HINT)
-        elif len(found) == 1:
+        if len(found) == 1:
             lines.append(strings.CAMERA_SINGLE_LIMIT)
         self.lbl_probe_info.setText("\n".join(lines))
 
     def _on_burst_toggled(self, checked: bool) -> None:
         self._burst_enabled = bool(checked)
-        hint = strings.CAMERA_BURST_HINT
-        text = self.lbl_probe_info.text()
-        if checked and hint not in text:
-            self.lbl_probe_info.setText((text + "\n" + hint).strip())
-        elif not checked and hint in text:
-            self.lbl_probe_info.setText(text.replace(hint, "").strip())
 
     def _burst_selected(self) -> bool:
         return self._burst_enabled and (

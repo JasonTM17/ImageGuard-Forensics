@@ -1127,11 +1127,15 @@ def test_video_dialog_duration_guard_and_vietnamese_control_table(
         assert "300 khung" in dlg.lbl_file.text()
         assert "36/300" in dlg.lbl_clip_estimate.text()
         assert "Cảnh báo thời lượng" not in dlg.lbl_clip_estimate.text()
+        assert dlg.lbl_clip_estimate.isHidden()
 
         # Tắt giới hạn (0 = toàn bộ 300 khung) → bật cảnh báo thời lượng CPU
         dlg.spin_synth_frames.setValue(0)
         assert "Cảnh báo thời lượng" in dlg.lbl_clip_estimate.text()
         assert "phút" in dlg.lbl_clip_estimate.text()
+        assert not dlg.lbl_clip_estimate.isHidden()
+        dlg.spin_synth_frames.setValue(36)
+        assert dlg.lbl_clip_estimate.isHidden()
 
         # Kiểm tra bảng đối chứng dùng nhãn tiếng Việt ở cột 3
         dlg._on_control_done(
@@ -1306,8 +1310,10 @@ def test_video_dialog_cancel_resets_controls_and_handles_vfr_meta(
     )
     dlg._load_video_metadata(tmp_path / "vfr.mkv")
     assert "36 khung đầu" in dlg.lbl_clip_estimate.text()
+    assert dlg.lbl_clip_estimate.isHidden()
     dlg.spin_synth_frames.setValue(0)
     assert "Cảnh báo thời lượng" in dlg.lbl_clip_estimate.text()
+    assert not dlg.lbl_clip_estimate.isHidden()
 
 
 def test_video_stream_truncation_vfr_exact_and_cancelled(monkeypatch) -> None:

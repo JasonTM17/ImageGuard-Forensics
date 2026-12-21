@@ -332,13 +332,6 @@ class SampleGeneratorDialog(QDialog):
     def _build(self) -> None:
         lay = QVBoxLayout(self)
 
-        intro = QLabel(
-            "Chọn một kịch bản tổng hợp để sinh ảnh kiểm thử ngay và tự động "
-            "gợi ý các phương pháp tương ứng:"
-        )
-        intro.setWordWrap(True)
-        lay.addWidget(intro)
-
         self.rad_copymove = QRadioButton(
             "1. Mẫu Copy-Move (sao chép vùng SIFT / Block DCT)"
         )
@@ -363,19 +356,15 @@ class SampleGeneratorDialog(QDialog):
             ("faceswap", self.rad_faceswap),
             ("live_copymove", self.rad_live_copymove),
         )
-        for _k, rad in self._radios:
-            rad.toggled.connect(self._update_desc)
+        for key, rad in self._radios:
+            desc, methods = _DEMO_SPECS[key]
+            rad.setToolTip(f"{desc}\nPhương pháp gợi ý: {', '.join(methods)}")
+            rad.setAccessibleDescription(desc)
+            rad.toggled.connect(self._update_options)
             lay.addWidget(rad)
 
         self.faceswap_box = self._build_faceswap_box()
         lay.addWidget(self.faceswap_box)
-
-        self.lbl_desc = QLabel("")
-        self.lbl_desc.setWordWrap(True)
-        self.lbl_desc.setStyleSheet(
-            "color:#374151; padding:6px; background:#f3f4f6; border-radius:4px;"
-        )
-        lay.addWidget(self.lbl_desc)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
@@ -394,7 +383,7 @@ class SampleGeneratorDialog(QDialog):
         self.lbl_err.hide()
         lay.addWidget(self.lbl_err)
 
-        self._update_desc()
+        self._update_options()
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -490,10 +479,8 @@ class SampleGeneratorDialog(QDialog):
                 return key
         return "copymove"
 
-    def _update_desc(self) -> None:
+    def _update_options(self) -> None:
         key = self._selected_kind()
-        desc, methods = _DEMO_SPECS[key]
-        self.lbl_desc.setText(f"{desc}\nPhương pháp gợi ý: {', '.join(methods)}")
         self.faceswap_box.setVisible(key in ("faceswap", "live_copymove"))
         self.faceswap_extra.setVisible(key == "faceswap")
         if hasattr(self, "lbl_err"):

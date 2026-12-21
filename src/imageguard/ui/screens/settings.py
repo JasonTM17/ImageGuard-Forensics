@@ -5,10 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtCore import QSettings, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
-    QFormLayout,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -36,18 +35,12 @@ def _check_option(name: str, description: str) -> QCheckBox:
     return check
 
 
-def _option_group(title: str, entries: Iterable[tuple[QCheckBox, str]]) -> QGroupBox:
+def _option_group(title: str, entries: Iterable[QCheckBox]) -> QGroupBox:
     group = QGroupBox(title)
-    form = QFormLayout(group)
-    form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-    form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-    form.setHorizontalSpacing(20)
-    form.setVerticalSpacing(6)
-    for check, description in entries:
-        text_label = QLabel(description)
-        text_label.setWordWrap(True)
-        form.addRow(check, text_label)
+    layout = QVBoxLayout(group)
+    layout.setSpacing(6)
+    for check in entries:
+        layout.addWidget(check)
     return group
 
 
@@ -73,7 +66,7 @@ class SettingsScreen(QWidget):
             for method, description in methods.items():
                 check = _check_option(strings.METHOD_LABEL[method], description)
                 self.method_checks[ANALYZE_METHOD_SPECS[method]] = check
-                entries.append((check, description))
+                entries.append(check)
             guide.addWidget(_option_group(title, entries))
         self.chk_auto_face = _check_option(
             strings.SETTINGS_AUTO_FACE, strings.SETTINGS_AUTO_FACE_HELP,
@@ -81,17 +74,13 @@ class SettingsScreen(QWidget):
         self.chk_corroborated = _check_option(
             strings.CHK_CORROBORATED_FUSION, strings.HELP_CORROBORATED_FUSION,
         )
-        guide.addWidget(_option_group(strings.SETTINGS_ANALYSIS_OPTIONS, (
-            (self.chk_auto_face, strings.SETTINGS_AUTO_FACE_HELP),
-            (self.chk_corroborated, strings.HELP_CORROBORATED_FUSION),
-        )))
+        guide.addWidget(_option_group(
+            strings.SETTINGS_ANALYSIS_OPTIONS, (self.chk_auto_face, self.chk_corroborated),
+        ))
         guide.addStretch()
 
         scroll.setWidget(content)
         layout = QVBoxLayout(self)
-        intro = QLabel(strings.SETTINGS_DEFAULTS_INTRO)
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
         layout.addWidget(scroll, 1)
         self.lbl_status = QLabel()
         self.lbl_status.setWordWrap(True)

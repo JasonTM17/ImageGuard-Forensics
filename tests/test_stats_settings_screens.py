@@ -74,7 +74,7 @@ def test_stats_error_path_shows_message_box(qtbot, monkeypatch) -> None:
     assert screen.lbl_head.text() == ""
 
 
-def test_settings_explains_methods_and_options(qtbot) -> None:
+def test_settings_keeps_explanations_in_tooltips_only(qtbot) -> None:
     screen = SettingsScreen()
     qtbot.addWidget(screen)
 
@@ -84,11 +84,15 @@ def test_settings_explains_methods_and_options(qtbot) -> None:
         check = screen.method_checks[ANALYZE_METHOD_SPECS[method]]
         assert check.text() == strings.METHOD_LABEL[method]
         assert check.toolTip() == description
-        assert description in labels
-    assert {
-        strings.SETTINGS_AUTO_FACE_HELP,
-        strings.HELP_CORROBORATED_FUSION,
-    } <= labels
+        assert check.accessibleDescription() == description
+        assert description not in labels
+    for check, description in (
+        (screen.chk_auto_face, strings.SETTINGS_AUTO_FACE_HELP),
+        (screen.chk_corroborated, strings.HELP_CORROBORATED_FUSION),
+    ):
+        assert check.toolTip() == check.accessibleDescription() == description
+        assert description not in labels
+    assert strings.SETTINGS_DEFAULTS_INTRO not in labels
     assert all("thresholds" not in label.lower() for label in labels)
 
 

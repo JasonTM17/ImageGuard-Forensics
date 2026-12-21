@@ -159,7 +159,7 @@ class MainWindow(QMainWindow):
             warm_s = float(snapshot.get("warm_ms", 0.0)) / 1000.0
             suffix = f" · {warm_s:.1f}s" if warm_s > 0.05 else ""
             self.statusBar().showMessage(
-                f"Bộ đệm Live Face-Swap đã sẵn sàng ({ep}{suffix}) — Ctrl+Shift+D để mở ngay.",
+                f"Bộ đệm Live Face-Swap đã sẵn sàng ({ep}{suffix}).",
                 7000,
             )
 

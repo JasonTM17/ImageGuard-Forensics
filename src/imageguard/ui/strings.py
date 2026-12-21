@@ -247,7 +247,7 @@ LBL_BLEND_ORIGIN = "Gốc"
 LBL_BLEND_ENHANCED = "Tăng cường"
 FMT_BLEND_VALUE = "{value} %"
 
-CANVAS_PLACEHOLDER = "Kéo thả ảnh vào đây hoặc bấm 'Mở ảnh…' để bắt đầu"
+CANVAS_PLACEHOLDER = "Chưa có ảnh"
 
 MSG_HISTORY_NO_SELECTION = "Chọn một dòng trong bảng lịch sử trước."
 MSG_BUSY_CANNOT_OPEN = "Đang xử lý — chưa thể mở ảnh khác."
@@ -331,11 +331,7 @@ A11Y_VERDICT_BANNER = "Tóm tắt dấu hiệu tổng thể"
 A11Y_MAIN_TABS = "Điều hướng chức năng chính"
 
 DEEPFAKE_PREVIEW_TITLE = "Dấu hiệu khám phá trên khung gốc"
-DEEPFAKE_PREVIEW_DISCLAIMER = (
-    "Đây là tín hiệu xử lí ảnh trên khung hình gốc, chưa có bộ phân loại Deepfake "
-    "được huấn luyện. Kết quả không phải kết luận ảnh giả "
-    "và không nhận diện danh tính."
-)
+DEEPFAKE_PREVIEW_DISCLAIMER = "Chỉ phân tích dấu hiệu trên khung gốc, không xác minh danh tính."
 DEEPFAKE_PREVIEW_SCORE = (
     "Điểm dấu hiệu: {score:.3f}/1 (chưa hiệu chuẩn; không phải xác suất thật/giả)."
 )
@@ -363,10 +359,7 @@ CAMERA_BTN_ACCEPT_FRAME = "Dùng khung này để phân tích"
 CAMERA_BTN_RETAKE = "Chụp lại"
 ANALYZE_BTN_SET_REFERENCE = "Lưu khung này làm mốc cùng phiên"
 ANALYZE_BTN_CLEAR_REFERENCE = "Xóa mốc cùng phiên"
-ANALYZE_REFERENCE_READY = (
-    "Đã có mốc cùng phiên trong 8 giờ. Lần phân tích sau sẽ so residual, LBP "
-    "và FFT trong vùng mặt. Không nhận diện danh tính."
-)
+ANALYZE_REFERENCE_READY = "Đã lưu mốc cùng phiên (hiệu lực 8 giờ)."
 ANALYZE_REFERENCE_MISSING = "Chưa có mốc cùng phiên."
 ANALYZE_REFERENCE_DUAL_UNSUPPORTED = (
     "Ảnh ghép hai camera chưa hỗ trợ mốc cùng phiên. "
@@ -385,7 +378,7 @@ CAMERA_DUAL_HINT = (
     "Phát hiện thêm một camera. Có thể chụp song song để so hai cảm biến. "
     "Một webcam vẫn phân tích được."
 )
-CAMERA_SINGLE_LIMIT = "Một camera: sáu trụ cột trên khung gốc, không so chéo cảm biến."
+CAMERA_SINGLE_LIMIT = "Chỉ có một camera, không thể đối chiếu hai nguồn."
 DEEPFAKE_PREVIEW_LIVE_TEXTURE = (
     "Tín hiệu làm mịn và biến đổi vi kết cấu ở vùng mặt đều thấp."
 )
@@ -480,9 +473,7 @@ MEETING_GUARD_COL_TIME = "Giây"
 MEETING_GUARD_COL_VERDICT = "Kết luận"
 MEETING_GUARD_COL_SCORE = "Điểm"
 MEETING_GUARD_COL_NOTE = "Ghi chú"
-MEETING_GUARD_IDLE = (
-    "Chưa giám sát. Chọn cửa sổ, màn hình hoặc camera rồi bấm Bắt đầu giám sát."
-)
+MEETING_GUARD_IDLE = "Chưa giám sát."
 MEETING_GUARD_RUNNING = "Đang giám sát — lần quét đầu tiên đang chạy…"
 MEETING_GUARD_SCANNING = "Đang chấm khung hình…"
 MEETING_GUARD_ALERT_FMT = (
@@ -500,8 +491,7 @@ MEETING_GUARD_NO_FACE = (
     "kiểm tra đúng cửa sổ cuộc họp rồi quét lại."
 )
 MEETING_GUARD_LIMITS = (
-    "Chỉ sàng lọc dấu hiệu kỹ thuật; không khẳng định người trong cuộc họp là AI. "
-    "Chỉ chụp khi đang bật giám sát; dữ liệu lưu cục bộ."
+    "Cảnh báo chỉ mang tính sàng lọc. Dữ liệu giám sát được lưu trên máy."
 )
 MEETING_GUARD_CAMERA_HINT = (
     "Nếu ứng dụng họp đang giữ webcam, chọn camera USB ngoài hoặc dùng nguồn "

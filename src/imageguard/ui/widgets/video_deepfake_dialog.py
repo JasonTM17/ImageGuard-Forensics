@@ -654,7 +654,9 @@ class VideoDeepfakeDialog(QDialog):
 
         self.lbl_clip_estimate = QLabel("")
         self.lbl_clip_estimate.setWordWrap(True)
-        self.lbl_clip_estimate.setStyleSheet("color: #475569; font-size: 12px;")
+        self.lbl_clip_estimate.setStyleSheet(
+            "color: #b45309; font-size: 12px; font-weight: 600;"
+        )
         self.lbl_clip_estimate.hide()
         right.addWidget(self.lbl_clip_estimate)
 
@@ -738,14 +740,8 @@ class VideoDeepfakeDialog(QDialog):
         return f"~{round(est_s)} giây"
 
     def _set_clip_estimate_label(self, text: str, *, warn: bool) -> None:
-        style = (
-            "color: #b45309; font-size: 12px; font-weight: 600;"
-            if warn
-            else "color: #475569; font-size: 12px;"
-        )
-        self.lbl_clip_estimate.setStyleSheet(style)
         self.lbl_clip_estimate.setText(text)
-        self.lbl_clip_estimate.show()
+        self.lbl_clip_estimate.setVisible(warn)
 
     def _refresh_clip_estimate(self) -> None:
         meta = self._video_meta
@@ -765,8 +761,7 @@ class VideoDeepfakeDialog(QDialog):
             if cap_opt is None:
                 self._set_clip_estimate_label(
                     "⚠ Cảnh báo thời lượng: không đọc được tổng số khung của clip "
-                    "và đang chọn Toàn bộ clip. Nên đặt Giới hạn khung demo 24–48 "
-                    "khung để tránh chờ lâu khi bảo vệ.",
+                    "khi chọn Toàn bộ clip.",
                     warn=True,
                 )
                 return
@@ -799,8 +794,7 @@ class VideoDeepfakeDialog(QDialog):
         if est_s >= 120.0:
             self._set_clip_estimate_label(
                 f"⚠ Cảnh báo thời lượng: đối chứng {scope_txt} ước tính "
-                f"{time_txt} trên CPU. Nên đặt Giới hạn khung demo 24–48 khung "
-                "để tránh chờ lâu khi bảo vệ.",
+                f"{time_txt} trên CPU.",
                 warn=True,
             )
         else:

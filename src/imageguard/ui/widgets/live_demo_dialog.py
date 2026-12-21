@@ -1162,7 +1162,7 @@ class LiveDemoStudioDialog(QDialog):
         self.cmb_donor = QComboBox()
         for label, path in list_demo_source_faces():
             self.cmb_donor.addItem(label, str(path))
-        self.cmb_donor.setPlaceholderText("Chưa chọn — bấm Chọn ảnh nguồn…")
+        self.cmb_donor.setPlaceholderText("Chưa chọn ảnh nguồn")
         self.cmb_donor.currentIndexChanged.connect(self._on_donor_or_engine_changed)
         swap_row.addWidget(self.cmb_donor, 1)
 
@@ -1336,9 +1336,7 @@ class LiveDemoStudioDialog(QDialog):
 
         left = QWidget()
         ll = QVBoxLayout(left)
-        self.lbl_live = QLabel(
-            "Nhấn 'Bật Camera trực tiếp' hoặc 'Chụp & Đối chứng Khép kín'"
-        )
+        self.lbl_live = QLabel("Chưa có hình")
         self.lbl_live.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_live.setMinimumSize(480, 360)
         self.lbl_live.setStyleSheet(
@@ -1462,10 +1460,7 @@ class LiveDemoStudioDialog(QDialog):
         self.progress.setRange(0, 100)
         rl.addWidget(self.progress)
 
-        self.lbl_compare_status = QLabel(
-            "Phím tắt: F8 Camera · F5 Face-Swap · F6 Quay màn hình USB · "
-            "F7 Copy-Move · F9 Burst đa cam · F10 Tráo mặt 2 cam"
-        )
+        self.lbl_compare_status = QLabel()
         self.lbl_compare_status.setWordWrap(True)
         self.lbl_compare_status.setStyleSheet("color:#4b5563;")
         rl.addWidget(self.lbl_compare_status)
@@ -1519,7 +1514,7 @@ class LiveDemoStudioDialog(QDialog):
         self.slider_curtain.valueChanged.connect(self._update_curtain)
         curtain_row.addWidget(self.slider_curtain, 1)
         rl.addLayout(curtain_row)
-        self.lbl_curtain = QLabel("Kéo rèm: trái là ảnh trước, phải là ảnh sau")
+        self.lbl_curtain = QLabel("Trước   |   Sau")
         self.lbl_curtain.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_curtain.setMinimumHeight(140)
         self.lbl_curtain.setStyleSheet(
