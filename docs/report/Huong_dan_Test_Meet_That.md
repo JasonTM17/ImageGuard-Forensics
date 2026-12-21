@@ -31,6 +31,11 @@ Máy đã cài `pyvirtualcam` và driver **OBS Virtual Camera** (kiểm tra:
 > trước, rồi mới bật camera trực tiếp trong app (để app mở được webcam chính).
 > Hoặc dùng clip có sẵn: `python scripts\send_deepfake_camera.py` — script phát clip
 > lên OBS Virtual Camera, không cần mở webcam.
+> **Nếu trên Meet vẫn thấy mặt thật (nhất là kèm nhãn 1080p) dù Live đang phát OBS 1280×720:**
+> rất có thể Google Meet đang chọn **Integrated Webcam** hoặc camera ảo điện thoại thay vì
+> **OBS Virtual Camera**. Mở biểu tượng camera trong Meet và chọn đúng **OBS Virtual Camera**
+> (không chọn `A05s… Windows Virtual Camera`). App không bao giờ gửi khung raw lên OBS; khi
+> guard ngắn ≤250ms OBS sẽ giữ khung đã ghép gần nhất thay vì bảng chờ.
 
 **Vì sao video trực tiếp mượt hơn live-swap?**
 
@@ -94,11 +99,13 @@ cho **0/8** khung nghi vấn.
 
 1. Trong ImageGuard: `Ctrl+Shift+D` → chọn camera → tick **Gắn Deepfake trực tiếp
    lên khung Camera** → chọn **Mặt nguồn** → tắt HUD cho sạch hình.
-2. Chất lượng ghép mặt nay luôn bật **mask XSeg + pha Laplacian** (khít viền, khớp
-   màu với da thật) và **GFPGAN phục hồi chi tiết mặt mỗi 3 lần ghép** (checkbox
-   *Phục hồi mặt (GFPGAN)*, mặc định bật). Trên CPU mỗi lần ghép ~0,7 s, riêng lần
-   có GFPGAN ~3–4 s — mặt vẫn bám chuyển động nhờ tracker (xem `data/live_swap_compare/`
-   ảnh 1=cũ vs 4=mới).
+2. Chất lượng ghép mặt bật **mask XSeg + pha Laplacian** (khít viền, khớp màu với da
+   thật); checkbox *Phục hồi mặt (GPEN/GFPGAN)* **mặc định tắt** để giữ nhịp mượt — khi
+   bật sẽ ưu tiên GPEN-BFR-256 nếu có weights, nếu không fallback GFPGAN 1.4 và áp trực
+   tiếp lên crop đã căn (trên CPU mỗi lần ghép ~0,7 s, riêng lần restore ~3–4 s — mặt
+   vẫn bám chuyển động nhờ tracker; xem `data/live_swap_compare/` ảnh 1=cũ vs 4=mới).
+   Chọn pipeline **3D Toàn Mặt (v2)** trong studio để dùng căn tư thế 3D metric + ghép
+   đồng bộ khung; **Cổ điển (v1)** giữ đường căn 2D tương thích cũ.
 3. Ưu tiên phát thẳng: tick **Phát lên Virtual Camera cho Meet** trong studio rồi
    chọn **OBS Virtual Camera** trong Meet — app tự gửi khung đã ghép, không cần OBS
    chụp cửa sổ app (tránh trường hợp OBS bắt cả preview đang chuyển tiếp làm mặt bị

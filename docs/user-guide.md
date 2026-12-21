@@ -257,9 +257,22 @@ tick **Gắn Deepfake trực tiếp lên khung Camera** + **Phát lên Virtual C
 Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, chọn camera
 **OBS Virtual Camera**.
 
+- Để thử cục bộ, chỉ bật **Gắn Deepfake trực tiếp lên khung Camera** và giữ
+  **Phát lên Virtual Camera cho Meet** tắt. Nếu có tệp `web_portrait_vn_01.png`
+  trong `data/demo_output/sources/`, danh sách hiển thị **Nam Việt Nam · Ảnh AI (VN 01)**.
+  Bộ ảnh AI hư cấu gồm VN 01, VN 02, VN 03, VN 04, KR 01 và JP 01 nếu đủ tệp.
+  Các ảnh trong thư mục con `legacy/` không hiện trong danh sách.
+  Dùng **Chọn ảnh nguồn…** để mở lại một ảnh cũ khi cần so sánh.
+  Ảnh nguồn rõ hai mắt, không kính và chụp thẳng giúp hạn chế chồng gọng kính.
 - Lần đầu bật gắn mặt, ảnh camera vẫn chạy trong lúc ứng dụng chuẩn bị mô hình.
   Khi chuẩn bị xong, ứng dụng lấy khung webcam mới để bắt đầu ghép. Bạn có thể
   tắt gắn mặt hoặc đóng phòng trình diễn ngay trong lúc chờ.
+- Khi chọn **CUDA bắt buộc**, tiến trình trực tiếp dùng CUDA Graphs cho
+  HyperSwap 1C nếu có hỗ trợ. Lần mở đầu có thể lâu hơn. Nếu phát lại trên
+  GPU thất bại, Studio tạo phiên CUDA thông thường. Khi CUDA không còn
+  dùng được, Studio báo lỗi. Có thể đặt `IMAGEGUARD_LIVE_CUDA_GRAPH=0`
+  cho lần khởi chạy tiếp theo để so sánh. Các lựa chọn Auto và TensorRT
+  không dùng tối ưu này.
 - **Dừng Camera** xóa ngay ảnh xem trước và thông tin của khung cuối.
   Ô xem trước hiện **Camera đã tắt.** sau khi thiết bị được nhả.
 - FPS trong phòng trình diễn tính theo khung camera mới đã xử lý. Luồng OBS tiếp
@@ -269,15 +282,75 @@ Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, ch�
   khi guard (kính/hồ sơ/khung) buộc dừng lâu hơn, OBS trở về bảng chờ. Preview
   cập nhật theo từng khung đã xử lý bất kể cửa sổ Live có đang giữ focus hay không
   (mặc định không throttle để tránh giật; chỉ bật lại bằng
-  `IMAGEGUARD_LIVE_PREVIEW_INTERVAL_MS` > 0). Dưới tải nặng, preview có thể thu về
-  ~640×360 nhưng OBS/Meet vẫn nhận khung đầy đủ 1280×720.
-- Tay chỉ che một phần nhỏ khuôn mặt không làm dừng sinh texture; chỉ khi tay che
-  ≥35% hộp mặt model mới tạm dừng và tự chạy lại sau tối đa 0,8 giây.
+  `IMAGEGUARD_LIVE_PREVIEW_INTERVAL_MS` > 0). Khi chỉ xem mặt ghép tại Studio,
+  ảnh xem trước tính theo tỷ lệ hiển thị của màn hình. Ví dụ ở mức 125%,
+  vùng xem rộng 1056 điểm có thể hiển thị đủ 1280 điểm ảnh của webcam.
+  Khi phát camera ảo và máy
+  chịu tải nặng, ảnh xem trước có thể thu về 640×360. OBS vẫn nhận 1280×720.
+- Khi bạn đưa ngón tay qua môi, Studio bám theo từng ngón và lấy hình tay
+  từ khung camera hiện tại. Khi ngón di chuyển nhanh và bộ bám mất dấu,
+  Studio kiểm tra lại hình chóp ngón trên hai khung. Nếu có nhiều vị trí
+  giống nhau hoặc hình quá mờ, Studio dựa vào các khớp còn bám được.
+  Khi thấy rõ cả hai mép đầu ngón, Studio thu gọn vùng phủ để tránh lộ
+  viền môi cũ. Chuyển động nhanh trong ánh sáng yếu vẫn có thể nhòe
+  ngay từ camera.
+- Khi tay che ít nhất 35% hộp mặt, mô hình tạm dừng và tự chạy lại sau tối
+  đa 0,8 giây.
 - Luồng ghép nhanh theo dõi mí mắt, hướng nhìn và khẩu hình giữa các lần sinh
   mặt. Khi quan sát được góc quay rõ, ứng dụng dùng lưới mặt có chiều sâu để
-  căn ảnh ghép. Nếu tạm mất lưới trong một khung, ứng dụng dùng vị trí vừa xác
-  nhận để giữ độ bám. Vùng má vừa lộ ra có thể giữ thêm chi tiết từ camera
-  cho đến lần sinh ảnh tiếp theo.
+  căn ảnh ghép. Khi bộ dò 3D đang hoạt động, Studio chờ lần khớp thành công
+  đầu tiên sau khi đổi nguồn. Nếu kết quả mới thiếu lưới, chiều sâu hoặc
+  dữ liệu khớp trên mặt sinh, Studio tiếp tục căn mặt đã khớp theo chuyển
+  động hiện tại. Theo mặc định, khi chưa nhận lại kết quả hợp lệ sau
+  250 ms tính từ lần tạo mặt đang dùng, Studio tạm dừng ghép. Khi tay
+  che mặt, ứng dụng có thể dùng ảnh đó lâu hơn, tối đa một giây.
+  Với v1, khi hai bộ dò đồng ý về vị trí mắt và mũi, Studio dùng
+  thời điểm thu hình để ổn định vị trí mốc, có tính đến góc và khoảng
+  cách giữa hai mắt. Khi bạn nghiêng đầu hoặc tiến gần camera,
+  vùng cắt đi theo tư thế mới. Sau khi ghép thành công, Studio
+  bỏ qua lưới đến muộn của khung cũ hơn. Lưới của chính khung
+  vừa ghép vẫn có thể cập nhật vị trí mắt và môi.
+  Khi bạn quay nhanh, v1 kiểm tra
+  xem các điểm trên lưới có bị đảo thứ tự hoặc giãn quá mức hay
+  không. Studio điều chỉnh chuyển động quanh vùng lỗi trước khi
+  lấy màu từ ảnh ghép. Trong lúc chờ lưới mới, Studio giới hạn
+  độ co giãn chặt hơn ở vùng đang ước lượng chuyển động. Khi có
+  lưới của khung hiện tại, mí mắt và môi lại bám theo các mốc
+  vừa đo. Hình vẫn có thể nhòe nếu camera thu thiếu
+  sáng hoặc góc mặt thay đổi nhiều trong lúc chờ ảnh mới.
+  V2 bỏ qua lần sinh mặt
+  khi thiếu tư thế 3D hoặc tư thế không khớp với khung hiện tại.
+  Với đường căn năm mốc, nếu lần ước lượng góc quay đầu tiên thất bại,
+  Studio thử khớp lại năm mốc với mô hình 3D. Nếu vẫn thiếu tư thế
+  hợp lệ, Studio bỏ qua lần tạo mặt đó. Giới hạn lệch mũi để tránh
+  cắt mất một bên mặt vẫn áp dụng cho đường căn năm mốc.
+  Khi quay ngang và lưới mặt đến trễ, Studio kiểm tra lại
+  vị trí hai mắt, mũi và hai khóe miệng trên ảnh ghép. Nếu các mốc còn khớp,
+  Studio phục hồi nhẹ chi tiết mắt và viền môi. Khi nghiêng sâu, mức phục
+  hồi giảm dần ở mắt phía khuất và viền môi để tránh viền đậm. Studio bỏ
+  qua phần bị che và không chỉnh màu răng dựa trên lưới cũ.
+- Khi chọn ghép mắt sau kính trong, Studio giữ gọng thật và theo dõi
+  từng mí riêng. Khi bạn nhắm hoặc mở lại một mắt, Studio giới hạn
+  mức kéo ngược chiều giữa hai mí để tránh kéo dài tròng mắt ra ngoài
+  vùng ghép. Khi bạn nhắm mắt, Studio dùng đường sáng tối của mí
+  trên khung camera hiện tại và màu da của mặt ghép để che tròng mắt
+  còn sót. Nếu mắt vẫn hé ở cả lúc tạo ảnh và lúc hiển thị, Studio
+  giảm độ phủ của mí khi tròng ghép cũng đang hé. Khi mắt khép hẳn,
+  Studio che lại tròng cũ. Với mắt nhỏ trên hình, Studio giảm phần tròng cũ sớm hơn
+  khi mí khép và che cả viền dưới của mắt cũ. Nếu mắt ghép vẫn mở to,
+  Studio mở rộng thêm về phía má để giảm vệt tối dưới mí, giữ nguyên
+  phần gọng che mắt. Khi bạn mở mắt lại, nếu lưới vẫn ép mắt hẹp và
+  ảnh sinh còn thấy tròng, Studio căn lại tròng của mắt ghép theo
+  hai khóe và mí hiện tại. Khi mắt mở và cả hai lưới đều thấy rõ
+  tâm tròng, Studio kiểm tra lại vị trí từng tròng trước khi lấy màu.
+  Studio dịch nhẹ cả vùng đồng tử để tránh kéo dãn, giữ gọng thật
+  và tăng tương phản cục bộ ở phần mắt có độ sáng vừa phải. Khi
+  thiếu lưới mới hoặc ảnh sinh còn nhắm kín, mắt ghép có thể mở trễ.
+- Để giảm hạt nhấp nháy khi ánh sáng yếu, Studio hạn chế lấy chi tiết
+  từ camera ở vùng má nhiều nhiễu. HyperSwap lọc hạt sáng và hạt màu
+  trên vùng phẳng, giữ nét ở đường viền rõ. Studio dùng toàn bộ vùng mặt
+  có độ che phủ cao để cân màu, tránh đổi tông khi vùng cắt xê dịch nhẹ.
+  Bộ lọc xử lý từng khung riêng và giữ nguyên nền cùng ảnh camera gốc.
 - Khung xem trước chiếm phần lớn chiều ngang để giữ độ nét gần 720p (khoảng
   960 × 540 ở cửa sổ mặc định 1400 × 860; đủ 1280 × 720 khi phóng to). Kéo vách
   ngăn giữa hai cột nếu cần xem rộng hơn cột đối chứng. Bước làm nét crop ghép
@@ -285,25 +358,31 @@ Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, ch�
   `IMAGEGUARD_LIVE_SHARPEN` / `IMAGEGUARD_LIVE_FIT_ASYNC` trong
   [demo-script.md](demo-script.md).
 - Khi bật camera, đưa khuôn mặt cần ghép vào tiền cảnh. Ứng dụng bám khuôn mặt
-  đó trong lượt xem và hiện ảnh camera gốc khi mất dấu. Lông mày giữ theo cử
-  động thật của người trước camera.
-- Khi chớp mắt, đổi hướng nhìn hoặc mở miệng rộng, luồng ghép ưu tiên mốc của cùng
-  khung hình. Vùng mắt và khoang miệng có thể dùng chi tiết từ camera để tránh
-  hiện hai mí, hai tròng mắt hoặc răng từ khung trước.
+  đó trong lượt xem và hiện ảnh camera gốc khi mất dấu. Khi ghép toàn mặt
+  trên Studio V1 và V2, ứng dụng so vị trí nét mày trên ảnh sinh với từng cung mày
+  hiện tại để giảm rung. Bạn vẫn có thể nhướng riêng một bên. Nếu vùng đo bị
+  cắt ở mép hoặc mất dấu, ứng dụng bỏ lần đo cũ của bên đó. Bước này chỉ
+  chỉnh vị trí lấy mẫu, không trộn ảnh cũ vào mắt hay chân mày.
+- **Giữ gọng kính thật từ camera** nằm cạnh **Chống lệch khi quay nhanh**.
+  Mặc định tắt: Studio ghép toàn bộ khuôn mặt kể cả kính từ ảnh sinh để danh
+  tính nguồn rõ hơn (trên webcam thật với VN 01, `cos_src` 0.51–0.67 thay vì
+  0.39–0.42 khi che tròng kính), còn trán/tóc phía trên chân mày vẫn giữ từ
+  camera. Bật ô này để giữ viền gọng thật từ camera và ghép mắt sinh vào trong
+  tròng (giảm trôi gọng khi quay đầu nhưng danh tính nguồn nhạt hơn). Studio v1
+  và v2 nhớ lựa chọn cho lần mở sau; mặc định tắt khi chưa chọn. Đặt
+  `IMAGEGUARD_LIVE_SWAP_EYES=1` để bật hoặc `=0` để tắt cho riêng một phiên.
+  Khi đổi chế độ, Studio bỏ ảnh ghép cũ và chờ khung mới. Khi bật giữ gọng và
+  có vật che tròng, Studio ưu tiên giữ phần bị che từ camera.
+  Năm chấm vàng và khung xanh thuộc lớp chẩn đoán, có thể tắt khi xem.
 - Chọn **Giữ biểu cảm & biên mượt (FaceDancer-256)** và bật **Nhanh** để dùng
   FaceDancer với lưới MediaPipe khi đã cài SDK và model. MediaPipe chạy trên
   luồng dò mặt. Lưới điều chỉnh cục bộ mắt, môi và viền mặt giữa các lần sinh.
   Khi có lưới webcam khớp với khung dùng để sinh mặt, app đo lại mốc trên
   crop FaceDancer rồi căn mắt, mũi và môi vào lưới webcam. App gộp bước căn này
   với biến đổi theo chuyển động để lấy mẫu ảnh mặt ghép một lần.
-  Khi lưới thuộc đúng khung hiện tại, phần bên trong miệng mở rộng lấy chi tiết
-  răng và lưỡi từ webcam. Nếu độ mở miệng lệch rõ so với crop FaceDancer, app
-  lấy cả viền môi từ webcam để giữ khẩu hình khi mở hoặc khép miệng. Khi quay
-  nghiêng, app vẫn căn vùng mũi và môi nếu chỉ một phần viền mặt bị lệch xa.
-  App bổ sung chi tiết độ sáng ở phần má nằm sâu trong vùng da từ đúng khung
-  camera để giảm cảm giác nhòe. FaceDancer giữ gọng và
-  vùng nhìn qua tròng kính trong từ webcam khi nhận diện được kính. Luồng trực
-  tiếp tránh mang phản sáng từ khung sinh mặt cũ.
+  Khi quay nghiêng, app vẫn căn vùng mũi và môi nếu chỉ một phần viền mặt bị
+  lệch xa. Khi vị trí mới cách quá xa vị trí đã xác nhận, ứng dụng chờ căn lại
+  để tránh dán mặt nhầm chỗ.
   Khi thiếu SDK/model hoặc mất dấu lưới, app dùng YuNet và optical flow.
   Xem [thiết lập và nguồn model](third-party-models.md#mediapipe-cho-facedancer-live).
 - ImageGuard gửi OBS trên luồng riêng và chỉ giữ khung chờ mới nhất. FPS trong
@@ -330,6 +409,125 @@ Meet** → bấm **Bật Deepfake Camera cho Meet**. Trong Google Meet/Zoom, ch�
 - Phát clip có sẵn (không cần webcam): `python scripts\send_deepfake_camera.py`.
 - Meet đang giữ **Integrated Webcam**? Đổi Meet sang **OBS Virtual Camera** trước,
   rồi mới bật camera trực tiếp trong app.
+
+- **Google Meet chọn đúng OBS Virtual Camera:** nếu Meet (hoặc đầu nhận) vẫn thấy **mặt thật**
+  kèm nhãn 1080p trong khi cửa sổ Live báo đang phát OBS 1280×720 / có HUD `Swap EP: CUDA`,
+  hãy kiểm tra camera trong Meet — chọn đúng **OBS Virtual Camera**, không chọn
+  **Integrated Webcam** hay camera ảo điện thoại (`A05s… Windows Virtual Camera`). App chỉ gửi
+  khung đã ghép hoặc bảng chờ lên OBS, không gửi raw; sửa lỗi này cần thao tác đổi camera trong
+  Meet.
+- **Giữ khung khi guard ngắn:** khi detector/mesh hoặc kính tạm thời mất dấu ≤250 ms, OBS giữ
+  khung đã ghép gần nhất (không chớp bảng chờ và không lộ raw); quá 250 ms vẫn fail-closed về
+  bảng chờ. Scheduler ưu tiên mesh exact cùng khung để căn 3D thay vì warp 2D stale.
+
+### Thử căn mặt 3D bằng video cục bộ
+
+Ứng dụng mặc định dùng `v1`. Chế độ thử nghiệm `v2` dùng lưới mặt và tư thế
+đầu từ MediaPipe để căn vùng ảnh đưa vào HyperSwap. Bản này chưa dựng lưới
+3DMM dày trên GPU và chưa bảo đảm 30 khung hình/giây.
+
+Với tư thế 3D hợp lệ, `v2` giữ nguyên chi tiết mắt trên ảnh do mô hình
+tạo ra. Studio căn mí và hướng nhìn trên lưới rồi lấy màu mắt một lần
+theo khung đang hiển thị. Nhờ vậy, một lần nhắm mắt ít ảnh hưởng đến
+các khung sau. Nếu chính ảnh do mô hình tạo ra đã nhắm kín hoặc mất
+mốc, mắt vẫn có thể mở trễ. Khi thử với kính trong, hãy so cả lúc
+nhắm và ngay sau khi mở mắt. Giữ chế độ ghép mắt và giữ gọng thật.
+
+Trước khi bật webcam, hãy thử đoạn nói và quay đầu trên máy có CUDA. Mở
+PowerShell tại thư mục dự án. [Bộ đo](../tools/benchmark.py) dùng ảnh và video
+đã có trong `data/live_benchmark_inputs`, không mở webcam hay phát lên OBS.
+
+```powershell
+$env:PYTHONPATH = "src"
+$env:IMAGEGUARD_LIVE_3D_PIPELINE = "v2"
+$out = Join-Path $env:TEMP ("imageguard-v2-" + [guid]::NewGuid())
+.\.venv\Scripts\python.exe tools\benchmark.py --case speech-turn --provider cuda --quality-every 12 --output $out
+```
+
+Trong `$out\baseline.json`, kiểm tra `problem` bằng `null` rồi xem
+`pasted_unique_fps` để biết số khung ghép mới mỗi giây.
+
+Trong `stage_ms`, `generated_fit` đo thời gian dò mốc trên ảnh sinh,
+`fit_wait` đo phần chờ còn lại, `organ_sync` đo bước chỉnh biểu cảm
+trước khi dán và `surface_fit` đo thời gian căn bề mặt. Một số bước
+chạy song song. Dùng `model_round_trip` để xem tổng thời gian một lần
+gọi mô hình. `crop_gap_frames` cho biết ảnh dùng để tạo mặt cũ hơn
+khung đang ghép bao nhiêu khung hình.
+
+Để kiểm tra từng vùng mặt với VN 01 và video có kính, chạy lệnh sau khi có
+ảnh mẫu và video đã xác minh trên máy. Mỗi lần đo dùng thư mục mới.
+
+```powershell
+$out = Join-Path $env:TEMP ("imageguard-fit-" + [guid]::NewGuid())
+.\.venv\Scripts\python.exe -B scripts\verify_3d_realtime_fit.py --replay v2 --provider cuda --case glasses --donor vn01 --out-dir $out
+```
+
+Mở `$out\baseline_v2.json`. Mục `sampled` đếm mẫu đã hiển thị, `matched` đếm
+các cặp mà bộ đo tìm đúng mặt ở cả hai ảnh. `folded_pixels` đếm điểm đảo
+chiều trên bản đồ biến dạng trong vùng đủ độ che phủ. `null` nghĩa là thiếu
+dữ liệu. Hướng nhìn ước tính theo vị trí mống mắt trong mí, chưa được hiệu
+chuẩn bằng thiết bị đo mắt. Lệnh chạy ngoại tuyến và chỉ lưu số liệu.
+Khi so sánh hai phiên bản, dùng cùng mẫu, cùng video và truyền thư mục
+`src` tương ứng cho `--runtime-src`. Chuyển cờ `v1` trên mã mới vẫn chạy mã mới.
+
+Muốn thử trong
+Studio trên máy NVIDIA đã cài CUDA, chạy `.\Chay_Live_Demo_CUDA.bat` ở cùng cửa sổ
+rồi nhấn `Ctrl+Shift+D`. Launcher này mặc định bật **Pipeline: 3D Toàn Mặt (v2)**
+(`IMAGEGUARD_LIVE_3D_PIPELINE=v2`, render close-up 1:1 sắc nét, ánh sáng SH 3D,
+vi hạt cảm biến và chi tiết mắt nguồn; có thể đổi ngay **v1 ↔ v2** trên thanh điều khiển
+trong Studio và lưu lại lựa chọn). Hộp thoại **Chụp từ Camera…** cũng hỗ trợ xem trước
+HD 30 FPS không chặn giao diện và hiển thị nét HiDPI theo tỷ lệ màn hình.
+Chọn **CUDA bắt buộc (fail-closed)**, HyperSwap,
+**Nhanh**, tắt phục hồi và tắt camera ảo để xem tại máy. Cách này báo lỗi
+nếu CUDA không khởi tạo được. Lựa chọn GPU quyết định nơi chạy mô hình.
+Biến `IMAGEGUARD_LIVE_3D_PIPELINE` quyết định cách căn mặt. Ở `v2`, nếu máy có đủ
+weights ONNX cục bộ `scrfd_2.5g_bnkps.onnx`, `1k3d68.onnx` và `2d106det.onnx` trong
+`models/` (hoặc thư mục `IMAGEGUARD_3DMM_MODEL_DIR`), CLI và Studio dùng pose/anchors
+ONNX kết hợp lưới dày MediaPipe; thiếu weights sẽ tự về MediaPipe. Đặt
+`IMAGEGUARD_LIVE_ONNX_TRACKER=0` để tắt nhánh ONNX trong Studio. Khi thiếu TensorRT EP
+hoặc thư viện `nvinfer`, Studio khóa mục **TensorRT FP16 (chưa khả dụng)**.
+Nếu thư viện mất sau khi mở cửa sổ, thao tác chọn TensorRT sẽ giữ nguyên
+mô hình đang chạy. Cấu hình bắt buộc qua biến môi trường vẫn báo lỗi nếu
+không khởi tạo được. Để về mặc định, đặt `$env:IMAGEGUARD_LIVE_3D_PIPELINE = "v1"`
+và mở lại ứng dụng. Các biến trên chỉ áp dụng trong phiên PowerShell này.
+
+Khi cửa sổ Studio đang hiển thị, hình xem trước giữ đúng tỷ lệ và kích
+thước theo vùng hiển thị, kể cả khi bật camera ảo và tải GPU thay đổi.
+Việc đổi kích thước cửa sổ chỉ ảnh hưởng đến hình xem trước. Độ phân giải
+gửi đến camera ảo vẫn theo cấu hình phát.
+
+Khi chọn TensorRT, Studio hiển thị thời gian chờ tối ưu mô hình. Cache được
+tách theo nội dung mô hình, kiến trúc GPU, phiên bản ONNX Runtime và TensorRT.
+Lần đầu sau khi thay một trong các thành phần này có thể cần biên dịch lại.
+
+Trong v2, khi thời gian xử lý trung bình có trọng số của mô hình ở mức
+22 ms trở xuống, Studio có thể ghép trực tiếp ảnh vừa tạo với đúng khung
+camera và lưới 3D tương ứng. Nếu kết quả đến muộn, Studio dùng cơ chế
+bù chuyển động. Mốc 22 ms là điều kiện chọn cách ghép.
+
+Nếu camera vẫn đọc đều nhưng mặt ghép cập nhật chậm, xem số khung ghép
+riêng biệt và độ trễ từ lúc thu đến khi hiển thị. CPU còn phải dò mặt,
+căn lưới và hòa trộn ảnh ngay cả khi model chạy trên CUDA. Tốc độ camera
+không cho biết số khung mặt ghép thực sự đã hiển thị.
+
+Khi mặt đứng yên, Studio giảm dao động nhỏ của lưới trước khi căn mắt,
+mũi và miệng. Khi ba cặp điểm ở mí trên và mí dưới cùng tiến sát nhau,
+Studio cập nhật ngay độ khép bên mắt đó dù từng mí dịch dưới một điểm
+ảnh. Mắt còn lại vẫn được lọc độc lập. Phản sáng mạnh trên kính có thể
+khiến Studio đọc nhầm mắt đang hé thành mắt nhắm. Các điểm dịch chuyển
+rõ khi nói hoặc quay đầu được cập nhật ngay. Khi mất mặt, Studio bỏ
+lịch sử lọc. Ở cự ly gần,
+ngưỡng chuyển sang dựng cận mặt và ngưỡng quay về kích thước gốc khác
+nhau để tránh thay đổi độ nét liên tục khi viền mặt nạ dao động nhẹ.
+
+Chỉ dùng `--pipeline v2` với [trình phát trực tiếp](../scripts/send_live_deepfake_camera.py)
+khi đã sẵn sàng mở webcam và phát hình lên OBS Virtual Camera. Khi `--face` là thư mục
+nhiều ảnh cùng người, có thể truyền `--donor-view-synth builtin` (hoặc `liveportrait4d`,
+`module:callable`, hay biến `IMAGEGUARD_DONOR_VIEW_SYNTH`) để `DonorLatentBank` tổng hợp
+5 góc nhìn. Kiểu `builtin` dùng LivePortrait 4D ONNX khi có đủ weights; thiếu weights/lỗi
+từng góc sẽ fallback an toàn theo góc kèm metadata `yaw_views_synthesized=False` và
+`yaw_synthesis_failures`, đồng thời không ghi cache kết quả dở dang. Thiếu tùy chọn này
+bank chỉ dùng embedding trung bình các ảnh nguồn.
 
 ## Giám sát họp trực tuyến (Meeting Guard)
 

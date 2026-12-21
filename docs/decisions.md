@@ -1658,3 +1658,295 @@ Sau khi nối mạch TruFor tiled và `k-of-N` (`ADR-053`), đợt nâng cấp c
 - **Tối ưu compose + postprocess (19:56–20:01):** `_adapt_live_lighting` đổi sang **1 pass BGR LUT** theo kênh (bỏ 2 lần cvtColor BGR↔LAB toàn ROI), `_clip_to_face_oval` half-grid cho ROI ≥160, `_feather_mask` half-grid từ sigma≥3,0/min≥128, `_match_pure_skin_lab(use_lut=True)` dùng LUT cả khi có EMA `target_stats` (kiểm chứng bằng `assert_array_equal` với float path). Compose synthetic giảm **27 → 18,4ms** (~32%). Live 19:56:55–20:01:31 (183 mẫu mặt): 177 pasted (96,7%), 6 `none` lúc khởi động, 0 held, **155/177 `mesh_current=True` (87,6%)**, **169/177 `camera_lenses` (95,5%)**, stale có kính 14/22; FPS med **21,3** (p50 46,1ms, `apply_swap` 35,9ms; lúc nhẹ 27,7fps/apply 29,5–32,9ms; lúc Chrome nặng 14,7fps/apply 39ms), RSS 288→441MB cuối (max 492MB), không lỗi. OBS probe sau tối ưu: mắt lap_var **1000,4/678,3**, hf **10,55/8,51**; series 10 khung lap med **324,6/347,1**, temporal MAD med **3,22/3,96** (trước 4,4/4,18 rồi 6,16/8,8); ảnh mắt camera tự nhiên 1 lớp. Tests: focused 9 file 241 passed/5 skipped + test mới; broad 27-file **603 passed, 12 skipped**; Ruff sạch. Vẫn cần người dùng xác nhận trên Meet web và soak RSS >10 phút.
 - **Đo mắt trên OBS readback (probe tạm, không lưu ảnh vào repo):** lúc 19:07:04 khung exact (`mc=fit=lens=True`, `model_eyes=2`): Laplacian variance mắt trái/phải **190/272**, hf_std **5,2/6,2**, má 338–377; ảnh OBS quan sát được mắt 1 lớp, **không nhiễu hạt/không đúp viền**, nhưng hơi mềm/nhạt màu sau kính. Series 19:11:27 trên khung stale (`mc=False`): mắt tụt còn lap_var 192/155, hf 4,8/3,8, temporal MAD mắt ~6–9 mức xám → còn **rung nhẹ vùng mắt khi rơi vào ~24% khung stale** (các bảo vệ mắt hiện exact-only). Kết luận sau vòng sửa 19:34 + tối ưu 19:57: mắt camera tự nhiên, nét/ổn định hơn nhiều, không còn đổi lớp model↔camera; FPS còn phụ thuộc tải Chrome/Meet.
 - **Giới hạn còn lại:** Google Meet phía máy B remote chưa được tự đo trực tiếp từ phiên này (chỉ user-confirmed); optical-flow correction vẫn trên GUI thread (~3–13ms tùy tải); dưới tải Chrome/Meet nặng FPS còn ~14–27 (lúc nhẹ 27,7fps/apply ~30ms; lúc nặng 14,7fps/apply ~39–50ms, neural 95–123ms) dù mesh exact ~86–88% và mắt/kính đã đồng nhất; phiên 20:06–20:21 khi tiến trình ngoài (java ~4,3 cores + qemu ~1,2 cores) đẩy CPU hệ thống 100%: FPS med 11,2, p50 87ms, mesh exact 133/353 (37,7%), 47/408 `none`, 0 error — giới hạn tải máy ngoài app, không phải lỗi pipeline; vùng mắt là độ phân giải camera sau kính, không nhiễu hạt/đúp/lớp model↔camera nhưng chưa thể nét như ảnh gốc; RSS ~440MB sau ~5 phút phiên mới (max 492MB) nhưng phiên soak 48 phút trước đó chạm ~958MB, phiên 20:06–20:21 lên ~763MB sau 15 phút dưới tải nặng nên vẫn cần soak dài/restart định kỳ nếu họp rất dài; fit `max_faces=1`, self-check OBS index dựa trên số webcam vật lý Qt.
+
+
+## ADR-063: Khớp mặt 3D toàn diện theo plan 261220 — scheduler exact-mesh, transport SHM, zero-cutout v2 & adapter model 3D-aware
+
+**Ngày** 2026-12-20 · **Trạng thái** Đã kiểm tra bằng CUDA, video cục bộ và một webcam. Chưa đạt mục tiêu thời gian thực. Chưa kiểm tra máy nhận Meet.
+
+**Bối cảnh.** Người dùng báo trên Google Meet mặt ghép không khớp / có lúc không thấy mặt; ảnh chụp Meet hiển thị mặt thật 1080p. Audit mã + log live cho thấy hai nhóm nguyên nhân chính: (1) scheduler live chỉ dùng `fit_3d` ~31% số khung thực tế (và chỉ 11,1% trong harness 720p tái hiện) do điều kiện tái dùng mesh so với watermark camera `_live_processed_seq` cùng wait cap bị co còn 6ms khi `apply_swap > 26ms`; (2) Meet có khả năng đang chọn camera vật lý/điện thoại (`1080p`) thay vì **OBS Virtual Camera** (`1280×720`), trong khi app chỉ gửi khung swapped hoặc bảng chờ lên OBS, không bao giờ gửi raw; thêm đó các guard ngắn trước đây thay khung ghép bằng bảng chờ và early-send dùng `dict[id(frame)]` có thể gửi đè bảng chờ khi frozen.
+
+**Quyết định.**
+1. **Sửa scheduler 3D (main):** `_on_live_tick_impl` dùng `_live_rendered_det_seq` để nhận mesh exact (≤180ms, ≤5 khung), wait cap cố định 38ms, trì hoãn render stale tối đa 220ms chỉ khi detector đang xử lý còn ≤120ms; watermark không lùi. Thêm `tests/test_live_frame_sync_regression.py`.
+2. **OBS/Meet frozen an toàn:** `_frozen_live_frame(..., allow_guard_holds=True)` phát lại khung swapped gần nhất ≤250ms cho mọi guard ngắn (không raw, vẫn `_live_swap_ready=False`); early-send dùng list; `_poll_virtual_camera` giữ frame frozen khi `ready=False`; xoá text warning cũ; tài liệu chỉ rõ phải chọn đúng **OBS Virtual Camera**, tránh Integrated/A05s.
+3. **Phase 1–6 theo plan:** thêm `facefit_3d_metrics.py` + `verify_3d_realtime_fit.py`; `shm_transport.py` + tích hợp `live_swap_process.py`/`ort_runtime.py`/`neural_swap.py` (SHM double-slot, fallback Pipe, timeout compile TRT 600s vs request 15s, heartbeat, FP16/timing cache, `OrtGpuIoRunner`); `face_3dmm.py` + trích pose 4×4 trong `face_mesh.py` + `live_metric_pose.py`/`live_3d_frame.py`; `ort_4d_engine.py`/`donor_bank.py`/adapter HifiFace-GHOST-ReSwapper-GPEN + preset 3D-aware; `expression_sync.py` organ sync + `coherent_3d_mode`/`fast_two_band_blend_roi`; `face_renderer_3d.py` + `sh_relighting.py`; CLI v2 và test e2e.
+4. **Cấu hình mặc định.** `IMAGEGUARD_LIVE_3D_PIPELINE` mặc định `v1`. Đặt `v2` trước khi mở ứng dụng để dùng tư thế 3D khi cắt và trộn hai dải. Hộp chọn GPU chỉ đặt bộ thực thi. Giữ nguyên ngưỡng pháp y.
+5. **Hoàn thiện hợp đồng 21/12:** `face_3dmm.unload_3d_sessions()` có registry thật cho scrfd/3ddfa_v2/1k3d68/2d106det; `ort_4d_engine` từ chối `chunk_d` khác cấu hình export, có `close()`/`unload_sessions()` và `LivePortrait4DSwapper` contract `prepare_source()/swap()/close()` với `feature_adapter`/`engine` inject được (mặc định fail-closed vì thiếu mạng trích đặc trưng); `build_swapper("full_3d_avatar")` trả adapter khi có đủ engine+feature_adapter hoặc fallback tường minh; GPEN-BFR-256 được ưu tiên trong crop restore live (fallback GFPGAN) và `neural_swap_error` báo đúng model `gpen`/`liveportrait4d`/không hỗ trợ; ReSwapper đọc emap từ file riêng trước; Studio combo hiện preset 3D mới khi có weights; `LiveSwapProcess` reset ngân sách compile TensorRT khi đổi model/goal; CLI v2 dừng ngay khi worker lỗi và dùng `frame_sync=True`; `generated_face_offsets_status` phân biệt mesh đã khớp (<1,25px) với fit lỗi để `_fit_crop_offsets` phát offset 0 hợp lệ, tránh `_complete_live_3d_crop` loại oan crop và rơi về `waiting_3d`.
+6. **DonorLatentBank vào live/CLI 21/12:** `RealtimeFaceSwapper(donor_bank=...)` dùng `bank.query(yaw)` theo `LiveMetricPose.gate_yaw` hoặc yaw cổng khung, ghi meta `donor_bank.used/yaw_deg` và fallback embedding gốc có lý do khi bank lỗi; `LiveSwapProcess._LiveModels.prepare_realtime` nhận thư mục ảnh nguồn, nạp `DonorLatentBank` (bỏ qua cache embedding đơn ảnh, dùng ảnh đầu cho donor detail); CLI `--face <thư-mục>` dùng bank ở pipeline v1, còn v2 xử lý trong tiến trình mô hình. Bổ sung `resolve_view_synthesizer(spec)` (`module:callable`/`off`/callable) và CLI `--donor-view-synth`/env `IMAGEGUARD_DONOR_VIEW_SYNTH` để inject hàm tổng hợp góc nhìn vào bank cho cả v1 và child v2 (test synthetic resolver/CLI/worker); tổng hợp góc nhìn thật vẫn cần plugin/model weights ngoài repo.
+7. **3DDFA decoder & hybrid ONNX tracker 21/12:** `face_3dmm.py` có `parse_3ddfa_params`/`infer_3ddfa_params`/`infer_3ddfa_observation`/`Onnx3DModels.decode_3ddfa_crop` giải mã output 62 chiều (pose 3×4 qua SVD thành rotation chuẩn + scale + t, 40 shape, 10 expression), kiểm chứng bằng ONNX đồ thị tổng hợp; chưa có BFM basis/weights nên không dựng vertices. `Unified3DTracker(hybrid_dense=True)` kết hợp pose/anchors InsightFace ONNX 68 điểm với lưới dày MediaPipe 478 điểm cho renderer, fallback dense khi thiếu weights/lỗi ONNX; CLI v2 gọi `Onnx3DModels.discover()` và bật hybrid (rơi về MediaPipe khi không có weights); Studio `_det_worker` cũng tự discover ONNX, dùng pose hybrid/anchors ONNX khi đủ stack (tắt bằng `IMAGEGUARD_LIVE_ONNX_TRACKER=0`) và ghi `pose_source`/`onnx_pose`. Test synthetic hybrid + renderer, decoder 3DDFA, CLI kwargs, Studio `_det_worker` hybrid và tích hợp `LiveSwapProcess.prepare_full("full_3d_avatar")` với adapter synthetic + đóng engine. Bổ sung `infer_3ddfa_pose` (SCRFD box → crop 120×120 → decoder 62 tham số) và `Unified3DTracker(use_3ddfa=True)` backend `onnx_3ddfa_pose` pose-only, fallback MediaPipe khi thiếu weights/lỗi; không có BFM nên observation không có vertices/anchors.
+8. **Gia cố DonorBank/view 4D/căn mặt/finetune 21/12:** `DonorLatentBank` có `synthesize_donor_view_with_liveportrait_4d` (alias `builtin`/`liveportrait4d`, fail-closed khi thiếu engine/aux/face/yaw >45°, warp lại bằng mask ellipse feather), `resolve_view_synthesizer` nhận chuỗi ngay trong constructor, metadata `view_synthesizer_id` buộc rebuild cache khi đổi synthesizer và không ghi cache khi synth lỗi/partial; CLI `--donor-view-synth builtin`/env truyền được sang cả child v2. `LivePortrait4DSwapper`/`LivePortrait4DOnnxEngine` sửa seam mask ở biên crop, validate shape/kênh paste, chọn output `image`, clear source cache fail-closed, `close()` idempotent và lỗi `source_cache_miss` rõ ràng. `align_face_3d_metric` fallback an toàn với input lỗi/pose sau camera, `FaceObservation3D` copy buffer pose, `slerp_quaternion` từ chối non-finite, `LiveMetricPose` từ chối pose/crop không hữu hạn. `scripts/finetune_3d_aware_swapper.py` thêm manifest JSONL validate + split identity tất định + `--plan`/`--output` ghi nguyên tử, vẫn `BLOCKED/NOT_RUN` khi thiếu torch/CUDA/trainer. Built-in view synth mới kiểm chứng synthetic (chưa có weights thật để xác nhận hướng yaw).
+
+**Kiểm chứng local.** bộ test trọng tâm (21 file) **543 passed, 10 skipped**; harness `speech-turn` 720p 30s: `fit_3d/exact` từ **19/171 (11,1%) → 285/285 (100%)** lần rảnh / 115/125 (92%) lần tải; `texture_age` med 137,9→51,6ms; `seq_gap` med 10→3; v2 97/125 exact, không lỗi. Ruff sạch trên toàn bộ file sửa; `git diff --check` chỉ cảnh báo CRLF dự kiến. Bổ sung 21/12: test hồi quy cho unload thật, `chunk_d`, preset `full_3d_avatar`, lỗi `gpen`/`liveportrait4d`, emap ReSwapper, GPEN restore, reset ngân sách TRT, CLI dừng khi worker lỗi, `frame_sync`, offset 0 khi mesh đã khớp, `LivePortrait4DSwapper` synthetic, `donor_bank` trong constructor/swap/worker/CLI, decoder 3DDFA ONNX tổng hợp, hybrid ONNX-pose + MediaPipe-surface và tích hợp adapter trong `LiveSwapProcess` đều đạt; `ruff check src tests scripts tools` sạch.
+
+**Kết quả & giới hạn:** provider TensorRT thật đã thử với DLL NVIDIA có chữ ký + engine cục bộ: mở phiên 36,86s, output đầu sau 44,79s, 14,06 FPS, p95 219,14ms (69/69 lượt sinh mặt thành công nhưng chưa đạt mục tiêu khởi động ≤15s/FPS); IOBinding GPU thật chưa xác nhận. Weights mới (HifiFace/GHOST/ReSwapper/GPEN/SCRFD/3DDFA/1k3d68/2d106det/LivePortrait 4D) chưa có và không bịa URL/SHA-256 nên adapter fallback/local-only chưa được chạy inference thật; `full_3d_avatar` có adapter contract `LivePortrait4DSwapper` nhưng thiếu mạng ONNX appearance/motion để trích `f_s/kp_source/kp_driving` nên inference thật vẫn **BLOCKED**; `DonorLatentBank` đã nối live/CLI, chọn embedding theo yaw và có built-in `synthesize_donor_view_with_liveportrait_4d` (fail-closed, test synthetic) nhưng thiếu weights LivePortrait 4D để tổng hợp 5 góc thật và xác nhận hướng yaw; 3DDFA decoder đã kiểm chứng bằng ONNX tổng hợp nhưng thiếu weights/BFM nên chưa có lưới đỉnh 3DMM thật; hybrid ONNX tracker mới kiểm chứng synthetic, chưa chạy với weights InsightFace thật; dense `FaceRenderer3D` chưa nối vào live compositor (đo dưới tải ~85–165ms/ROI, vượt mục tiêu ≤5ms); SH relight và sensor micrograin đã nối trong `coherent_3d_mode` (mặc định bật, có test) nhưng chưa đo ngân sách ≤5ms; `jacobian_fold_count` của renderer chỉ đếm tam giác sống sót; đo pose Boston (`verify_live_pose.py`) MAE 3,817°/4,146°/2,468° chưa đạt ≤3°; chưa có xác nhận Google Meet web thủ công với máy B sau bản này, chưa soak 30–60 phút, chưa thử OBS thật sau thay đổi này. Không khẳng định đạt 30 FPS/p95 ≤45ms cho tới khi đo trên máy rảnh với weights/TensorRT đầy đủ. Không sửa `configs/thresholds.yaml` hay logic pháp y.
+
+### Kiểm tra lại mắt sau kính và độ nét
+
+Trong `86fbb31`, Studio giữ vùng trong tròng từ camera. Cách này giúp tránh gọng kép nhưng làm mất mắt ghép khi đeo kính trong. Studio hiện tách `full_face` khỏi `rim_only` và có cờ `protect_rims`. Tùy chọn **Giữ gọng kính thật từ camera** dùng gọng thật + mắt sinh (`rim_only`). Khi chưa có lựa chọn, Studio ghép toàn mặt kể cả kính từ ảnh sinh (`keep_lenses=False`, `protect_rims=False`) và chỉ giữ trán/tóc từ camera. Thao tác chọn trực tiếp được lưu bằng QSettings ở `live/swap_eyes`. Biến `IMAGEGUARD_LIVE_SWAP_EYES` nhận 0 hoặc 1 để ưu tiên cho lần khởi động mà vẫn giữ lựa chọn đã lưu. Chuyển chế độ sẽ loại kết quả cũ và tạo lại bộ dựng. Khi bật giữ gọng và lưới trễ, xác minh lại gọng trên khung hiện tại và bảo vệ tròng bị che. Giữ hạn 250 ms khi lấy ảnh khỏi hàng chờ.
+
+Đường chuyển tiếp từ trán camera tới lông mày được tính theo tọa độ khung gốc. Kết thúc dải pha trước điểm cao nhất của mỗi cung mày. Bỏ qua điều chỉnh nếu các mốc mày trùng nhau hoặc khoảng ngang quá hẹp. Đổi kích thước vùng dựng vẫn dùng cùng đường biên trong ảnh.
+
+Trên webcam thật với HyperSwap 1c + VN 01, embedding donor và cache khớp tuyệt đối (cosine 1.0), crop sinh đạt `cos_src` 0.7595/`cos_tgt` 0.0477. Che toàn bộ tròng kính camera làm `cos_src` tụt còn 0.4186 (`cos_tgt` 0.3751); bỏ che tròng nhưng giữ trán/tóc camera cho `cos_src` 0.6166 (`cos_tgt` 0.1689) và vẫn chỉ một lớp kính. Vì vậy mặc định mới ghép toàn mặt kể cả kính từ ảnh sinh, giữ trán/tóc từ camera; tùy chọn giữ gọng thật (`rim_only`) cho người muốn ưu tiên gọng camera. Phiên live thật sau đổi (10 cặp, yaw -1.2° đến +10.1°): `cos_src` 0.507–0.674 (trung bình ~0.59), `cos_tgt` 0.077–0.235, tất cả `pasted`/`fit_3d`, không lỗi; khung quay nhẹ 10.1° đạt 0.674/0.103 và không thấy đường may viền hàm rõ.
+
+Trong phiên webcam số 0 với HyperSwap nhanh, v2, CUDA bắt buộc và camera ảo tắt, 877/936 lượt ghép dùng căn 3D. Trên 872 mẫu kính trong, trung vị trọng số ảnh sinh trước khi xử lý tay đạt 98,6% và 99,1% ở hai mắt. Trên 83 mẫu so cùng vùng ảnh trước và sau tăng nét, độ mạnh biên Sobel tăng 25,9%, 19,9% và 17,9% ở hai mắt và môi. Các số này là trung vị của chín cửa sổ 10 giây. Chưa suy ra độ giống danh tính hoặc độ ổn định phiên dài. Một lượt trước đó mất tiến trình model, nguyên nhân chưa xác định.
+
+Bản mã `651223c04d78` phát lại 720p khi Studio đang mở webcam. Có 175/181 khung ghép dùng căn 3D khi nói và quay đầu, 90/91 khi cười, 67/67 khi đeo kính. Clip đeo kính đạt 11,68 khung ghép riêng biệt mỗi giây, 8,99 lần dùng ảnh model mới mỗi giây và p95 từ thu đến hiển thị 193,7 ms. Ba clip đều chưa đạt đồng thời 28 FPS và 45 ms. Kiểm tra riêng 50 vòng bộ nhớ chia sẻ trên Windows tái tạo được cùng tên sau 17 lần đóng, 17 lần thoát đột ngột và 16 lần cưỡng bức dừng. Chưa xác nhận OBS hoặc Meet với bản sửa này.
+
+### Xem trước trên màn hình 125% và nhịp khung khi máy bận
+
+Qt dùng đơn vị hiển thị độc lập với điểm ảnh vật lý. Tại vùng xem 1056×637, bản cũ thu nhỏ nguồn 720p thành 1056×594 rồi hệ thống phóng lại. Bản mới giữ ảnh 1280×720 và gắn đúng tỷ lệ 1,25. Bộ ghép tính vùng chuyển động bên trong giới hạn viền mặt có lề. Khi bộ dò luôn chậm hai khung, v2 lấy ngay cặp ảnh và lưới hợp lệ chưa xử lý, giữ kiểm tra thứ tự và tuổi ảnh. Kiểm thử lịch khung trước sửa chỉ xuất khung 14, sau sửa xuất 10, 12, 14 mỗi khung một lần.
+
+Trong một phút đo trên webcam sau sửa dưới tải, Studio hiển thị 744 khung ghép riêng biệt (12,4 FPS). Trong 826 lượt ghép có 742 lượt căn 3D. Trung vị của sáu giá trị p95 từ thu đến hiển thị theo cửa sổ 10 giây là 233 ms. Tín hiệu phản hồi vẫn chậm hơn mục tiêu. Chưa thể khẳng định độ nét chuyển động hoặc độ mượt đạt yêu cầu.
+
+### Dữ liệu căn mặt, gọng kính và lưới qua bộ nhớ dùng chung
+
+Ở đường ghép nhanh 1280 × 720 BGR uint8 có lưới và gói tư thế 3D,
+khi bật truyền gọn và không dùng phục hồi, Studio chép một lần cả khung
+vào khe nhớ cục bộ. Tiến trình mô hình đọc khung ở đúng gốc tọa độ camera
+và tự tính phép căn 3D. Cách này bỏ lần chiếu 3D ở bên gửi và lần chép
+vùng mặt vào ảnh đệm ở bên nhận. Nó dùng thêm bộ nhớ so với khe chỉ đủ
+chứa vùng mặt. Nếu không cấp phát hoặc không mở được vùng nhớ chung,
+Studio tính lại vùng cắt cho Pipe theo cách cũ. Trường hợp phép chiếu
+chạm biên cần giữ đủ dữ liệu để nội suy sẽ dùng đường gửi cả khung.
+Ở V1, khung 1280 × 720 có lưới và thời điểm thu cũng dùng cả
+khung qua bộ nhớ chung nếu vùng cắt chiếm ít nhất nửa diện tích.
+Khi đó, chép vùng cắt hai lần tốn ít nhất bằng chép cả khung một
+lần. Nếu phải dùng Pipe, Studio gửi lại vùng cắt với đúng thời
+điểm thu. Khi mặt quay làm vùng cắt lúc cao, lúc rộng, Studio
+giữ dung lượng lớn nhất theo mỗi chiều trong giới hạn 768 × 1280
+đã tính phần đệm. Các kích thước lớn hơn giữ cách cấp phát cũ.
+
+Trước đây, khi cùng có trường dịch chuyển và mặt nạ gọng kính lớn, tiến trình con gửi lại toàn bộ kết quả qua Pipe. Phiên bản 2 của vùng nhớ dành riêng chỗ cho tư thế đầu vào, sau đó cho các mảng phụ và thông tin đầu ra. Mỗi lần ghi kiểm tra loại bản tin, số khung, kích thước và kiểu dữ liệu. Khi dùng lại khe, bản ghi cũ hết hiệu lực. Lưới được sao chép riêng cho luồng căn mặt vì luồng này có thể chạy tiếp sau lỗi tạo mặt nạ. Vùng ảnh còn được mượn trong thời gian xử lý đồng bộ. Lượt cận mặt có thể dùng trọn khung trong cùng cơ chế.
+
+Nếu kết quả vượt dung lượng hoặc có dữ liệu mà JSON sẽ đổi kiểu, tiến trình con gửi kết quả sẵn có qua Pipe một lần. Với đầu ra thử nghiệm có gọng, trường dịch chuyển và ảnh chuyển động, phần truyền qua Pipe giảm từ 1.265.920 xuống 172 byte. Còn chi phí sao chép qua vùng nhớ. Trong 300 lần đo sau 30 lần làm nóng với vùng cắt 512×512, không chạy mô hình, thời gian trung vị giảm từ 10,118 xuống 2,315 ms.
+
+### Ảnh nguồn cận mặt và ánh sáng trong miệng
+
+Một số ảnh chính diện lớn làm YuNet trả về hai vùng chồng lên nhau. Khi điểm dò ảnh nguồn dưới 0,90 và cạnh dài trên 640 px, kiểm tra lại ở cạnh 640 px. Chỉ dùng kết quả mới khi có duy nhất một mặt, điểm cao hơn và mỗi mắt dịch không quá một phần tư khoảng cách giữa hai mắt. Vẫn căn trên ảnh gốc. Khóa bộ nhớ đệm ảnh nguồn được đổi phiên bản. Cách dò khung webcam và ngưỡng phân tích pháp y giữ nguyên.
+
+Khi miệng mở, giảm lượng màu tối pha lên vùng sáng có độ bão hòa thấp ở bên trong môi. Giảm tăng nét ở khe răng, nâng nhẹ tông trung gian và hạ phản sáng trên vùng ảnh sinh. Giữ cơ chế che vệt răng khi người nói khép môi. Màu và độ sáng chỉ giúp ước lượng vị trí răng, đặc biệt khi ánh sáng có màu hoặc môi bị che.
+
+### Tính mặt nạ theo vùng kiểm tra che khuất
+
+Khi Studio chỉ nhận ảnh mặt và mặt nạ của ảnh mặt, tiến trình con giữ vùng mặt nạ đã chiếu cùng tọa độ gốc. Tới lần nhận diện tiếp theo, nó làm mờ phần cần đọc theo kích thước hộp mới, có lề cho nhân Gaussian. Vùng vượt biên vẫn bằng 0. Chế độ trả mặt nạ toàn khung, ảnh ghép tĩnh và đường xử lý mặt nạ ở nửa độ phân giải giữ cách tính cũ.
+
+Đo hiệu năng bằng thời gian toàn vòng của tiến trình hoặc thời gian từ thu tới hiển thị. Riêng `composite_ms` không bao gồm việc đọc mặt nạ ở lần nhận diện tiếp theo. So sánh nó với số đo cũ sẽ phóng đại phần thời gian tiết kiệm được.
+
+### Dùng trực tiếp mặt nạ khi trộn hai dải
+
+Khi hai chiều đều từ 8 px, bước thu nhỏ tạo vùng nhớ riêng cho dải thấp. Vì thế bộ trộn có thể đọc trực tiếp mặt nạ float32 hữu hạn trong đoạn [0, 1] mà không thay đổi dữ liệu đầu vào. Mặt nạ float chứa giá trị bất thường và vùng quá nhỏ vẫn được sao chép trước khi chuẩn hóa. Ở độ tương phản mặc định 2, dải cao dùng công thức `clip(2m − 0,5, 0, 1)`. Tại m = 0 và m = 1, trọng số hiệu chỉnh dải thấp luôn bằng 0 để giữ đúng điểm ảnh camera hoặc mặt ghép.
+
+### CUDA Graphs trong tiến trình tạo mặt trực tiếp
+
+Chỉ thử phát lại khi người dùng yêu cầu CUDA, mô hình là HyperSwap 1C và
+IOBinding đang bật. Tiến trình con nạp, làm nóng và chạy mô hình trên cùng
+một luồng. Giữ phiên và các tensor GPU trong cùng đối tượng để các lần chạy
+lại dùng đúng địa chỉ đã ghi. Cập nhật cả ảnh đích và đặc trưng ảnh nguồn
+ở từng lần gọi. Xem [điều kiện của ONNX Runtime](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#using-cuda-graphs-preview).
+
+Khi không thể tạo graph, dùng CUDA thường. Nếu đổi luồng, đổi kích thước
+tensor hoặc phát lại thất bại, bỏ đường chạy đã ghi và tạo phiên CUDA mới.
+Chế độ CUDA bắt buộc vô hiệu hóa việc ONNX Runtime tự đổi provider rồi
+chạy lại sau lỗi EP. Trường `cuda_graph` trong kết quả HyperSwap trực tiếp
+phân biệt hai đường chạy. Đặt `IMAGEGUARD_LIVE_CUDA_GRAPH=0` trước khi mở
+Studio để chạy đối chiếu. Không thay đổi cài đặt GPU toàn máy.
+
+### Thời gian căn mặt trên ảnh sinh
+
+Khi chỉ trả ảnh cắt, Studio chiếu mặt nạ để kiểm tra che khuất cho khung
+kế tiếp trong lúc chờ lưới MediaPipe. Phép chiếu chỉ cần ma trận căn mặt và
+mặt nạ. Sau khi nhận lưới, Studio đồng bộ mắt và miệng rồi tính trường dịch
+trên các mốc đã cập nhật. Nếu phép chiếu nằm ngoài ảnh thì vẫn loại kết quả.
+Khâu khớp biểu cảm chỉ tính vùng khoang miệng có độ phủ khác không. Chế độ
+trực tiếp dùng `include_maps=False` để bỏ bản đồ chẩn đoán trong kết quả.
+
+Các số đo trong kết quả ghép dùng mili giây. Khi không thực hiện bước nào
+thì bỏ qua trường tương ứng.
+
+| Trường | Ý nghĩa |
+| --- | --- |
+| `generated_fit_ms` | Thời gian chạy bước tìm mốc và khớp ban đầu trên ảnh sinh |
+| `fit_wait_ms` | Thời gian đợi luồng tìm mốc kết thúc, bằng 0 nếu chạy tuần tự |
+| `organ_sync_ms` | Thời gian đồng bộ mắt và miệng |
+| `surface_fit_ms` | Thời gian tính trường dịch và cập nhật mốc sau khi khớp biểu cảm |
+
+Không cộng `generated_fit_ms` với `fit_wait_ms` hoặc toàn bộ thời gian chỉnh màu.
+Các khoảng này có thể trùng nhau. So sánh độ trễ toàn vòng trên cùng đầu vào.
+
+### Dùng chung ảnh Lab khi chỉnh sáng và làm nét
+
+Khi Studio v2 dùng HyperSwap ở chế độ trả vùng mặt và bật làm nét, bước
+chỉnh sáng giữ ảnh Lab riêng ở độ chính xác float32 cho đến khi làm nét
+xong kênh L. Hai bước dùng cùng mặt nạ và các hệ số cũ. Chỉ làm tròn một
+lần trước khi đổi về BGR. Ảnh sinh đầu tiên vẫn được chuyển nguyên vẹn
+cho bộ dò lưới chạy song song. Nếu vùng sáng quá nhỏ để tính trường
+chiếu sáng, dùng bước làm nét thông thường. Luồng v1, ghép toàn khung và
+cấu hình tắt làm nét vẫn dùng cách xử lý trước đây.
+
+Việc giảm một lần làm tròn có thể làm thay đổi vài mức màu ở từng điểm
+ảnh. Khi đo, đối chiếu độ nét và màu trên cùng vùng mặt, đồng thời kiểm
+tra tính nhất quán của mặt nạ, mốc, trường dịch và quyết định ghép.
+
+### Giới hạn bộ nhớ tạm khi tính lưới và hiển thị thông số
+
+Với `IMAGEGUARD_TPS_SHARED_AXES=1`, hai bước khớp mặt sinh và bù chuyển
+động tính khoảng cách theo từng nhóm hàng. Bộ đệm khoảng cách giữ tối đa
+32.768 số float64 hoặc một hàng nếu hàng rộng hơn. Ma trận cơ sở TPS
+vẫn giữ toàn bộ điểm và đúng thứ tự cho phép nhân ma trận. Bình phương
+khoảng cách không quá 1e-10 đóng góp bằng không. Chọn `0` để đối chiếu
+với cách tính trực tiếp.
+
+Trong ảnh xem trước BGR 8 bit có bật thông số, Studio tô nền cả thanh
+và chỉ pha chữ trong khung bao ký tự. Bộ đệm dùng chung lưu nền riêng
+và các hệ số pha chữ theo nội dung và kích thước. Từng ảnh camera được
+đọc lại khi vẽ. Cách này không thay đổi ảnh chuyển cho camera ảo.
+
+### Căn tọa độ lưới và kiểm tra chiều tam giác
+
+Khi ghép trực tiếp, trường dịch TPS đặt nút đầu tại điểm ảnh 0 và nút
+cuối tại chiều dài trục trừ một. Cả bước căn ảnh sinh và bù chuyển động
+đều nội suy theo đúng hai đầu mút đó. Chỉ nội suy trường dịch. Màu của
+ảnh sinh được lấy sau khi kiểm tra lưới và điều chỉnh vị trí mắt.
+
+Với V2 và `IMAGEGUARD_TPS_SHARED_AXES=1`, trường dịch của ảnh sinh
+128 hoặc 256 pixel dùng lại trọng số nội suy cubic của OpenCV theo
+từng trục. Hai bảng trọng số không chứa ảnh, danh tính hay mốc mặt.
+Mỗi khung tính lại cả hai thành phần dịch. Thứ tự cộng thay đổi nên
+có thể khác vài phần triệu pixel. Đặt `IMAGEGUARD_TPS_SHARED_AXES=0`
+trước khi mở Studio để đối chiếu bằng phép chiếu trực tiếp. V1, lưới
+bù chuyển động tuyến tính và kích thước khác vẫn dùng phép chiếu cũ.
+
+Bộ dựng thử `FaceRenderer3D` kiểm tra cả tọa độ lấy mẫu trên ảnh nguồn
+trước khi so độ sâu. Tam giác bị đảo hoặc bẹp trên ảnh nguồn không được
+che phần hợp lệ phía sau. Khi chỉ có lưới đích, tọa độ lấy màu được suy
+ra từ lưới đã sửa. Số tam giác thực sự hiển thị tính theo những tam giác
+sở hữu ít nhất một điểm ảnh sau khi so độ sâu. Cần kiểm tra riêng các
+điểm giáp ranh giữa nhiều tam giác và số vùng bỏ qua. Studio vẫn dùng
+đường ghép hiện có trong khi đánh giá bộ dựng thử.
+
+Trong bộ dựng thử, dịch toàn bộ đỉnh kề về trung bình có thể kéo cả
+viền mặt, thay đổi thứ tự che khuất và làm gập một tam giác khác.
+Khi sửa phép chiếu, giữ nguyên Z và khóa các cạnh không có đúng hai
+tam giác dùng chung, kể cả mép hở sau khi lọc UV nguồn. Chỉ nhận bước
+dịch XY ở bên trong khi mở được tam giác gập, các tam giác đang hợp lệ
+vẫn đúng chiều và giữ ít nhất nửa diện tích lúc bắt đầu hợp lệ.
+Kiểm tra lại cả vùng lân cận sau khi giảm hoặc bỏ bước dịch. Tam giác
+không thể sửa vẫn được ghi nhận và loại trước khi so độ sâu.
+
+### Thu hồi phiên GPU khi đổi mô hình trong Studio
+
+Tiến trình tạo mặt giữ lại bộ bám dùng chung và tối đa bốn ảnh nguồn
+khi chỉ đổi chân dung trong cùng chế độ nhanh. Khi đổi mô hình, đổi chế
+độ hoặc bật tắt phục hồi, tiến trình đóng bộ ghép cũ trước khi nạp bộ
+mới. Ở chế độ đầy đủ, phiên thực tế có thể khác nhãn yêu cầu khi thiếu
+trọng số. Vì vậy không giữ bộ sinh cũ dựa trên tên của lựa chọn mới.
+
+`unload_swap_sessions` giữ cả bộ đệm GPU cho những phiên còn được dùng.
+Khóa `liveportrait_4d` giữ bộ trung tính hóa và bốn phiên phụ của ngân
+hàng ảnh nguồn. Các phiên trong mỗi bộ được công bố cùng lúc sau khi
+nạp đủ. Khi dọn bộ nhớ đệm, lần xử lý đã bắt đầu vẫn giữ tham chiếu
+riêng đến khi hoàn tất. Tracker và decoder do bên gọi cấp vẫn thuộc
+trách nhiệm của bên gọi. Tệp tạm khi ghi embedding dùng tên ngắn trong
+cùng thư mục để tránh vượt giới hạn đường dẫn Windows.
+
+Kiểm tra cục bộ trên Windows với dữ liệu số giả lập và suy luận CUDA
+thật, đổi HyperSwap → InSwapper → FaceDancer → HyperSwap. Mỗi lượt chỉ
+còn một bộ sinh trong danh sách phiên hoạt động. Sau khi đóng không còn
+phiên hoặc bộ đệm I/O trong danh sách, tiến trình vẫn dùng 133 MiB bộ
+nhớ GPU riêng theo bộ đếm Windows. Chưa xác nhận mức dùng VRAM của
+các bộ sinh 3D thiếu trọng số hoặc độ ổn định trong phiên dài.
+
+### Vòng đời khung hình trong hàng đợi Studio
+
+Qt có thể đã thu hồi tác vụ nền trong khi bộ quản lý luồng vẫn giữ
+đối tượng Python tương ứng. Hàm dựng hoặc xem trước gắn với tác vụ
+có thể giữ cả ảnh camera và ảnh ghép. Vì vậy, khi công việc kết thúc,
+`_StudioWorker` bỏ tham chiếu đến hàm xử lý trước khi phát tín hiệu,
+kể cả nếu công việc bị hủy hoặc phát sinh lỗi. Không sửa mảng ảnh tại
+chỗ. Kết quả trong hàng đợi vẫn hợp lệ đến khi giao diện nhận xong.
+Kiểm tra độc lập việc nhả ảnh và tốc độ hiển thị vì thu hồi được bộ
+nhớ chưa bảo đảm mô hình sinh kịp ảnh mới.
+
+### Luồng dò lưới ảnh sinh
+
+Mỗi bộ ghép khởi tạo tối đa một luồng cho lưới ảnh sinh khi cần.
+Trong lúc dò lưới, luồng chính tính mặt nạ, màu và phép chiếu.
+Khung kế tiếp chỉ được dùng bộ dò sau khi tác vụ trước hoàn tất,
+kể cả khi một trong ba phép tính trên gặp lỗi. Nếu Windows không
+tạo được luồng, bỏ việc đã xếp hàng trước khi chạy đồng bộ. Khi hết
+thời gian chờ đóng, tác vụ đang chạy sẽ thử thu hồi bộ dò và luồng
+ngay sau khi nhả khóa. Giữ `IMAGEGUARD_LIVE_FIT_ASYNC=0` để đối chiếu.
+
+### Ưu tiên xử lý khi mở Studio trên Windows
+
+Studio và tiến trình mô hình dùng chung hàm Windows nhận HANDLE đúng
+độ rộng con trỏ. Ở máy 64 bit, kiểu số nguyên mặc định từng khiến lệnh
+đặt ưu tiên thất bại với mã 6. Chỉ chuyển từ Normal lên AboveNormal
+trong khi xem trực tiếp hoặc phục vụ yêu cầu mô hình. Chỉ trả lại
+Normal nếu chính phiên này đã đổi mức và không có thay đổi khác.
+Không lưu cấu hình hệ thống. Nếu không thể đổi ưu tiên, camera tiếp tục
+với mức hiện có. Cửa sổ chỉ yêu cầu đổi mức sau khi khởi động cả luồng
+đọc camera và luồng dò mặt. Nếu khởi động lỗi, hủy phiên đó và để
+luồng đã mở thiết bị tự nhả camera.
+
+### Chọn khung khi lưới khuôn mặt về trễ
+
+Khi đã có ảnh camera mới, Studio không dựng lại một ảnh cũ đã dán
+thành công chỉ vì vừa nhận lưới chi tiết hơn của chính ảnh cũ. Vẫn
+cho phép tinh chỉnh ảnh mới nhất và khôi phục sau một lần giữ hình.
+Khi chờ lưới 3D với hạn ngắn đã đặt từ trước, camera có thể đi từ
+trước bộ dò một khung lên hai khung. Nếu bộ dò đang xử lý ảnh mới
+hơn ảnh đã dựng và chưa quá hạn, Studio dùng phần thời gian còn lại
+của lần chờ đó. Không đặt lại mốc hết hạn. Hết thời gian này, lưới
+đã bù chuyển động vẫn chỉ dùng cho bám hình. Chỉ lưới đúng số thứ
+tự khung mới được tính là khớp 3D hiện tại.
+
+### Bám lông mày khi chuyển động nhẹ
+
+Với đầu di chuyển đều, bộ lọc cũ có thể trả về một bước ngắn rồi một
+bước dài. Khi mũi hoặc một khóe mắt lệch, toàn bộ lưới cũng có thể
+ngừng lọc. Trong `FaceMeshTracker._steady_mesh`, lấy trung vị theo từng
+trục của sáu mốc mắt và mũi để giảm dần ảnh hưởng của khung trước.
+Khi dịch chuyển chung đạt 1,2 lần bán kính lọc hoặc có hai mốc dịch
+ít nhất hai bán kính trên một trục, dùng ngay lưới hiện tại. Một điểm
+dịch mạnh vẫn được cập nhật riêng. Giữ nhánh xử lý nhắm mắt độc lập.
+
+Trong dải chuyển tiếp của từng điểm, cho khoảng cách còn giữ lại giảm
+tuyến tính về 0. Cách này hạn chế khuếch đại sai lệch từ khung trước
+và không cần giữ thêm ảnh camera. Phép kiểm tra lưới độc lập với tốc độ
+hiển thị của Studio. Xem `tests/test_face_mesh_foreground.py`.
+
+### Kiểm tra tư thế ONNX trước khi ghép với lưới MediaPipe
+
+Hai bộ dò có thể chọn hai mặt khác nhau dù hộp bao còn giao nhau.
+Trước khi dùng chung tư thế và lưới, Studio và công cụ dòng lệnh
+đối chiếu năm mốc trên ảnh, thứ tự hai mắt, góc quay ngang và lưới
+đã sinh ra tư thế MediaPipe. Chỉ ghép khi sai lệch lớn nhất của năm
+mốc không quá 15% khoảng cách hai mắt trên lưới và hai góc ngang
+chênh tối đa 10°. Đây là các giới hạn đã dùng khi thử bộ bám 68 điểm.
+
+Khi không đủ dữ liệu so sánh, giữ kết quả bám hiện tại. Một lưới
+thiếu tư thế hợp lệ không được xác nhận khớp 3D bằng cách gắn cho nó
+tư thế của bộ bám khác. Xem `tests/test_insight_tracker.py` và
+`tests/test_live_demo_studio.py`.
+
+### Giữ hình dạng mặt khi nghiêng đầu và thay đổi khoảng cách
+
+Khi hai bên mặt chuyển động ngược chiều, độ dịch trung vị có thể
+gần bằng 0. Để mắt, mày và cằm cùng theo đầu, bộ lọc đo thêm mức
+thay đổi của đoạn nối hai khóe mắt ngoài. Cả hai phía phải chuyển
+động đối nhau sau khi trừ phần dịch chung. Hai bên má xác nhận hướng
+thay đổi để một mốc nhiễu không làm toàn bộ khuôn mặt giật theo.
+Các mốc mí mắt vẫn có thể phản ứng riêng khi chớp mắt. Xem
+`tests/test_face_mesh_foreground.py` và
+[đo trên lưới và video](../plans/261220-0036-realtime-3d-full-face-alignment-and-model-upgrade/reports/studio-glasses-cuda.md#khớp-hai-bên-mặt-khi-nghiêng-đầu-và-tiến-gần).
+
+### Hạn chế biến dạng khi ghép lại ảnh sinh đến trễ
+
+V2 dùng cùng cách sửa cục bộ với V1 trên trường bù chuyển động.
+Khi má bị nén hoặc kéo giãn, ưu tiên sửa vùng đó để không làm mắt
+phía đối diện xê dịch. Độ tin cậy phụ thuộc vào dữ liệu thực sự dùng
+để ước lượng. Nếu khớp lưới thất bại và phải dùng luồng quang học
+thì dùng giới hạn diện tích chặt hơn, kể cả khi bộ dò vừa trả về
+lưới mới. Trường khớp ảnh sinh ban đầu và bước kiểm tra bốn góc trước
+khi lấy màu vẫn được giữ. Xem `tests/test_tracker_coherent_3d_mode.py`.

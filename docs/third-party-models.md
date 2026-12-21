@@ -135,7 +135,7 @@ Tải bằng `.\.venv\Scripts\python.exe scripts\download_neural_swap.py` (tất
 | BiSeNet ResNet-34 | `models/bisenet_resnet_34.onnx` | 93 632 546 B | `4a0b8c958a3c9389` | Phân đoạn 19 lớp khuôn mặt (mask ghép, `deepfake_physics` & khoanh vùng `deepfake_effort`) |
 | XSeg-1 | `models/xseg_1.onnx` | 70 324 286 B | `c4d1498b8a03b5fe` | Tách vật che khuất (gọng kính, tóc mái, tay) khỏi vùng ghép |
 | 2DFAN-4 | `models/2dfan4.onnx` | 97 904 803 B | `678c6fa539d52335` | Tinh chỉnh 68 mốc mặt (hàm/mắt/môi/lông mày), đo EAR/MAR & `expression_sync` |
-| LivePortrait (9 tệp) | `models/liveportrait/*` | ~1,06 GB tổng | *(KlingTeam)* | Trung tính hóa khẩu hình ảnh nguồn (`stitching_lip.onnx` + `WarpDecodeEngine`) |
+| LivePortrait (9 tệp gốc) | `models/liveportrait/*` | ~1,06 GB tổng | *(KlingTeam)* | Bộ gốc cho công cụ LivePortrait. Riêng `expression_sync` cần thêm bộ giải mã 4D-ONNX. |
 
 ### MediaPipe cho FaceDancer live
 
@@ -194,3 +194,114 @@ Kiểm tra `download_neural_swap.py --check` vẫn đối chiếu các hash lị
 | Hiệu chuẩn & Đo đạc | `fake_thresh=0,65`, `real_thresh=0,35`, `mask_thresh=0,50`: **0/24 (0,00% FPR)** trên ảnh thật đa nguồn (`max=0,5996`), **Image AUC = 1,0000** (20/20 TPR) và **Mean Pixel F1 = 0,9910** trên cắt ghép liên ảnh kèm nén JPEG Q85 (ADR-050) |
 | Giới hạn | Mạnh nhất trên cắt ghép liên ảnh (splicing); Copy-Move cùng cảm biến dùng `copy_move_keypoint`/`block`, xóa AI LaMa cùng ảnh dùng `noise_local` |
 | Licence | Phi thương mại / học thuật (`GRIP-UNINA Non-Profit License`) |
+
+
+## Bộ bám 3D tùy chọn cho phép đo tư thế
+
+Ba tệp lấy từ [gói buffalo_m của InsightFace](https://github.com/deepinsight/insightface/releases/expanded_assets/model-zoo).
+Trọng số dùng cho [nghiên cứu phi thương mại](https://github.com/deepinsight/insightface/blob/master/python-package/docs/model_zoo.md).
+Tải riêng khi cần. Studio không tự tải hay chuyển bộ bám khi thấy các tệp này.
+
+```powershell
+python scripts/download_neural_swap.py --tracker-3d
+python scripts/download_neural_swap.py --tracker-3d --check
+```
+
+`TRACKER_ARCHIVE` và `TRACKER_MEMBERS` trong [script tải](../scripts/download_neural_swap.py)
+lưu kích thước và SHA-256 của tệp ZIP và từng model. Bộ cài chỉ lấy ba tệp sau.
+
+| Tên trong thư mục buffalo_m | Tên trong models | Đầu ra sử dụng |
+| --- | --- | --- |
+| det_2.5g.onnx | scrfd_2.5g_bnkps.onnx | Hộp mặt và điểm tin cậy |
+| 1k3d68.onnx | 1k3d68.onnx | 68 mốc cuối có độ sâu tương đối |
+| 2d106det.onnx | 2d106det.onnx | 106 mốc ảnh để kiểm tra chéo |
+
+Thử nghiệm bằng `Unified3DTracker(use_insightface=True)`. Khi thiếu model,
+bộ bám có thể dùng MediaPipe nếu cho phép dự phòng. Để đo riêng CUDA trên
+ba cặp video và dữ liệu cảm biến BU đã có, chạy lệnh sau trong PowerShell.
+
+```powershell
+$env:IMAGEGUARD_SWAP_PROVIDER = 'cuda'
+python -m tools.verify_live_pose --assets data/live_benchmark/final-yaw-boundary --tracker-models models
+```
+
+Lệnh kiểm chứng yêu cầu CUDA cho cả ba phiên, không dùng MediaPipe thay thế.
+Để đo CUDA Graph, thêm `--landmark-graphs` vào lệnh trên. Hai mô hình mốc
+dùng lại bộ đệm GPU cho đúng một ảnh RGB 192 × 192 mỗi lần chạy. SCRFD
+vẫn dùng CUDA thông thường vì kích thước đầu ra có thể thay đổi. Kết quả
+`landmark_graph_runs` đếm số lượt thành công riêng cho từng mô hình.
+
+Để đo cả ba mô hình bằng CUDA Graph, dùng riêng `--tracker-graphs`.
+SCRFD nhận đầu vào 384 × 224 cố định trên bản sao trong bộ nhớ.
+ORT phải suy ra đúng kích thước chín đầu ra trước khi cấp bộ đệm.
+Tệp trọng số gốc được giữ nguyên. Kết quả `tracker_graph_runs` liệt
+kê số lượt chạy của từng mô hình. Hai tùy chọn đo loại trừ nhau,
+đều yêu cầu `--tracker-models` và giữ nguyên bộ bám mặc định của Studio.
+
+Kết quả 68 và 106 điểm chưa đủ để thay thế các đường viền 468/478 điểm
+trong bộ dựng mặt. Đo tư thế thành công chưa xác nhận ghép mặt trực tiếp.
+
+## BiSeNet ResNet-18 cho thử nghiệm mặt nạ V2
+
+Lệnh tải riêng và kiểm tra ngoại tuyến dùng cùng mã SHA-256 với ứng dụng.
+
+```powershell
+python scripts/download_neural_swap.py --bisenet18
+python scripts/download_neural_swap.py --bisenet18 --check
+```
+
+Tệp [resnet18_v2.onnx của yakhyo](https://github.com/yakhyo/face-parsing#download-weights-click-to-download)
+được lưu tại `models/bisenet_resnet_18.onnx` (53.374.205 byte,
+SHA-256 `e2be78c67f667d59d2ab4a21071b00954824c4c3b329dd92593afd319dd70a16`).
+Nếu đã có tệp cùng tên nhưng khác nội dung, lệnh dừng để tránh ghi đè.
+Chỉ dùng `--force` khi chủ động thay tệp. Không tự tải trong Studio
+hoặc trong nhóm tải mặc định. Chỉ dùng cho nghiên cứu phi thương mại,
+theo giới hạn của [CelebAMask-HQ](https://github.com/switchablenorms/CelebAMask-HQ#license-and-citation).
+Giấy phép mã nguồn không cấp quyền phân phối trọng số.
+
+Ảnh đầu vào dùng [chuẩn RGB của tác giả](https://github.com/yakhyo/face-parsing/blob/main/onnx_inference.py)
+và kích thước 512 × 512. Chương trình kiểm tra đúng các byte trước khi nạp,
+bỏ hai đầu ra phụ trong bộ nhớ và chỉ lấy bản đồ 19 nhãn về máy.
+Khi chạy thử HyperSwap với mặt nạ mô hình và XSeg, đặt đồng thời
+`IMAGEGUARD_LIVE_3D_PIPELINE=v2`, `IMAGEGUARD_SWAP_PROVIDER=cuda`
+và `IMAGEGUARD_LIVE_R18=1` trong tiến trình thử nghiệm.
+R18 dùng FP16, XSeg dùng FP32. Phiên `live_xseg` xác minh tệp XSeg theo
+cùng thông tin với trình tải. Trong bộ nhớ, mỗi tầng trong sáu tầng phóng ảnh
+dùng `Conv` để tính bốn nhóm điểm ảnh rồi dùng `DepthToSpace` để xếp lại
+theo hàng và cột. Cách này giữ nguyên vị trí các điểm ảnh biên và giảm
+dao động giữa các lần chạy CUDA trên cùng ảnh. Phiên `xseg` thông thường
+vẫn dùng tệp gốc. Trong luồng xử lý trực tiếp, CUDA Graph có thể dùng
+cho HyperSwap, R18 và XSeg. Mặt nạ nhãn R18 có bộ đệm cố định 512 × 512
+kiểu uint8. Khi có kính, chỉ xử lý vành quanh vùng đã xác định, gồm
+12 điểm ảnh mỗi phía để giữ đúng biên. Nếu không ghi hoặc phát lại được đồ thị,
+phiên mới chạy CUDA thông thường với cùng mô hình. Lỗi phân đoạn
+chưa khắc phục được sẽ chặn kết quả thử nghiệm của khung đó.
+Trường `r18_xseg_ms` đo riêng thời gian xử lý mặt nạ.
+
+**Chưa đạt tốc độ để bật mặc định.** Bỏ biến `IMAGEGUARD_LIVE_R18` và
+khởi động tiến trình mới để quay lại nhánh thông thường.
+Phần phân tích pháp y vẫn dùng ResNet-34.
+
+## Phase 4 (plan 261220) — model 3D-aware chưa pin
+
+Các adapter đã có trong `evaluation/neural_swap.py` và `evaluation/swap_goals.py` cho các
+file dưới đây, nhưng **chưa** có URL tải và SHA-256 đã xác minh trong phiên này nên
+`scripts/download_neural_swap.py` chưa thêm pin và app không tự tải:
+
+| File dự kiến | Vai trò | Ghi chú |
+| --- | --- | --- |
+| `hififace_unofficial_256.onnx` | Generator 3D shape-aware | Cần pin SHA-256/URL chính thức trước khi phân phối |
+| `ghost_3_256.onnx` / `ghost_2_256.onnx` | Generator giữ chớp mắt/ánh nhìn | Chọn `ghost_3` nếu có, không tự đổi khi thiếu chỉ định |
+| `reswapper_256.onnx` | Generator 256px dùng chung `w600k_r50` + emap | Cần kiểm tra license và pin |
+| `gpen_bfr_256.onnx` | Enhancer 256px nhanh thay GFPGAN | Đã nối ưu tiên trong crop restore live (fallback GFPGAN), chưa nạp thật |
+| `3ddfa_v2_mb1_120x120.onnx` | Hồi quy 3DMM qua 3DDFA-V2 | Chưa có trong gói buffalo_m |
+| `warping_spade_4d_fp16.onnx` | LivePortrait 4D-ONNX | Xuất từ PyTorch. Khi chạy, `expression_sync` chỉ dùng ONNX Runtime. |
+
+Để chỉnh khẩu hình ảnh nguồn, `expression_sync` dùng bộ giải mã 4D
+cùng `appearance_feature_extractor.onnx`, `motion_extractor.onnx`,
+`landmark.onnx` và `stitching_lip.onnx` trong thư mục LivePortrait.
+Nếu thiếu tệp hoặc không nạp được mô hình, bước này giữ nguyên ảnh
+nguồn. Các tệp `.pth` riêng lẻ không kích hoạt bước chỉnh khẩu hình.
+
+Mọi trọng số phải được pin kích thước + SHA-256 + giấy phép trong
+`scripts/download_neural_swap.py` trước khi đưa vào bản phát hành; không đưa weights vào Git.
