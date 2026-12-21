@@ -4620,6 +4620,80 @@ def test_live_preview_does_not_double_render_without_face_or_mesh(
         dlg.close()
 
 
+@pytest.mark.parametrize("publish", [False, True])
+def test_camera_switch_waits_for_release_and_starts_latest_usb(qtbot, services, monkeypatch, publish):
+    import threading
+
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    names = ["Integrated Webcam", "USB Camera", "USB Camera 2"]
+    monkeypatch.setattr(live, "friendly_camera_names", lambda: names)
+    monkeypatch.setattr(live, "load_preferred_camera", lambda *_: 0)
+    monkeypatch.setattr(live, "save_preferred_camera", lambda *_: None)
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    started = []
+    monkeypatch.setattr(dlg, "start_live_preview", lambda: started.append(dlg._current_camera_index()))
+    try:
+        dlg.chk_live_swap.setChecked(True)
+        dlg.chk_virtual_cam.setChecked(publish)
+        dlg._cam_reader_thread = threading.Thread()
+        dlg._live_running.set()
+        dlg._last_pasted_frame = np.zeros((16, 16, 3), np.uint8)
+        dlg._live_swap_ready = True
+        dlg.cmb_camera.setCurrentIndex(2)
+        dlg.cmb_camera.setCurrentIndex(1)
+        assert not started and not dlg._live_running.is_set()
+        assert dlg._last_pasted_frame is None and not dlg._live_swap_ready
+        dlg._on_live_cam_released()
+        assert started == [1]
+        assert dlg.chk_virtual_cam.isChecked() == publish and dlg.chk_live_swap.isChecked()
+    finally:
+        dlg.close()
+
+
+@pytest.mark.parametrize("action", ["stop", "button", "f8", "idle", "virtual", "unplug", "reorder", "prefix"])
+def test_camera_switch_never_auto_opens_wrong_source(qtbot, services, monkeypatch, action):
+    import threading
+
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    names = ["Integrated Webcam", "USB Camera", "OBS Virtual Camera"]
+    if action == "prefix":
+        names[1] = "USB Camera (A)"
+    monkeypatch.setattr(live, "friendly_camera_names", lambda: names)
+    monkeypatch.setattr(live, "load_preferred_camera", lambda *_: 0)
+    monkeypatch.setattr(live, "save_preferred_camera", lambda *_: None)
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    monkeypatch.setattr(dlg, "start_live_preview", lambda: pytest.fail("unexpected restart"))
+    try:
+        if action != "idle":
+            dlg._cam_reader_thread = threading.Thread()
+            dlg._live_running.set()
+        dlg.cmb_camera.setCurrentIndex(2 if action == "virtual" else 1)
+        if action == "stop":
+            dlg.stop_live_preview()
+        elif action == "button":
+            assert dlg.btn_live.isEnabled()
+            dlg.btn_live.click()
+        elif action == "f8":
+            dlg._sc_live.activated.emit()
+        elif action == "unplug":
+            names.pop(1)
+        elif action == "reorder":
+            names[0], names[1] = names[1], names[0]
+        elif action == "prefix":
+            names[1] = "USB Camera"
+        dlg._on_live_cam_released()
+        if action in {"virtual", "unplug", "reorder", "prefix"}:
+            assert not dlg.lbl_err.isHidden()
+    finally:
+        dlg.close()
+
+
 def test_meet_camera_blocks_virtual_camera_as_source(
     qtbot, services, monkeypatch, tmp_path,
 ) -> None:
@@ -4900,6 +4974,7 @@ def test_meet_camera_rejects_ambiguous_high_index_when_names_unavailable(
     try:
         dlg._start_meet_camera()
         assert "index camera" in dlg.lbl_err.text()
+        assert not dlg.chk_virtual_cam.isChecked()
     finally:
         dlg.close()
 

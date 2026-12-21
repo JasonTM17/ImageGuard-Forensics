@@ -824,6 +824,7 @@ class LiveDemoStudioDialog(QDialog):
         self._sync_until = 0.0
         self._sync_target_seq = -1
         self._cam_reader_thread: threading.Thread | None = None
+        self._pending_camera_index: int | None = None
         self._cam_frame_lock = threading.Lock()
         self._cam_frame_cond = threading.Condition(self._cam_frame_lock)
         self._cam_latest_frame: np.ndarray | None = None
@@ -1002,6 +1003,10 @@ class LiveDemoStudioDialog(QDialog):
         cam_row = QHBoxLayout()
         cam_row.addWidget(QLabel("Thiết bị Camera:"))
         self.cmb_camera = QComboBox()
+        self.cmb_camera.setToolTip(
+            "Chọn webcam tích hợp hoặc camera USB. Khi đang chạy, Studio sẽ chuyển "
+            "nguồn và tiếp tục ghép mặt sau khi nhả camera cũ."
+        )
         self._populate_initial_cameras()
         self.cmb_camera.currentIndexChanged.connect(self._on_camera_changed)
         cam_row.addWidget(self.cmb_camera, 1)
@@ -1622,8 +1627,54 @@ class LiveDemoStudioDialog(QDialog):
         return int(data) if isinstance(data, int) else 0
 
     def _on_camera_changed(self, *_args) -> None:
-        save_preferred_camera(self._current_camera_index())
+        idx = self._current_camera_index()
+        save_preferred_camera(idx)
+        resume = self._live_running.is_set() or self._pending_camera_index is not None
         self.stop_live_preview()
+        if not resume or self._closed or self._worker is not None:
+            return
+        # The reader releases its own capture. Rapid selections replace this
+        # request rather than opening two devices or retaining the old texture.
+        self._pending_camera_index = idx
+        self.lbl_telemetry.setText(f"Đang chuyển sang {self.cmb_camera.currentText()}…")
+        if self._cam_reader_thread is None:
+            self._resume_camera_switch()
+
+    def _resume_camera_switch(self) -> None:
+        idx, self._pending_camera_index = self._pending_camera_index, None
+        if (
+            idx is None or self._closed or self._worker is not None
+            or idx != self._current_camera_index()
+        ):
+            return
+        if self._check_physical_camera(switching=True):
+            self.start_live_preview()
+        else:
+            self.lbl_telemetry.setText(strings.CAMERA_LIVE_IDLE)
+
+    def _check_physical_camera(self, *, switching: bool = False) -> bool:
+        idx = self._current_camera_index()
+        label = self.cmb_camera.currentText()
+        names = friendly_camera_names()
+        name = names[idx].strip() if 0 <= idx < len(names) else ""
+        if _is_virtual_camera_name(label) or _is_virtual_camera_name(name):
+            self._show_error(
+                "Không dùng OBS Virtual Camera làm nguồn vì sẽ tự quay vòng. "
+                "Hãy chọn webcam tích hợp hoặc camera USB."
+            )
+            return False
+        # Probe results append resolution and luminance to the original label.
+        # Recheck after release in case an unplug changed the enumeration.
+        expected = format_camera_label(idx, names)
+        if (not name and (switching or idx != 0)) or not (
+            label == expected or label.startswith(expected + " (")
+        ):
+            self._show_error(
+                f"Không xác nhận được index camera [{idx}]. Hãy bấm Dò thiết bị "
+                "rồi chọn lại webcam tích hợp hoặc camera USB."
+            )
+            return False
+        return True
 
     def _on_donor_or_engine_changed(self, *_args) -> None:
         self._refresh_donor_thumb()
@@ -2073,6 +2124,9 @@ class LiveDemoStudioDialog(QDialog):
 
     def _on_virtual_cam_toggled(self, checked: bool) -> None:
         if checked:
+            if self._live_running.is_set() and not self._check_physical_camera():
+                self.chk_virtual_cam.setChecked(False)
+                return
             self._set_vcam_status(
                 "Virtual camera: bật Camera trực tiếp để phát lên OBS"
             )
@@ -2203,24 +2257,13 @@ class LiveDemoStudioDialog(QDialog):
                 "Chọn ảnh khuôn mặt nguồn trước khi bật Deepfake Camera cho Meet."
             )
             return
-        if _is_virtual_camera_name(self.cmb_camera.currentText()):
-            self._show_error(
-                "Camera nguồn đang là OBS Virtual Camera — vừa phát vừa thu sẽ tự "
-                "quay vòng, Meet không thấy mặt. Hãy chọn webcam vật lý "
-                "(Integrated/USB) trước khi bật."
-            )
+        if not self._check_physical_camera():
             return
         if not self.chk_live_swap.isChecked():
             self.chk_live_swap.setChecked(True)
         if not self.chk_virtual_cam.isChecked():
             self.chk_virtual_cam.setChecked(True)
         if not self.chk_virtual_cam.isChecked():
-            return
-        if self._current_camera_index() > 0 and len(friendly_camera_names()) <= 1:
-            self._show_error(
-                "Lưu ý: index camera > 0 có thể là OBS Virtual Camera — hãy chọn "
-                "[0] Integrated Webcam để tránh tự quay vòng."
-            )
             return
         if not self._live_timer.isActive() and not self._live_opening:
             self.start_live_preview()
@@ -2445,6 +2488,8 @@ class LiveDemoStudioDialog(QDialog):
         ):
             return
         self.lbl_err.hide()
+        if self.chk_virtual_cam.isChecked() and not self._check_physical_camera():
+            return
         idx = self._current_camera_index()
         self._idle_model_timer.stop()
         self._live_opening = True
@@ -2636,8 +2681,10 @@ class LiveDemoStudioDialog(QDialog):
             self.lbl_live.setText(strings.LIVE_DEMO_PREVIEW_STOPPED)
         self.btn_live.setEnabled(self._worker is None)
         self.btn_meet_cam.setEnabled(True)
+        self._resume_camera_switch()
 
     def stop_live_preview(self) -> None:
+        self._pending_camera_index = None
         self._idle_model_timer.stop()
         was_live = (
             self._live_running.is_set() or self._live_timer.isActive() or self._live_opening
