@@ -419,7 +419,7 @@ DEMO_LIVE_COPYMOVE_DESC = (
     "Tự động chọn vùng giàu chi tiết trên ảnh đang mở (hoặc ảnh chụp Camera USB) "
     "để nhân bản dịch vị trí, phục vụ kiểm chứng trực tiếp SIFT Keypoint và Block-DCT."
 )
-LIVE_DEMO_SCREEN_BTN = "Kiểm tra quay màn hình qua USB"
+LIVE_DEMO_SCREEN_BTN = "Kiểm tra quay màn hình"
 LIVE_DEMO_COPYMOVE_BTN = "Chụp và tạo ảnh Copy-Move"
 
 # --- Đối chứng Burst N khung trên đa Camera (gắn deepfake từng khung rồi dò lại) ---

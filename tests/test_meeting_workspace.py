@@ -94,6 +94,8 @@ def test_comparison_reflows_and_refits(workspace, qtbot):
         dlg.resize(width, 780)
         qtbot.waitUntil(lambda: area.horizontalScrollBar().maximum() == 0, timeout=1000)
         assert area.widget().width() <= area.viewport().width()
+        assert dlg.lbl_fake_thumb.geometry().bottom() < dlg.lbl_fake_verdict.y()
+        assert dlg.lbl_curtain.geometry().bottom() < dlg.btn_open_orig.y()
         for label in labels:
             pix = label.pixmap()
             assert pix.width() <= label.contentsRect().width()

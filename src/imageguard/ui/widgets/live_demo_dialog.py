@@ -1636,7 +1636,7 @@ class LiveDemoStudioDialog(QDialog):
         rl.addLayout(cards_row, 1)
 
         self.chk_show_mask = QCheckBox(
-            "Hiện vùng nghi vấn trên ảnh ghép"
+            "Hiện lớp phủ nghi vấn"
         )
         self.chk_show_mask.setChecked(True)
         self.chk_show_mask.toggled.connect(self._refresh_compare_views)
@@ -1680,6 +1680,8 @@ class LiveDemoStudioDialog(QDialog):
         curtain_row.addWidget(self.slider_curtain, 1)
         rl.addLayout(curtain_row)
         self.lbl_curtain = FittedImage("Trước   |   Sau")
+        self.lbl_curtain.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.lbl_curtain.setFixedHeight(180)
         self.lbl_curtain.setStyleSheet(
             "background:#0f172a; color:#e2e8f0; border:1px solid #334155;"
         )
@@ -1775,7 +1777,7 @@ class LiveDemoStudioDialog(QDialog):
         # chứa trọn 2 thẻ đối chứng, dropdown và nút hành động mà không cắt ngang.
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
-        splitter.setSizes([960, 500])
+        splitter.setSizes([1090, 480])
         root.addWidget(splitter, 1)
         apply_a11y(self, strings.LIVE_DEMO_TITLE)
         self.chk_live_swap.toggled.connect(self._on_live_swap_toggled)
@@ -1787,7 +1789,8 @@ class LiveDemoStudioDialog(QDialog):
 
     def _fit_compare_panel(self) -> None:
         area = self._compare_scroll
-        width = area.viewport().width() - area.widget().layout().contentsMargins().left() - 8
+        margins = area.widget().layout().contentsMargins()
+        width = area.viewport().width() - margins.left() - margins.right()
         for row in self._compare_rows:
             controls = [row.itemAt(i).widget() for i in range(row.count())]
             visible = [control for control in controls if not control.isHidden()]
@@ -1868,7 +1871,8 @@ class LiveDemoStudioDialog(QDialog):
         lay.addWidget(head)
 
         thumb = FittedImage("Chưa có ảnh")
-        thumb.setMinimumHeight(126)
+        thumb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        thumb.setFixedHeight(126)
         thumb.setStyleSheet(
             "background:#f8fafc; color:#64748b; border:1px solid #e2e8f0;"
         )
