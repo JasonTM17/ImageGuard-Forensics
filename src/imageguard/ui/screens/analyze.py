@@ -149,6 +149,7 @@ class AnalyzeScreen(QWidget):
         self._video_deepfake_dlg: QDialog | None = None
         self._meeting_guard_dlg: QDialog | None = None
         self._live_demo_dlg: LiveDemoStudioDialog | None = None
+        self.can_open_enhance: Callable[[], bool] = lambda: True
         self._build()
 
     def _build(self) -> None:
@@ -613,8 +614,13 @@ class AnalyzeScreen(QWidget):
         if self._worker is not None:
             self._show_busy_open()
             return
+
         def create_studio() -> LiveDemoStudioDialog:
             dlg = LiveDemoStudioDialog(self._svc)
+            dlg.can_send_image = lambda enhance: (
+                not self._closed and self._worker is None
+                and (not enhance or self.can_open_enhance())
+            )
             dlg.accepted.connect(self._receive_studio_image)
             return dlg
 

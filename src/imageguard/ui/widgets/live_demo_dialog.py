@@ -1153,6 +1153,7 @@ class LiveDemoStudioDialog(QDialog):
         self._live_pose_gate = PoseDeltaGate.from_env()
 
         self.selected_path: Path | None = None
+        self.can_send_image: Callable[[bool], bool] = lambda _enhance: True
         self.recommended_methods: list[str] = []
         self.send_to_enhance: bool = False
 
@@ -1252,6 +1253,7 @@ class LiveDemoStudioDialog(QDialog):
         # Hàng 2: cấu hình Face-Swap trực tiếp + preview mặt nguồn + HUD
         swap_row = QHBoxLayout()
         self.chk_live_swap = QCheckBox(strings.LIVE_DEMO_SWAP_CHK)
+        self.chk_live_swap.adjustSize()
         swap_row.addWidget(self.chk_live_swap)
         self.chk_live_fast = QCheckBox("Nhanh")
         self.chk_live_fast.setChecked(True)
@@ -1505,9 +1507,9 @@ class LiveDemoStudioDialog(QDialog):
 
         self.lbl_err = QLabel("")
         self.lbl_err.setWordWrap(True)
-        self.lbl_err.setStyleSheet("color:#b91c1c;")
+        self.lbl_err.setStyleSheet("background:#fef2f2; color:#991b1b; padding:6px;")
         self.lbl_err.hide()
-        ll.addWidget(self.lbl_err)
+        root.addWidget(self.lbl_err)
         splitter.addWidget(left)
 
         right = QWidget()
@@ -2858,6 +2860,7 @@ class LiveDemoStudioDialog(QDialog):
             or self._live_opening
         ):
             return
+        self.btn_expand_compare.setChecked(False)
         self.lbl_err.hide()
         if self.chk_virtual_cam.isChecked() and not self._check_physical_camera():
             return
@@ -7229,6 +7232,15 @@ class LiveDemoStudioDialog(QDialog):
         self.lbl_compare_status.setText(
             f"Đã lưu ảnh ghép đối chứng: {Path(save_path).name}"
         )
+
+    def accept(self) -> None:
+        # A modeless Studio can send a result while the main tab is busy.
+        # Keep the session and its temporary images available for retry.
+        if self.selected_path is not None and not self.can_send_image(self.send_to_enhance):
+            self.selected_path = None
+            self._show_error("Tab đích đang xử lý ảnh. Hãy thử lại khi tác vụ hoàn tất.")
+            return
+        super().accept()
 
     def _accept_orig(self) -> None:
         if self._dual_result_path is not None:

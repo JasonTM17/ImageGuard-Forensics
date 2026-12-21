@@ -67,6 +67,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.settings, strings.TAB_SETTINGS)
         apply_a11y(self.tabs, strings.A11Y_MAIN_TABS)
         self.analyze.send_to_enhance.connect(self._open_in_enhance)
+        self.analyze.can_open_enhance = lambda: not self._closing and self.enhance._worker is None
         self.analyze.analysis_requested.connect(self._open_analysis_tab)
         self.history.analysis_requested.connect(self._open_analysis_tab)
         self.stats.analysis_requested.connect(self._open_analysis_tab)
