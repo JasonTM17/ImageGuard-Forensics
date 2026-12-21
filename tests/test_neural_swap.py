@@ -747,3 +747,164 @@ def test_skin_lut_only_for_hyperswap_video_2x() -> None:
     assert not config.use_lut("inswapper", 2)
     assert not config.use_lut("hyperswap", 1)
     assert not config.use_lut("hyperswap", 4)
+
+
+def _set_live_provider_env(monkeypatch: pytest.MonkeyPatch, choice: str) -> None:
+    monkeypatch.setenv(neural_swap.SWAP_PROVIDER_ENV, choice)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+    monkeypatch.setattr(neural_swap, "_preload_cuda_runtime", lambda *_: None)
+
+
+def test_live_graph_auto_enables_when_provider_resolves_cuda(monkeypatch) -> None:
+    import onnxruntime as ort
+
+    _set_live_provider_env(monkeypatch, "auto")
+    monkeypatch.setattr(
+        ort,
+        "get_available_providers",
+        lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    assert not neural_swap._live_graph_enabled()
+    with neural_swap.live_model_worker():
+        assert neural_swap._live_graph_enabled()
+        assert neural_swap._use_hyper_graph(neural_swap.HYPER_1C_PATH)
+        assert not neural_swap._use_hyper_graph(neural_swap.HYPER_PATH)
+        monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "0")
+        assert not neural_swap._live_graph_enabled()
+        monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+        monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "off")
+        assert not neural_swap._live_graph_enabled()
+
+
+@pytest.mark.parametrize(
+    "available",
+    [
+        ["CPUExecutionProvider"],
+        ["DmlExecutionProvider", "CPUExecutionProvider"],
+        ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    ],
+)
+def test_live_graph_auto_disabled_without_cuda_provider(
+    monkeypatch, available: list[str]
+) -> None:
+    import onnxruntime as ort
+
+    _set_live_provider_env(monkeypatch, "auto")
+    monkeypatch.setattr(ort, "get_available_providers", lambda: list(available))
+    with neural_swap.live_model_worker():
+        assert not neural_swap._live_graph_enabled()
+        assert not neural_swap._use_hyper_graph(neural_swap.HYPER_1C_PATH)
+
+
+def test_live_graph_auto_fails_safe_on_provider_resolution_error(monkeypatch) -> None:
+    import onnxruntime as ort
+
+    _set_live_provider_env(monkeypatch, "auto")
+
+    def _unavailable() -> list[str]:
+        raise RuntimeError("onnxruntime unavailable")
+
+    monkeypatch.setattr(ort, "get_available_providers", _unavailable)
+    with neural_swap.live_model_worker():
+        assert not neural_swap._live_graph_enabled()
+        assert not neural_swap._use_hyper_graph(neural_swap.HYPER_1C_PATH)
+
+
+@pytest.mark.parametrize(
+    ("choice", "expected"),
+    [
+        ("cuda", True),
+        ("cpu", False),
+        ("tensorrt", False),
+        ("trt", False),
+        ("dml", False),
+        ("coreml", False),
+    ],
+)
+def test_live_graph_explicit_provider_policy_unchanged(
+    monkeypatch, choice: str, expected: bool
+) -> None:
+    import onnxruntime as ort
+
+    _set_live_provider_env(monkeypatch, choice)
+    monkeypatch.setattr(
+        ort,
+        "get_available_providers",
+        lambda: [
+            "TensorrtExecutionProvider",
+            "CUDAExecutionProvider",
+            "DmlExecutionProvider",
+            "CoreMLExecutionProvider",
+            "CPUExecutionProvider",
+        ],
+    )
+    with neural_swap.live_model_worker():
+        assert neural_swap._live_graph_enabled() is expected
+        assert neural_swap._use_hyper_graph(neural_swap.HYPER_1C_PATH) is expected
+
+
+def test_live_graph_default_provider_stays_disabled(monkeypatch) -> None:
+    monkeypatch.delenv(neural_swap.SWAP_PROVIDER_ENV, raising=False)
+    monkeypatch.delenv("IMAGEGUARD_LIVE_CUDA_GRAPH", raising=False)
+    monkeypatch.delenv("IMAGEGUARD_ORT_IO_BINDING", raising=False)
+    with neural_swap.live_model_worker():
+        assert not neural_swap._live_graph_enabled()
+        assert not neural_swap._use_hyper_graph(neural_swap.HYPER_1C_PATH)
+
+
+@pytest.mark.parametrize(
+    ("available", "expect_graph"),
+    [
+        (["CUDAExecutionProvider", "CPUExecutionProvider"], True),
+        (["CPUExecutionProvider"], False),
+    ],
+)
+def test_auto_provider_hyper_session_graph_matches_resolved_provider(
+    monkeypatch, available: list[str], expect_graph: bool
+) -> None:
+    import types
+
+    import onnxruntime as ort
+
+    from imageguard.forensics.ml import ort_runtime
+
+    _set_live_provider_env(monkeypatch, "auto")
+    monkeypatch.setattr(ort, "get_available_providers", lambda: list(available))
+    monkeypatch.setattr(neural_swap, "_hyper_session_obj", None)
+    monkeypatch.setattr(
+        neural_swap, "hyperswap_path", lambda: neural_swap.HYPER_1C_PATH
+    )
+    has_cuda = "CUDAExecutionProvider" in available
+    calls = []
+
+    def make(path, *, cuda_graph=False, model_bytes=None):
+        calls.append(cuda_graph)
+        return types.SimpleNamespace(
+            graph=cuda_graph,
+            get_providers=lambda: (
+                ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                if has_cuda
+                else ["CPUExecutionProvider"]
+            ),
+            get_provider_options=lambda: (
+                {"CUDAExecutionProvider": {"enable_cuda_graph": "1"}}
+                if has_cuda
+                else {}
+            ),
+        )
+
+    class _Runner:
+        def __init__(self, session, *, fixed_graph=False):
+            assert getattr(session, "graph", False) == fixed_graph
+
+        def run(self, feed, outputs):
+            return []
+
+    monkeypatch.setattr(neural_swap, "_make_session", make)
+    monkeypatch.setattr(ort_runtime, "OrtGpuIoRunner", _Runner)
+    with neural_swap.live_model_worker():
+        session = neural_swap._hyper_session()
+    assert calls == ([True] if expect_graph else [False])
+    assert isinstance(session, neural_swap._LiveHyperGraph) is expect_graph
+    assert neural_swap.live_graph_active() is expect_graph

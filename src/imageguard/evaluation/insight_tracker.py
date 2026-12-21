@@ -7,7 +7,9 @@ Neither layout is compatible with the MediaPipe surface or iris indices.
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from imageguard.evaluation import face_3dmm as mm
 from imageguard.evaluation.face_3dmm import (
     FaceObservation3D,
     Onnx3DModels,
@@ -34,6 +37,16 @@ _LEFT = np.array([0, 1, 2, 3, 4, 5, 6, 7, 17, 18, 19, 20, 21, 31, 32, 36, 37, 38
 _RIGHT = np.array([16, 15, 14, 13, 12, 11, 10, 9, 26, 25, 24, 23, 22, 35, 34, 45, 44, 43, 42, 47, 46])
 _FINE_ANCHORS = [38, 88, 86, 52, 61]
 _HEAD_WIDTHS = {"1k3d68": 3309, "2d106det": 212}
+_BLOB_SCALE = 1 / 128
+_BLOB_MEAN = (127.5,) * 3
+_GRAPH_PROVIDER_LOCK = threading.Lock()
+_POSE_KEYS = frozenset(("scrfd", *_HEAD_WIDTHS))
+_STUDIO_PROVIDERS = {
+    "cuda": "CUDAExecutionProvider",
+    "cpu": "CPUExecutionProvider",
+    "tensorrt": "TensorrtExecutionProvider",
+    "trt": "TensorrtExecutionProvider",
+}
 
 
 class _LandmarkGraph:
@@ -91,6 +104,30 @@ class _LandmarkGraph:
         return outputs
 
 
+def _graph_session(make_session: Any, path: Path, **kwargs: Any) -> Any:
+    """Create a CUDA graph session even when the swap provider env is unset.
+
+    ``neural_swap`` defaults an unset ``IMAGEGUARD_SWAP_PROVIDER`` to CPU, but
+    fixed tracker graphs require CUDA. Treat only an unset/blank selection as
+    CUDA for this call and restore it immediately; explicit CPU/DirectML/
+    TensorRT selections still fail closed.
+    """
+    from imageguard.evaluation.neural_swap import SWAP_PROVIDER_ENV
+
+    with _GRAPH_PROVIDER_LOCK:
+        previous = os.environ.get(SWAP_PROVIDER_ENV)
+        if previous is None or not previous.strip():
+            os.environ[SWAP_PROVIDER_ENV] = "cuda"
+            try:
+                return make_session(path, cuda_graph=True, **kwargs)
+            finally:
+                if previous is None:
+                    os.environ.pop(SWAP_PROVIDER_ENV, None)
+                else:
+                    os.environ[SWAP_PROVIDER_ENV] = previous
+        return make_session(path, cuda_graph=True, **kwargs)
+
+
 def landmark_graph_session(key: str, path: Path) -> Any:
     """Opt-in session factory. SCRFD keeps ORT-managed dynamic outputs."""
     from imageguard.evaluation.face_3dmm import _create_onnx_session
@@ -98,7 +135,7 @@ def landmark_graph_session(key: str, path: Path) -> Any:
 
     if key not in _HEAD_WIDTHS:
         return _create_onnx_session(path, prefer_gpu=True)
-    session = _make_session(path, cuda_graph=True)
+    session = _graph_session(_make_session, path)
     session.disable_fallback()
     return _LandmarkGraph(key, session)
 
@@ -127,9 +164,108 @@ def tracker_graph_session(key: str, path: Path) -> Any:
         if dim.HasField("dim_value") and dim.dim_value != value:
             raise ValueError("Incompatible SCRFD input size")
         dim.dim_value = value
-    session = _make_session(path, cuda_graph=True, model_bytes=model.SerializeToString())
+    session = _graph_session(_make_session, path, model_bytes=model.SerializeToString())
     session.disable_fallback()
     return _LandmarkGraph(key, session)
+
+
+def _studio_graph_session(key: str, path: Path) -> Any:
+    """A graph-incompatible head can still run on the requested CUDA provider."""
+    if key in _POSE_KEYS:
+        try:
+            return tracker_graph_session(key, path)
+        except Exception:  # noqa: BLE001 - capture support varies across ORT builds
+            logging.getLogger(__name__).debug("Tracker graph setup failed for %s", key)
+    return mm._create_onnx_session(path, prefer_gpu=True)
+
+
+class StudioPoseTracker:
+    """Optional sparse pose sessions owned by one Studio detection worker."""
+
+    def __init__(self) -> None:
+        self._tracker: mm.Unified3DTracker | None = None
+        self._provider: str | None = None
+        self._attempted = False
+        self._retired_graphs = False
+        self.graph_count = 0
+
+    @property
+    def ready(self) -> bool:
+        return self._tracker is not None
+
+    @staticmethod
+    def _selected_provider() -> str:
+        from imageguard.evaluation.neural_swap import SWAP_PROVIDER_ENV
+
+        return os.environ.get(SWAP_PROVIDER_ENV, "").strip().lower()
+
+    def ensure(self) -> None:
+        # Changing the provider in Studio does not restart the detector.
+        # Release thread-owned graph bindings here, never on the Qt thread.
+        provider = self._selected_provider()
+        if provider != self._provider:
+            self.close()
+            self._provider = provider
+            self._attempted = False
+            self._retired_graphs = False
+        if self._attempted:
+            return
+        self._attempted = True
+        if os.environ.get("IMAGEGUARD_LIVE_ONNX_TRACKER", "1") == "0":
+            return
+        from imageguard.evaluation.neural_swap import _io_binding_enabled
+
+        capture = (
+            not self._retired_graphs
+            and provider == "cuda"
+            and os.environ.get("IMAGEGUARD_LIVE_CUDA_GRAPH", "1").strip() == "1"
+            and _io_binding_enabled()
+        )
+        models = None
+        try:
+            models = mm.Onnx3DModels.discover(session_factory=_studio_graph_session if capture else None)
+            if not _POSE_KEYS.issubset(models.sessions):
+                return
+            # Each session reads the process-wide selection independently.
+            # A CUDA -> CPU -> CUDA switch can leave only the middle head on CPU.
+            expected = _STUDIO_PROVIDERS.get(provider)
+            if expected and any(models.sessions[key].get_providers()[:1] != [expected] for key in _POSE_KEYS):
+                self._retry_ordinary_once()
+                return
+            self._tracker = mm.Unified3DTracker(
+                models=models, use_insightface=True, allow_mediapipe_fallback=False,
+            )
+            self.graph_count = sum(isinstance(s, _LandmarkGraph) for s in models.sessions.values())
+        except Exception:
+            logging.getLogger(__name__).debug("Optional Studio pose tracker unavailable", exc_info=True)
+        finally:
+            if models is not None and not self.ready:
+                models.close()
+
+    def _retry_ordinary_once(self) -> None:
+        if not self._retired_graphs:
+            self._retired_graphs = True
+            self._attempted = False
+
+    def detect_observation(self, frame: np.ndarray, *, foreground: FaceBox | None) -> FaceObservation3D | None:
+        if self._tracker is None or self._provider != self._selected_provider():
+            return None
+        result = self._tracker.detect_observation(frame, foreground=foreground)
+        if self._provider != self._selected_provider():
+            return None
+        if result is None and getattr(self._tracker, "active_backend", None) == "unavailable":
+            # A failed capture can invalidate bound addresses. Use dense pose
+            # for this frame and try ordinary sessions once on the next one.
+            if self.graph_count:
+                self._retry_ordinary_once()
+            self.close()
+        return result
+
+    def close(self) -> None:
+        tracker, self._tracker = self._tracker, None
+        self.graph_count = 0
+        if tracker is not None:
+            tracker.close()
 
 
 def _face_box(
@@ -251,7 +387,7 @@ def _scrfd_blob(frame: np.ndarray) -> tuple[np.ndarray, float]:
     padded = cv2.copyMakeBorder(
         resized, 0, dh - resized.shape[0], 0, dw - resized.shape[1], cv2.BORDER_CONSTANT,
     )
-    blob = cv2.dnn.blobFromImage(padded, 1 / 128, mean=(127.5,) * 3, swapRB=True)
+    blob = cv2.dnn.blobFromImage(padded, _BLOB_SCALE, (0, 0), _BLOB_MEAN, True, False)
     return blob, scale
 
 
@@ -283,14 +419,7 @@ def infer_insight(
 
     if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8 or min(frame.shape[:2]) < 24:
         return None
-    height, width = frame.shape[:2]
-    dw, dh = _DETECT_SIZE
-    scale = min(dw / width, dh / height)
-    resized = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))))
-    padded = cv2.copyMakeBorder(
-        resized, 0, dh - resized.shape[0], 0, dw - resized.shape[1], cv2.BORDER_CONSTANT,
-    )
-    blob = cv2.dnn.blobFromImage(padded, 1 / 128, mean=(127.5,) * 3, swapRB=True)
+    blob, scale = _scrfd_blob(frame)
     found = _face_box(run("scrfd", blob), frame.shape, scale, foreground)
     if found is None:
         return None

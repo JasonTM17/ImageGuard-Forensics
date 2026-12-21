@@ -204,12 +204,33 @@ def _io_binding_enabled() -> bool:
     }
 
 
+def _resolved_live_provider_is_cuda() -> bool:
+    """True when the configured swap provider resolves to a CUDA primary EP.
+
+    ``auto`` reuses ``_session_providers`` so live CUDA graph capture is enabled
+    only when provider selection picks CUDA first (never on CPU/DirectML/CoreML
+    fallbacks). Explicit ``cuda`` keeps its fail-closed session behavior and
+    explicit TensorRT/CPU/DirectML/CoreML stay without graph capture.
+    """
+    choice = os.environ.get(SWAP_PROVIDER_ENV, "cpu").strip().lower()
+    if choice == "cuda":
+        return True
+    if choice != "auto":
+        return False
+    try:
+        from imageguard.forensics.ml.ort_runtime import provider_name
+
+        return provider_name(_session_providers()[0]) == "CUDAExecutionProvider"
+    except Exception:  # noqa: BLE001 - unresolved provider keeps capture disabled
+        return False
+
+
 def _live_graph_enabled() -> bool:
     return (
         _IN_LIVE_WORKER.get()
-        and os.environ.get(SWAP_PROVIDER_ENV, "cpu").strip().lower() == "cuda"
         and os.environ.get("IMAGEGUARD_LIVE_CUDA_GRAPH", "1").strip() == "1"
         and _io_binding_enabled()
+        and _resolved_live_provider_is_cuda()
     )
 
 

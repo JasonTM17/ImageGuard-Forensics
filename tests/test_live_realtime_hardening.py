@@ -134,17 +134,24 @@ def test_make_session_attaches_cuda_heuristic_option(
     assert provs[1] == "CPUExecutionProvider"
 
 
-def test_hyper_graph_is_scoped_to_explicit_live_cuda(monkeypatch):
+def test_hyper_graph_is_scoped_to_live_provider_resolution(monkeypatch):
     monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
     monkeypatch.delenv("IMAGEGUARD_ORT_IO_BINDING", raising=False)
     monkeypatch.delenv("IMAGEGUARD_LIVE_CUDA_GRAPH", raising=False)
+    monkeypatch.setattr(
+        ns, "_session_providers",
+        lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
     assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
     with ns.live_model_worker():
         assert ns._use_hyper_graph(ns.HYPER_1C_PATH)
         assert not ns._use_hyper_graph(ns.HYPER_PATH)
-        for mode in ("tensorrt", "auto", "cpu"):
+        for mode in ("tensorrt", "cpu"):
             monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", mode)
             assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
+        # Auto resolves to CUDA on this host, so live CUDA graph is allowed.
+        monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "auto")
+        assert ns._use_hyper_graph(ns.HYPER_1C_PATH)
         monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
         monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "off")
         assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
@@ -153,6 +160,12 @@ def test_hyper_graph_is_scoped_to_explicit_live_cuda(monkeypatch):
         assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
     monkeypatch.delenv("IMAGEGUARD_LIVE_CUDA_GRAPH")
     assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
+
+    # Auto + CPU-only provider resolution must keep capture disabled.
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "auto")
+    monkeypatch.setattr(ns, "_session_providers", lambda: ["CPUExecutionProvider"])
+    with ns.live_model_worker():
+        assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
 
 
 @pytest.mark.parametrize("failure", ["init", "capture", "replay", "owner", "cpu"])

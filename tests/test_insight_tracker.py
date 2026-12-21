@@ -1,5 +1,6 @@
 """Geometry, provider and foreground invariants for the optional tracker."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,6 +12,154 @@ from imageguard.evaluation import insight_tracker as insight
 from imageguard.evaluation.face_3dmm import Onnx3DModels, Unified3DTracker
 from imageguard.evaluation.live_3d_frame import render_metric_frame
 from imageguard.evaluation.live_metric_pose import matched_pose
+
+
+@pytest.mark.parametrize(
+    ("provider", "graph", "binding", "use_graph"),
+    [("cuda", "1", "1", True), ("cpu", "1", "1", False), ("auto", "1", "1", False),
+     ("tensorrt", "1", "1", False), ("cuda", "0", "1", False), ("cuda", "1", "off", False)],
+)
+def test_studio_pose_respects_provider_and_binding(monkeypatch, provider, graph, binding, use_graph):
+    monkeypatch.setenv("IMAGEGUARD_LIVE_ONNX_TRACKER", "1")
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", provider)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", graph)
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", binding)
+    models = Mock(sessions={"scrfd": object()})
+    discover = Mock(return_value=models)
+    monkeypatch.setattr(Onnx3DModels, "discover", discover)
+    tracker = insight.StudioPoseTracker()
+    tracker.ensure()
+    tracker.ensure()
+    discover.assert_called_once()
+    assert bool(discover.call_args.kwargs.get("session_factory")) is use_graph
+    assert not tracker.ready
+    models.close.assert_called_once()
+
+
+def test_studio_pose_disabled_does_not_discover(monkeypatch):
+    monkeypatch.setenv("IMAGEGUARD_LIVE_ONNX_TRACKER", "0")
+    discover = Mock()
+    monkeypatch.setattr(Onnx3DModels, "discover", discover)
+    tracker = insight.StudioPoseTracker()
+    tracker.ensure()
+    assert not tracker.ready
+    discover.assert_not_called()
+
+
+def _pose_session(provider="CUDA", *, graph=False):
+    session = Mock(spec=insight._LandmarkGraph) if graph else Mock()
+    session.get_providers.return_value = [provider + "ExecutionProvider"]
+    return session
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_studio_pose_rejects_mixed_providers_during_discovery(monkeypatch, recover):
+    monkeypatch.setenv("IMAGEGUARD_LIVE_ONNX_TRACKER", "1")
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    opened = []
+
+    def discover(*, session_factory=None):
+        assert not opened or not opened[-1].sessions
+        sessions = {"scrfd": _pose_session()}
+        if not opened or not recover:
+            monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cpu")
+        sessions["1k3d68"] = _pose_session(os.environ["IMAGEGUARD_SWAP_PROVIDER"].upper())
+        monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+        sessions["2d106det"] = _pose_session()
+        opened.append(Onnx3DModels({}, sessions))
+        return opened[-1]
+
+    monkeypatch.setattr(Onnx3DModels, "discover", discover)
+    tracker = insight.StudioPoseTracker()
+    tracker.ensure()
+    assert not tracker.ready and not opened[0].sessions
+    tracker.ensure()
+    tracker.ensure()
+    assert tracker.ready is recover and len(opened) == 2
+    tracker.close()
+    assert not opened[-1].sessions
+
+
+def test_studio_pose_switches_provider_without_restarting_detector(monkeypatch):
+    from imageguard.evaluation import face_3dmm as mm
+
+    for name in ("IMAGEGUARD_LIVE_ONNX_TRACKER", "IMAGEGUARD_LIVE_CUDA_GRAPH", "IMAGEGUARD_ORT_IO_BINDING"):
+        monkeypatch.setenv(name, "1")
+    keys = ("scrfd", "1k3d68", "2d106det")
+    opened = []
+
+    def discover(*, session_factory=None):
+        assert not opened or not opened[-1].sessions
+        sessions = {k: _pose_session(graph=True) if session_factory else _pose_session("CPU") for k in keys}
+        opened.append(Onnx3DModels({}, sessions))
+        return opened[-1]
+
+    monkeypatch.setattr(mm.Onnx3DModels, "discover", discover)
+    tracker = insight.StudioPoseTracker()
+    for provider, count in (("cuda", 3), ("cpu", 0), ("cuda", 3)):
+        monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", provider)
+        tracker.ensure()
+        tracker.ensure()
+        assert tracker.ready and tracker.graph_count == count
+    assert len(opened) == 3
+    # A selection made during inference must not publish the old pose.
+    def switch_in_flight(*_args, **_kwargs):
+        monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cpu")
+        return Mock(spec=mm.FaceObservation3D)
+
+    infer = Mock(side_effect=switch_in_flight)
+    monkeypatch.setattr(insight, "infer_insight", infer)
+    frame = np.zeros((32, 32, 3), np.uint8)
+    assert tracker.detect_observation(frame, foreground=None) is None
+    assert tracker.detect_observation(frame, foreground=None) is None
+    infer.assert_called_once()
+    tracker.ensure()
+    assert len(opened) == 4 and not tracker.graph_count
+    tracker.close()
+    assert not opened[-1].sessions
+
+
+def test_studio_pose_retires_failed_capture_once_and_never_replays_frame(monkeypatch):
+    from imageguard.evaluation import face_3dmm as mm
+
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    for name in ("IMAGEGUARD_LIVE_ONNX_TRACKER", "IMAGEGUARD_LIVE_CUDA_GRAPH", "IMAGEGUARD_ORT_IO_BINDING"):
+        monkeypatch.setenv(name, "1")
+    keys = ("scrfd", "1k3d68", "2d106det")
+    graph = _pose_session(graph=True)
+    capture = Mock(side_effect=[graph, RuntimeError("unsupported"), graph])
+    regular = Mock(return_value=_pose_session())
+    monkeypatch.setattr(insight, "tracker_graph_session", capture)
+    monkeypatch.setattr(mm, "_create_onnx_session", regular)
+    opened = []
+
+    def discover(*, session_factory=None):
+        factory = session_factory or (lambda key, path: _pose_session())
+        models = Onnx3DModels({}, {key: factory(key, key) for key in keys})
+        opened.append(models)
+        return models
+
+    monkeypatch.setattr(mm.Onnx3DModels, "discover", discover)
+    infer = Mock(side_effect=[None, RuntimeError("capture failed"), RuntimeError("ordinary failed")])
+    monkeypatch.setattr(insight, "infer_insight", infer)
+    tracker = insight.StudioPoseTracker()
+    frame = np.zeros((32, 32, 3), np.uint8)
+    tracker.ensure()
+    assert tracker.ready and tracker.graph_count == 2
+    regular.assert_called_once_with("1k3d68", prefer_gpu=True)
+    # No face is not a provider error. Keep the same sessions.
+    assert tracker.detect_observation(frame, foreground=None) is None
+    tracker.ensure()
+    assert tracker.ready and len(opened) == 1
+    assert tracker.detect_observation(frame, foreground=None) is None
+    assert not tracker.ready and not opened[0].sessions and infer.call_count == 2
+    tracker.ensure()
+    assert tracker.ready and tracker.graph_count == 0 and len(opened) == 2
+    assert tracker.detect_observation(frame, foreground=None) is None
+    tracker.ensure()
+    assert not tracker.ready and not opened[1].sessions and len(opened) == 2
+    assert capture.call_count == 3 and infer.call_count == 3
+    tracker.close()
 
 
 def _outputs():
@@ -472,3 +621,76 @@ def test_detector_graph_rejects_conflicting_capture_modes(tmp_path):
 
     with pytest.raises(ValueError, match="one"):
         measure(tmp_path, "absent", tracker_models=tmp_path, tracker_graphs=True, landmark_graphs=True)
+
+
+def test_graph_factory_injects_cuda_when_provider_env_is_unset(monkeypatch, tmp_path):
+    import os
+
+    from imageguard.evaluation import neural_swap
+
+    monkeypatch.delenv(neural_swap.SWAP_PROVIDER_ENV, raising=False)
+    seen = []
+
+    def make(path, *, cuda_graph, model_bytes=None):
+        assert path == tmp_path and cuda_graph
+        seen.append(os.environ.get(neural_swap.SWAP_PROVIDER_ENV))
+        return _capture_session()
+
+    monkeypatch.setattr(neural_swap, "_make_session", make)
+    graph = insight.landmark_graph_session("2d106det", tmp_path)
+    assert graph.get_providers()[0] == "CUDAExecutionProvider"
+    assert seen == ["cuda"]
+    assert neural_swap.SWAP_PROVIDER_ENV not in os.environ
+
+
+def test_graph_factory_preserves_explicit_non_cuda_provider(monkeypatch, tmp_path):
+    import os
+
+    from imageguard.evaluation import neural_swap
+
+    monkeypatch.setenv(neural_swap.SWAP_PROVIDER_ENV, "cpu")
+    seen = []
+
+    def make(path, *, cuda_graph, model_bytes=None):
+        seen.append(os.environ.get(neural_swap.SWAP_PROVIDER_ENV))
+        raise RuntimeError("CUDA graph requires CUDA as the primary provider")
+
+    monkeypatch.setattr(neural_swap, "_make_session", make)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        insight.landmark_graph_session("2d106det", tmp_path)
+    assert seen == ["cpu"]
+    assert os.environ.get(neural_swap.SWAP_PROVIDER_ENV) == "cpu"
+
+
+def test_default_pose_session_prefers_graph_and_falls_back(monkeypatch, tmp_path):
+    from imageguard.evaluation import face_3dmm
+    from tools.verify_live_pose import _default_tracker_session
+
+    graph = object()
+    capture = Mock(return_value=graph)
+    monkeypatch.setattr(insight, "tracker_graph_session", capture)
+    assert _default_tracker_session("1k3d68", tmp_path) is graph
+    capture.assert_called_once_with("1k3d68", tmp_path)
+
+    monkeypatch.setattr(
+        insight, "tracker_graph_session",
+        Mock(side_effect=RuntimeError("capture unavailable")),
+    )
+    ordinary = Mock(return_value=object())
+    monkeypatch.setattr(face_3dmm, "_create_onnx_session", ordinary)
+    expected = ordinary.return_value
+    assert _default_tracker_session("1k3d68", tmp_path) is expected
+    ordinary.assert_called_once_with(tmp_path, prefer_gpu=True)
+
+
+def test_scrfd_blob_letterboxes_and_normalizes_like_reference():
+    frame = np.zeros((72, 128, 3), np.uint8)
+    frame[:, :] = (15, 53, 194)  # BGR
+    blob, scale = insight._scrfd_blob(frame)
+    assert scale == 3.0
+    assert blob.shape == (1, 3, 224, 384)
+    assert blob.dtype == np.float32 and blob.flags.c_contiguous
+    expected = [(194 - 127.5) / 128, (53 - 127.5) / 128, (15 - 127.5) / 128]
+    np.testing.assert_allclose(blob[0, :, 100, 100], expected, rtol=0, atol=1e-6)
+    # The 8-row letterbox below the 216-row resize is black before normalization.
+    np.testing.assert_allclose(blob[0, :, 220, 100], -127.5 / 128, rtol=0, atol=1e-6)

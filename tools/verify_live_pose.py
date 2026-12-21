@@ -20,6 +20,17 @@ else:
     from benchmark import decode_clip, sha256
 
 
+def _default_tracker_session(key: str, path: Path):
+    """Prefer fixed CUDA graphs, falling back to an ordinary CUDA session."""
+    from imageguard.evaluation.face_3dmm import _create_onnx_session
+    from imageguard.evaluation.insight_tracker import tracker_graph_session
+
+    try:
+        return tracker_graph_session(key, path)
+    except Exception:  # noqa: BLE001 - capture support varies; keep a safe fallback
+        return _create_onnx_session(path, prefer_gpu=True)
+
+
 def measure(
     directory: Path, name: str, *, tracker_models: Path | None = None, landmark_graphs: bool = False,
     tracker_graphs: bool = False,
@@ -42,10 +53,15 @@ def measure(
             tracker_graph_session,
         )
 
-        factory = landmark_graph_session if landmark_graphs else None
+        if landmark_graphs:
+            factory = landmark_graph_session
+        elif tracker_graphs:
+            factory = tracker_graph_session
+        else:
+            factory = _default_tracker_session
         tracker = Unified3DTracker(
             model_dir=tracker_models, use_insightface=True, allow_mediapipe_fallback=False,
-            session_factory=tracker_graph_session if tracker_graphs else factory,
+            session_factory=factory,
         )
         if tracker.using_fallback or any(
             tracker.models.sessions[key].get_providers()[0] != "CUDAExecutionProvider"
