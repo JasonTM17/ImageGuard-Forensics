@@ -209,6 +209,8 @@ def test_video_dialog_nonblocking_verify_pool_and_bad_digest_disables(
     monkeypatch.setattr(deepfake_effort, "MODEL_PATH", bad_onnx)
     monkeypatch.setattr(deepfake_effort, "MODEL_BYTES", bad_onnx.stat().st_size)
     monkeypatch.setattr(deepfake_effort, "MODEL_SHA256", "0" * 64)
+    # Dialog trước trong cùng process có thể đã ghi cache xác minh model thật.
+    monkeypatch.setattr(vdd, "_VERIFIED_MODEL_CACHE", {})
 
     hash_started = threading.Event()
     allow_hash = threading.Event()
@@ -378,14 +380,271 @@ def test_default_video_start_dir_prefers_sample_folders(
     live_dir = tmp_path / "data" / "live_benchmark_inputs"
     live_dir.mkdir(parents=True)
     (live_dir / "sample.mp4").write_bytes(b"mp4")
-    assert Path(_default_video_start_dir()) == Path("data/live_benchmark_inputs")
+    got_live = Path(_default_video_start_dir())
+    assert got_live.is_absolute() and got_live == live_dir.resolve()
 
     sdfvd_dir = tmp_path / "data" / "external" / "deepfake_videos"
     sdfvd_dir.mkdir(parents=True)
     (sdfvd_dir / "sdfvd_real_v13.mp4").write_bytes(b"mp4")
-    assert Path(_default_video_start_dir()) == Path("data/external/deepfake_videos")
+    got_sdfvd = Path(_default_video_start_dir())
+    assert got_sdfvd.is_absolute() and got_sdfvd == sdfvd_dir.resolve()
 
     custom_dir = tmp_path / "custom"
     custom_dir.mkdir()
     current = custom_dir / "clip.mp4"
-    assert Path(_default_video_start_dir(current)) == custom_dir
+    got_custom = Path(_default_video_start_dir(current))
+    assert got_custom.is_absolute() and got_custom == custom_dir.resolve()
+
+
+def test_pick_video_on_fresh_dialog_loads_selected_file(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    """Bấm "Chọn video…" ngay sau khi mở dialog phải mở picker và nạp video đã chọn."""
+    import cv2
+
+    from imageguard.ui.widgets import video_deepfake_dialog as vdd
+
+    clip = tmp_path / "clip.mp4"
+    writer = cv2.VideoWriter(
+        str(clip), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (64, 64)
+    )
+    assert writer.isOpened()
+    for _ in range(5):
+        writer.write(np.zeros((64, 64, 3), dtype=np.uint8))
+    writer.release()
+    assert clip.is_file() and clip.stat().st_size > 0
+
+    monkeypatch.setattr(
+        vdd.QFileDialog,
+        "getOpenFileName",
+        staticmethod(lambda *a, **k: (str(clip), "Video (*.mp4)")),
+    )
+    dlg = VideoDeepfakeDialog(load_thresholds())
+    qtbot.addWidget(dlg)
+    assert dlg._video_path is None
+    dlg._pick_video()
+    assert dlg._video_path == clip
+    assert "clip.mp4" in dlg.lbl_file.text()
+    assert dlg.btn_run.isEnabled()
+    assert dlg.btn_control.isEnabled()
+    assert dlg._video_meta is not None and dlg._video_meta.get("opened")
+    dlg.close()
+
+
+def test_video_dialog_sample_video_dropdown_loads_video(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    sdfvd_dir = tmp_path / "data" / "external" / "deepfake_videos"
+    sdfvd_dir.mkdir(parents=True)
+    clip = sdfvd_dir / "sdfvd_fake_vs13.mp4"
+    clip.write_bytes(b"fake-mp4-bytes")
+
+    dlg = VideoDeepfakeDialog(load_thresholds())
+    qtbot.addWidget(dlg)
+    assert dlg.cmb_sample_video.count() >= 2
+    assert "sdfvd_fake_vs13.mp4" in dlg.cmb_sample_video.itemText(1)
+    assert Path(dlg.cmb_sample_video.itemData(1)) == clip.resolve()
+
+    dlg.cmb_sample_video.setCurrentIndex(1)
+    assert dlg._video_path == clip.resolve()
+    assert dlg.btn_run.isEnabled()
+
+
+def test_video_dialog_maximizable_and_preview_scales(qtbot) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QPixmap
+
+    dlg = VideoDeepfakeDialog(load_thresholds())
+    qtbot.addWidget(dlg)
+    flags = dlg.windowFlags()
+    assert bool(flags & Qt.WindowType.WindowMaximizeButtonHint)
+    assert bool(flags & Qt.WindowType.WindowMinimizeButtonHint)
+    assert dlg.width() >= 1200
+
+    pm = QPixmap(640, 360)
+    pm.fill(Qt.GlobalColor.darkCyan)
+    dlg._set_preview_pixmap(pm)
+    assert dlg._current_preview_pm is not None
+    assert dlg.lbl_preview.pixmap() is not None and not dlg.lbl_preview.pixmap().isNull()
+
+
+def _write_test_clip(path: Path, color: tuple[int, int, int], frames: int = 12) -> None:
+    import cv2
+
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (64, 48)
+    )
+    assert writer.isOpened()
+    for i in range(frames):
+        frame = np.full((48, 64, 3), color, dtype=np.uint8)
+        frame[:, : max(1, (i + 1) * 4)] = (255, 255, 255)
+        writer.write(frame)
+    writer.release()
+    assert path.is_file() and path.stat().st_size > 0
+
+
+def test_discover_paired_videos_numeric_order_and_demo_pairs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from imageguard.ui.widgets.video_deepfake_dialog import _discover_paired_videos
+
+    monkeypatch.chdir(tmp_path)
+    sdfvd = tmp_path / "data" / "external" / "deepfake_videos"
+    sdfvd.mkdir(parents=True)
+    for name in (
+        "sdfvd_real_v10.mp4",
+        "sdfvd_fake_vs10.mp4",
+        "sdfvd_real_v3.mp4",
+        "sdfvd_fake_vs3.mp4",
+        "sdfvd_real_v99.mp4",  # unpaired -> skipped
+    ):
+        (sdfvd / name).write_bytes(b"mp4")
+
+    demo = tmp_path / "data" / "video_demo"
+    demo.mkdir(parents=True)
+    (demo / "clip_a.mp4").write_bytes(b"mp4")
+    (demo / "clip_a_deepfake.mp4").write_bytes(b"mp4")
+
+    pairs = _discover_paired_videos()
+    assert len(pairs) == 3
+    assert "#3" in pairs[0][0]
+    assert pairs[0][1].name == "sdfvd_real_v3.mp4"
+    assert pairs[0][2].name == "sdfvd_fake_vs3.mp4"
+    assert "#10" in pairs[1][0]
+    assert pairs[1][1].name == "sdfvd_real_v10.mp4"
+    assert pairs[1][2].name == "sdfvd_fake_vs10.mp4"
+    assert "[Demo]" in pairs[2][0]
+    assert pairs[2][1].name == "clip_a.mp4"
+    assert pairs[2][2].name == "clip_a_deepfake.mp4"
+
+
+def test_video_dialog_pair_selection_scrub_and_cleanup(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    sdfvd = tmp_path / "data" / "external" / "deepfake_videos"
+    sdfvd.mkdir(parents=True)
+    real_clip = sdfvd / "sdfvd_real_v3.mp4"
+    fake_clip = sdfvd / "sdfvd_fake_vs3.mp4"
+    _write_test_clip(real_clip, (40, 140, 40), frames=12)
+    _write_test_clip(fake_clip, (40, 40, 180), frames=12)
+
+    dlg = VideoDeepfakeDialog(load_thresholds())
+    qtbot.addWidget(dlg)
+    assert dlg.cmb_video_pair.count() == 2
+    assert dlg.preview_stack.currentIndex() == 0
+    assert dlg.btn_compare_pair.isEnabled() is False
+
+    dlg.cmb_video_pair.setCurrentIndex(1)
+    assert dlg.preview_stack.currentIndex() == 1
+    assert dlg._pair_real_path == real_clip.resolve()
+    assert dlg._pair_fake_path == fake_clip.resolve()
+    assert dlg.btn_compare_pair.isEnabled() is True
+    assert dlg.btn_pair_play.isEnabled() is True
+    assert dlg.slider_pair_time.isEnabled() is True
+    assert dlg.lbl_preview_real.pixmap() is not None and not dlg.lbl_preview_real.pixmap().isNull()
+    assert dlg.lbl_preview_fake.pixmap() is not None and not dlg.lbl_preview_fake.pixmap().isNull()
+
+    dlg.slider_pair_time.setValue(500)
+    assert dlg._pair_current_s > 0.0
+
+    # Switching back to single video releases captures and returns to page 0.
+    dlg._load_video_metadata(real_clip.resolve())
+    assert dlg.preview_stack.currentIndex() == 0
+    assert dlg._pair_real_cap is None and dlg._pair_fake_cap is None
+    assert dlg.btn_compare_pair.isEnabled() is False
+    dlg.close()
+
+
+def test_pair_compare_worker_and_done_table_export(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    import json
+
+    from imageguard.forensics.video import VideoScanReport
+    from imageguard.forensics.video.scan import MethodOutcome
+    from imageguard.ui.widgets import video_deepfake_dialog as vdd
+
+    dlg = VideoDeepfakeDialog(load_thresholds())
+    qtbot.addWidget(dlg)
+
+    worker = vdd._PairCompareWorker(
+        dlg._scanner, Path("r.mp4"), Path("f.mp4"), ["deepfake"], 8
+    )
+    worker.cancel()
+    assert worker.cancelled.is_set()
+
+    bgr_real = np.full((64, 80, 3), (30, 120, 30), dtype=np.uint8)
+    bgr_fake = np.full((64, 80, 3), (30, 30, 160), dtype=np.uint8)
+    fr_r0 = FrameScanResult(
+        frame_index=0, timestamp_s=0.0, frame_sha256="a" * 64,
+        width=80, height=64, face_count=1, face_boxes=[(10, 10, 30, 30)],
+        outcomes=[MethodOutcome(spec="deepfake_effort", verdict=Verdict.NO_INDICATION, score=0.10)],
+        warnings=[], verdict=Verdict.NO_INDICATION,
+    )
+    fr_f0 = FrameScanResult(
+        frame_index=0, timestamp_s=0.0, frame_sha256="b" * 64,
+        width=80, height=64, face_count=1, face_boxes=[(10, 10, 30, 30)],
+        outcomes=[MethodOutcome(spec="deepfake_effort", verdict=Verdict.NO_INDICATION, score=0.20)],
+        warnings=[], verdict=Verdict.NO_INDICATION,
+    )
+    fr_r1 = FrameScanResult(
+        frame_index=10, timestamp_s=1.0, frame_sha256="c" * 64,
+        width=80, height=64, face_count=1, face_boxes=[(10, 10, 30, 30)],
+        outcomes=[MethodOutcome(spec="deepfake_effort", verdict=Verdict.NO_INDICATION, score=0.12)],
+        warnings=[], verdict=Verdict.NO_INDICATION,
+    )
+    fr_f1 = FrameScanResult(
+        frame_index=10, timestamp_s=1.0, frame_sha256="d" * 64,
+        width=80, height=64, face_count=1, face_boxes=[(10, 10, 30, 30)],
+        outcomes=[MethodOutcome(spec="deepfake_effort", verdict=Verdict.SUSPICIOUS_INDICATION, score=0.94)],
+        warnings=["deepfake_effort: nghi vấn"], verdict=Verdict.SUSPICIOUS_INDICATION,
+    )
+    dlg._on_pair_frame_done("real", fr_r0, bgr_real)
+    dlg._on_pair_frame_done("real", fr_r1, bgr_real)
+    dlg._on_pair_frame_done("fake", fr_f0, bgr_fake)
+    dlg._on_pair_frame_done("fake", fr_f1, bgr_fake)
+
+    rep_real = VideoScanReport(
+        report_id="rr", video_name="real.mp4", video_bytes=100,
+        width=80, height=64, fps=10.0, total_frames=20, duration_s=2.0,
+        sampled_frames=2, methods=["deepfake_effort"],
+        frame_results=[fr_r0, fr_r1], suspicious_frame_indices=[],
+        face_coverage=1.0, overall_screening=Verdict.NO_INDICATION, wall_ms=100,
+    )
+    rep_fake = VideoScanReport(
+        report_id="rf", video_name="fake.mp4", video_bytes=100,
+        width=80, height=64, fps=10.0, total_frames=20, duration_s=2.0,
+        sampled_frames=2, methods=["deepfake_effort"],
+        frame_results=[fr_f0, fr_f1], suspicious_frame_indices=[10],
+        face_coverage=1.0, overall_screening=Verdict.SUSPICIOUS_INDICATION, wall_ms=120,
+    )
+    dlg._on_pair_compare_done(
+        {
+            "real": rep_real,
+            "fake": rep_fake,
+            "real_path": "real.mp4",
+            "fake_path": "fake.mp4",
+        }
+    )
+    assert dlg.table.rowCount() == 2
+    assert dlg.table.columnCount() == 6
+    assert dlg.table.currentRow() == 1  # focused first diff row
+    assert "0/2" in dlg.lbl_summary.text() and "1/2" in dlg.lbl_summary.text()
+    assert "Δ=+0,82" in dlg.table.item(1, 5).text()
+    assert dlg.btn_export.isEnabled()
+
+    out_json = tmp_path / "pair.json"
+    monkeypatch.setattr(
+        vdd.QFileDialog,
+        "getSaveFileName",
+        staticmethod(lambda *a, **k: (str(out_json), "JSON (*.json)")),
+    )
+    dlg._export_json()
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["kind"] == "video_deepfake_pair_compare"
+    assert saved["real"]["video_name"] == "real.mp4"
+    assert saved["fake"]["video_name"] == "fake.mp4"
+    assert saved["mean_score_deltas"]["deepfake_effort"] == pytest.approx(0.46)
+    dlg.close()
