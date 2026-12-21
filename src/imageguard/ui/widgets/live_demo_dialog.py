@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -44,6 +45,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -110,9 +112,11 @@ from imageguard.forensics.ml.multi_camera_forensics import (
     format_suspect_camera_vi,
 )
 from imageguard.ingest.camera import (
+    _is_valid_bgr_frame,
     _open_capture,
     _read_frame_from_device,
     capture_dual_device_frames,
+    has_camera_signal,
     probe_camera_details,
 )
 from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
@@ -129,7 +133,6 @@ from imageguard.ui.widgets.camera_dialog import analyze_camera_frame_ipkit
 from imageguard.ui.widgets.camera_utils import (
     draw_live_hud,
     format_camera_label,
-    friendly_camera_names,
     load_live_pipeline_preference,
     load_preferred_camera,
     load_swap_eyes_preference,
@@ -137,6 +140,9 @@ from imageguard.ui.widgets.camera_utils import (
     save_live_pipeline_preference,
     save_preferred_camera,
     save_swap_eyes_preference,
+)
+from imageguard.ui.widgets.camera_utils import (
+    studio_camera_names as friendly_camera_names,
 )
 from imageguard.ui.widgets.image_canvas import ndarray_to_qimage, ndarray_to_qpixmap
 
@@ -160,6 +166,8 @@ _DEMO_SCREEN_METHODS = [
 ]
 _DEMO_COPYMOVE_METHODS = ["keypoint", "block", "ela"]
 _CAMERA_RELEASE_WAIT_S = 1.5
+_BLACK_WARMUP_FRAMES = 10
+_BLACK_LOSS_FRAMES = 4
 _LIVE_MESH_WAIT_S = 0.024
 # Khi detector publish chậm, chấp nhận mesh exact tối đa ~0.18s tuổi để render
 # đúng 3D thay vì warp stale; vẫn fail-closed theo tuổi/seq.
@@ -182,6 +190,23 @@ _LIVE_MAX_DET_LAG_FRAMES = 5
 _LIVE_FOREGROUND_LOST_FRAMES = 12
 _LIVE_MESH_ERROR_LIMIT = 5
 _LIVE_FROZEN_HOLD_MAX_S = 0.25
+_TRACKING_DELAY = "Đang cập nhật khuôn mặt theo khung hình mới…"
+_TRACKING_TURN = "Tạm dừng ghép. Hãy quay mặt về phía camera."
+_TRACKING_ALIGN = "Đang căn mặt theo camera…"
+_TRACKING_POSE = "Đang căn lại mặt theo góc quay mới…"
+_TRACKING_MESH = "Đang căn khuôn mặt 3D…"
+_TRACKING_LENSES = "Tạm dừng ghép. Hãy để camera thấy rõ khuôn mặt."
+_TRACKING_EXTREME = "Tạm dừng ghép khi quay nghiêng quá xa."
+_TRACKING_VISIBILITY = "Hãy nhìn thẳng hơn và giữ mặt đủ sáng để gắn mặt ổn định."
+_TRACKING_ACTIONS = frozenset({
+    _TRACKING_TURN, _TRACKING_LENSES, _TRACKING_EXTREME, _TRACKING_VISIBILITY,
+})
+_TRACKING_MESSAGES = frozenset({
+    _TRACKING_DELAY, _TRACKING_ALIGN, _TRACKING_POSE, _TRACKING_MESH,
+    *_TRACKING_ACTIONS,
+})
+_TRACKING_NOTICE_S = 0.75
+_LIVE_WORKER_IDLE_S = 1.0
 
 _COPYMOVE_SHORT = (
     ("copy_move_keypoint", "Copy-Move SIFT (cặp)"),
@@ -249,6 +274,69 @@ def _complete_live_3d_crop(meta: dict[str, Any]) -> bool:
         meta["motion_ref"].dtype == np.uint8 and meta["crop_fit_offsets"].dtype == np.float32
         and bool(np.isfinite(mesh).all())
     )
+
+
+@dataclass(slots=True)
+class _LiveFrameRates:
+    """GUI-thread counters. Render wakeups and frozen sends are not new images."""
+
+    capture_fps: float = 0.0
+    paste_fps: float = 0.0
+    _start: float | None = None
+    _first_seq: int = -1
+    _last_paste: int = -1
+    _pastes: int = 0
+
+    def pasted(self, seq: int) -> None:
+        if seq > self._last_paste:
+            self._last_paste = seq
+            self._pastes += 1
+
+    def sample(self, now: float, seq: int) -> None:
+        if self._start is None or seq < self._first_seq or now < self._start:
+            self.capture_fps = self.paste_fps = 0.0
+            self._last_paste = -1
+        else:
+            duration = now - self._start
+            if duration < 1.0:
+                return
+            self.capture_fps = (seq - self._first_seq) / duration
+            self.paste_fps = self._pastes / duration
+        self._start, self._first_seq, self._pastes = now, seq, 0
+
+
+@dataclass(slots=True)
+class _LiveTrackingNotice:
+    """Debounce tracking hints on the GUI thread, never the output or error gates."""
+
+    candidate: str = ""
+    since: float = 0.0
+    visible: str = ""
+    first_good: float | None = None
+
+    def update(self, message: str, ready: bool, now: float) -> str:
+        if message and message not in _TRACKING_MESSAGES:
+            self.candidate = self.visible = ""
+            self.first_good = None
+            return message
+        # A brief change in yaw must not toggle between a direction and a
+        # timing hint. Only give the direction after a sustained measured turn.
+        # The generator can reject new inputs while a previous valid texture
+        # is still being fitted. Keep that advice if the rejections persist.
+        candidate = "" if ready and message != _TRACKING_VISIBILITY else message
+        if candidate != self.candidate:
+            self.candidate, self.since = candidate, now
+        elif now - self.since >= _TRACKING_NOTICE_S:
+            self.visible = candidate
+            self.first_good = None
+        if ready and not candidate and self.visible:
+            # Intermittent short holds are normal between successful frames.
+            if self.first_good is None:
+                self.first_good = now
+            elif now - self.first_good >= _TRACKING_NOTICE_S:
+                self.visible = ""
+                self.first_good = None
+        return self.visible
 
 
 @dataclass(frozen=True, slots=True)
@@ -726,13 +814,44 @@ _LIVE_WARN_STYLE_AMBER = (
     "background:#fef3c7; color:#92400e; border:1px solid #f59e0b; "
     "padding:5px; border-radius:4px;"
 )
+_LIVE_TRACKING_STYLE = (
+    "background:#f1f5f9; color:#334155; border:1px solid #cbd5e1; "
+    "padding:5px; border-radius:4px;"
+)
 _LIVE_WARN_STYLE_RED = (
     "background:#fee2e2; color:#991b1b; border:1px solid #ef4444; "
     "font-weight:600; padding:5px; border-radius:4px;"
 )
+_EP_STYLE_IDLE = (
+    "background:#f1f5f9; color:#334155; border:1px solid #cbd5e1; "
+    "padding:2px 8px; border-radius:4px; font-size:12px;"
+)
+_EP_STYLE_ERROR = (
+    "background:#fee2e2; color:#991b1b; border:1px solid #ef4444; "
+    "font-weight:600; padding:2px 8px; border-radius:4px; font-size:12px;"
+)
+_EP_STYLE_ACTIVE = (
+    "background:#dcfce7; color:#166534; border:1px solid #22c55e; "
+    "font-weight:600; padding:2px 8px; border-radius:4px; font-size:12px;"
+)
+_EP_STYLE_WARMING = (
+    "background:#fef3c7; color:#92400e; border:1px solid #f59e0b; "
+    "padding:2px 8px; border-radius:4px; font-size:12px;"
+)
+_EP_STYLE_OFF = (
+    "background:#f1f5f9; color:#64748b; border:1px solid #cbd5e1; "
+    "padding:2px 8px; border-radius:4px; font-size:12px;"
+)
 _GPU_PREFETCH_PROVIDERS = frozenset(
     {"auto", "cuda", "tensorrt", "trt", "dml", "directml", "coreml"}
 )
+
+
+def _set_ep_style(label: QLabel, style: str) -> None:
+    # Reapplying even identical CSS makes Qt restyle the label and request
+    # another layout on every preview. The latency text can change independently.
+    if label.styleSheet() != style:
+        label.setStyleSheet(style)
 
 
 def _is_fatal_provider_error(message: str) -> bool:
@@ -795,6 +914,7 @@ class LiveDemoStudioDialog(QDialog):
     _live_cam_failed = Signal(int, str)
     _live_cam_released = Signal()
     _live_cam_frame_ready = Signal(int)
+    _live_cam_black = Signal(int, int, int)
     _live_det_ready = Signal(int)
     _live_warm_ready = Signal(dict)
 
@@ -872,6 +992,9 @@ class LiveDemoStudioDialog(QDialog):
         self._cam_frame_lock = threading.Lock()
         self._cam_frame_cond = threading.Condition(self._cam_frame_lock)
         self._cam_latest_frame: np.ndarray | None = None
+        self._cam_lost_through = -1
+        self._cam_reseed_through = -1
+        self._live_black_warning = False
         self._cam_latest_at = 0.0
         self._vcam: LatestVirtualCameraPublisher | None = None
         self._retiring_vcam: LatestVirtualCameraPublisher | None = None
@@ -879,6 +1002,7 @@ class LiveDemoStudioDialog(QDialog):
         self._vcam_retire_timer.setInterval(50)
         self._vcam_retire_timer.timeout.connect(self._poll_retiring_virtual_camera)
         self._vcam_status_text = ""
+        self._vcam_wait_requested = False
         self._vcam_wait_cache: dict[tuple[int, int], np.ndarray] = {}
         self._last_vcam_frame: np.ndarray | None = None
         self._live_vcam_early_sent: list[np.ndarray] = []
@@ -888,7 +1012,7 @@ class LiveDemoStudioDialog(QDialog):
         self._vcam_check_analyzer: Any = None
         self._obs_readback_index: int | None = None
         self._live_tick_count = 0
-        self._live_last_ts = 0.0
+        self._live_rates = _LiveFrameRates()
         self._live_fps = 0.0
         self._live_face: tuple[tuple[int, int, int, int], np.ndarray] | None = None
         self._last_raw_frame: np.ndarray | None = None
@@ -897,6 +1021,7 @@ class LiveDemoStudioDialog(QDialog):
         self._neural_swappers: dict[str, Any] = {}
         self._neural_donor_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
         self._live_neural_lock = threading.Lock()
+        self._live_neural_wakeup = threading.Condition(self._live_neural_lock)
         self._live_neural_busy = False
         self._live_neural_pending: Callable[[], None] | None = None
         self._live_neural_last_input: np.ndarray | None = None
@@ -991,6 +1116,7 @@ class LiveDemoStudioDialog(QDialog):
         self._live_displayed_seq = 0
         self._comp_lock = threading.Lock()
         self._live_cam_opened.connect(self._on_live_cam_opened)
+        self._live_cam_black.connect(self._on_live_cam_black, Qt.ConnectionType.QueuedConnection)
         self._live_cam_failed.connect(self._on_live_cam_failed)
         self._live_cam_released.connect(self._on_live_cam_released)
         self._live_cam_frame_ready.connect(
@@ -1016,7 +1142,7 @@ class LiveDemoStudioDialog(QDialog):
         self._temp_paths: set[Path] = set()
         self._temp_lock = threading.Lock()
         self._swap_error_msg: str = ""
-        self._live_warn_critical = False
+        self._tracking_notice = _LiveTrackingNotice()
         from imageguard.evaluation.tracker_compositor import PoseDeltaGate
 
         self._live_pose_gate = PoseDeltaGate.from_env()
@@ -1026,12 +1152,11 @@ class LiveDemoStudioDialog(QDialog):
         self.send_to_enhance: bool = False
 
         self.setWindowTitle(strings.LIVE_DEMO_TITLE)
-        # W5 (12/2026): dialog Qt mặc định thiếu nút phóng to/thu nhỏ — thêm vào
-        # để xếp cửa sổ khi cần màn hình rộng; vẫn resize tự do + size grip.
         self.setWindowFlags(
-            self.windowFlags()
+            Qt.WindowType.Window
             | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
         )
         self.setMinimumSize(960, 600)
         self.setSizeGripEnabled(True)
@@ -1049,8 +1174,8 @@ class LiveDemoStudioDialog(QDialog):
         cam_row.addWidget(QLabel("Camera chính"))
         self.cmb_camera = QComboBox()
         self.cmb_camera.setToolTip(
-            "Chọn webcam tích hợp hoặc camera USB. Khi đang chạy, Studio sẽ chuyển "
-            "nguồn và tiếp tục ghép mặt sau khi nhả camera cũ."
+            "Chọn webcam, USB hoặc OBS Virtual Camera. Chọn OBS để xem nguồn "
+            "do ứng dụng khác phát, rồi bấm F8. Không thể phát ngược vào OBS."
         )
         self._populate_initial_cameras()
         self.cmb_camera.currentIndexChanged.connect(self._on_camera_changed)
@@ -1095,7 +1220,7 @@ class LiveDemoStudioDialog(QDialog):
             "Hướng webcam và camera USB về cùng một người. Mỗi lần bấm sẽ chụp "
             "một cặp ảnh và đối chiếu danh tính, biểu cảm cùng dấu hiệu từng nguồn. "
             "Không cần chọn ảnh ghép. Chớp mắt hoặc lệch thời điểm thu có thể làm "
-            "thay đổi EAR và MAR. ArcFace đo độ giống khuôn mặt, không phải xác suất giả mạo."
+            "thay đổi EAR và MAR. ArcFace đo độ giống khuôn mặt, không phải điểm xác suất deepfake."
         )
         self.btn_dual_demo.clicked.connect(self.run_dual_camera_capture)
         pair_row.addWidget(self.btn_dual_demo)
@@ -1273,10 +1398,7 @@ class LiveDemoStudioDialog(QDialog):
         rt_row.addWidget(self.chk_swap_eyes)
 
         self.lbl_rt_ep = QLabel("EP: sẵn sàng")
-        self.lbl_rt_ep.setStyleSheet(
-            "background:#f1f5f9; color:#334155; border:1px solid #cbd5e1; "
-            "padding:2px 8px; border-radius:4px; font-size:12px;"
-        )
+        _set_ep_style(self.lbl_rt_ep, _EP_STYLE_IDLE)
         self._refresh_ep_pill_from_cache()
         rt_row.addWidget(self.lbl_rt_ep)
         rt_row.addStretch(1)
@@ -1295,7 +1417,9 @@ class LiveDemoStudioDialog(QDialog):
         self.chk_virtual_cam.toggled.connect(self._on_virtual_cam_toggled)
         vcam_row.addWidget(self.chk_virtual_cam)
         self.lbl_virtual_cam = QLabel("Virtual camera: chưa bật")
-        self.lbl_virtual_cam.setWordWrap(True)
+        # Switching between a new and a held paste must not move the check
+        # button or resize the preview. Keep the full status in the tooltip.
+        self.lbl_virtual_cam.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_virtual_cam.setStyleSheet("color: #475569; font-size: 12px;")
         vcam_row.addWidget(self.lbl_virtual_cam, 1)
         self.btn_meet_cam = QPushButton("Bật Deepfake Camera cho Meet")
@@ -1351,11 +1475,22 @@ class LiveDemoStudioDialog(QDialog):
             "background:#f1f5f9; color:#1e3a8a; font-size:12px; padding:4px 6px; "
             "border-radius:4px;"
         )
+        # Fit details come and go on consecutive frames. Allow the two
+        # telemetry rows and one wrap on narrower panels without clipping.
+        self.lbl_telemetry.ensurePolished()
+        line = self.lbl_telemetry.fontMetrics()
+        self.lbl_telemetry.setMinimumHeight(line.height() + 2 * line.lineSpacing() + 8)
         ll.addWidget(self.lbl_telemetry)
 
         self.lbl_warning = QLabel("")
         self.lbl_warning.setWordWrap(True)
         self.lbl_warning.setStyleSheet(_LIVE_WARN_STYLE_AMBER)
+        # Reserve one row even between transient messages. Otherwise each
+        # hold changes the preview bounds and forces a different image scale.
+        warning_policy = self.lbl_warning.sizePolicy()
+        warning_policy.setRetainSizeWhenHidden(True)
+        self.lbl_warning.setSizePolicy(warning_policy)
+        self.lbl_warning.setMinimumHeight(self.lbl_warning.fontMetrics().height() + 12)
         self.lbl_warning.hide()
         ll.addWidget(self.lbl_warning)
 
@@ -1407,6 +1542,13 @@ class LiveDemoStudioDialog(QDialog):
         burst_engine_row = QHBoxLayout()
         burst_engine_row.addWidget(QLabel("Engine:"))
         self.cmb_burst_engine = QComboBox()
+        self.cmb_burst_engine.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cmb_burst_engine.setMinimumContentsLength(16)
+        self.cmb_burst_engine.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
         self.cmb_burst_engine.installEventFilter(self)
         from imageguard.evaluation.neural_swap import (
             facedancer_available,
@@ -1492,20 +1634,34 @@ class LiveDemoStudioDialog(QDialog):
         rl.addWidget(self.chk_show_mask)
         vis_row = QHBoxLayout()
         self.cmb_overlay_mode = QComboBox()
+        self.cmb_overlay_mode.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cmb_overlay_mode.setMinimumContentsLength(14)
+        self.cmb_overlay_mode.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
         self.cmb_overlay_mode.addItem("Lớp phủ đỏ (Mask)", "mask")
         self.cmb_overlay_mode.addItem("Bản đồ nhiệt CFA/SRM", "heatmap")
         self.cmb_overlay_mode.addItem("Sai khác vùng mặt (Zone Diff)", "diff")
         self.cmb_overlay_mode.currentIndexChanged.connect(self._refresh_compare_views)
-        vis_row.addWidget(self.cmb_overlay_mode)
+        vis_row.addWidget(self.cmb_overlay_mode, 1)
         rl.addLayout(vis_row)
 
         curtain_row = QHBoxLayout()
         self.cmb_curtain = QComboBox()
+        self.cmb_curtain.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cmb_curtain.setMinimumContentsLength(12)
+        self.cmb_curtain.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
         self.cmb_curtain.addItem("Gốc | Deepfake", "orig_fake")
         self.cmb_curtain.addItem("Gốc | CFA/SRM", "orig_heat")
         self.cmb_curtain.addItem("Deepfake | CFA/SRM", "fake_heat")
         self.cmb_curtain.currentIndexChanged.connect(self._update_curtain)
-        curtain_row.addWidget(self.cmb_curtain)
+        curtain_row.addWidget(self.cmb_curtain, 1)
         self.slider_curtain = QSlider(Qt.Orientation.Horizontal)
         self.slider_curtain.setRange(0, 1000)
         self.slider_curtain.setValue(500)
@@ -1516,7 +1672,10 @@ class LiveDemoStudioDialog(QDialog):
         rl.addLayout(curtain_row)
         self.lbl_curtain = QLabel("Trước   |   Sau")
         self.lbl_curtain.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_curtain.setMinimumHeight(140)
+        self.lbl_curtain.setMinimumSize(0, 140)
+        self.lbl_curtain.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         self.lbl_curtain.setStyleSheet(
             "background:#0f172a; color:#e2e8f0; border:1px solid #334155;"
         )
@@ -1562,34 +1721,41 @@ class LiveDemoStudioDialog(QDialog):
         self.btn_close = QPushButton("Đóng")
         self.btn_close.clicked.connect(self.reject)
 
-        action_row.addWidget(self.btn_open_orig)
-        action_row.addWidget(self.btn_open_fake)
+        action_row.addWidget(self.btn_open_orig, 1)
+        action_row.addWidget(self.btn_open_fake, 1)
         action_row.addWidget(self.btn_open_enhance)
-        action_row.addStretch(1)
         action_row2 = QHBoxLayout()
-        action_row2.addWidget(self.btn_save_plate)
-        action_row2.addWidget(self.btn_open_results)
-        action_row2.addStretch(1)
+        action_row2.addWidget(self.btn_save_plate, 1)
+        action_row2.addWidget(self.btn_open_results, 1)
         action_row2.addWidget(self.btn_close)
+        for btn in (
+            self.btn_open_orig,
+            self.btn_open_fake,
+            self.btn_open_enhance,
+            self.btn_save_plate,
+            self.btn_open_results,
+            self.btn_close,
+        ):
+            btn.setStyleSheet("padding: 5px 8px;")
         rl.addLayout(action_row)
         rl.addLayout(action_row2)
 
-        # W5 (12/2026): cột phải nhiều hàng nút → cuộn được khi cửa sổ thấp;
-        # preview trái ăn nhiều chỗ hơn khi phóng to.
+        # W5 (12/2026): cột phải nhiều hàng nút → cuộn dọc được, không cuộn ngang cắt chữ.
+        rl.setContentsMargins(6, 6, 10, 6)
         right_scroll = QScrollArea()
         right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        right_scroll.setMinimumWidth(480)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
         right_scroll.setWidget(right)
         splitter.addWidget(right_scroll)
-        # W6 (18/12/2026): viewfinder phải đủ lớn để thấy đúng độ nét của khung 720p.
-        # Đo _preview_fit_bounds ở cửa sổ mặc định 1400x860 với sizes cũ [660, 740]:
-        # label chỉ 630x636 -> ảnh 1280x720 bị thu còn 626x352; kể cả maximize
-        # 1920x1080 cũng chỉ 871x490. Người dùng nhìn thấy nửa độ phân giải nên
-        # mặt ghép bị mềm/nhòe dù khung nguồn nét. Nhường diện tích cho viewfinder,
-        # cột đối chứng cuộn được nên vẫn đủ nội dung.
-        splitter.setStretchFactor(0, 4)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([1000, 400])
+        # Giữ viewfinder trái đủ rộng để ảnh 720p rõ nét, đồng thời bảo đảm cột phải
+        # chứa trọn 2 thẻ đối chứng, dropdown và nút hành động mà không cắt ngang.
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([880, 520])
         root.addWidget(splitter, 1)
         apply_a11y(self, strings.LIVE_DEMO_TITLE)
         self.chk_live_swap.toggled.connect(self._on_live_swap_toggled)
@@ -1657,12 +1823,13 @@ class LiveDemoStudioDialog(QDialog):
         lay = QVBoxLayout(frame)
         lay.setContentsMargins(8, 8, 8, 8)
         head = QLabel(f"<b>{title}</b>")
+        head.setWordWrap(True)
         head.setStyleSheet("border:none;")
         lay.addWidget(head)
 
         thumb = QLabel("Chưa có ảnh")
         thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        thumb.setMinimumSize(210, 160)
+        thumb.setMinimumSize(190, 140)
         thumb.setStyleSheet(
             "background:#f8fafc; color:#64748b; border:1px solid #e2e8f0;"
         )
@@ -1755,9 +1922,14 @@ class LiveDemoStudioDialog(QDialog):
     def _on_camera_changed(self, *_args) -> None:
         self._refresh_secondary()
         idx = self._current_camera_index()
-        save_preferred_camera(idx)
+        virtual = _is_virtual_camera_name(self.cmb_camera.currentText())
+        if not virtual:
+            save_preferred_camera(idx)
         resume = self._live_running.is_set() or self._pending_camera_index is not None
         self.stop_live_preview()
+        if virtual:
+            self.chk_virtual_cam.setChecked(False)
+            self._set_vcam_status("Nguồn OBS · Bật Virtual Camera trong OBS rồi bấm F8 để xem.")
         if not resume or self._closed or self._worker is not None:
             return
         # The reader releases its own capture. Rapid selections replace this
@@ -1789,8 +1961,8 @@ class LiveDemoStudioDialog(QDialog):
         name = names[idx].strip() if 0 <= idx < len(names) else ""
         if _is_virtual_camera_name(label) or _is_virtual_camera_name(name):
             self._show_error(
-                "Không dùng OBS Virtual Camera làm nguồn vì sẽ tự quay vòng. "
-                "Hãy chọn webcam tích hợp hoặc camera USB."
+                "Không phát ngược vào OBS Virtual Camera vì sẽ tự quay vòng. "
+                "Để xem nguồn này, bật Virtual Camera trong OBS rồi bấm F8."
             )
             return False
         # Compare the original label, without probe annotations. Parentheses
@@ -1852,10 +2024,7 @@ class LiveDemoStudioDialog(QDialog):
         self._sync_idle_model()
         if hasattr(self, "lbl_rt_ep"):
             self.lbl_rt_ep.setText(f"EP: chờ ({mode.upper()})")
-            self.lbl_rt_ep.setStyleSheet(
-                "background:#f1f5f9; color:#334155; border:1px solid #cbd5e1; "
-                "padding:2px 8px; border-radius:4px; font-size:12px;"
-            )
+            _set_ep_style(self.lbl_rt_ep, _EP_STYLE_IDLE)
 
     def _on_live_pipeline_changed(self, *_args) -> None:
         mode = str(self.cmb_live_pipeline.currentData() or "v1").strip().lower()
@@ -1954,32 +2123,20 @@ class LiveDemoStudioDialog(QDialog):
             ).upper()
             if ep == "CPU":
                 ep_pill.setText("EP: CPU (CHẬM · đã cache)")
-                ep_pill.setStyleSheet(
-                    "background:#fee2e2; color:#991b1b; border:1px solid #ef4444; "
-                    "font-weight:600; padding:2px 8px; border-radius:4px; font-size:12px;"
-                )
+                _set_ep_style(ep_pill, _EP_STYLE_ERROR)
             else:
                 ep_pill.setText(f"EP: {ep} (đã cache)")
-                ep_pill.setStyleSheet(
-                    "background:#dcfce7; color:#166534; border:1px solid #22c55e; "
-                    "font-weight:600; padding:2px 8px; border-radius:4px; font-size:12px;"
-                )
+                _set_ep_style(ep_pill, _EP_STYLE_ACTIVE)
         elif state == "warming" or compiling:
             if compiling:
                 elapsed = int(snap.get("elapsed_ms", 0) / 1000)
                 ep_pill.setText(f"EP: đang tối ưu TensorRT · {elapsed} s")
             else:
                 ep_pill.setText("EP: đang nạp bộ đệm…")
-            ep_pill.setStyleSheet(
-                "background:#fef3c7; color:#92400e; border:1px solid #f59e0b; "
-                "padding:2px 8px; border-radius:4px; font-size:12px;"
-            )
+            _set_ep_style(ep_pill, _EP_STYLE_WARMING)
         else:
             ep_pill.setText("EP: sẵn sàng")
-            ep_pill.setStyleSheet(
-                "background:#f1f5f9; color:#334155; border:1px solid #cbd5e1; "
-                "padding:2px 8px; border-radius:4px; font-size:12px;"
-            )
+            _set_ep_style(ep_pill, _EP_STYLE_IDLE)
 
     def _retire_live_model(self) -> None:
         retired = self._live_model_process
@@ -1999,6 +2156,9 @@ class LiveDemoStudioDialog(QDialog):
             self.btn_meet_cam.setEnabled(True)
 
     def _reset_live_swap(self) -> None:
+        self._clear_live_swap(preserve_failure=False)
+
+    def _clear_live_swap(self, *, preserve_failure: bool) -> None:
         if self._live_hands is not None:
             self._live_hands.close()
             self._live_hands = None
@@ -2029,6 +2189,10 @@ class LiveDemoStudioDialog(QDialog):
         self._last_pasted_texture_origin = None
         self._last_pasted_gen = -1
         self._last_pasted_seq = -1
+        self._live_rates = _LiveFrameRates()
+        self._tracking_notice = _LiveTrackingNotice()
+        self._swap_error_msg = ""
+        self._live_fps = 0.0
         self._live_mesh_wait_until = 0.0
         self._det_active_seq = -1
         self._det_active_started = 0.0
@@ -2038,6 +2202,7 @@ class LiveDemoStudioDialog(QDialog):
         with self._live_neural_lock:
             self._live_swap_gen += 1
             self._live_neural_pending = None
+            self._live_neural_wakeup.notify()
             self._live_neural_last_input = None
             self._live_skipped_pose_seq = -1
             self._live_gap_before_pending = -1
@@ -2050,7 +2215,8 @@ class LiveDemoStudioDialog(QDialog):
             self._live_rt_engine_info: dict[str, object] = {}
             self._live_preparing_model = False
             self._live_neural_error = ""
-            self._live_model_failure = ""
+            if not preserve_failure:
+                self._live_model_failure = ""
             self._live_swap_fresh = False
             self._live_swap_ready = False
         # A detector that published just before the reset may have cached
@@ -2072,6 +2238,7 @@ class LiveDemoStudioDialog(QDialog):
         self._live_fit_debug = {"compositor_state": "none"}
         if self._vcam is not None:
             self._vcam.clear_pending()
+        self._vcam_wait_requested = False
         self._last_vcam_frame = None
         self._live_vcam_early_sent.clear()
         self._obs_readback_index = None
@@ -2262,10 +2429,13 @@ class LiveDemoStudioDialog(QDialog):
             self._vcam_status_text = text
             if hasattr(self, "lbl_virtual_cam"):
                 self.lbl_virtual_cam.setText(text)
+                self.lbl_virtual_cam.setToolTip(text)
 
     def _on_virtual_cam_toggled(self, checked: bool) -> None:
         if checked:
-            if self._live_running.is_set() and not self._check_physical_camera():
+            if (
+                self._live_running.is_set() or _is_virtual_camera_name(self.cmb_camera.currentText())
+            ) and not self._check_physical_camera():
                 self.chk_virtual_cam.setChecked(False)
                 return
             self._set_vcam_status(
@@ -2275,6 +2445,12 @@ class LiveDemoStudioDialog(QDialog):
             self._close_virtual_camera()
             if hasattr(self, "btn_meet_cam") and not self._closed:
                 self.btn_meet_cam.setEnabled(True)
+
+    def _waiting_board(self, width: int, height: int) -> np.ndarray:
+        board = self._vcam_wait_cache.get((width, height))
+        if board is None:
+            board = self._vcam_wait_cache[(width, height)] = _vcam_waiting_frame(width, height)
+        return board
 
     def _send_virtual_camera(
         self, frame_bgr: np.ndarray, *, allow_frozen: bool = False,
@@ -2306,11 +2482,7 @@ class LiveDemoStudioDialog(QDialog):
             )
         if not publishable:
             # Chờ khi chưa có khung ghép mặt hợp lệ, kể cả khi đang phát mà mất dấu.
-            cached_w = self._vcam_wait_cache.get((w, h))
-            if cached_w is None:
-                cached_w = _vcam_waiting_frame(w, h)
-                self._vcam_wait_cache[(w, h)] = cached_w
-            out_frame = cached_w
+            out_frame = self._waiting_board(w, h)
             is_waiting = True
             self._last_vcam_frame = None
             self.btn_vcam_check.setEnabled(False)
@@ -2320,7 +2492,12 @@ class LiveDemoStudioDialog(QDialog):
             with self._live_neural_lock:
                 if self._live_model_failure and not is_waiting:
                     return
+                if is_waiting and not self._vcam_wait_requested:
+                    # Retire any unread or in-flight paste from before loss
+                    # even if recovery replaces the board before the next poll.
+                    self._vcam.clear_pending()
                 self._vcam.submit(out_frame, waiting=is_waiting)
+                self._vcam_wait_requested = is_waiting
         except VirtualCameraError as exc:
             self._virtual_camera_failed(exc)
 
@@ -2334,7 +2511,9 @@ class LiveDemoStudioDialog(QDialog):
             return
         if published is None:
             return
-        if published.waiting:
+        # A previous paste may finish sending after a waiting board was
+        # requested. It must not re-enable analysis during tracking loss.
+        if published.waiting or self._vcam_wait_requested:
             self._last_vcam_frame = None
             self.btn_vcam_check.setEnabled(False)
             waiting_for_face = (
@@ -2345,16 +2524,17 @@ class LiveDemoStudioDialog(QDialog):
             return
         h, w = published.frame.shape[:2]
         self._last_vcam_frame = published.frame
+        # Both a new paste and a short hold are valid OBS output. Readiness
+        # describes the next render, not the frame confirmed by the sender.
+        self.btn_vcam_check.setEnabled(self._vcam_check_worker is None)
         if not self._live_swap_ready:
             # Khung frozen thật đã gửi thành công (waiting=False) nhưng guard
             # đang tạm giữ trạng thái chưa-ready: không báo nhầm là bảng chờ.
-            self.btn_vcam_check.setEnabled(False)
             self._set_vcam_status(
                 f"Virtual camera: {published.device} ({published.backend}) · "
                 f"{w}×{h} · đang giữ khung ghép gần nhất · chọn OBS Virtual Camera trong Meet"
             )
             return
-        self.btn_vcam_check.setEnabled(self._vcam_check_worker is None)
         self._set_vcam_status(
             f"Virtual camera: {published.device} ({published.backend}) · "
             f"{w}×{h} · chọn OBS Virtual Camera trong Meet"
@@ -2370,6 +2550,7 @@ class LiveDemoStudioDialog(QDialog):
     def _close_virtual_camera(self) -> None:
         vcam = self._vcam
         self._vcam = None
+        self._vcam_wait_requested = False
         self._last_vcam_frame = None
         if hasattr(self, "btn_vcam_check"):
             self.btn_vcam_check.setEnabled(False)
@@ -2632,6 +2813,16 @@ class LiveDemoStudioDialog(QDialog):
         if self.chk_virtual_cam.isChecked() and not self._check_physical_camera():
             return
         idx = self._current_camera_index()
+        label = self.cmb_camera.currentData(_CAMERA_LABEL_ROLE) or self.cmb_camera.currentText()
+        virtual_input = _is_virtual_camera_name(label)
+        if virtual_input:
+            names = friendly_camera_names()
+            if not 0 <= idx < len(names) or label != format_camera_label(idx, names):
+                self._show_error("Nguồn camera đã thay đổi. Bấm Dò thiết bị rồi chọn lại.")
+                return
+            if self._retiring_vcam is not None:
+                self._show_error("Studio đang nhả OBS Virtual Camera. Bấm F8 khi đã dừng phát.")
+                return
         self._idle_model_timer.stop()
         self._live_opening = True
         self._trt_progress_timer.stop()
@@ -2658,6 +2849,9 @@ class LiveDemoStudioDialog(QDialog):
             self._cam_latest_frame = None
             self._cam_latest_at = 0.0
             self._cam_frame_seq = 0
+            self._cam_lost_through = -1
+            self._cam_reseed_through = -1
+        self._live_black_warning = False
         self._live_processed_seq = 0
         self._live_rendered_det_seq = -1
         self._last_pasted_seq = -1
@@ -2678,7 +2872,12 @@ class LiveDemoStudioDialog(QDialog):
         def _cam_worker() -> None:
             cap = None
             try:
-                cap = _open_capture(idx)
+                # A virtual DirectShow index may identify a physical webcam
+                # in Media Foundation. Never fall back across backends here.
+                cap = (
+                    cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+                    if virtual_input and sys.platform == "win32" else _open_capture(idx)
+                )
                 if not cap.isOpened():
                     self._live_cam_failed.emit(
                         gen,
@@ -2695,24 +2894,51 @@ class LiveDemoStudioDialog(QDialog):
                     return
                 self._live_cam_opened.emit(gen)
                 consec_fail = 0
+                dark_count = 0
+                dark_since = 0.0
+                reported = False
                 while (
                     self._live_running.is_set()
                     and not self._closed
                     and gen == self._live_open_gen
                 ):
                     ok, frame = cap.read()
-                    if (
-                        ok
-                        and frame is not None
-                        and isinstance(frame, np.ndarray)
-                        and frame.size > 0
-                    ):
+                    if ok and _is_valid_bgr_frame(frame):
                         consec_fail = 0
+                        captured = time.perf_counter()
+                        if not has_camera_signal(frame):
+                            # Some drivers return full-rate black BGR behind a
+                            # closed shutter. Never schedule detection on it.
+                            if not dark_count:
+                                dark_since = captured
+                            dark_count += 1
+                            limit = _BLACK_LOSS_FRAMES if self._cam_frame_seq else _BLACK_WARMUP_FRAMES
+                            if not reported and (
+                                dark_count >= limit or (dark_count >= 2 and captured - dark_since >= 0.5)
+                            ):
+                                with self._cam_frame_lock:
+                                    if gen != self._live_open_gen or not self._live_running.is_set():
+                                        break
+                                    self._cam_lost_through = self._cam_frame_seq
+                                    self._cam_latest_frame = None
+                                    self._cam_latest_at = 0.0
+                                reported = True
+                                self._live_cam_black.emit(gen, frame.shape[1], frame.shape[0])
+                            if dark_count == _LIVE_FOREGROUND_LOST_FRAMES:
+                                # These missing observations never enter the
+                                # detector, so preserve its reseed threshold here.
+                                with self._cam_frame_lock:
+                                    if gen != self._live_open_gen or not self._live_running.is_set():
+                                        break
+                                    self._cam_reseed_through = self._cam_frame_seq
+                            continue
+                        dark_count = 0
+                        reported = False
                         with self._cam_frame_lock:
                             if gen != self._live_open_gen:
                                 break
                             self._cam_latest_frame = frame
-                            self._cam_latest_at = time.perf_counter()
+                            self._cam_latest_at = captured
                             self._cam_frame_seq += 1
                             self._cam_frame_cond.notify_all()
                         # Wake the UI on the camera's own cadence instead of
@@ -2775,6 +3001,26 @@ class LiveDemoStudioDialog(QDialog):
                 ):
                     self._live_model_process.prefetch_weights()
 
+    @Slot(int, int, int)
+    def _on_live_cam_black(self, gen: int, width: int, height: int) -> None:
+        if self._closed or gen != self._live_open_gen or not self._live_running.is_set():
+            return
+        # Discard pre-loss work, including queued render/preview completions.
+        # Keep the device open for automatic recovery and retain provider errors.
+        self._clear_live_swap(preserve_failure=True)
+        self._live_face = None
+        self._last_raw_frame = None
+        self._live_rates = _LiveFrameRates()
+        self._live_fps = 0.0
+        self._live_tick_count = 0
+        self._live_black_warning = True
+        self._live_telemetry_vals = (0.0, 0.0, 0.0, "")
+        self.lbl_warning.hide()
+        self.lbl_live.setText("Đang chờ tín hiệu camera…")
+        self.lbl_telemetry.setText("Camera trả ảnh đen. Kiểm tra nắp che và ánh sáng.")
+        if self.chk_virtual_cam.isChecked() and self.chk_live_swap.isChecked():
+            self._send_virtual_camera(self._waiting_board(width, height))
+
     @Slot(int)
     def _on_live_cam_frame_ready(self, gen: int) -> None:
         if (
@@ -2801,7 +3047,7 @@ class LiveDemoStudioDialog(QDialog):
             return
         self._live_opening = False
         self._live_tick_count = 0
-        self._live_last_ts = 0.0
+        self._live_rates = _LiveFrameRates()
         self._live_fps = 0.0
         self._live_face = None
         self._live_timer.start()
@@ -2882,7 +3128,6 @@ class LiveDemoStudioDialog(QDialog):
             self.lbl_telemetry.setText(strings.CAMERA_LIVE_IDLE)
             self.lbl_warning.clear()
             self.lbl_warning.hide()
-            self._live_warn_critical = False
             self.lbl_warning.setStyleSheet(_LIVE_WARN_STYLE_AMBER)
             self._refresh_ep_pill_from_cache()
         self.btn_meet_cam.setEnabled(not releasing)
@@ -3056,7 +3301,7 @@ class LiveDemoStudioDialog(QDialog):
                     if mesh is not None:
                         if metric_pose is not None:
                             fit_args["metric_pose"] = metric_pose
-                        elif mesh_captured_at > 0.0 and math.isfinite(mesh_captured_at):
+                        if mesh_captured_at > 0.0 and math.isfinite(mesh_captured_at):
                             fit_args["captured_at"] = mesh_captured_at
                     started = time.perf_counter()
                     swapped_out, meta_out = rt.swap(
@@ -3078,7 +3323,7 @@ class LiveDemoStudioDialog(QDialog):
                             skipped_pose_seq = snap_seq
                         if gate_r and gate_r not in ("ok", "no_mask"):
                             err_msg = (
-                                "Hãy nhìn thẳng hơn và giữ mặt đủ sáng để gắn mặt ổn định."
+                                _TRACKING_VISIBILITY
                                 if gate_r in ("yaw", "yaw+occlusion", "small_face")
                                 else ""
                             )
@@ -3157,6 +3402,9 @@ class LiveDemoStudioDialog(QDialog):
             if self._live_neural_busy:
                 return
             self._live_neural_busy = True
+            if self._live_neural_thread is not None and self._live_neural_thread.is_alive():
+                self._live_neural_wakeup.notify()
+                return
             self._live_neural_thread = threading.Thread(
                 target=self._run_live_neural_worker, name="LiveNeuralSwapWorker", daemon=True
             )
@@ -3164,7 +3412,15 @@ class LiveDemoStudioDialog(QDialog):
 
     def _run_live_neural_worker(self) -> None:
         while True:
-            with self._live_neural_lock:
+            with self._live_neural_wakeup:
+                if (
+                    self._live_neural_pending is None and not self._closed
+                    and not self._live_model_failure and self._live_running.is_set()
+                ):
+                    # The slot remains latest-only. Idle time is not model work.
+                    self._live_neural_busy = False
+                    self._live_preparing_model = False
+                    self._live_neural_wakeup.wait(timeout=_LIVE_WORKER_IDLE_S)
                 pending = self._live_neural_pending
                 self._live_neural_pending = None
                 if (
@@ -3172,8 +3428,12 @@ class LiveDemoStudioDialog(QDialog):
                     or not self._live_running.is_set()
                 ):
                     self._live_neural_busy = False
+                    # Retire under the submit lock, before another request can
+                    # observe this thread as alive after its final dequeue.
+                    self._live_neural_thread = None
                     return
             pending()
+            del pending
 
     def _live_realtime_fast(self) -> bool:
         """Chế độ 'Nhanh' cho live viewfinder: HyperSwap-256 + mask XSeg + pha Laplacian
@@ -3291,6 +3551,14 @@ class LiveDemoStudioDialog(QDialog):
             if sync_seq >= 0:
                 self._sync_target_seq = sync_seq
             self._live_render_input_seq = frame_seq
+            # Still advance the capture marker. A late detection can then
+            # dispatch this same capture via _on_live_det_ready, without
+            # waking the model or flashing its startup notice on empty frames.
+            if self._live_mesh_requested:
+                with self._det_lock:
+                    missing_target = self._det_latest is None or self._det_latest[2] is None
+                if missing_target:
+                    return self._live_compositor(), ""
             self._schedule_live_neural_swap(
                 Path(donor_str), engine_mode=self._requested_engine(),
             )
@@ -3384,7 +3652,7 @@ class LiveDemoStudioDialog(QDialog):
                     and meta.get("mesh_landmarks") is None and isinstance(src_seq, int)
                     and 0 <= src_seq < frame_seq - self._profile_guard.max_untracked_frames
                 ):
-                    return (frame, "Đang căn mặt theo camera…", False), {
+                    return (frame, _TRACKING_ALIGN, False), {
                         "compositor_state": "held", "reason": "stale_startup",
                         "seq_gap": frame_seq - src_seq,
                     }
@@ -3431,7 +3699,7 @@ class LiveDemoStudioDialog(QDialog):
                 )
             )
             if gap and texture_generation != generation:
-                return (frame, "Đang căn khuôn mặt 3D…", False), {
+                return (frame, _TRACKING_MESH, False), {
                     "compositor_state": "held", "reason": "waiting_3d",
                 }
             # A new five-point detection on an object can put generated eyes
@@ -3464,7 +3732,7 @@ class LiveDemoStudioDialog(QDialog):
                     if recovered:
                         self._lens_hold = None
                     elif not hand_covering_face:
-                        return (frame, "Tạm dừng ghép. Hãy để camera thấy rõ khuôn mặt.", False), {
+                        return (frame, _TRACKING_LENSES, False), {
                             "compositor_state": "held", "reason": "lost_lenses",
                             "frames_since_lenses": frame_seq - lenses[1],
                         }
@@ -3518,7 +3786,14 @@ class LiveDemoStudioDialog(QDialog):
                         }
                         if frame_gap is not None:
                             held["seq_gap"] = frame_gap
-                        return (frame, "Tạm dừng ghép. Hãy quay mặt về phía camera.", False), held
+                        # A slow model or a missing pose isn't evidence of a turn.
+                        turned = (
+                            mesh_current and mesh is not None and mesh_view is not None
+                            and math.degrees(math.atan2(abs(mesh_view[0]), mesh_view[2]))
+                            >= self._profile_guard.min_yaw_deg
+                        )
+                        message = _TRACKING_TURN if turned else _TRACKING_DELAY
+                        return (frame, message, False), held
             try:
                 points = None if det is None else det[2]
                 if (
@@ -3528,7 +3803,7 @@ class LiveDemoStudioDialog(QDialog):
                 ):
                     # Skip only this capture. The next reliable mesh can
                     # render immediately without waiting for another crop.
-                    return (frame, "Tạm dừng ghép khi quay nghiêng quá xa.", False), {
+                    return (frame, _TRACKING_EXTREME, False), {
                         "compositor_state": "held", "reason": "extreme_untracked_turn",
                     }
                 shown, state = (
@@ -3547,13 +3822,13 @@ class LiveDemoStudioDialog(QDialog):
             ) == "pose_delta":
                 # W6: gate lệch góc nhìn nguồn–hiện tại từ chối warp méo; báo
                 # rõ lý do thay vì để khung held không giải thích.
-                err = "Đang căn lại mặt theo góc quay mới…"
+                err = _TRACKING_POSE
             if state == "pasted" and require_3d:
                 # Installing a crop does not prove it ever matched a target mesh.
                 if comp.last_decision.get("fit_3d"):
                     self._live_fit_generation = generation
                 elif self._live_fit_generation != generation:
-                    return (frame, "Đang căn khuôn mặt 3D…", False), {
+                    return (frame, _TRACKING_MESH, False), {
                         "compositor_state": "held", "reason": "waiting_3d",
                     }
             if state == "pasted" and mesh_current and mesh is not None and frame_seq >= 0:
@@ -3947,13 +4222,14 @@ class LiveDemoStudioDialog(QDialog):
                 # Composition and the Qt queue can outlast the crop. Follow the
                 # existing waiting-frame path without marking this capture shown.
                 result.decision.update(compositor_state="held", reason="expired_render")
-                result = replace(result, output=(result.raw, "Đang căn mặt theo camera…", False))
+                result = replace(result, output=(result.raw, _TRACKING_ALIGN, False))
             else:
                 self._last_pasted_frame = result.output[0]
                 self._last_pasted_at = now
                 self._last_pasted_texture_origin = origin
                 self._last_pasted_gen = self._live_swap_gen
                 self._last_pasted_seq = max(self._last_pasted_seq, result.frame_seq)
+                self._live_rates.pasted(result.frame_seq)
         # Snapshot preview inputs for THIS frame before the next tick mutates state.
         bounds = self._live_preview_bounds()
         tag = self._live_preview_tag() if bounds and self.chk_hud.isChecked() else ""
@@ -3962,8 +4238,10 @@ class LiveDemoStudioDialog(QDialog):
         last_telemetry = self._live_telemetry_vals
         # Publish state, kick the next compose immediately, then hand HUD/QImage
         # prep to the separate preview pool so both run concurrently off GUI.
-        self._swap_error_msg = result.output[1]
         self._live_swap_ready = bool(result.output[2])
+        self._swap_error_msg = self._tracking_notice.update(
+            result.output[1], self._live_swap_ready, time.perf_counter(),
+        )
         # Đẩy bản đã ghép lên OBS Virtual Camera NGAY khi render xong, không gác
         # sau preview build (HUD + QImage ~11 ms) hay hàng đợi preview pool.
         frozen_frame = None
@@ -4127,6 +4405,7 @@ class LiveDemoStudioDialog(QDialog):
 
         from imageguard.evaluation.insight_tracker import StudioPoseTracker
         from imageguard.evaluation.live_3d_frame import foreground_region_overlap
+        from imageguard.evaluation.live_yunet import StudioYuNet
         from imageguard.evaluation.tracker_compositor import (
             correct_stale_pose_transform,
         )
@@ -4147,10 +4426,11 @@ class LiveDemoStudioDialog(QDialog):
         last_anchor_det: tuple[FaceBox, float, np.ndarray] | None = None
         frames_since_yunet = 0
         onnx_pose_tracker = StudioPoseTracker()
+        yunet_graph = None
         mesh_pool: ThreadPoolExecutor | None = None
         # Opt in for comparisons. Faster detections can starve rendering
         # when the machine is already saturated.
-        parallel_mesh = os.getenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "0") == "1"
+        parallel_mesh = os.getenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "0").strip().lower()
 
         if metric_pose_enabled():
             onnx_pose_tracker.ensure()
@@ -4196,6 +4476,13 @@ class LiveDemoStudioDialog(QDialog):
             return obs, (time.perf_counter() - start) * 1000.0
 
         try:
+            if (
+                current_camera() and self._live_mesh_requested and detect_side == 640
+                and onnx_pose_tracker.ready and onnx_pose_tracker.graph_count == 3
+            ):
+                # Capture before taking a frame so a slow graph warm-up can't
+                # turn the first detection into an already expired observation.
+                yunet_graph = StudioYuNet.open()
             while self._live_running.is_set() and gen == self._live_open_gen:
                 with self._cam_frame_lock:
                     while (
@@ -4209,6 +4496,14 @@ class LiveDemoStudioDialog(QDialog):
                     frame = self._cam_latest_frame
                     seq = self._cam_frame_seq
                     captured_at = self._cam_latest_at
+                    if 0 <= last_seq <= self._cam_lost_through:
+                        # Never flow-track across a closed shutter. A brief
+                        # blackout still requires matching the previous face.
+                        last_anchor_frame = last_anchor_det = None
+                        frames_since_yunet = 0
+                        if last_seq <= self._cam_reseed_through:
+                            foreground = None
+                            lost_face_frames = foreground_mismatches = 0
                 if frame is None or seq == last_seq:
                     continue
                 last_seq = seq
@@ -4216,6 +4511,7 @@ class LiveDemoStudioDialog(QDialog):
                 faces: list[Any] = []
                 _det_t0 = time.perf_counter()
                 yunet_ms = flow_ms = mesh_ms = 0.0
+                yunet_cuda = False
                 tracked_anchors = False
                 det = None
                 will_track_anchors = (
@@ -4254,7 +4550,11 @@ class LiveDemoStudioDialog(QDialog):
                 if det is None:
                     _yn_t0 = time.perf_counter()
                     try:
-                        faces = detect_faces_details(frame, detect_side)
+                        refreshed = None
+                        if yunet_graph is not None and foreground is not None and self._live_mesh_requested:
+                            refreshed = yunet_graph.refresh(frame, foreground)
+                        yunet_cuda = refreshed is not None
+                        faces = [refreshed] if refreshed is not None else detect_faces_details(frame, detect_side)
                     except Exception:  # noqa: BLE001 - giữ luồng dò sống qua lỗi 1 khung
                         faces = []
                     yunet_ms = (time.perf_counter() - _yn_t0) * 1000.0
@@ -4303,6 +4603,11 @@ class LiveDemoStudioDialog(QDialog):
                 use_metric_pose = metric_pose_enabled()
                 if use_metric_pose:
                     onnx_pose_tracker.ensure()
+                if yunet_graph is not None and (
+                    not use_metric_pose or not onnx_pose_tracker.ready or onnx_pose_tracker.graph_count != 3
+                ):
+                    yunet_graph.close()
+                    yunet_graph = None
                 onnx_obs = None
                 onnx_pose_ms = 0.0
                 mesh_job = None
@@ -4328,8 +4633,15 @@ class LiveDemoStudioDialog(QDialog):
                     else:
                         # Graphs stay on their owner thread. Only the dense
                         # read can overlap, and never across two captures.
+                        # A slow refresh can consume most of a capture's budget.
+                        # Only overlap a still-usable capture in deadline mode.
+                        overlap = parallel_mesh == "1" or (
+                            parallel_mesh == "deadline" and captured_at > 0.0
+                            and _LIVE_MESH_MAX_AGE_S / 2 < time.perf_counter() - captured_at
+                            < _LIVE_MESH_MAX_AGE_S
+                        )
                         if (
-                            parallel_mesh and use_metric_pose and onnx_pose_tracker.ready
+                            overlap and use_metric_pose and onnx_pose_tracker.ready
                             and onnx_pose_tracker.graph_count == 3
                         ):
                             try:
@@ -4341,7 +4653,7 @@ class LiveDemoStudioDialog(QDialog):
                                 if mesh_pool is not None:
                                     mesh_pool.shutdown(wait=True, cancel_futures=True)
                                     mesh_pool = None
-                                parallel_mesh = False
+                                parallel_mesh = "0"
                         if mesh_job is None:
                             mesh_result, mesh_status, mesh_ms = measure_mesh(frame, det[0], captured_at)
                         else:
@@ -4415,6 +4727,7 @@ class LiveDemoStudioDialog(QDialog):
                     "swap_generation": pose_generation,
                     "ms": round((time.perf_counter() - _det_t0) * 1000.0, 1),
                     "yunet_ms": round(yunet_ms, 1),
+                    "yunet_cuda": yunet_cuda,
                     "mesh_ms": round(mesh_ms, 1),
                     "mesh_parallel": mesh_job is not None,
                     "flow_ms": round(flow_ms, 1),
@@ -4467,6 +4780,8 @@ class LiveDemoStudioDialog(QDialog):
                     f"Bộ dò khuôn mặt gặp lỗi: {type(exc).__name__}: {exc}",
                 )
         finally:
+            if yunet_graph is not None:
+                yunet_graph.close()
             if mesh_pool is not None:
                 mesh_pool.shutdown(wait=True, cancel_futures=True)
             if tracker is not None:
@@ -4482,7 +4797,7 @@ class LiveDemoStudioDialog(QDialog):
         metric_pose: LiveMetricPose | None = None,
     ) -> None:
         with self._det_lock:
-            if gen != self._live_open_gen or self._closed:
+            if gen != self._live_open_gen or self._closed or seq <= self._cam_lost_through:
                 return
             # A detector from a previous camera may finish late with the
             # same sequence number. Publish stats only with its observation.
@@ -4514,6 +4829,7 @@ class LiveDemoStudioDialog(QDialog):
             observation = self._live_mesh_latest
             detection = self._det_latest
             captured_at = self._live_mesh_captured_at
+            metric_ready = self._live_metric_pose is not None
         with self._cam_frame_lock:
             seq = self._cam_frame_seq
         if not self._live_mesh_requested or observation is None:
@@ -4524,7 +4840,11 @@ class LiveDemoStudioDialog(QDialog):
         # completions share this signal and must not schedule themselves.
         if (
             detector_wakeup and self._live_timer.isActive()
-            and seq == self._live_render_input_seq and mesh_seq > self._sync_target_seq
+            and (
+                seq == self._live_render_input_seq
+                or (seq > self._live_render_input_seq and metric_ready and metric_pose_enabled())
+            )
+            and mesh_seq > self._sync_target_seq
             and 0 <= seq - mesh_seq <= _LIVE_MAX_DET_LAG_FRAMES
             and detection is not None and detection[2] is not None
             and detection[0] == mesh_seq and detection[1] is observation[1]
@@ -4596,8 +4916,17 @@ class LiveDemoStudioDialog(QDialog):
             captured_at = self._cam_latest_at
         if frame is None or (refine_seq is not None and seq != refine_seq):
             return
+        if self._live_black_warning:
+            self._live_black_warning = False
+            self.lbl_telemetry.setText("Đã nhận lại tín hiệu camera.")
         self._last_raw_frame = frame
         latest_capture_seq = seq
+        self._live_rates.sample(_tick_t0, latest_capture_seq)
+        # The hand detector is paced in rendered frames. Never slow it down
+        # based on a faster camera while rendering is stalled or holding.
+        self._live_fps = (
+            self._live_rates.paste_fps if self.chk_live_swap.isChecked() else self._live_rates.capture_fps
+        )
         if self._live_render_job is not None:
             if seq != self._live_render_input_seq:
                 self._prepare_live_compositor(seq)
@@ -4852,13 +5181,6 @@ class LiveDemoStudioDialog(QDialog):
             self._live_rendered_det_seq = max(self._live_rendered_det_seq, seq)
         if not is_det_refine:
             self._live_tick_count += 1
-            dt = now - self._live_last_ts
-            if self._live_last_ts > 0 and dt > 0:
-                inst = 1.0 / dt
-                self._live_fps = (
-                    inst if self._live_fps <= 0 else 0.75 * self._live_fps + 0.25 * inst
-                )
-            self._live_last_ts = now
 
         self._live_face = (det[0], det[2]) if det is not None else None
 
@@ -5004,7 +5326,10 @@ class LiveDemoStudioDialog(QDialog):
             # không gửi trùng và không ghi đè state mới hơn bằng kết quả cũ.
             display_bgr = rendered[0]
         else:
-            display_bgr, self._swap_error_msg, self._live_swap_ready = rendered
+            display_bgr, message, self._live_swap_ready = rendered
+            self._swap_error_msg = self._tracking_notice.update(
+                message, self._live_swap_ready, time.perf_counter(),
+            )
             # Gửi bản đã gắn mặt (chưa vẽ HUD) lên virtual camera cho Meet.
             _vcam_t0 = time.perf_counter()
             self._send_virtual_camera(display_bgr)
@@ -5041,32 +5366,20 @@ class LiveDemoStudioDialog(QDialog):
         if ep_pill is not None:
             if not self.chk_live_swap.isChecked():
                 ep_pill.setText("EP: tắt ghép mặt")
-                ep_pill.setStyleSheet(
-                    "background:#f1f5f9; color:#64748b; border:1px solid #cbd5e1; "
-                    "padding:2px 8px; border-radius:4px; font-size:12px;"
-                )
+                _set_ep_style(ep_pill, _EP_STYLE_OFF)
             elif model_failure:
                 ep_pill.setText("EP: LỖI PROVIDER")
-                ep_pill.setStyleSheet(
-                    "background:#fee2e2; color:#991b1b; border:1px solid #ef4444; "
-                    "font-weight:600; padding:2px 8px; border-radius:4px; font-size:12px;"
-                )
+                _set_ep_style(ep_pill, _EP_STYLE_ERROR)
             elif self._live_model_process.warm_status().get("stage") == "trt_compile":
                 self._refresh_ep_pill_from_cache()
             elif ep_label == "CPU":
                 ms_txt = f" · {gen_ms:.0f} ms" if gen_ms is not None else ""
                 ep_pill.setText(f"EP: CPU (CHẬM{ms_txt})")
-                ep_pill.setStyleSheet(
-                    "background:#fee2e2; color:#991b1b; border:1px solid #ef4444; "
-                    "font-weight:600; padding:2px 8px; border-radius:4px; font-size:12px;"
-                )
+                _set_ep_style(ep_pill, _EP_STYLE_ERROR)
             elif ep_label:
                 ms_txt = f" · {gen_ms:.0f} ms" if gen_ms is not None else ""
                 ep_pill.setText(f"EP: {ep_label}{ms_txt}")
-                ep_pill.setStyleSheet(
-                    "background:#dcfce7; color:#166534; border:1px solid #22c55e; "
-                    "font-weight:600; padding:2px 8px; border-radius:4px; font-size:12px;"
-                )
+                _set_ep_style(ep_pill, _EP_STYLE_ACTIVE)
             elif (
                 self._live_model_process.warm_status().get("state") == "ready"
                 and self._live_face is None
@@ -5076,10 +5389,7 @@ class LiveDemoStudioDialog(QDialog):
                 self._live_model_process.warm_status().get("state") == "warming"
             ):
                 ep_pill.setText("EP: đang khởi tạo…")
-                ep_pill.setStyleSheet(
-                    "background:#fef3c7; color:#92400e; border:1px solid #f59e0b; "
-                    "padding:2px 8px; border-radius:4px; font-size:12px;"
-                )
+                _set_ep_style(ep_pill, _EP_STYLE_WARMING)
 
         # W6: cảnh báo ĐỎ khi swap neural rơi xuống CPU hoặc fail-closed provider lỗi.
         # Không để cảnh báo ánh sáng/mờ nhẹ che khuất cảnh báo CPU fallback.
@@ -5090,8 +5400,9 @@ class LiveDemoStudioDialog(QDialog):
             and not ep_label
             and self._live_model_process.warm_status().get("state") == "ready"
         )
-        if self._swap_error_msg:
-            banner_warn = self._swap_error_msg
+        tracking_hint = self._tracking_notice.visible
+        if model_failure or (self._swap_error_msg and not tracking_hint):
+            banner_warn = model_failure or self._swap_error_msg
             is_critical_banner = bool(model_failure)
         elif warm_ready_no_face:
             banner_warn = "Mô hình GPU đã sẵn sàng — hãy ngồi gần và nhìn thẳng vào camera."
@@ -5106,17 +5417,21 @@ class LiveDemoStudioDialog(QDialog):
                 banner_warn = f"{banner_warn} ({warn})"
             is_critical_banner = True
         else:
-            banner_warn = warn
+            banner_warn = warn or tracking_hint
 
-        if is_critical_banner != getattr(self, "_live_warn_critical", False):
-            self._live_warn_critical = is_critical_banner
-            self.lbl_warning.setStyleSheet(
-                _LIVE_WARN_STYLE_RED if is_critical_banner else _LIVE_WARN_STYLE_AMBER
-            )
+        style = _LIVE_WARN_STYLE_AMBER
+        if is_critical_banner:
+            style = _LIVE_WARN_STYLE_RED
+        elif banner_warn and banner_warn == tracking_hint and tracking_hint not in _TRACKING_ACTIONS:
+            style = _LIVE_TRACKING_STYLE
+        if self.lbl_warning.styleSheet() != style:
+            self.lbl_warning.setStyleSheet(style)
         if banner_warn:
-            self.lbl_warning.setText(banner_warn)
-            self.lbl_warning.show()
-        else:
+            if self.lbl_warning.text() != banner_warn:
+                self.lbl_warning.setText(banner_warn)
+            if self.lbl_warning.isHidden():
+                self.lbl_warning.show()
+        elif not self.lbl_warning.isHidden() or self.lbl_warning.text():
             self.lbl_warning.clear()
             self.lbl_warning.hide()
 
@@ -5166,11 +5481,14 @@ class LiveDemoStudioDialog(QDialog):
             if isinstance(raw_yaw, (int, float)):
                 parts_3d.append(f"Yaw={raw_yaw:.0f}°")
             tele_3d = " · " + " · ".join(parts_3d)
+        rates = f"Thu {self._live_rates.capture_fps:.1f} FPS"
+        if self.chk_live_swap.isChecked():
+            rates += f" · Ghép mới {self._live_rates.paste_fps:.1f} FPS"
         self.lbl_telemetry.setText(
             f"Thiết bị [{self._current_camera_index()}] · "
-            f"{frame.shape[1]}×{frame.shape[0]} · {self._live_fps:.1f} FPS · "
+            f"{frame.shape[1]}×{frame.shape[0]} · {rates} · "
             f"Luma: {luma:.1f}/255 · Bão hòa: {clip_hi:.1f}% · "
-            f"Độ nét Laplacian: {sharp:.0f} · Khuôn mặt YuNet: {face_state}{ep_tele}{tele_3d}"
+            f"Độ nét Laplacian: {sharp:.0f}\nKhuôn mặt YuNet: {face_state}{ep_tele}{tele_3d}"
         )
 
     # --- Background tasks ---
@@ -6284,6 +6602,14 @@ class LiveDemoStudioDialog(QDialog):
             self.cmb_camera.addItem(item_txt, info.index)
             self.cmb_camera.setItemData(self.cmb_camera.count() - 1, label, _CAMERA_LABEL_ROLE)
             summary_parts.append(item_txt)
+        # An installed OBS driver can remain idle until its producer starts.
+        # Keep it selectable without declaring a successful signal probe.
+        if active_indices:
+            for idx, name in enumerate(names):
+                if _is_virtual_camera_name(name) and idx not in active_indices:
+                    label = format_camera_label(idx, names)
+                    self.cmb_camera.addItem(f"{label} (chưa mở)", idx)
+                    self.cmb_camera.setItemData(self.cmb_camera.count() - 1, label, _CAMERA_LABEL_ROLE)
         if self.cmb_camera.count() == 0:
             self._populate_initial_cameras()
         else:

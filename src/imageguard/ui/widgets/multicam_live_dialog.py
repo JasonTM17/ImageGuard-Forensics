@@ -5,7 +5,9 @@ from __future__ import annotations
 import time
 from collections import deque
 
-from PySide6.QtCore import Qt, QTimer
+import cv2
+import numpy as np
+from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
@@ -25,6 +27,23 @@ from imageguard.ui import strings
 
 def _number(value) -> str:
     return "—" if value is None else f"{value:.3f}".replace(".", ",")
+
+
+def _preview_bgr(frame: np.ndarray, max_w: int, max_h: int) -> np.ndarray:
+    """Fit a camera frame for a label without Qt's expensive smooth rescale."""
+    height, width = frame.shape[:2]
+    max_w, max_h = max(1, int(max_w)), max(1, int(max_h))
+    if width <= 0 or height <= 0:
+        return np.zeros((1, 1, 3), np.uint8)
+    scale = min(max_w / width, max_h / height)
+    target_w = max(1, round(width * scale))
+    target_h = max(1, round(height * scale))
+    if (target_w, target_h) == (width, height):
+        return np.ascontiguousarray(frame)
+    interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    return np.ascontiguousarray(cv2.resize(
+        frame, (target_w, target_h), interpolation=interpolation,
+    ))
 
 
 class MultiCamLiveDialog(QDialog):
@@ -165,25 +184,37 @@ class MultiCamLiveDialog(QDialog):
             else f"Gốc {value}%  /  Ghép {100 - value}%"
         )
 
+    @staticmethod
+    def _set_text(label: QLabel, text: str) -> None:
+        if label.text() != text:
+            label.setText(text)
+
     def _paint_split(self, pixmap, original):
         if not self.wipe.value():
             return
-        h, w = original.shape[:2]
+        # The displayed pixmap is at physical resolution. Scale the original
+        # to match physical pixels and draw in logical coordinates for HiDPI.
+        dpr = max(1.0, float(pixmap.devicePixelRatio()))
+        lw = pixmap.width() / dpr
+        lh = pixmap.height() / dpr
+        scaled = _preview_bgr(original, pixmap.width(), pixmap.height())
+        h, w = scaled.shape[:2]
         source = QImage(
-            original.data, w, h, original.strides[0], QImage.Format.Format_BGR888
+            scaled.data, w, h, scaled.strides[0], QImage.Format.Format_BGR888
         )
-        x = round(pixmap.width() * self.wipe.value() / 100)
+        if dpr > 1.0:
+            source.setDevicePixelRatio(dpr)
+        x = round(lw * self.wipe.value() / 100)
         painter = QPainter(pixmap)
         try:
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.setClipRect(0, 0, x, pixmap.height())
-            painter.drawImage(pixmap.rect(), source)
+            painter.setClipRect(QRectF(0.0, 0.0, float(x), lh))
+            painter.drawImage(QRectF(0.0, 0.0, lw, lh), source)
             painter.setClipping(False)
-            if x < pixmap.width():
-                painter.fillRect(x - 1, 0, 2, pixmap.height(), QColor("#ffffff"))
+            if x < lw:
+                painter.fillRect(QRectF(x - 1.0, 0.0, 2.0, lh), QColor("#ffffff"))
                 painter.setBrush(QColor("#ffffff"))
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(x - 5, pixmap.height() // 2 - 5, 10, 10)
+                painter.drawEllipse(QRectF(x - 5.0, lh * 0.5 - 5.0, 10.0, 10.0))
         finally:
             painter.end()
 
@@ -213,32 +244,52 @@ class MultiCamLiveDialog(QDialog):
                 self.timer.stop()
             return
         feeds, scan, status = self.session.snapshot()
-        self.status.setText(status)
+        self._set_text(self.status, status)
         now = time.monotonic()
         for i, feed in enumerate(feeds):
             frame, box = feed.frame, self.previews[i]
             stale = now - feed.when > MAX_AGE
             if frame is None or feed.issue or stale:
-                box.setText(feed.issue or "Đang chờ hình mới")
+                self._set_text(box, feed.issue or "Đang chờ hình mới")
                 self._presented[i].clear()
-                self.health[i].setText(
+                self._set_text(
+                    self.health[i],
                     "Mở nắp che trên viền màn hình hoặc thử lại với một USB."
                     if feed.issue.startswith("Ảnh đen")
-                    else "Tạm ngưng đối chiếu"
+                    else "Tạm ngưng đối chiếu",
                 )
             elif self._seen[i] != feed.seq:
                 self._seen[i] = feed.seq
+                if (
+                    not isinstance(frame, np.ndarray) or frame.ndim != 3
+                    or frame.shape[2] != 3 or frame.dtype != np.uint8 or not frame.size
+                ):
+                    self._set_text(box, "Khung hình không hợp lệ")
+                    self._presented[i].clear()
+                    self._set_text(self.health[i], "Tạm ngưng đối chiếu")
+                    continue
                 h, w = frame.shape[:2]
+                dpr = max(
+                    1.0,
+                    float(box.devicePixelRatioF() if hasattr(box, "devicePixelRatioF") else 1.0),
+                )
+                pw = max(1, round(box.width() * dpr))
+                ph = max(1, round(box.height() * dpr))
+                eff_dpr = dpr
+                if dpr > 1.0 and w <= pw and h <= ph:
+                    display = np.ascontiguousarray(frame)
+                    fit = max(w / max(1, box.width()), h / max(1, box.height()))
+                    if dpr > 1.10 * fit:
+                        eff_dpr = max(1.0, fit)
+                else:
+                    display = _preview_bgr(frame, pw, ph)
+                dh, dw = display.shape[:2]
                 image = QImage(
-                    frame.data, w, h, frame.strides[0], QImage.Format.Format_BGR888
+                    display.data, dw, dh, display.strides[0], QImage.Format.Format_BGR888
                 )
-                pixmap = QPixmap.fromImage(
-                    image.scaled(
-                        box.size(),
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
+                pixmap = QPixmap.fromImage(image)
+                if eff_dpr > 1.0:
+                    pixmap.setDevicePixelRatio(eff_dpr)
                 if self.demo and i == 1 and feed.original is not None:
                     self._paint_split(pixmap, feed.original)
                 box.setPixmap(pixmap)
@@ -247,30 +298,33 @@ class MultiCamLiveDialog(QDialog):
                     recent.append((feed.seq, now))
                 rate = (len(recent) - 1) / max(0.001, now - recent[0][1])
                 speed = f"{rate:.1f} FPS" if len(recent) > 1 else "Đang đo FPS"
-                self.health[i].setText(
-                    f"{w} × {h}   ·   {speed}   ·   Khung {feed.seq}"
+                self._set_text(
+                    self.health[i],
+                    f"{w} × {h}   ·   {speed}   ·   Khung {feed.seq}",
                 )
         self._render_scan(scan, now)
 
     def _render_scan(self, scan: Scan | None, now: float):
         if scan is None:
             processing = self.status.text().startswith("Đang phân tích")
-            self.verdict.setText(
+            self._set_text(
+                self.verdict,
                 "Đang chờ kết quả sàng lọc"
                 if processing
-                else "Chưa đủ dữ liệu để đối chiếu"
+                else "Chưa đủ dữ liệu để đối chiếu",
             )
-            self.metrics.clear()
-            self.timing.clear()
+            self._set_text(self.metrics, "")
+            self._set_text(self.timing, "")
             for label in self.scores:
-                label.clear()
+                self._set_text(label, "")
             return
         result = scan.result
         for label, key in zip(self.scores, ("left", "right"), strict=True):
             side = result[key]
-            label.setText(
+            self._set_text(
+                label,
                 f"CFA/SRM  {_number(side.get('physics_score'))}    ·    "
-                f"GenConViT  {_number(side.get('ml_score'))}"
+                f"GenConViT  {_number(side.get('ml_score'))}",
             )
         verdict = result["verdict"].value
         title = strings.VERDICT_LABEL.get(verdict, verdict)
@@ -287,14 +341,16 @@ class MultiCamLiveDialog(QDialog):
                 left_label="Khung trái",
                 right_label="Khung phải",
             )
-        self.verdict.setText(title)
+        self._set_text(self.verdict, title)
         pose = result.get("pose_sync") or {}
-        self.metrics.setText(
+        self._set_text(
+            self.metrics,
             f"ArcFace  {_number(result.get('cos_id'))}    ·    "
             f"Độ lệch mắt (ΔEAR)  {_number(pose.get('ear_diff'))}    ·    "
-            f"Độ lệch miệng (ΔMAR)  {_number(pose.get('mar_diff'))}"
+            f"Độ lệch miệng (ΔMAR)  {_number(pose.get('mar_diff'))}",
         )
-        self.timing.setText(
+        self._set_text(
+            self.timing,
             f"Cặp #{scan.number}   ·   "
             + (
                 "Cùng nguồn"
@@ -302,7 +358,7 @@ class MultiCamLiveDialog(QDialog):
                 else f"Lệch {scan.gap * 1000:.0f} ms"
             )
             + "   ·   "
-            f"Phân tích {scan.duration:.2f} s   ·   Ảnh đã phân tích cách đây {now - scan.when:.1f} s"
+            f"Phân tích {scan.duration:.2f} s   ·   Ảnh đã phân tích cách đây {now - scan.when:.1f} s",
         )
 
     def done(self, result):
