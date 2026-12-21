@@ -330,6 +330,12 @@ def test_default_image_start_dir_prefers_sample_folders(
     got_synth = Path(_default_image_start_dir())
     assert got_synth.is_absolute() and got_synth == synth_dir.resolve()
 
+    comofod_dir = tmp_path / "data" / "comofod_examples"
+    comofod_dir.mkdir(parents=True)
+    (comofod_dir / "028_F.png").write_bytes(b"png")
+    got_comofod = Path(_default_image_start_dir())
+    assert got_comofod.is_absolute() and got_comofod == comofod_dir.resolve()
+
     custom_dir = tmp_path / "custom_imgs"
     custom_dir.mkdir()
     current = custom_dir / "test.jpg"

@@ -73,8 +73,11 @@ def _default_image_start_dir(current_path: Path | None = None) -> str:
 
     root = data_root()
     candidates = (
+        root / "comofod_examples",
         root / "synth_eval",
         root / "deepfake_test_pack" / "fake",
+        root / "coc_samples" / "fake",
+        root / "fau_samples",
         root / "modelforge_audit_holdout_fixed",
         root / "demo_output" / "sources",
         root / "demo_samples",

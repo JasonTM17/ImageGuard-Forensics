@@ -230,6 +230,34 @@ def _discover_local_sample_entries() -> list[SampleImageEntry]:
                 )
             )
 
+    # 0b. Ảnh Copy-Move thực tế FAU (nếu đã trích vào data/fau_samples).
+    for p in _iter_images(root / "fau_samples"):
+        candidates.append(
+            SampleImageEntry(
+                label=f"FAU Copy-Move ({p.stem})",
+                path=p,
+                methods=tuple(DEMO_COPYMOVE_METHODS),
+                category="copymove",
+                group_note="data/fau_samples",
+            )
+        )
+
+    # 0c. Ảnh Caught-on-Camera (CoC) Deepfake chụp lại màn hình (nếu có).
+    for sub, prefix, cat in (
+        ("fake", "CoC Deepfake", "deepfake"),
+        ("real", "CoC Thật", "original"),
+    ):
+        for p in _iter_images(root / "coc_samples" / sub):
+            candidates.append(
+                SampleImageEntry(
+                    label=f"{prefix} ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_DEEPFAKE_METHODS),
+                    category=cat,
+                    group_note=f"data/coc_samples/{sub}",
+                )
+            )
+
     # 1. Bộ Deepfake thật SDFVD (tất cả khung giả + khung thật, sắp theo số thứ tự).
     for sub, prefix, cat in (
         ("fake", "Deepfake SDFVD", "deepfake"),
