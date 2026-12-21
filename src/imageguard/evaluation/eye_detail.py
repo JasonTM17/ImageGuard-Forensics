@@ -130,3 +130,90 @@ def transfer_eye_detail(
         "eye_detail": float(strength),
         "eye_mask_px": int((m_full > 0.05).sum()),
     }
+
+
+def prepare_donor_eye_detail(
+    source_bgr: np.ndarray | None,
+    template_pts: np.ndarray | None = None,
+    size: int = CROP,
+    *,
+    sigma: float = 2.1,
+) -> np.ndarray | None:
+    """Precompute weighted high-pass iris/lash detail map once per donor image.
+
+    Returns a ``float32`` array of shape ``(size, size)`` ready for fast
+    per-frame addition inside ``apply_donor_eye_detail_crop``, or ``None`` if
+    no valid face is available or the donor image is too small.
+    """
+    if (
+        source_bgr is None
+        or not isinstance(source_bgr, np.ndarray)
+        or source_bgr.ndim != 3
+        or source_bgr.shape[2] != 3
+        or min(source_bgr.shape[:2]) < 64
+        or size < 64
+    ):
+        return None
+    if (
+        detect_primary_face_details is _ORIG_DETECT_PRIMARY
+        and _yunet_err() is not None
+    ):
+        return None
+    det = _detect_face(source_bgr)
+    if det is None:
+        return None
+    tpl = (
+        np.asarray(template_pts, dtype=np.float32)
+        if template_pts is not None
+        else (ARC128_DST * (float(size) / 128.0)).astype(np.float32)
+    )
+    crop, _ = _align_face(source_bgr, det[2], tpl, size)
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    hp = gray - cv2.GaussianBlur(gray, (0, 0), float(sigma))
+    # Soft-clamp prevents harsh double-rim halos when transferring sharp lashes.
+    hp = 12.0 * np.tanh(hp / 12.0)
+
+    mask = np.zeros((size, size), np.uint8)
+    rx = max(4, round(size * 0.072))
+    ry = max(3, round(size * 0.038))
+    for pt in (tpl[0], tpl[1]):
+        cv2.ellipse(
+            mask,
+            (round(float(pt[0])), round(float(pt[1]))),
+            (rx, ry),
+            0,
+            0,
+            360,
+            255,
+            -1,
+        )
+    soft = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), max(1.0, size * 0.011))
+    weighted = (hp * soft).astype(np.float32)
+    if float(np.max(np.abs(weighted))) < 0.25:
+        return None
+    return np.ascontiguousarray(weighted)
+
+
+def apply_donor_eye_detail_crop(
+    face_bgr: np.ndarray,
+    weighted_hp: np.ndarray | None,
+    *,
+    strength: float = 0.48,
+) -> np.ndarray:
+    """Add precomputed donor iris/lash detail onto an aligned swap crop (<0.12 ms)."""
+    if (
+        weighted_hp is None
+        or strength <= 0.0
+        or face_bgr.ndim != 3
+        or face_bgr.shape[:2] != weighted_hp.shape[:2]
+    ):
+        return face_bgr
+    ys = np.flatnonzero(np.max(np.abs(weighted_hp), axis=1) > 0.02)
+    if ys.size == 0:
+        return face_bgr
+    y0, y1 = int(ys[0]), int(ys[-1]) + 1
+    out = face_bgr.copy()
+    band = out[y0:y1].astype(np.float32)
+    band += weighted_hp[y0:y1, :, None] * float(strength)
+    out[y0:y1] = np.clip(np.rint(band), 0, 255).astype(np.uint8)
+    return out

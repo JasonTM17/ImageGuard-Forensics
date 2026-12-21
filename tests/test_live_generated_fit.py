@@ -14,6 +14,7 @@ from imageguard.evaluation.face_mesh import (
     OUTER_LIP_CONTOUR,
     _view_from_face_transform,
     generated_face_offsets,
+    generated_face_offsets_status,
     mesh_anchors,
 )
 from imageguard.evaluation.tracker_compositor import (
@@ -23,6 +24,43 @@ from imageguard.evaluation.tracker_compositor import (
     _feather_mask,
     live_motion_reference,
 )
+
+
+def test_aligned_generated_mesh_gets_zero_fit_offsets_for_live_v2() -> None:
+    from imageguard.evaluation import realtime_swap
+    from tests.test_zero_cutout_organ_sync import _synth_pts478
+
+    mesh = _synth_pts478()
+    offsets, reason = generated_face_offsets_status((256, 256), mesh, mesh)
+    assert offsets is None and reason == "aligned"
+    assert generated_face_offsets((256, 256), mesh, mesh) is None
+    fitted = realtime_swap._fit_crop_offsets((256, 256), mesh, mesh)
+    assert fitted is not None and fitted.shape == (256, 256, 2)
+    assert fitted.dtype == np.float32 and not np.any(fitted)
+
+    rejected, reason = generated_face_offsets_status((256, 256), mesh + (40, 0), mesh)
+    assert rejected is None and reason != "aligned"
+    assert realtime_swap._fit_crop_offsets((256, 256), mesh + (40, 0), mesh) is None
+
+
+def test_surface_raster_clipped_non_square_box_and_front_depth():
+    # At x=0, the leftmost two columns of this 8 by 4 triangle are off screen.
+    outer = np.float32([[-2, 3, 4], [-2, 7, 8], [6, 3, 12]])
+    near = np.float32([[1, 3, 1], [1, 4, 2], [3, 3, 3]])
+    # Include a back face, an empty box and a degenerate triangle.
+    triangles = np.stack((outer, near, near[::-1], outer - [20, 0, 0], near[[0, 1, 1]])).astype(np.float32)
+    pixels, faces, weights, depth = face_surface._raster(triangles)
+    y, x = np.indices(depth.shape)
+    visible = (y >= 3) & (x + 2 * (y - 3) <= 6)
+    front = (y >= 3) & (x >= 1) & (x + 2 * (y - 3) <= 3)
+    expected = np.where(visible, x + y + 3, np.inf)
+    expected[front] = (x + y - 3)[front]
+    np.testing.assert_array_equal(depth, expected)
+    np.testing.assert_array_equal(np.sort(pixels), np.flatnonzero(visible))
+    np.testing.assert_array_equal(faces, front.ravel()[pixels])
+    projected = np.einsum("ijk,ij->ik", triangles[faces], weights)
+    np.testing.assert_array_equal(projected[:, :2], np.column_stack((x.ravel()[pixels], y.ravel()[pixels])))
+    np.testing.assert_array_equal(projected[:, 2], expected.ravel()[pixels])
 
 
 @pytest.mark.parametrize("move", [-4.0, 4.0])
@@ -120,6 +158,218 @@ def _expression_mesh(left_aperture: float = 7.0) -> np.ndarray:
         )
         mesh[IRIS_CENTERS[index]] = (center, 90)
     return mesh
+
+
+@pytest.mark.parametrize("stage", ["generated", "motion"])
+@pytest.mark.parametrize(("before", "after"), [(7.0, 0.5), (0.5, 7.0)])
+def test_lid_pair_keeps_orientation_and_follows_a_wink(stage, before, after):
+    from types import SimpleNamespace
+
+    from imageguard.evaluation.tracker_compositor import LIVE_MOTION_SIZE
+
+    source, target = _expression_mesh(before), _expression_mesh(after)
+    target[list(EYE_CONTOURS[0]), 1] += 3
+    originals = source.copy(), target.copy()
+    if stage == "generated":
+        field = generated_face_offsets((256, 256), source, target)
+    else:
+        scale = LIVE_MOTION_SIZE / 256
+        bias = (scale - 1) / 2
+        matrix = np.float32([[scale, 0, bias], [0, scale, bias]])
+        patch = SimpleNamespace(mesh_crop=source, face_rgb=np.zeros((256, 256, 3), np.uint8))
+        field = FaceTrackerCompositor._mesh_motion(patch, target, matrix, True)
+    assert field is not None
+    scale = len(field) / 256
+    eye = field[round(78 * scale):round(108 * scale), round(74 * scale):round(106 * scale)]
+    # The old warp could move a pupil by more than 14 pixels for a 3-pixel shift.
+    assert np.max(np.abs(eye)) < 6 * scale
+    assert -4.5 < float(field[round(93 * scale), round(90 * scale), 1]) / scale < -1.5
+    assert np.linalg.norm(field[round(90 * scale), round(166 * scale)]) < scale
+    dx, dy = np.diff(eye, axis=1), np.diff(eye, axis=0)
+    for a in (dx[1:], dx[:-1]):
+        for b in (dy[:, 1:], dy[:, :-1]):
+            assert np.all((a[..., 0] + 1) * (b[..., 1] + 1) > a[..., 1] * b[..., 0])
+    np.testing.assert_array_equal(source, originals[0])
+    np.testing.assert_array_equal(target, originals[1])
+
+
+@pytest.mark.parametrize(("side", "nodes"), [(128, 22), (256, 43)])
+def test_v2_tps_reuses_only_cubic_weights(monkeypatch, side, nodes):
+    from imageguard.evaluation import neural_swap as ns
+
+    monkeypatch.setattr(ns, "TPS_GRID", ns.TpsGridConfig(shared_axes=True))
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v2")
+    original = cv2.warpAffine
+    calls = []
+
+    def track(image, matrix, size, **kwargs):
+        calls.append(size)
+        return original(image, matrix, size, **kwargs)
+
+    monkeypatch.setattr(cv2, "warpAffine", track)
+    rng = np.random.default_rng(3621)
+    transform = np.eye(2, 3, dtype=np.float32) * ((nodes - 1) / (side - 1))
+    retained = []
+    for _ in range(6):
+        # Different strided X/Y fields must use the same weights but no old data.
+        field = rng.uniform(-0.055 * side, 0.055 * side, (nodes, nodes, 2)).astype(np.float32)
+        offsets = field[..., 0], field[..., 1]
+        ref = original(
+            field, transform, (side, side), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        got = ns._expand_tps_offsets(offsets, (side, side), cv2.INTER_CUBIC)
+        assert got.dtype == np.float32 and got.flags.c_contiguous
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-5)
+        np.testing.assert_array_equal(got[::side - 1, ::side - 1], field[::nodes - 1, ::nodes - 1])
+        assert all(not np.shares_memory(prior, got) for prior in retained)
+        retained.append(got)
+    assert (side, side) not in calls and len(calls) <= 1
+
+
+@pytest.mark.parametrize(("pipeline", "shared", "side", "nodes", "mode", "invalid"), [
+    ("v1", True, 256, 43, cv2.INTER_CUBIC, False),
+    ("v2", False, 256, 43, cv2.INTER_CUBIC, False),
+    ("v2", True, 128, 33, cv2.INTER_LINEAR, False),
+    ("v2", True, 256, 42, cv2.INTER_CUBIC, False),
+    ("v2", True, 256, 43, cv2.INTER_CUBIC, True),
+])
+def test_live_tps_reference_fallback(monkeypatch, pipeline, shared, side, nodes, mode, invalid):
+    from imageguard.evaluation import neural_swap as ns
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", pipeline)
+    monkeypatch.setattr(ns, "TPS_GRID", ns.TpsGridConfig(shared_axes=shared))
+    field = np.random.default_rng(41).standard_normal((nodes, nodes, 2)).astype(np.float32)
+    if invalid:
+        field[5, 9, 0] = np.nan
+    transform = np.eye(2, 3, dtype=np.float32) * ((nodes - 1) / (side - 1))
+    expected = cv2.warpAffine(
+        field, transform, (side, side), flags=mode | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    actual = ns._expand_tps_offsets(cv2.split(field), (side, side), mode)
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("stage", ["generated", "motion"])
+def test_live_tps_nodes_keep_their_pixel_coordinates(monkeypatch, stage):
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import neural_swap, tracker_compositor
+
+    def ramp(shape, *args, grid_step, **kwargs):
+        # The solver evaluates the displacement at both endpoints, inclusive.
+        h, w = shape
+        x = np.linspace(0, w - 1, w // grid_step + 1, dtype=np.float32)
+        y = np.linspace(0, h - 1, h // grid_step + 1, dtype=np.float32)
+        return np.meshgrid(x * 0.05, y * -0.04)
+
+    source, target = _expression_mesh(), _expression_mesh()
+    target[1, 0] += 3
+    if stage == "generated":
+        monkeypatch.setattr(neural_swap, "_tps_crop_offsets", ramp)
+        field = generated_face_offsets((221, 256), source, target)
+    else:
+        monkeypatch.setattr(tracker_compositor, "_tps_crop_offsets", ramp)
+        scale = tracker_compositor.LIVE_MOTION_SIZE / 256
+        bias = (scale - 1) / 2
+        matrix = np.float32([[scale, 0, bias], [0, scale, bias]])
+        patch = SimpleNamespace(mesh_crop=source, face_rgb=np.zeros((256, 256, 3), np.uint8))
+        field = FaceTrackerCompositor._mesh_motion(patch, target, matrix, True)
+    assert field is not None
+    h, w = field.shape[:2]
+    # Skip the cubic filter's one-sided support near borders, check both axes.
+    x, y = np.meshgrid(np.arange(10, w - 10), np.arange(10, h - 10))
+    expected = np.stack((x * 0.05, y * -0.04), axis=2)
+    np.testing.assert_allclose(field[10:-10, 10:-10], expected, atol=0.021)
+    np.testing.assert_allclose(field[0, 0], 0, atol=1e-6)
+    np.testing.assert_allclose(field[-1, -1], [(w - 1) * 0.05, (h - 1) * -0.04], atol=1e-6)
+
+
+@pytest.mark.parametrize("stage", ["generated", "motion"])
+def test_rejected_lid_pair_does_not_pull_the_valid_landmark(monkeypatch, stage):
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import neural_swap, tracker_compositor
+
+    source = _expression_mesh(0.5)
+    target = source.copy()
+    target[160, 1] -= 50
+    target[1, 1] += 2  # Keep a valid independent reason to fit the spline.
+    observed = []
+
+    def record(shape, src, dst, **kwargs):
+        observed.append((src, dst))
+
+    scale = 1.0
+    if stage == "generated":
+        monkeypatch.setattr(neural_swap, "_tps_crop_offsets", record)
+        generated_face_offsets((256, 256), source, target)
+    else:
+        monkeypatch.setattr(tracker_compositor, "_tps_crop_offsets", record)
+        scale = tracker_compositor.LIVE_MOTION_SIZE / 256
+        bias = (scale - 1) / 2
+        matrix = np.float32([[scale, 0, bias], [0, scale, bias]])
+        patch = SimpleNamespace(mesh_crop=source, face_rgb=np.zeros((256, 256, 3), np.uint8))
+        FaceTrackerCompositor._mesh_motion(patch, target, matrix, True)
+    assert len(observed) == 1
+    src, dst = observed[0]
+    partner = (target[144] + 0.5) * scale - 0.5
+    hit = np.linalg.norm(dst - partner, axis=1) < 0.001
+    assert hit.sum() == 1
+    np.testing.assert_allclose(src[hit], dst[hit], atol=0.001)
+
+
+def test_v2_preserves_orientation_during_simultaneous_blink_and_lip_closure():
+    from imageguard.evaluation.facefit_3d_metrics import jacobian_fold_count
+
+    source, target = _expression_mesh(), _expression_mesh(0.5)
+    source[[13, 14, 0, 17], 1] = (153, 175, 148, 180)
+    target[[13, 14, 0, 17], 1] = (163.5, 164.5, 160, 168)
+    field = generated_face_offsets((256, 256), source, target)
+    assert field is not None
+    before = field.copy()
+    camera = np.full((256, 256, 3), 90, np.uint8)
+    comp = FaceTrackerCompositor(fade_seconds=0.0, coherent_3d_mode=True)
+    mat = np.eye(2, 3, dtype=np.float32)
+    comp.update(
+        camera, mesh_anchors(source), face_crop=camera, crop_mat=mat,
+        crop_mask=np.ones((256, 256), np.float32), motion_ref=live_motion_reference(camera),
+        crop_fit_offsets=field, mesh_landmarks=source, generated_mesh=source,
+    )
+    y, x = np.indices(camera.shape[:2], np.float32)
+    placed = comp._patched.fit_offsets
+    assert placed is not None and np.max(np.abs(placed)) > 1
+    assert jacobian_fold_count(x + placed[..., 0], y + placed[..., 1]) == 0
+    np.testing.assert_array_equal(field, before)
+    motion = comp._live_motion_maps(camera, comp._patched, mat, mat, (256, 256), target, True)
+    assert motion is not None
+    assert jacobian_fold_count(*motion, (x > 25) & (x < 230) & (y > 25) & (y < 230)) == 0
+
+
+def test_subpixel_mesh_noise_skips_spline_but_blink_does_not(monkeypatch):
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import tracker_compositor as tc
+
+    mesh = _expression_mesh()
+    patch = SimpleNamespace(mesh_crop=mesh, face_rgb=np.zeros((256, 256, 3), np.uint8))
+    to_grid = np.float32([[0.5, 0, -0.25], [0, 0.5, -0.25]])
+    calls = []
+    solve = tc._tps_crop_offsets
+
+    def record(*args, **kwargs):
+        calls.append(True)
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(tc, "_tps_crop_offsets", record)
+    jitter = mesh + np.float32([0.17, -0.22])
+    offsets = FaceTrackerCompositor._mesh_motion(patch, jitter, to_grid, True)
+    assert offsets is not None and not np.any(offsets)
+    assert not calls
+    blink = _expression_mesh(left_aperture=1.0)
+    moved = FaceTrackerCompositor._mesh_motion(patch, blink, to_grid, True)
+    assert calls and moved is not None and np.any(moved)
 
 
 def test_generated_fit_tracks_iris_and_brow_even_if_five_anchors_are_unchanged() -> None:
@@ -284,6 +534,99 @@ def test_live_brow_is_stable_across_generated_texture_refreshes() -> None:
         np.testing.assert_array_equal(result[current_brow], camera[current_brow])
         np.testing.assert_array_equal(result[90, 90], texture[90, 90])
         np.testing.assert_array_equal(result[110, 85], texture[110, 85])
+
+
+@pytest.mark.parametrize(("coherent", "frame_sync"), [(False, False), (True, False), (True, True)])
+def test_full_face_brow_jitter_preserves_lift_and_resets(monkeypatch, coherent, frame_sync) -> None:
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import tracker_compositor
+
+    now = 1.0
+    monkeypatch.setattr(tracker_compositor, "time", SimpleNamespace(perf_counter=lambda: now))
+    comp = FaceTrackerCompositor(
+        fade_seconds=0.0, smooth=True, full_face=True, coherent_3d_mode=coherent,
+    )
+    camera = np.full((256, 256, 3), 160, np.uint8)
+    view = (0.0, 0.0, 1.0) if coherent else None
+    depth = np.zeros(478, np.float32) if coherent else None
+
+    def render(offset=0, lift=0, current=True, hidden=False, reuse=False, slide=0):
+        nonlocal now
+        now += 1 / 30
+        mesh = _expression_mesh()
+        texture = camera.copy()
+        for side, x in enumerate((90, 166)):
+            y = 68 if side else 68 - lift
+            cols = np.arange(x - 20, x + 21, 10)
+            mesh[list(BROW_CONTOURS[side])] = np.column_stack((
+                np.r_[cols, cols[::-1]], np.repeat([y + 3, y - 3], 5),
+            ))
+            row = y if side else y + offset
+            texture[row - 1:row + 2, x - 16:x + 17] = 30
+            texture[80:82, x - 18:x + 19] = 55
+        generated = mesh.copy()
+        # Zero entries in this sparse fixture stand for missing vertices.
+        mesh[mesh[:, 0] != 0, 0] += slide
+        crop_mat = np.eye(2, 3, dtype=np.float32)
+        crop_mat[0, 2] = -slide
+        anchors = mesh_anchors(mesh)
+        mask = np.ones(camera.shape[:2], np.float32)
+        if hidden:
+            mask[58:78, 62:118] = 0
+        if not reuse:
+            comp.update(
+                camera, anchors, face_crop=texture, crop_mat=crop_mat,
+                crop_mask=mask, mesh_landmarks=mesh, mesh_view=view, mesh_depth=depth,
+                crop_fit_offsets=np.zeros((*camera.shape[:2], 2), np.float32), generated_mesh=generated,
+            )
+        out, state = comp.composite(
+            camera, anchors, mesh_landmarks=mesh, mesh_current=current,
+            mesh_view=view, mesh_depth=depth, frame_sync=frame_sync and not reuse,
+        )
+        assert state == "pasted"
+        assert bool(comp.last_decision.get("frame_sync_direct")) == (frame_sync and current and not reuse)
+        return out
+
+    def stroke(out):
+        ink = np.maximum(155.0 - out[55:77, 82:99, 1], 0).mean(axis=1)
+        assert ink.max() > 100  # A real generated stroke remains visible.
+        return np.average(np.arange(55, 77), weights=ink)
+
+    first = render()
+    # A 10 Hz generator can serve three 30 Hz camera frames. The same
+    # texture must not walk towards a slipped stroke on each new pose.
+    render(1)
+    render(reuse=True)
+    held = render(reuse=True)
+    assert abs(stroke(held) - stroke(first)) < 0.25
+    np.testing.assert_array_equal(held[77:98], first[77:98])
+    np.testing.assert_array_equal(held[56:75, 145:187], first[56:75, 145:187])
+    for offset in (1, -1, 1, -1):
+        out = render(offset)
+        assert abs(stroke(out) - stroke(first)) < 0.45
+        np.testing.assert_array_equal(out[77:98], first[77:98])
+        np.testing.assert_array_equal(out[56:75, 145:187], first[56:75, 145:187])
+    assert stroke(render(lift=6)) == pytest.approx(62, abs=0.4)
+    render(current=False)
+    assert stroke(render(1)) == pytest.approx(69, abs=0.1)
+    now += 0.6
+    assert stroke(render()) == pytest.approx(68, abs=0.1)
+    comp.reset()
+    assert stroke(render(-1)) == pytest.approx(67, abs=0.1)
+    render(hidden=True)
+    assert stroke(render()) == pytest.approx(68, abs=0.1)
+    # A real lift must release the residual even with a simultaneous texture slip.
+    assert stroke(render(offset=1, lift=6)) == pytest.approx(63, abs=0.1)
+
+    # A single quiet observation after a turn is not a stationary sequence.
+    # Keep the normal moving response for the turn and the first repeat.
+    comp.reset()
+    render(slide=8)
+    turned = stroke(render(offset=1))
+    repeated = stroke(render(reuse=True))
+    assert 68.09 < turned < 68.22
+    assert 68.22 < repeated < 68.34
 
 
 def test_brow_overlapping_the_eyelid_does_not_cover_the_eye() -> None:
@@ -698,6 +1041,39 @@ def test_generated_offsets_compose_with_preview_motion_and_leave_camera_rim(monk
     np.testing.assert_array_equal(out[53, 43], (0, 0, 250))
     np.testing.assert_array_equal(out[53, 39], (35, 35, 35))
     assert out[20, 28, 1] > 210
+
+
+@pytest.mark.parametrize(("with_fit", "spike"), [(True, 3.0), (False, 3.0), (True, 1.5)])
+def test_v2_checks_final_composed_grid_before_reading_face_pixels(monkeypatch, with_fit, spike) -> None:
+    from imageguard.evaluation.facefit_3d_metrics import jacobian_fold_count
+
+    anchors = np.array(((30, 25), (63, 25), (46, 45), (34, 63), (59, 63)), np.float32)
+    face = np.full((96, 96, 3), 90, np.uint8)
+    camera = np.full_like(face, 50)
+    comp = FaceTrackerCompositor(fade_seconds=0.0, coherent_3d_mode=True)
+    offsets = np.zeros((96, 96, 2), np.float32)
+    offsets[..., 0] = 2
+    comp.update(camera, anchors, face_crop=face, crop_mat=np.eye(2, 3, dtype=np.float32),
+                crop_mask=np.ones((96, 96), np.float32), motion_ref=np.zeros((128, 128), np.uint8),
+                crop_fit_offsets=offsets if with_fit else None)
+    y, x = np.indices((96, 96), dtype=np.float32)
+    x[43:46, 47] += spike
+    monkeypatch.setattr(comp, "_live_motion_maps", lambda *_args: (x, y))
+    actual = []
+    remap = cv2.remap
+
+    def observe(image, uv, second, method, *args, **kwargs):
+        if method == cv2.INTER_CUBIC and image.ndim == 3 and image.shape[2] == 3:
+            actual.append(uv.copy() if second is None else cv2.merge((uv, second)))
+        return remap(image, uv, second, method, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "remap", observe)
+    _, state = comp.composite(camera, anchors)
+    assert state == "pasted" and len(actual) == 1
+    uv = actual[0]
+    assert jacobian_fold_count(uv[..., 0], uv[..., 1]) == 0
+    assert np.min(np.diff(uv[..., 0], axis=1)) > 0
+    np.testing.assert_allclose(uv[25, 30], (32 if with_fit else 30, 25), atol=0.01)
 
 
 def test_fitted_crop_renders_only_visible_alpha_without_clipping_feather(monkeypatch) -> None:

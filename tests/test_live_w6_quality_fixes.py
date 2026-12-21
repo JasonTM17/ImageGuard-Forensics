@@ -164,6 +164,49 @@ def test_live_preview_downscales_before_hud_with_cv2_fast_path(monkeypatch) -> N
     assert not np.array_equal(hud, fitted)
 
 
+def test_hud_cache_size_does_not_follow_blank_panel_width():
+    from imageguard.ui.widgets.camera_utils import _hud_text_overlay
+
+    def storage(width):
+        payload = _hud_text_overlay("CUDA", "", width, 33)
+        assert payload is not None
+        return sum(v.nbytes for v in payload if isinstance(v, np.ndarray))
+
+    assert 0 < storage(1920) == storage(320)
+
+
+@pytest.mark.parametrize(("height", "width"), [(5, 8), (34, 53), (95, 1280)])
+def test_cached_hud_matches_full_rgba_and_preserves_capture(height, width):
+    from PIL import Image, ImageDraw
+
+    from imageguard.ui.widgets import camera_utils as camera
+
+    status, warning = "CUDA · 25 FPS", "Vùng sáng cao"
+    bar_h = min(height, 55)
+    rgba = Image.new("RGBA", (width, bar_h))
+    draw = ImageDraw.Draw(rgba)
+    draw.text((10, 6), status, font=camera._hud_font(), fill=(248, 250, 252, 255))
+    draw.text((10, 28), warning, font=camera._hud_font(), fill=(253, 224, 71, 255))
+    pixels = np.asarray(rgba)
+    alpha = pixels[..., 3:4].astype(np.float32) * (1.0 / 255.0)
+    text = pixels[..., 2::-1].astype(np.float32)
+    rng = np.random.default_rng(647)
+    for copy in (True, False):
+        frame = rng.integers(0, 256, (height, width + 5, 3), dtype=np.uint8)[:, :width]
+        original = frame.copy()
+        expected = frame.copy()
+        bar = expected[:bar_h]
+        tint = np.full_like(bar, (15, 23, 42))
+        cv2.addWeighted(tint, 0.62, bar, 0.38, 0.0, dst=bar)
+        blended = bar.astype(np.float32) * (1.0 - alpha) + text * alpha
+        bar[:] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
+        out = camera.draw_live_hud(frame, status_line=status, warning_line=warning, copy=copy)
+        assert (out is frame) is not copy
+        np.testing.assert_array_equal(out, expected)
+        if copy:
+            np.testing.assert_array_equal(frame, original)
+
+
 def test_live_inference_tolerates_short_detector_lag(qtbot, tmp_path, monkeypatch) -> None:
     """Detector trễ 2–3 khung vẫn phải chạy inference để texture không chết cứng."""
     pytest.importorskip("PySide6")
@@ -212,6 +255,7 @@ def test_live_3d_wait_does_not_flash_raw_after_first_texture(qtbot, tmp_path, mo
     pytest.importorskip("PySide6")
     import time
 
+    from imageguard.evaluation.tracker_compositor import live_motion_reference
     from imageguard.ui.app import build_services
     from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
 
@@ -229,12 +273,13 @@ def test_live_3d_wait_does_not_flash_raw_after_first_texture(qtbot, tmp_path, mo
     class Compositor:
         def __init__(self) -> None:
             self.last_decision: dict = {}
+            self.updates = 0
 
         def update(self, *_args, **_kwargs):
-            pass
+            self.updates += 1
 
         def composite(self, _image, _points, **_kwargs):
-            self.last_decision = {"fit_3d": False, "reason": "pasted"}
+            self.last_decision = {"fit_3d": bool(_kwargs.get("mesh_current")), "reason": "pasted"}
             return swapped, "pasted"
 
     comp = Compositor()
@@ -252,6 +297,24 @@ def test_live_3d_wait_does_not_flash_raw_after_first_texture(qtbot, tmp_path, mo
     try:
         shown, info = dlg._compose_live_frame(comp, generation, frame, None, None, False, 12)
         assert not shown[2] and info["reason"] == "waiting_3d"
+        # A ready flag and two unfitted crops cannot certify a first 3D paste.
+        dlg._live_swap_fresh = True
+        waiting, _ = dlg._compose_live_frame(comp, generation, frame, None, None, False, 13)
+        assert not waiting[2] and comp.updates == 0
+        # Establish the actual fitted texture whose continuity we test below.
+        crop = swapped[:, :120].copy()
+        view = (0.0, 0.0, 1.0)
+        dlg._live_neural_meta = {
+            "source_seq": 16, "inference_finished_at": time.perf_counter(),
+            "mesh_landmarks": mesh, "mesh_depth": depth, "mesh_view": view,
+            "face_crop": crop, "crop_mat": np.eye(2, 3, dtype=np.float32),
+            "crop_mask": np.ones(crop.shape[:2], np.float32), "generated_mesh": mesh,
+            "crop_fit_offsets": np.zeros((*crop.shape[:2], 2), np.float32),
+            "motion_ref": live_motion_reference(crop), "alignment_method": "3d_metric",
+        }
+        dlg._live_swap_fresh = True
+        first, fit = dlg._compose_live_frame(comp, generation, frame, None, mesh, True, 16, view, depth)
+        assert first[2] and fit["fit_3d"] and comp.updates == 1
         dlg._live_neural_meta = {
             "source_seq": 18, "inference_finished_at": time.perf_counter(),
             "mesh_landmarks": mesh, "mesh_depth": depth,
@@ -259,5 +322,6 @@ def test_live_3d_wait_does_not_flash_raw_after_first_texture(qtbot, tmp_path, mo
         dlg._live_swap_fresh = True
         shown2, info2 = dlg._compose_live_frame(comp, generation, frame, None, None, False, 19)
         assert shown2[2] is True and shown2[0] is swapped, info2
+        assert not info2["fit_3d"] and info2["seq_gap"] == 3 and comp.updates == 1
     finally:
         dlg.close()

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import cv2
@@ -8,11 +9,53 @@ import pytest
 from tools.benchmark import (
     ReplayCapture,
     RunObserver,
+    decode_clip,
     face_view_gray,
     flex_jitter,
     weighted_error,
 )
 from tools.debug_overlay import Observation, TraceRecorder, render_panel
+
+
+@pytest.mark.parametrize("available", [1, 5])
+def test_decode_clip_counts_frames_even_if_seek_silently_jumps(monkeypatch, available):
+    class Capture:
+        pos = 0
+        released = False
+
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            assert prop == cv2.CAP_PROP_FPS
+            return 30
+
+        def set(self, prop, target):
+            # A compressed stream may jump to a different keyframe and still report success.
+            self.pos = 0
+            return True
+
+        def grab(self):
+            self.pos += 1
+            return self.pos <= available
+
+        def read(self):
+            return self.grab(), np.full((2, 2, 3), self.pos - 1, np.uint8)
+
+        def release(self):
+            self.released = True
+
+    capture = Capture()
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _: capture)
+    case = {"first": 3, "count": 2}
+    if available < 3:
+        with pytest.raises(ValueError, match="frame 1 "):
+            decode_clip(Path("sample.avi"), case, 2, 2)
+    else:
+        frames, fps, timings = decode_clip(Path("sample.avi"), case, 2, 2)
+        assert [frame[0, 0, 0] for frame in frames] == [3, 4]
+        assert fps == 30 and len(timings) == 2
+    assert capture.released
 
 
 def test_static_jitter_reports_each_coordinate_and_handles_empty_data() -> None:
@@ -221,6 +264,24 @@ def test_trace_expands_only_render_space_masks_on_a_closeup(tmp_path) -> None:
             np.testing.assert_array_equal(stored[key], np.rint(native * 255).astype(np.uint8))
 
 
+@pytest.mark.parametrize("generation,seq,expected", [(1, 7, "no_mesh"), (1, 8, None), (0, 7, None)])
+def test_mesh_status_reason_belongs_to_the_observed_capture(generation, seq, expected):
+    cap = ReplayCapture([np.zeros((4, 4, 3), np.uint8)], fps=30)
+    cap.start_recording(0)
+    _, raw = cap.read()
+    probe = RunObserver(cap, 1)
+    dlg = SimpleNamespace(
+        _live_open_gen=1, _det_worker_stats={"generation": generation, "seq": 7, "ms": 2.3, "mesh_status": "no_mesh"},
+        _publish_live_detection=lambda *_: None, _compose_live_frame=None,
+        _present_live_frame_impl=None, _live_model_process=SimpleNamespace(swap=None),
+    )
+    probe.attach(dlg)
+    dlg._publish_live_detection(1, seq, raw, None, None)
+    assert probe.detections[0]["mesh_status"] == expected
+    assert probe.detections[0]["ms"] == (2.3 if expected else None)
+    cap.release()
+
+
 def test_held_refinement_clears_old_fit_points_and_keeps_actual_mesh_status() -> None:
     frame = np.zeros((40, 60, 3), np.uint8)
     cap = ReplayCapture([frame], fps=30)
@@ -244,6 +305,92 @@ def test_held_refinement_clears_old_fit_points_and_keeps_actual_mesh_status() ->
     assert cap.mark(raw).exact_mesh
     assert cap.mark(raw).fit_points is None
     cap.release()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("closed_early", [False, True])
+def test_replay_cleanup_waits_only_for_private_model(shared, closed_early):
+    from tools.benchmark import _replay_session
+
+    steps = []
+    model = SimpleNamespace(close=lambda *, wait: steps.append(("model", wait)))
+
+    def stop():
+        steps.append("stopped")
+        if not shared:
+            dlg._live_model_process = SimpleNamespace(close=lambda **_: pytest.fail("replacement"))
+
+    def close():
+        steps.append("closed")
+        # The dialog clears its borrowed flag as it returns the shared model.
+        dlg._live_model_shared = False
+
+    dlg = SimpleNamespace(
+        _live_model_shared=shared, _live_model_process=model,
+        stop_live_preview=stop, close=close,
+    )
+    cap = SimpleNamespace(release=lambda: steps.append("released"))
+    app = SimpleNamespace(processEvents=lambda: steps.append("events"))
+    with _replay_session(dlg, cap, app):
+        if closed_early:
+            dlg.close()
+    expected = ["stopped", "closed", "released", "events"]
+    if closed_early:
+        expected.insert(0, "closed")
+    assert steps == (expected if shared else [*expected, ("model", True)])
+
+
+def test_detector_timings_ignore_inactive_stages_and_stale_captures():
+    cap = ReplayCapture([np.zeros((2, 2, 3), np.uint8)] * 3, fps=30)
+    cap.start_recording(0)
+    frames = [cap.read()[1] for _ in range(3)]
+    cap.release()
+    dlg = SimpleNamespace(
+        _live_open_gen=1, _publish_live_detection=lambda *_: None, _compose_live_frame=None,
+        _present_live_frame_impl=None, _live_model_process=SimpleNamespace(swap=None),
+    )
+    probe = RunObserver(cap, 1)
+    probe.attach(dlg)
+    for frame, seq, timings in zip(frames, (7, 8, 9), ((8, 0, 11), (0, 2, 12), (9, 3, 13)), strict=True):
+        yunet, flow, mesh = timings
+        dlg._det_worker_stats = {
+            "generation": 1, "seq": min(seq, 8), "ms": yunet + flow + mesh,
+            "yunet_ms": yunet, "flow_ms": flow, "mesh_ms": mesh,
+        }
+        dlg._publish_live_detection(1, seq, frame, None, None)
+    assert probe.stages["detect"] == [19, 14]
+    assert probe.stages["detect_yunet"] == [8]
+    assert probe.stages["detect_flow"] == [2]
+    assert probe.stages["detect_mesh"] == [11, 12]
+
+
+def test_model_stages_keep_overlapping_fit_times_and_skip_missing_observations():
+    cap = ReplayCapture([np.zeros((2, 2, 3), np.uint8)] * 2, fps=30)
+    _, warmup = cap.read()
+    cap.start_recording(0)
+    _, current = cap.read()
+    _, missing = cap.read()
+    cap.release()
+    timings = {
+        "generated_fit_ms": 15.5, "fit_wait_ms": 0.0,
+        "organ_sync_ms": 2.6, "surface_fit_ms": 3.1, "postprocess_ms": 16.2,
+    }
+    dlg = SimpleNamespace(
+        _publish_live_detection=None, _compose_live_frame=None, _present_live_frame_impl=None,
+        _live_model_process=SimpleNamespace(swap=lambda raw: (raw, timings if raw is not missing else {})),
+    )
+    probe = RunObserver(cap, 1)
+    probe.attach(dlg)
+    for frame in (warmup, current, missing):
+        dlg._live_model_process.swap(frame)
+    assert len(probe.models) == 2
+    for stage, duration in (
+        ("generated_fit", 15.5), ("fit_wait", 0.0), ("organ_sync", 2.6),
+        ("surface_fit", 3.1), ("model_color", 16.2),
+    ):
+        assert probe.stages[stage] == [duration]
+        assert probe.models[0]["stage_ms"][stage] == duration
+        assert stage not in probe.models[1]["stage_ms"]
 
 
 def test_crop_clock_uses_actual_source_across_warmup_drops_reuse_and_drain(monkeypatch) -> None:
@@ -293,6 +440,43 @@ def test_crop_clock_uses_actual_source_across_warmup_drops_reuse_and_drain(monke
     assert probe.swapped[2]["latency_ms"] == pytest.approx(50)
     assert probe.swapped[2]["crop_capture_to_pasted_ms"] == pytest.approx(240)
     assert probe.swapped[3]["crop_return_to_pasted_ms"] == pytest.approx(210)
+
+
+def test_async_preview_counts_only_its_own_paste_and_mesh() -> None:
+    cap = ReplayCapture([np.zeros((2, 2, 3), np.uint8)], fps=30)
+    cap.start_recording(0)
+    _, raw = cap.read()
+    cap.release()
+    probe = RunObserver(cap, 1)
+    keys = iter(range(10))
+    pixmap = SimpleNamespace(cacheKey=lambda: next(keys), isNull=lambda: False)
+    stages = iter(("pasted", "held"))
+
+    def compose(*args):
+        stage = next(stages)
+        return (raw.copy(), "", stage == "pasted"), {"compositor_state": stage, "seq_gap": 0}
+
+    dlg = SimpleNamespace(
+        _publish_live_detection=None, _present_live_frame_impl=lambda *_: None,
+        _live_swap_ready=False, lbl_live=SimpleNamespace(pixmap=lambda: pixmap),
+        _live_model_process=SimpleNamespace(swap=None), _compose_live_frame=compose,
+    )
+    probe.attach(dlg)
+    comp = SimpleNamespace(_last_pts=np.tile(np.float32((3, 4)), (5, 1)))
+    det = ((0, 0, 2, 2), 1.0, np.zeros((5, 2), np.float32))
+    first, _ = dlg._compose_live_frame(comp, 1, raw, det, np.zeros((478, 2)), True, 1)
+    comp._last_pts.fill(0)
+    held, _ = dlg._compose_live_frame(comp, 1, raw, None, None, False, 1)
+    dlg._present_live_frame_impl(raw, first, 0, None)
+    assert probe.swapped[0]["stage"] == "pasted" and probe.swapped[0]["exact_mesh"]
+    assert probe.swapped[0]["placement_drift_px"] == 5.0
+    probe.swapped.clear()
+    dlg._live_swap_ready = True
+    dlg._present_live_frame_impl(raw, held, 0, None)
+    assert not probe.swapped
+    dlg._live_model_failure = "offline"
+    dlg._present_live_frame_impl(raw, first, 0, None)
+    assert not probe.swapped
 
 
 def test_crop_clock_excludes_unknown_and_impossible_sources() -> None:

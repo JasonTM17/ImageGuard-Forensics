@@ -552,6 +552,16 @@ def default_demo_face_paths(
     return target_path, source_path
 
 
+_AI_PORTRAITS = {
+    "web_portrait_vn_01.png": "Nam Việt Nam · Ảnh AI (VN 01)",
+    "web_portrait_vn_02.png": "Nam Việt Nam · Ảnh AI (VN 02)",
+    "web_portrait_vn_03.png": "Nữ Việt Nam · Ảnh AI (VN 03)",
+    "web_portrait_vn_04.png": "Nam Việt Nam · Ảnh AI (VN 04)",
+    "web_portrait_kr_01.png": "Nam Hàn Quốc · Ảnh AI (KR 01)",
+    "web_portrait_jp_01.png": "Nữ Nhật Bản · Ảnh AI (JP 01)",
+}
+
+
 def _collect_sources_from_root(
     root: Path,
     add_fn: Callable[[str, Path], None],
@@ -566,8 +576,10 @@ def _collect_sources_from_root(
     if sources_dir.is_dir():
         add_fn("Chân dung sắc nét (portrait_p15)", sources_dir / "portrait_p15.jpg")
         for p in sorted(sources_dir.glob("*")):
-            if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+            if p.name not in _AI_PORTRAITS and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
                 add_fn(f"Chân dung mẫu ({p.stem})", p)
+        for name, label in _AI_PORTRAITS.items():
+            add_fn(label, sources_dir / name)
     for p in sorted((root / "deepfake_real_samples").glob("*")):
         if p.suffix.lower() in {".png", ".jpg", ".jpeg"}:
             add_fn(f"Deepfake thực tế ({p.stem})", p)

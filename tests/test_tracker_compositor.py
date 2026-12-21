@@ -390,6 +390,98 @@ def test_stale_generated_expression_preserves_current_lip_edge_in_both_direction
         np.testing.assert_array_equal(current[150, 128], face[150, 128])
 
 
+def test_live_tone_follows_face_instead_of_sampling_phase():
+    from imageguard.evaluation.tracker_compositor import _adapt_live_lighting
+
+    # This skin patch has a repeating sensor pattern. Moving the crop origin
+    # by one column changes neither its colour distribution nor its lighting.
+    y, x = np.indices((128, 192))
+    camera = np.stack([114 + 8 * (x % 3), 130 + y % 4, 160 - 6 * (x % 3)], axis=2).astype(np.uint8)
+    face = np.full_like(camera, (100, 117, 141))
+    alpha = np.zeros(x.shape, np.float32)
+    alpha[13:-13, 12:-12] = 1
+    camera[alpha == 0] = 250
+    expected = _adapt_live_lighting(face, camera, alpha)
+    assert np.all(expected[40, 40] > face[40, 40])
+    for dx in (-1, 1):
+        shifted = _adapt_live_lighting(face, np.roll(camera, dx, axis=1), np.roll(alpha, dx, axis=1))
+        np.testing.assert_array_equal(shifted, expected)
+    np.testing.assert_array_equal(_adapt_live_lighting(face, camera, alpha * 0.7), face)
+
+
+def test_signed_luma_delta_saturates_each_channel_inside_strided_roi():
+    from imageguard.evaluation.tracker_compositor import _add_luma_delta
+
+    for step in (1, 2, -1):
+        frame = np.full((6, 16, 3), (1, 99, 251), np.uint8)
+        expected = frame.copy()
+        roi = frame[1:5, 2:14][:, ::step]
+        target = expected[1:5, 2:14][:, ::step]
+        delta = np.resize(np.int16([-34, -12, 0, 1, 5, 12]), roi.shape[:2])
+        target[:] = np.clip(target + delta[..., None], 0, 255)
+        _add_luma_delta(roi, delta)
+        np.testing.assert_array_equal(frame, expected)
+
+
+def test_cheek_support_filters_only_visible_skin_and_needed_neighbors(monkeypatch):
+    from imageguard.evaluation.tracker_compositor import _add_cheek_detail
+
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[list(CHEEK_CONTOURS[0])] = [
+        (10, 51), (21, 28), (58, 20), (95, 35), (94, 68), (62, 85), (16, 74),
+    ]
+    # Only a small rectangle remains visible behind an occluder. The
+    # 11x11 erosion leaves a 9x5 centre with five pixels of input on each side.
+    gray = np.tile(np.rint(124 + 10 * np.sin(np.arange(116) * np.pi / 3)), (106, 1)).astype(np.uint8)
+    camera = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    alpha = np.zeros(gray.shape, np.float32)
+    alpha[40:55, 37:56] = 0.75
+    face = np.full_like(camera, (1, 120, 254))
+    expected = face.copy()
+    fine = cv2.GaussianBlur(gray, (5, 5), 0.65)
+    coarse = cv2.GaussianBlur(gray, (11, 11), 2.0)
+    detail = fine.astype(np.float32) - coarse
+    gain = np.clip((10 - np.abs(detail)) / 5, 0, 1)
+    grain = cv2.blur(cv2.absdiff(gray, fine).astype(np.float32), (7, 7))
+    gain *= np.clip((3 - grain) / 1.8, 0.12, 1)
+    core = np.zeros_like(gray)
+    core[45:50, 42:51] = 255
+    feather = cv2.GaussianBlur(core, (5, 5), 1.0) / 255.0
+    feather[core == 0] = 0
+    delta = np.rint(detail * gain * feather * 0.9).astype(np.int16)
+    assert delta.any()
+    expected[:] = np.clip(expected + delta[..., None], 0, 255)
+    seen = []
+    convert = cv2.cvtColor
+
+    def record(image, code):
+        seen.append(image.shape[:2])
+        return convert(image, code)
+
+    monkeypatch.setattr(cv2, "cvtColor", record)
+    _add_cheek_detail(face, camera, alpha, mesh, 0, 0)
+    np.testing.assert_array_equal(face, expected)
+    assert seen == [(15, 19)]
+
+
+def test_live_noise_cheeks_do_not_reinject_independent_sensor_grain():
+    from imageguard.evaluation.tracker_compositor import _add_cheek_detail
+
+    rng = np.random.default_rng(729)
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[list(CHEEK_CONTOURS[0])] = [
+        (10, 51), (21, 28), (58, 20), (95, 35), (94, 68), (62, 85), (16, 74),
+    ]
+    results = []
+    for _ in range(2):
+        luminance = rng.normal(125, 6.0, (106, 116)).astype(np.uint8)
+        camera = cv2.cvtColor(luminance, cv2.COLOR_GRAY2BGR)
+        face = np.full_like(camera, 125)
+        _add_cheek_detail(face, camera, np.ones(luminance.shape, np.float32), mesh, 0, 0)
+        results.append(face[38:67, 28:80, 0].astype(np.float32))
+    assert np.std(results[0] - results[1]) < 1.0
+
+
 def test_live_cheek_detail_is_local_and_uses_only_matching_camera_frame() -> None:
     size = 256
     row = np.rint(135 + 10 * np.sin(np.arange(size) * np.pi / 3)).astype(np.uint8)

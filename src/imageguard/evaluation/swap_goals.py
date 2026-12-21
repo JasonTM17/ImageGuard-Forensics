@@ -32,6 +32,12 @@ SWAP_PRESETS: dict[str, tuple[str, int]] = {
     "identity": ("inswapper", 2),  # cos_src cao nhất, phủ toàn mặt rộng nhất
     "reconstruction": ("hyperswap", 2),  # self-swap SSIM cao (tái tạo trung thành)
     "expression": ("facedancer", 1),  # giữ biểu cảm & biên mượt nhất (ADR-042)
+    # Phase 4 (plan 261220): preset 3D-aware tường minh; thiếu weights thì báo
+    # lỗi rõ hoặc fallback chỉ khi caller opt-in allow_fallback=True.
+    "3d_shape": ("hififace", 1),
+    "live_expression": ("ghost", 1),
+    "max_identity": ("reswapper", 1),
+    "full_3d_avatar": ("liveportrait4d", 1),
 }
 
 # Nguồn chân lý duy nhất cho các tham số ghép mặt thực tế cao (ADR-040/043/045),
@@ -61,7 +67,12 @@ def identity_ok(
     return bool(float(cos_src) >= float(threshold))
 
 
-def build_swapper(goal: str = "identity", *, allow_fallback: bool = False) -> tuple[Any, int]:
+def build_swapper(
+    goal: str = "identity",
+    *,
+    allow_fallback: bool = False,
+    swapper_options: dict[str, Any] | None = None,
+) -> tuple[Any, int]:
     """Trả ``(NeuralFaceSwapper, boost)`` theo ``goal`` — KHÔNG fallback im lặng.
 
     ``goal="identity"``: InSwapper-128 + pixel-boost 2 (khớp nguồn nhất).
@@ -80,9 +91,35 @@ def build_swapper(goal: str = "identity", *, allow_fallback: bool = False) -> tu
 
     if goal not in SWAP_PRESETS:
         raise ValueError(
-            f"goal không hỗ trợ: {goal!r} (identity|reconstruction|expression)"
+            f"goal không hỗ trợ: {goal!r} "
+            f"({ '|'.join(SWAP_PRESETS) })"
         )
     model, boost = SWAP_PRESETS[goal]
+    if model == "liveportrait4d":
+        from imageguard.forensics.ml.liveportrait.ort_4d_engine import (
+            LivePortrait4DSwapper,
+        )
+
+        options = dict(swapper_options or {})
+        adapter = LivePortrait4DSwapper(**options)
+        if adapter.available:
+            adapter.fallback_info = None
+            return adapter, boost
+        err = adapter.unavailable_reason
+        if not allow_fallback:
+            raise ValueError(
+                f"engine {model!r} cho preset {goal!r} không khả dụng: {err} — "
+                "không fallback im lặng (allow_fallback=True nếu chấp nhận degraded)"
+            )
+        for other_model in ("hififace", "hyperswap", "inswapper"):
+            if neural_swap_error(other_model) is None:
+                swapper = NeuralFaceSwapper(model=other_model)
+                swapper.fallback_info = {"requested": model, "reason": err}
+                return swapper, 1
+        raise ValueError(
+            "không có model neural swap khả dụng — "
+            "chạy scripts/download_neural_swap.py"
+        )
     err = neural_swap_error(model)
     if err is not None:
         if not allow_fallback:
@@ -90,8 +127,17 @@ def build_swapper(goal: str = "identity", *, allow_fallback: bool = False) -> tu
                 f"engine {model!r} cho preset {goal!r} không khả dụng: {err} — "
                 "không fallback im lặng (allow_fallback=True nếu chấp nhận degraded)"
             )
-        other = "hyperswap" if model == "inswapper" else "inswapper"
-        if neural_swap_error(other) is not None:
+        if model in {"inswapper", "reswapper"}:
+            candidates = ("hyperswap", "inswapper")
+        elif model in {"hyperswap", "facedancer"}:
+            candidates = ("inswapper", "hyperswap")
+        else:
+            candidates = ("hyperswap", "inswapper")
+        other = next(
+            (m for m in candidates if m != model and neural_swap_error(m) is None),
+            None,
+        )
+        if other is None:
             raise ValueError(
                 "không có model neural swap khả dụng — "
                 "chạy scripts/download_neural_swap.py"

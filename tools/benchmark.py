@@ -20,7 +20,9 @@ import time
 import urllib.request
 import weakref
 from collections import OrderedDict, defaultdict
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,12 @@ STAGE_NAMES = {
     "generator_ms": "generator",
     "postprocess_ms": "model_color",
     "composite_ms": "model_mask_projection",
+    # Generated landmarks can run in parallel with model_color. fit_wait
+    # measures only the remaining wait, so these stages must not be summed.
+    "generated_fit_ms": "generated_fit",
+    "fit_wait_ms": "fit_wait",
+    "organ_sync_ms": "organ_sync",
+    "surface_fit_ms": "surface_fit",
 }
 BENCH_STAGE = "_benchmark_stage_ms"
 ENGINE_CHOICES = ("hyperswap", "facedancer")
@@ -104,8 +112,11 @@ def decode_clip(
         raise ValueError("The fixed frame range must be nonempty")
     gain = case.get("gain", 1.0)
     try:
-        if not capture.set(cv2.CAP_PROP_POS_FRAMES, case["first"]):
-            raise ValueError(f"Could not seek to {case['first']} in {path.name}")
+        # Successful random seeks can start on a different keyframe (Eyeblink8).
+        # Count from frame zero so the replay and per-frame labels stay paired.
+        for index in range(case["first"]):
+            if not capture.grab():
+                raise ValueError(f"Could not decode frame {index} in {path.name}")
         for index in range(count):
             started = time.perf_counter()
             ok, frame = capture.read()
@@ -140,6 +151,7 @@ class FrameMark:
     fit: dict[str, Any] = field(default_factory=dict)
     exact_mesh: bool = False
     crop_source_serial: int | None = None
+    renders: dict[int, FrameMark] = field(default_factory=dict)
 
 
 class ReplayCapture:
@@ -327,12 +339,22 @@ class RunObserver:
             if mark is not None and mark.index is not None and gen == dlg._live_open_gen:
                 if det is not None:
                     mark.detector_points = det[2].copy()
-                ms = dlg._det_worker_stats.get("ms")
+                stats = getattr(dlg, "_det_worker_stats", {})
+                if stats.get("generation") != gen or stats.get("seq") != seq:
+                    stats = {}
+                ms = stats.get("ms")
                 if ms is not None:
                     self.stages["detect"].append(ms)
+                # Unused detector paths report zero. Only count measured work
+                # from the same capture and generation as the publication.
+                for stage in ("yunet", "flow", "mesh"):
+                    elapsed = stats.get(f"{stage}_ms")
+                    if elapsed is not None and elapsed > 0:
+                        self.stages[f"detect_{stage}"].append(elapsed)
                 view = kwargs.get("mesh_view")
                 self.detections.append({
                     "index": mark.index, "face": det is not None, "mesh": mesh is not None,
+                    "mesh_status": stats.get("mesh_status"),
                     "ms": ms, "view": view,
                     "points": mark.detector_points.tolist() if mark.detector_points is not None else None,
                 })
@@ -363,6 +385,10 @@ class RunObserver:
                 self.models.append({
                     "index": mark.index, "success": result is not None,
                     "gate": meta.get("gate_reason"), "engine": meta.get("engine_effective"),
+                    "alignment_method": meta.get("alignment_method"), "yaw_deg": meta.get("yaw_deg"),
+                    "alignment_error_px": meta.get("alignment_error_px"),
+                    "organ_sync": bool((meta.get("organ_sync") or {}).get("applied")),
+                    "organ_error": (meta.get("organ_sync") or {}).get("reason") == "error",
                     "providers": meta.get("providers"), "stage_ms": stages,
                     "input_age_ms": (started - mark.captured_at) * 1000,
                     "frame_mask_bytes": frame_mask.nbytes if isinstance(frame_mask, np.ndarray) else 0,
@@ -394,6 +420,15 @@ class RunObserver:
                     mark.crop_source_serial = seq - gap
                 mark.exact_mesh = bool(current and mesh is not None)
                 mark.fit_points = comp._last_pts.copy() if result[0][2] and comp._last_pts is not None else None
+                # A current mesh can still be discarded in favour of an
+                # extrapolated position. Measure before another render runs.
+                if mark.exact_mesh and det is not None and mark.fit_points is not None:
+                    drift = float(np.linalg.norm(mark.fit_points - det[2], axis=1).mean())
+                    if np.isfinite(drift):
+                        mark.fit = dict(mark.fit, placement_drift_px=drift)
+                # A later refinement can finish before Qt publishes the first
+                # render for this capture. Retain its own pose and crop clock.
+                mark.renders[id(result[0])] = replace(mark, renders={})
             return result
 
         def present(frame: np.ndarray, rendered: Any, started_at: float, preview: Any) -> None:
@@ -405,11 +440,12 @@ class RunObserver:
             pixmap = dlg.lbl_live.pixmap()
             if pixmap.isNull() or pixmap.cacheKey() == previous:
                 return
-            pasted = bool(dlg._live_swap_ready)
+            pasted = bool(rendered[2]) and not getattr(dlg, "_live_model_failure", "")
             if pasted and self.ready_at is None:
                 self.ready_at = completed
             if mark is None or mark.index is None:
                 return
+            mark = mark.renders.pop(id(rendered), mark)
             index = mark.index
             self.publication += 1
             row = {
@@ -420,6 +456,12 @@ class RunObserver:
                 "latency_ms": (completed - mark.captured_at) * 1000,
                 "crop_gap_frames": mark.fit.get("seq_gap"),
                 "crop_age_from_finish_ms": mark.fit.get("texture_age_ms"),
+                "fit_3d": bool(mark.fit.get("fit_3d")),
+                "placement_drift_px": mark.fit.get("placement_drift_px"),
+                "extrapolated": mark.fit.get("extrapolated"),
+                "jump_norm": mark.fit.get("jump_norm"),
+                "coherent_3d_mode": bool(mark.fit.get("coherent_3d_mode")),
+                "organ_low_alpha_ratio": mark.fit.get("frankenstein_cutout_ratio"),
                 "fit_points": mark.fit_points.tolist() if mark.fit_points is not None else None,
                 "mesh_current": mark.fit.get("mesh_current"),
                 "render_scale": mark.fit.get("render_scale"),
@@ -557,6 +599,27 @@ def summarize_regions(
             for group, regions in groups.items()}
 
 
+def mesh_zones():
+    from imageguard.evaluation.face_mesh import (
+        BROW_CONTOURS,
+        EYE_CONTOURS,
+        FACE_OVAL_CONTOUR,
+        INNER_LIP_CONTOUR,
+        NOSE_CONTOUR,
+        OUTER_LIP_CONTOUR,
+    )
+
+    # Explicit indices for the 478-point schema. The module's default is iBUG.
+    return {
+        "jawline_17": FACE_OVAL_CONTOUR[10:27],
+        "forehead_arch": FACE_OVAL_CONTOUR[-4:] + FACE_OVAL_CONTOUR[:5],
+        "brows_10": BROW_CONTOURS[0][:5] + BROW_CONTOURS[1][:5],
+        "eyes_16": EYE_CONTOURS[0][::2] + EYE_CONTOURS[1][::2],
+        "nose_bridge_tip": (1,) + NOSE_CONTOUR,
+        "lips_outer_inner": OUTER_LIP_CONTOUR + INNER_LIP_CONTOUR,
+    }
+
+
 def score_quality(
     samples: list[QualitySample], temporal: list[tuple[QualitySample, QualitySample]], donor: np.ndarray,
     quality_every: int,
@@ -566,6 +629,7 @@ def score_quality(
         matches_foreground_box,
         mesh_anchors,
     )
+    from imageguard.evaluation.facefit_3d_metrics import anatomical_zone_nme
     from imageguard.evaluation.swap_goals import measure_identity
 
     tracker = FaceMeshTracker(still=True, track_view=True)
@@ -575,6 +639,9 @@ def score_quality(
     swapped_temporal: list[float] = []
     identity: list[float] = []
     drift: list[float] = []
+    zones = mesh_zones()
+    zone_errors: dict[str, list[float]] = defaultdict(list)
+    face_nme: list[float] = []
     raw_cache: dict[int, Any] = {}
     scored_rows: list[dict[str, Any]] = []
     temporal_rows: list[dict[str, Any]] = []
@@ -599,7 +666,16 @@ def score_quality(
             a, b = expression_scores(raw[1]), expression_scores(swapped[1])
             for name, value in a.items():
                 errors[name].append((value, b[name]))
-            error = float(np.linalg.norm(mesh_anchors(raw[1]) - mesh_anchors(swapped[1]), axis=1).mean())
+            anchors = mesh_anchors(raw[1])
+            error = float(np.linalg.norm(anchors - mesh_anchors(swapped[1]), axis=1).mean())
+            iod = float(np.linalg.norm(anchors[0] - anchors[1]))
+            nme = None
+            if iod >= 1.0:
+                region = anatomical_zone_nme(raw[1], swapped[1], iod, zone_indices=zones)
+                nme = region["overall_nme"]
+                face_nme.append(nme)
+                for zone, values in region["zones"].items():
+                    zone_errors[zone].append(values["mean_px"])
             drift.append(error)
             cosine = None
             identity_attempted = sample.index % (quality_every * 2) == 0
@@ -609,7 +685,8 @@ def score_quality(
                 if cosine is not None:
                     identity.append(cosine)
             scored_rows.append({"index": sample.index, "raw": a, "output": b, "identity_attempted": identity_attempted,
-                                "arcface_donor_cosine": cosine, "anchor_displacement_px": error})
+                                "arcface_donor_cosine": cosine, "anchor_displacement_px": error,
+                                "face_nme": nme})
         for first, second in temporal:
             earlier, later = read_raw(first), read_raw(second)
             row = {"first": first.index, "second": second.index,
@@ -641,8 +718,28 @@ def score_quality(
         "missing_raw_landmarks": missing_raw, "missing_swap_landmarks": missing_swapped,
         "arcface_attempts": attempted_identity, "arcface_donor_cosine": distributions(identity),
         "anchor_displacement_px": distributions(drift), "flicker_excess_luma": distributions(flicker),
+        "face_nme": distributions(face_nme),
+        "zone_mean_displacement_px": {key: distributions(zone_errors[key]) for key in zones},
         "temporal_raw_luma": distributions(raw_temporal), "temporal_swapped_luma": distributions(swapped_temporal),
     }
+
+
+@contextmanager
+def _replay_session(dlg: Any, capture: ReplayCapture, app: Any) -> Iterator[None]:
+    # Snapshot ownership before any Qt event can return a borrowed worker
+    # to the pool or replace the private worker during preview shutdown.
+    private_model = None if dlg._live_model_shared else dlg._live_model_process
+    try:
+        yield
+    finally:
+        try:
+            dlg.stop_live_preview()
+            dlg.close()
+            capture.release()
+            app.processEvents()
+        finally:
+            if private_model is not None:
+                private_model.close(wait=True)
 
 
 def run_case(args: argparse.Namespace, fixture: dict[str, Any], path: Path, donor: Path, app: Any) -> dict[str, Any]:
@@ -657,7 +754,7 @@ def run_case(args: argparse.Namespace, fixture: dict[str, Any], path: Path, dono
     if args.limit_frames:
         frames = frames[: args.limit_frames]
     capture = ReplayCapture(frames, fps)
-    trace = None
+    trace = getattr(args, "fit_audit", None)
     if args.trace:
         if __package__:
             from .debug_overlay import TraceRecorder
@@ -708,19 +805,19 @@ def run_case(args: argparse.Namespace, fixture: dict[str, Any], path: Path, dono
         dlg.chk_live_swap.setChecked(True)
         dlg.chk_hud.setChecked(True)
         probe.attach(dlg)
-        dlg.show()
-        timer.setInterval(20)
-        timer.timeout.connect(poll)
-        timer.start()
-        try:
-            QTimer.singleShot(0, dlg.start_live_preview)
-            loop.exec()
-        finally:
-            timer.stop()
-            dlg.stop_live_preview()
-            dlg.close()
-            capture.release()
-            app.processEvents()
+        if getattr(args, "fit_audit", None) is not None:
+            dlg.chk_virtual_cam.setChecked(False)
+            trace.watch(dlg._live_model_process)
+        with _replay_session(dlg, capture, app):
+            dlg.show()
+            timer.setInterval(20)
+            timer.timeout.connect(poll)
+            timer.start()
+            try:
+                QTimer.singleShot(0, dlg.start_live_preview)
+                loop.exec()
+            finally:
+                timer.stop()
     if trace is not None:
         trace.close()
     if not any(row["success"] and row["engine"] == args.engine for row in probe.models):
@@ -743,7 +840,7 @@ def run_case(args: argparse.Namespace, fixture: dict[str, Any], path: Path, dono
         raise ValueError(f"Cannot decode {donor.name}")
     # Quality readback happens after Stop, using a separate CPU evaluator.
     with patch.dict(os.environ, {"IMAGEGUARD_SWAP_PROVIDER": "cpu"}):
-        quality = score_quality(probe.quality, probe.temporal, donor_bgr, args.quality_every) if not args.trace else None
+        quality = score_quality(probe.quality, probe.temporal, donor_bgr, args.quality_every) if trace is None else None
     if quality is not None:
         quality["region_flicker_luma"] = summarize_regions(quality["temporal_pairs"], probe.swapped)
     static = "hold_seconds" in fixture
@@ -887,6 +984,7 @@ def main() -> int:
         "model_sha256": {path.name: sha256(path) for path in models if path.is_file()},
         "python": platform.python_version(), "platform": platform.platform(), "provider_request": args.provider,
         "engine": args.engine,
+        "live_pipeline": os.getenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v1"),
         "opencv": cv2.__version__, "qt": pyside_version, "frame_size": args.size, "window_size": args.window_size,
         "warmup_timeout": args.warmup_timeout, "settle_seconds": args.settle_seconds, "drain_seconds": args.drain_seconds,
         "quality_every": args.quality_every, "limit_frames": args.limit_frames, "trace_run": args.trace, "cases": [],

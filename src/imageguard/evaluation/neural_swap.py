@@ -26,12 +26,17 @@ Ràng buộc:
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import logging
 import math
 import os
+import sys
 import threading
+import weakref
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -39,11 +44,13 @@ import cv2
 import numpy as np
 
 from imageguard.core.paths import data_root, model_root
+from imageguard.evaluation import live_face_parser
 from imageguard.evaluation.face_mesh import FaceDetection
 from imageguard.evaluation.face_swap_demo import (
     laplacian_pyramid_blend as _laplacian_pyramid_blend,
 )
 from imageguard.forensics.ml.face_detect import (
+    detect_faces_details,
     detect_primary_face_details,
     sha256_file,
 )
@@ -63,6 +70,17 @@ FACEDANCER_PATH = model_root() / "models" / "facedancer_c_hq.onnx"
 FACEDANCER_MIN_BYTES = 50 * 1024 * 1024  # file thật ~89.9MB (CC BY-NC-SA 4.0)
 FACEDANCER_ARCFACE_PATH = model_root() / "models" / "facedancer_arcface_r50.onnx"
 FACEDANCER_ARCFACE_MIN_BYTES = 100 * 1024 * 1024  # file thật ~161.1MB
+# Phase 4 (plan 261220): 3D-aware generators / enhancer / parsers. Weights are
+# never downloaded at runtime; availability is checked locally and adapters
+# fall back only through explicit caller opt-in (no silent model coercion).
+HIFI_PATH = model_root() / "models" / "hififace_unofficial_256.onnx"
+GHOST3_PATH = model_root() / "models" / "ghost_3_256.onnx"
+GHOST2_PATH = model_root() / "models" / "ghost_2_256.onnx"
+RESWAPPER_PATH = model_root() / "models" / "reswapper_256.onnx"
+GPEN_PATH = model_root() / "models" / "gpen_bfr_256.onnx"
+BISENET18_PATH = model_root() / "models" / live_face_parser.R18_FILENAME
+NEW_GEN_MIN_BYTES = 1_000_000  # sanity floor; pinned real files are much larger
+GPEN_MIN_BYTES = 1_000_000
 BISENET_PATH = model_root() / "models" / "bisenet_resnet_34.onnx"
 BISENET_MIN_BYTES = 20 * 1024 * 1024  # file thật ~93MB
 XSEG_PATH = model_root() / "models" / "xseg_1.onnx"
@@ -76,8 +94,17 @@ EMAP_PATH = model_root() / "models" / "inswapper_128.hash"
 # 10=nose, 11=mouth, 12=u_lip, 13=l_lip. Loại: 0=bg, 7=ear_r, 8/9=ears,
 # 14=neck, 15=neck_l, 16=cloth, 17=hair, 18=hat.
 _BISENET_FACE_CLASSES = (1, 2, 3, 4, 5, 6, 10, 11, 12, 13)
+_R18_FACE_BYTES = np.zeros(256, dtype=np.uint8)
+_R18_FACE_BYTES[list(_BISENET_FACE_CLASSES)] = 255
+# Recover the exact covered fraction of a 2x2 binary block from its byte mean.
+_QUARTER_COVERAGE = np.rint(np.arange(256, dtype=np.float32) * (4.0 / 255.0)) * 0.25
+_XSEG_RGB_LUT = np.arange(256, dtype=np.float32) / 255.0
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+_R18_RGB = np.ascontiguousarray(
+    ((np.arange(256, dtype=np.float32)[:, None] / 255.0 - _IMAGENET_MEAN) / _IMAGENET_STD).T
+)
+_R18_RGB_HALF = _R18_RGB.astype(np.float16).view(np.uint16)
 
 
 def inswapper_path() -> Path:
@@ -144,8 +171,90 @@ _facedancer_session_obj: Any = None
 _facedancer_arcface_session_obj: Any = None
 _bisenet_session_obj: Any = None
 _xseg_session_obj: Any = None
+_live_xseg_session_obj: Any = None
 _fan68_session_obj: Any = None
+_hifi_session_obj: Any = None
+_ghost3_session_obj: Any = None
+_ghost2_session_obj: Any = None
+_reswapper_session_obj: Any = None
+_gpen_session_obj: Any = None
+_bisenet18_session_obj: Any = None
 _emap_cache: np.ndarray | None = None
+_EMAP_PATH_CACHE: dict[str, np.ndarray | None] = {}
+_IO_RUNNERS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+_IO_RUNNERS_FALLBACK: dict[int, tuple[Any, Any]] = {}
+
+
+_IN_LIVE_WORKER = ContextVar("imageguard_live_model_worker", default=False)
+
+
+@contextlib.contextmanager
+def live_model_worker():
+    """Limit graph creation to the serial worker that owns live model sessions."""
+    token = _IN_LIVE_WORKER.set(True)
+    try:
+        yield
+    finally:
+        _IN_LIVE_WORKER.reset(token)
+
+
+def _io_binding_enabled() -> bool:
+    return os.environ.get("IMAGEGUARD_ORT_IO_BINDING", "1").strip().lower() not in {
+        "0", "false", "no", "off", "disabled",
+    }
+
+
+def _live_graph_enabled() -> bool:
+    return (
+        _IN_LIVE_WORKER.get()
+        and os.environ.get(SWAP_PROVIDER_ENV, "cpu").strip().lower() == "cuda"
+        and os.environ.get("IMAGEGUARD_LIVE_CUDA_GRAPH", "1").strip() == "1"
+        and _io_binding_enabled()
+    )
+
+
+def _use_hyper_graph(path: Path) -> bool:
+    return path == HYPER_1C_PATH and _live_graph_enabled()
+
+
+def _session_run(
+    session: Any,
+    feed: dict[str, np.ndarray],
+    output_names: list[str] | None = None,
+) -> list[Any]:
+    """Run an ONNX session through reusable GPU IOBinding when available.
+
+    Falls back transparently to ``session.run`` on CPU sessions, fake test
+    sessions, or any IOBinding API failure. Set ``IMAGEGUARD_ORT_IO_BINDING=0``
+    to disable IOBinding globally.
+    """
+    if isinstance(session, _LiveCudaGraph):
+        return session.run(feed, output_names)
+    if not _io_binding_enabled():
+        return list(session.run(output_names, feed))
+    try:
+        from imageguard.forensics.ml.ort_runtime import OrtGpuIoRunner
+
+        with _session_lock:
+            try:
+                runner = _IO_RUNNERS.get(session)
+            except TypeError:
+                entry = _IO_RUNNERS_FALLBACK.get(id(session))
+                runner = entry[1] if entry is not None and entry[0] is session else None
+            if runner is None:
+                runner = OrtGpuIoRunner(session)
+                # A late frame may still own a session after unload. Let it
+                # finish without pinning that session and its buffers again.
+                if any(globals()[key] is session for _, key in _SESSION_GLOBALS):
+                    try:
+                        _IO_RUNNERS[session] = runner
+                    except TypeError:
+                        _IO_RUNNERS_FALLBACK[id(session)] = (session, runner)
+    except Exception:  # noqa: BLE001 - runner setup is optional
+        return list(session.run(output_names, feed))
+    # The runner handles binding failures itself. Do not retry a failed
+    # session.run a second time on the same live frame.
+    return runner.run(feed, output_names)
 
 
 _SESSION_GLOBALS: tuple[tuple[str, str], ...] = (
@@ -156,8 +265,15 @@ _SESSION_GLOBALS: tuple[tuple[str, str], ...] = (
     ("facedancer", "_facedancer_session_obj"),
     ("facedancer_arcface", "_facedancer_arcface_session_obj"),
     ("bisenet", "_bisenet_session_obj"),
+    ("bisenet18", "_bisenet18_session_obj"),
     ("xseg", "_xseg_session_obj"),
+    ("live_xseg", "_live_xseg_session_obj"),
     ("fan68", "_fan68_session_obj"),
+    ("hififace", "_hifi_session_obj"),
+    ("ghost3", "_ghost3_session_obj"),
+    ("ghost2", "_ghost2_session_obj"),
+    ("reswapper", "_reswapper_session_obj"),
+    ("gpen", "_gpen_session_obj"),
     ("emap", "_emap_cache"),
 )
 
@@ -167,6 +283,8 @@ def unload_swap_sessions(keep: set[str] | None = None) -> list[str]:
 
     Nếu truyền ``keep`` (tên khóa như ``{"hyperswap", "arcface", "bisenet"}``),
     các session nằm trong ``keep`` được giữ lại. Trả danh sách tên đã giải phóng.
+    ``liveportrait_4d`` giữ cả bộ trung tính hóa và bộ phụ trợ ảnh nguồn.
+    Các tracker và decoder do bên gọi tạo riêng vẫn thuộc về bên gọi.
     """
     keep_set = {str(k) for k in keep} if keep is not None else set()
     released: list[str] = []
@@ -178,6 +296,40 @@ def unload_swap_sessions(keep: set[str] | None = None) -> list[str]:
             if mod_globals.get(var_name) is not None:
                 mod_globals[var_name] = None
                 released.append(name)
+        runners = []
+        if released:
+            # Keep the GPU bindings of retained sessions, including wrappers
+            # without a hash. No runner is created for a late, detached frame.
+            retained = {id(mod_globals[key]) for _, key in _SESSION_GLOBALS}
+            for session in list(_IO_RUNNERS):
+                if id(session) not in retained:
+                    runners.append(_IO_RUNNERS.pop(session))
+            for key in list(_IO_RUNNERS_FALLBACK):
+                if key not in retained:
+                    runners.append(_IO_RUNNERS_FALLBACK.pop(key)[1])
+    # Wait for in-flight downloads outside the session registry lock.
+    while runners:
+        with contextlib.suppress(Exception):
+            runners.pop().close()
+    for mod_name, attr in (
+        ("imageguard.evaluation.expression_sync", "unload_sessions"),
+        ("imageguard.evaluation.donor_bank", "unload_sessions"),
+        ("imageguard.evaluation.face_3dmm", "unload_3d_sessions"),
+        ("imageguard.forensics.ml.liveportrait.ort_4d_engine", "unload_sessions"),
+    ):
+        if mod_name in sys.modules:
+            fn = getattr(sys.modules[mod_name], attr, None)
+            if callable(fn):
+                try:
+                    extra = fn(keep=keep_set) if keep_set else fn()
+                except TypeError:
+                    extra = fn()
+                except Exception:  # noqa: BLE001 - cleanup best-effort
+                    extra = []
+                if isinstance(extra, (list, tuple, set)):
+                    released.extend(str(x) for x in extra)
+    if "emap" in released:
+        _EMAP_PATH_CACHE.clear()
     if released:
         gc.collect()
     return released
@@ -275,24 +427,99 @@ def fan68_available() -> bool:
     return FAN68_PATH.is_file() and FAN68_PATH.stat().st_size >= FAN68_MIN_BYTES
 
 
+def _file_ready(path: Path, min_bytes: int) -> bool:
+    return path.is_file() and path.stat().st_size >= int(min_bytes)
+
+
+def normalize_swap_model(model: str) -> str:
+    """Chuẩn hóa alias model 3D-aware về tên nội bộ (không tự đổi model khác)."""
+    key = str(model).strip().lower().replace("-", "_")
+    aliases = {
+        "hifi": "hififace",
+        "hififace_256": "hififace",
+        "hififace256": "hififace",
+        "ghost": "ghost3" if _file_ready(GHOST3_PATH, NEW_GEN_MIN_BYTES) else "ghost2",
+        "ghost_3": "ghost3",
+        "ghost_2": "ghost2",
+        "ghost_3_256": "ghost3",
+        "ghost_2_256": "ghost2",
+        "reswapper_256": "reswapper",
+        "reswapper256": "reswapper",
+        "gpen_bfr_256": "gpen",
+        "bisenet_r18": "bisenet18",
+        "bisenet_resnet_18": "bisenet18",
+    }
+    return aliases.get(key, key)
+
+
+def hififace_available() -> bool:
+    return _file_ready(HIFI_PATH, NEW_GEN_MIN_BYTES)
+
+
+def ghost3_available() -> bool:
+    return _file_ready(GHOST3_PATH, NEW_GEN_MIN_BYTES)
+
+
+def ghost2_available() -> bool:
+    return _file_ready(GHOST2_PATH, NEW_GEN_MIN_BYTES)
+
+
+def ghost_available() -> bool:
+    return ghost3_available() or ghost2_available()
+
+
+def reswapper_available() -> bool:
+    return _file_ready(RESWAPPER_PATH, NEW_GEN_MIN_BYTES)
+
+
+def gpen_available() -> bool:
+    return _file_ready(GPEN_PATH, GPEN_MIN_BYTES)
+
+
+def bisenet18_available() -> bool:
+    # Cheap availability hint. The session verifies the hash before parsing.
+    return BISENET18_PATH.is_file() and BISENET18_PATH.stat().st_size == live_face_parser.R18_SIZE
+
+
+def _ghost_path() -> Path:
+    return GHOST3_PATH if ghost3_available() else GHOST2_PATH
+
+
+def _read_emap_from(path: Path) -> np.ndarray | None:
+    """Read a 512×512 emap initializer from one ONNX file (cached per path)."""
+    key = str(path)
+    if key in _EMAP_PATH_CACHE:
+        return _EMAP_PATH_CACHE[key]
+    emap: np.ndarray | None = None
+    if path.is_file():
+        try:
+            import onnx
+            from onnx import numpy_helper
+
+            model = onnx.load(str(path))
+            candidate = np.asarray(
+                numpy_helper.to_array(model.graph.initializer[-1]), dtype=np.float32
+            )
+            if candidate.shape == (512, 512):
+                emap = candidate
+        except Exception:  # noqa: BLE001 - emap optional, fallback L2
+            emap = None
+    _EMAP_PATH_CACHE[key] = emap
+    return emap
+
+
 def _load_emap() -> np.ndarray | None:
     """Ma trận emap 512×512 của inswapper — initializer cuối trong file ONNX."""
     global _emap_cache
     if _emap_cache is None:
-        path = inswapper_path()
-        if path.is_file():
-            try:
-                import onnx
-                from onnx import numpy_helper
-
-                model = onnx.load(str(path))
-                emap = numpy_helper.to_array(model.graph.initializer[-1])
-                emap = np.asarray(emap, dtype=np.float32)
-                if emap.shape == (512, 512):
-                    _emap_cache = emap
-            except Exception:  # noqa: BLE001 - emap optional, fallback L2
-                _emap_cache = None
+        _emap_cache = _read_emap_from(inswapper_path())
     return _emap_cache
+
+
+def _load_reswapper_emap() -> np.ndarray | None:
+    """Emap cho ReSwapper: đọc từ chính file ReSwapper nếu có, nếu không dùng inswapper."""
+    emap = _read_emap_from(RESWAPPER_PATH)
+    return emap if emap is not None else _load_emap()
 
 
 def neural_swap_error(model: str | None = None) -> str | None:
@@ -304,7 +531,48 @@ def neural_swap_error(model: str | None = None) -> str | None:
     không thấy nốt phần còn thiếu sau khi tải xong file đầu.
     """
     issues: list[str] = []
-    if model == "facedancer":
+    requested = normalize_swap_model(model) if model is not None else None
+    if requested in {"hififace", "ghost3", "ghost2", "reswapper"}:
+        if not ARCFACE_PATH.is_file():
+            issues.append("missing w600k_r50.onnx")
+        elif ARCFACE_PATH.stat().st_size < ARCFACE_MIN_BYTES:
+            issues.append("w600k_r50.onnx quá nhỏ (tải lỗi?)")
+        if requested == "hififace":
+            if not hififace_available():
+                issues.append("missing hififace_unofficial_256.onnx")
+        elif requested == "ghost3":
+            if not ghost3_available():
+                issues.append("missing ghost_3_256.onnx")
+        elif requested == "ghost2":
+            if not ghost2_available():
+                issues.append("missing ghost_2_256.onnx")
+        elif requested == "reswapper":
+            if not reswapper_available():
+                issues.append("missing reswapper_256.onnx")
+            if _load_reswapper_emap() is None:
+                issues.append("reswapper thiếu emap (cần gói onnx để đọc initializer)")
+        return "; ".join(issues) if issues else None
+    if requested == "gpen":
+        if not gpen_available():
+            issues.append("missing gpen_bfr_256.onnx")
+        return "; ".join(issues) if issues else None
+    if requested == "liveportrait4d":
+        try:
+            from imageguard.forensics.ml.liveportrait.ort_4d_engine import (
+                liveportrait_4d_available,
+            )
+
+            if not liveportrait_4d_available():
+                issues.append("missing warping_spade_4d_fp16.onnx (LivePortrait 4D-ONNX)")
+        except Exception as exc:  # noqa: BLE001 - optional runtime must report, not crash
+            issues.append(f"LivePortrait 4D-ONNX không nạp được: {exc}")
+        return "; ".join(issues) if issues else None
+    if requested is not None and requested not in {
+        "inswapper", "hyperswap", "facedancer",
+        "hififace", "ghost3", "ghost2", "reswapper",
+    }:
+        return f"model không hỗ trợ: {model!r}"
+    if requested == "facedancer":
         if not FACEDANCER_ARCFACE_PATH.is_file():
             issues.append("missing facedancer_arcface_r50.onnx")
         elif FACEDANCER_ARCFACE_PATH.stat().st_size < FACEDANCER_ARCFACE_MIN_BYTES:
@@ -314,14 +582,19 @@ def neural_swap_error(model: str | None = None) -> str | None:
         elif FACEDANCER_PATH.stat().st_size < FACEDANCER_MIN_BYTES:
             issues.append("facedancer_c_hq.onnx quá nhỏ (tải/export lỗi?)")
         return "; ".join(issues) if issues else None
-    if not ARCFACE_PATH.is_file():
-        issues.append("missing w600k_r50.onnx")
-    elif ARCFACE_PATH.stat().st_size < ARCFACE_MIN_BYTES:
-        issues.append("w600k_r50.onnx quá nhỏ (tải lỗi?)")
-    if model == "hyperswap":
+    if requested == "hyperswap":
+        if not ARCFACE_PATH.is_file():
+            issues.append("missing w600k_r50.onnx")
+        elif ARCFACE_PATH.stat().st_size < ARCFACE_MIN_BYTES:
+            issues.append("w600k_r50.onnx quá nhỏ (tải lỗi?)")
         if not hyperswap_available():
             issues.append("missing hyperswap_1a_256.onnx")
-    elif model == "inswapper":
+        return "; ".join(issues) if issues else None
+    if requested == "inswapper":
+        if not ARCFACE_PATH.is_file():
+            issues.append("missing w600k_r50.onnx")
+        elif ARCFACE_PATH.stat().st_size < ARCFACE_MIN_BYTES:
+            issues.append("w600k_r50.onnx quá nhỏ (tải lỗi?)")
         path = inswapper_path()
         if not path.is_file():
             issues.append("missing inswapper_128.onnx")
@@ -332,10 +605,14 @@ def neural_swap_error(model: str | None = None) -> str | None:
         # trên môi trường GPU). Báo lỗi rõ thay vì chạy ra kết quả sai.
         if _load_emap() is None:
             issues.append("inswapper thiếu emap (cần gói onnx để đọc initializer)")
-    else:
-        # auto: chấp nhận hyperswap HOẶC inswapper
-        if not (hyperswap_available() or inswapper_path().is_file()):
-            issues.append("missing hyperswap_1a_256.onnx / inswapper_128.onnx")
+        return "; ".join(issues) if issues else None
+    if not ARCFACE_PATH.is_file():
+        issues.append("missing w600k_r50.onnx")
+    elif ARCFACE_PATH.stat().st_size < ARCFACE_MIN_BYTES:
+        issues.append("w600k_r50.onnx quá nhỏ (tải lỗi?)")
+    # auto: chấp nhận hyperswap HOẶC inswapper
+    if not (hyperswap_available() or inswapper_path().is_file()):
+        issues.append("missing hyperswap_1a_256.onnx / inswapper_128.onnx")
     return "; ".join(issues) if issues else None
 
 
@@ -397,6 +674,8 @@ def donor_embedding_cache_dir() -> Path:
 def _donor_cache_key(donor_path: Path, model: str) -> str | None:
     import hashlib
 
+    from imageguard.evaluation.live_metric_pose import donor_neutralization_enabled
+
     try:
         resolved = donor_path.resolve()
         d_stat = resolved.stat()
@@ -405,7 +684,7 @@ def _donor_cache_key(donor_path: Path, model: str) -> str | None:
     except OSError:
         return None
     parts = [
-        "v1",
+        "v2-donor-scale",
         str(resolved).lower(),
         str(d_stat.st_mtime_ns),
         str(d_stat.st_size),
@@ -414,13 +693,26 @@ def _donor_cache_key(donor_path: Path, model: str) -> str | None:
         str(a_stat.st_mtime_ns),
         str(a_stat.st_size),
     ]
-    if model == "inswapper":
-        ip = inswapper_path()
+    if donor_neutralization_enabled():
+        parts.append("neutralize-mouth-verified-v2")
+    if model == "inswapper" or model == "reswapper":
+        ip = inswapper_path() if model == "inswapper" else RESWAPPER_PATH
         try:
             i_stat = ip.stat()
         except OSError:
             return None
         parts.extend((ip.name, str(i_stat.st_mtime_ns), str(i_stat.st_size)))
+    elif model in {"hififace", "ghost3", "ghost2"}:
+        mp = {
+            "hififace": HIFI_PATH,
+            "ghost3": GHOST3_PATH,
+            "ghost2": GHOST2_PATH,
+        }[model]
+        try:
+            m_stat = mp.stat()
+        except OSError:
+            return None
+        parts.extend((mp.name, str(m_stat.st_mtime_ns), str(m_stat.st_size)))
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
 
 
@@ -498,6 +790,8 @@ def _cuda_dll_dirs() -> list[str]:
         if part:
             _add_dir(Path(part))
     for root in roots:
+        _add_dir(root / "tensorrt_libs")
+        _add_dir(root / "tensorrt_libs" / "bin")
         _add_dir(root / "torch" / "lib")
         nvidia_root = root / "nvidia"
         if nvidia_root.is_dir():
@@ -508,29 +802,13 @@ def _cuda_dll_dirs() -> list[str]:
 
 
 def _preload_cuda_runtime(ort_mod: Any) -> None:
-    import os
+    # Retain Windows DLL directory handles until the provider loads.
+    from imageguard.forensics.ml.ort_runtime import _ensure_cuda_dlls_preloaded
 
-    dll_dirs = _cuda_dll_dirs()
-    if dll_dirs:
-        cur_path = os.environ.get("PATH", "")
-        cur_parts = {p.lower() for p in cur_path.split(os.pathsep) if p}
-        add_parts = [d for d in dll_dirs if d.lower() not in cur_parts]
-        if add_parts:
-            os.environ["PATH"] = os.pathsep.join(add_parts) + (
-                os.pathsep + cur_path if cur_path else ""
-            )
-    for d in dll_dirs:
-        try:
-            os.add_dll_directory(d)
-        except (OSError, AttributeError):  # pragma: no cover - nền không Windows
-            continue
-    try:
-        ort_mod.preload_dlls()
-    except Exception:
-        logging.getLogger(__name__).debug("ort.preload_dlls() skipped", exc_info=True)
+    _ensure_cuda_dlls_preloaded(ort_mod)
 
 
-def _session_providers() -> list[Any]:
+def _session_providers(model_path: Path | None = None) -> list[Any]:
     """Provider cho mọi session ONNX của pipeline swap; mặc định CPU.
 
     Hỗ trợ:
@@ -542,8 +820,6 @@ def _session_providers() -> list[Any]:
     import os
 
     import onnxruntime as ort
-
-    from imageguard.forensics.ml.ort_runtime import tensorrt_cache_dir
 
     choice = os.environ.get(SWAP_PROVIDER_ENV, "cpu").strip().lower()
     valid = {"cpu", "cuda", "dml", "directml", "tensorrt", "trt", "coreml", "auto"}
@@ -571,15 +847,9 @@ def _session_providers() -> list[Any]:
                 "TensorrtExecutionProvider không có trong bản onnxruntime đang cài"
             )
         _preload_cuda_runtime(ort)
-        trt_entry = (
-            "TensorrtExecutionProvider",
-            {
-                "trt_fp16_enable": True,
-                "trt_engine_cache_enable": True,
-                "trt_engine_cache_path": str(tensorrt_cache_dir()),
-            },
-        )
-        chain: list[Any] = [trt_entry]
+        from imageguard.forensics.ml.ort_runtime import _tensorrt_provider_entry
+
+        chain: list[Any] = [_tensorrt_provider_entry(model_path)]
         if "CUDAExecutionProvider" in avail:
             chain.append("CUDAExecutionProvider")
         chain.append("CPUExecutionProvider")
@@ -625,7 +895,7 @@ def _session_provider_entries(providers: list[Any]) -> list[Any]:
     return configured
 
 
-def _make_session(path: Any) -> Any:
+def _make_session(path: Any, *, cuda_graph: bool = False, model_bytes: bytes | None = None) -> Any:
     """Tạo session ONNX và **fail-closed** khi provider yêu cầu rõ không đăng ký được."""
     import os
 
@@ -633,16 +903,21 @@ def _make_session(path: Any) -> Any:
 
     from imageguard.forensics.ml.ort_runtime import provider_name
 
-    providers = _session_providers()
+    providers = _session_providers(Path(path))
     req_name = provider_name(providers[0])
+    entries = _session_provider_entries(providers)
+    if cuda_graph:
+        if req_name != "CUDAExecutionProvider":
+            raise RuntimeError("CUDA graph requires CUDA as the primary provider")
+        entries[0][1]["enable_cuda_graph"] = "1"
     session = ort.InferenceSession(
-        str(path),
+        str(path) if model_bytes is None else model_bytes,
         sess_options=_ort_options(req_name),
-        providers=_session_provider_entries(providers),
+        providers=entries,
     )
     actual_first = session.get_providers()[0]
+    choice = os.environ.get(SWAP_PROVIDER_ENV, "cpu").strip().lower()
     if actual_first != req_name:
-        choice = os.environ.get(SWAP_PROVIDER_ENV, "cpu").strip().lower()
         if choice == "auto":
             logging.getLogger(__name__).warning(
                 "Requested auto provider %r unavailable at runtime; using %r",
@@ -654,6 +929,10 @@ def _make_session(path: Any) -> Any:
                 f"Provider yêu cầu {req_name!r} không đăng ký được; "
                 f"thực tế {session.get_providers()!r} — không tự hạ xuống CPU"
             )
+    if choice == "cuda":
+        # ORT's Python run() can recreate a CPU session after an EP failure
+        # even if the CUDA provider was registered successfully at startup.
+        session.disable_fallback()
     return session
 
 
@@ -677,11 +956,75 @@ def _sessions() -> tuple[Any, Any]:
     return _inswapper_session(), _arcface_session()
 
 
+class _LiveCudaGraph:
+    """Keep the captured session and its device allocations alive as one object."""
+
+    def __init__(self, path: Path, *, model_bytes: bytes | None = None) -> None:
+        from imageguard.forensics.ml.ort_runtime import OrtGpuIoRunner
+
+        self._path = path
+        self._model_bytes = model_bytes
+        self._owner = threading.current_thread()
+        self._lock = threading.Lock()
+        self._session = self._create(capture=True)
+        options = self._session.get_provider_options().get("CUDAExecutionProvider", {})
+        if options.get("enable_cuda_graph") != "1":
+            raise RuntimeError("CUDA graph capture unavailable")
+        self._runner = OrtGpuIoRunner(self._session, fixed_graph=True)
+        self._capturing = True
+
+    def _create(self, *, capture: bool) -> Any:
+        if self._model_bytes is None:
+            return _make_session(self._path, cuda_graph=capture)
+        return _make_session(self._path, cuda_graph=capture, model_bytes=self._model_bytes)
+
+    def get_providers(self) -> list[str]:
+        return self._session.get_providers()
+
+    def get_inputs(self) -> list[Any]:
+        return self._session.get_inputs()
+
+    def run(self, feed: dict[str, np.ndarray], output_names: list[str] | None) -> list[Any]:
+        from imageguard.forensics.ml.ort_runtime import OrtGpuIoRunner
+
+        with self._lock:
+            if self._capturing:
+                try:
+                    if threading.current_thread() is not self._owner:
+                        raise RuntimeError("CUDA graph called outside its owner thread")
+                    return self._runner.run(feed, output_names)
+                except Exception:  # noqa: BLE001 - never retry on the captured session
+                    logging.getLogger(__name__).warning("%s switching to ordinary CUDA", self._path.name)
+                session = self._create(capture=False)
+                if session.get_providers()[0] != "CUDAExecutionProvider":
+                    raise RuntimeError(f"{self._path.name} requires CUDA after graph failure")
+                self._runner = OrtGpuIoRunner(session)
+                self._session = session
+                self._capturing = False
+            return self._runner.run(feed, output_names)
+
+
+class _LiveHyperGraph(_LiveCudaGraph):
+    """HyperSwap capture. Only this model controls generator prefetch and telemetry."""
+
+
+def live_graph_active() -> bool:
+    session = _hyper_session_obj
+    return isinstance(session, _LiveHyperGraph) and session._capturing
+
+
 def _hyper_session() -> Any:
     global _hyper_session_obj
     with _session_lock:
         if _hyper_session_obj is None:
-            _hyper_session_obj = _make_session(hyperswap_path())
+            path = hyperswap_path()
+            if _use_hyper_graph(path):
+                try:
+                    _hyper_session_obj = _LiveHyperGraph(path)
+                except Exception:  # noqa: BLE001 - the normal session still enforces CUDA
+                    logging.getLogger(__name__).warning("CUDA graph unavailable for HyperSwap")
+            if _hyper_session_obj is None:
+                _hyper_session_obj = _make_session(path)
     return _hyper_session_obj
 
 
@@ -742,12 +1085,119 @@ def _xseg_session() -> Any:
     return _xseg_session_obj
 
 
+def _live_mask_session(path: Path, data: bytes) -> Any:
+    """The serial CUDA worker can capture static parser input and output buffers."""
+    if _live_graph_enabled():
+        try:
+            return _LiveCudaGraph(path, model_bytes=data)
+        except Exception:  # noqa: BLE001 - retry on a fresh session with the same verified bytes
+            logging.getLogger(__name__).warning("CUDA graph unavailable for %s", path.name)
+    return _make_session(path, model_bytes=data)
+
+
+def _live_xseg_session() -> Any:
+    """Keep the CUDA-only graph isolated from the forensic XSeg session."""
+    global _live_xseg_session_obj
+    with _session_lock:
+        if _live_xseg_session_obj is None:
+            data = live_face_parser.live_xseg_model(XSEG_PATH)
+            _live_xseg_session_obj = _live_mask_session(XSEG_PATH, data)
+        return _live_xseg_session_obj
+
+
 def _fan68_session() -> Any:
     global _fan68_session_obj
     with _session_lock:
         if _fan68_session_obj is None:
             _fan68_session_obj = _make_session(FAN68_PATH)
     return _fan68_session_obj
+
+
+def _hifi_session() -> Any:
+    global _hifi_session_obj
+    with _session_lock:
+        if _hifi_session_obj is None:
+            _hifi_session_obj = _make_session(HIFI_PATH)
+    return _hifi_session_obj
+
+
+def _ghost3_session() -> Any:
+    global _ghost3_session_obj
+    with _session_lock:
+        if _ghost3_session_obj is None:
+            _ghost3_session_obj = _make_session(GHOST3_PATH)
+    return _ghost3_session_obj
+
+
+def _ghost2_session() -> Any:
+    global _ghost2_session_obj
+    with _session_lock:
+        if _ghost2_session_obj is None:
+            _ghost2_session_obj = _make_session(GHOST2_PATH)
+    return _ghost2_session_obj
+
+
+def _ghost_session() -> Any:
+    """Chọn đúng file GHOST có sẵn (ghost3 ưu tiên, không tự đổi khi thiếu chỉ định)."""
+    return _ghost3_session() if ghost3_available() else _ghost2_session()
+
+
+def _reswapper_session() -> Any:
+    global _reswapper_session_obj
+    with _session_lock:
+        if _reswapper_session_obj is None:
+            _reswapper_session_obj = _make_session(RESWAPPER_PATH)
+    return _reswapper_session_obj
+
+
+def _gpen_session() -> Any:
+    global _gpen_session_obj
+    with _session_lock:
+        if _gpen_session_obj is None:
+            _gpen_session_obj = _make_session(GPEN_PATH)
+    return _gpen_session_obj
+
+
+def _bisenet18_session() -> Any:
+    global _bisenet18_session_obj
+    with _session_lock:
+        if _bisenet18_session_obj is None:
+            half = os.getenv(SWAP_PROVIDER_ENV, "cpu").strip().lower() == "cuda"
+            graph = live_face_parser.compact_r18_model(BISENET18_PATH, half=half)
+            _bisenet18_session_obj = _live_mask_session(BISENET18_PATH, graph)
+        return _bisenet18_session_obj
+
+
+def _r18_image(crop_bgr: np.ndarray) -> np.ndarray:
+    """Share the same interpolated pixels between parsing and rim extraction."""
+    if crop_bgr.dtype != np.uint8 or crop_bgr.ndim != 3 or crop_bgr.shape[2] != 3:
+        raise ValueError("BiSeNet R18 cần ảnh BGR uint8")
+    side = live_face_parser.R18_SIDE
+    if crop_bgr.shape[:2] == (side, side):
+        return crop_bgr
+    return cv2.resize(crop_bgr, (side, side), interpolation=cv2.INTER_LINEAR)
+
+
+def predict_bisenet18_classes(crop_bgr: np.ndarray, *, require_cuda: bool = False) -> np.ndarray:
+    """BiSeNet R18 v2 expects normalized RGB NCHW at 512 even for 256 crops."""
+    resized = _r18_image(crop_bgr)
+    sess = _bisenet18_session()
+    spec = sess.get_inputs()[0]
+    half = spec.type == "tensor(float16)"
+    if require_cuda and (not half or sess.get_providers()[0] != "CUDAExecutionProvider"):
+        raise RuntimeError("BiSeNet R18 trực tiếp cần CUDA FP16")
+    side = live_face_parser.R18_SIDE
+    # OpenCV LUT accepts uint16 on builds without CV_16F support. The lookup
+    # copies FP16 bits verbatim, with a single rounding after normalization.
+    table = _R18_RGB_HALF if half else _R18_RGB
+    tensor = np.empty((1, 3, side, side), dtype=table.dtype)
+    for dst, channel, lut in zip(tensor[0], cv2.split(resized)[::-1], table, strict=True):
+        cv2.LUT(channel, lut, dst=dst)
+    feed = {spec.name: tensor.view(np.float16) if half else tensor}
+    labels = _session_run(sess, feed, ["labels"])[0]
+    if labels.shape != (1, side, side) or labels.dtype != np.uint8 or labels.max() >= 19:
+        raise ValueError("BiSeNet R18 trả nhãn không hợp lệ")
+    return labels[0]
 
 
 class OneEuroLandmarkFilter:
@@ -913,14 +1363,22 @@ def _tps_grid_kernel(gx: np.ndarray, gy: np.ndarray, points: np.ndarray) -> np.n
     """Evaluate the TPS basis in row-major order, sharing distances along each axis."""
     dx2 = np.square(gx[:, None] - points[:, 0])
     dy2 = np.square(gy[:, None] - points[:, 1])
-    r2 = (dx2[None, :, :] + dy2[:, None, :]).reshape(-1, len(points))
-    # Keep only two full grid-by-anchor buffers. Coincident anchors contribute zero.
-    kernel = np.maximum(r2, 1e-10)
-    np.log(kernel, out=kernel)
-    kernel *= r2
-    kernel *= 0.5
-    kernel[r2 <= 1e-10] = 0.0
-    return kernel
+    # Keep one full basis for the matrix multiply. Reuse at most 256 KiB of
+    # float64 distances per batch (or one row for unusually wide grids).
+    rows = max(1, min(len(gy), 32_768 // max(1, dx2.size)))
+    dtype = np.result_type(dx2, dy2, 1e-10)
+    kernel = np.empty((len(gy), *dx2.shape), dtype=dtype)
+    scratch = np.empty((rows, *dx2.shape), dtype=dtype)
+    for start in range(0, len(gy), rows):
+        block = kernel[start:start + rows]
+        r2 = scratch[:len(block)]
+        np.add(dx2, dy2[start:start + rows, None, :], out=r2)
+        # log(1) gives the required zero for coincident anchors.
+        r2[r2 <= 1e-10] = 1.0
+        np.log(r2, out=block)
+        block *= r2
+        block *= 0.5
+    return kernel.reshape(-1, len(points))
 
 
 def _tps_crop_offsets(
@@ -993,6 +1451,54 @@ def _tps_crop_offsets(
     dx = np.clip(disp[:, 0].reshape(grid_shape), -max_shift, max_shift).astype(np.float32)
     dy = np.clip(disp[:, 1].reshape(grid_shape), -max_shift, max_shift).astype(np.float32)
     return dx, dy
+
+
+@lru_cache(maxsize=2)
+def _cubic_axis_weights(length: int, nodes: int) -> np.ndarray:
+    """Sample the unit impulses with the same pixel centres and cubic phases as OpenCV."""
+    along = np.float32([[1, 0, 0], [0, (nodes - 1) / (length - 1), 0]])
+    weights = cv2.warpAffine(
+        np.eye(nodes, dtype=np.float32), along, (nodes, length),
+        flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE,
+    )
+    weights.flags.writeable = False
+    return weights
+
+
+def _expand_tps_offsets(
+    offsets: tuple[np.ndarray, np.ndarray], shape: tuple[int, int], interpolation: int,
+) -> np.ndarray:
+    """Expand a displacement grid whose end nodes are the first and last pixels."""
+    h, w = shape
+    rows, cols = offsets[0].shape
+    if (
+        interpolation == cv2.INTER_CUBIC and TPS_GRID.shared_axes
+        and (h, w, rows, cols) in ((128, 128, 22, 22), (256, 256, 43, 43))
+        and all(a.dtype == np.float32 and a.shape == (rows, cols) for a in offsets)
+    ):
+        from imageguard.evaluation.live_metric_pose import metric_pose_enabled
+
+        # A bad node would contaminate an entire matrix product, even
+        # outside the cubic support. Preserve local sampling for that case.
+        if metric_pose_enabled() and all(np.isfinite(a).all() for a in offsets):
+            weights = _cubic_axis_weights(h, rows)
+            # Interpolate the new offsets, never RGB or a previous pose.
+            # Bound both matrix products to small batches. A single large
+            # product can compete with the tracker for multiple BLAS threads.
+            batches = weights.reshape(h // 32, 32, rows)
+            return cv2.merge([
+                ((batches @ plane) @ weights.T).reshape(h, w) for plane in offsets
+            ])
+    # _tps_crop_offsets samples linspace(0, size - 1). resize would instead
+    # treat each node as the centre of a tile, shifting features near the jaw.
+    to_grid = np.float32([
+        [(cols - 1) / max(1, w - 1), 0, 0],
+        [0, (rows - 1) / max(1, h - 1), 0],
+    ])
+    return cv2.warpAffine(
+        cv2.merge(offsets), to_grid, (w, h), flags=interpolation | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
 
 
 def _tps_warp_crop(
@@ -1100,6 +1606,7 @@ def _match_pure_skin_lab(
     if lookup:
         bins = np.arange(256, dtype=np.float32)[:, None]
         m_lab = np.empty((256, 1, 3), dtype=np.uint8)
+        means, deviations = cv2.meanStdDev(f_lab, mask=region.astype(np.uint8))
     else:
         f_lab = f_lab.astype(np.float32)
         m_lab = f_lab.copy()
@@ -1118,9 +1625,8 @@ def _match_pure_skin_lab(
             t_mean = float(t_lab[:, :, ch][region].mean())
             t_std = float(t_lab[:, :, ch][region].std()) + 1e-4
         if lookup:
-            samples = f_lab[:, :, ch][region].astype(np.float32)
-            f_mean = float(samples.mean())
-            f_std = float(samples.std()) + 1e-4
+            f_mean = float(means[ch, 0])
+            f_std = float(deviations[ch, 0]) + 1e-4
             values = bins
         else:
             values = f_lab[:, :, ch]
@@ -1197,15 +1703,30 @@ def _match_local_shading(
     target_lab: np.ndarray | None = None,
 ) -> np.ndarray:
     """Chuyển trường chiếu sáng tần số thấp (CIELab shading) bên trong mask mặt."""
-    if strength <= 0.0:
+    shaded = _local_shading_lab(face_bgr, target_bgr, maskf, strength, target_lab=target_lab)
+    if shaded is None:
         return face_bgr
+    return cv2.cvtColor(np.rint(shaded).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def _local_shading_lab(
+    face_bgr: np.ndarray,
+    target_bgr: np.ndarray,
+    maskf: np.ndarray,
+    strength: float,
+    *,
+    target_lab: np.ndarray | None,
+) -> np.ndarray | None:
+    """Return a private float32 Lab crop for further lightness processing."""
+    if strength <= 0.0:
+        return None
     size = int(face_bgr.shape[0])
     m = np.clip(np.asarray(maskf, dtype=np.float32), 0.0, 1.0)
     if m.ndim == 3:
         m = m[:, :, 0]
     m_bin = (m > 0.15).astype(np.float32)
     if float(m_bin.sum()) < 64.0:
-        return face_bgr
+        return None
     sigma = max(12.0, size * 0.14)
     f_lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     t_lab = (
@@ -1226,18 +1747,16 @@ def _match_local_shading(
         den_s = cv2.GaussianBlur(m_s, (0, 0), sigma_s) + 1e-4
         f_s = cv2.resize(f_lab, (sw, sh), interpolation=cv2.INTER_AREA)
         t_s = cv2.resize(t_lab, (sw, sh), interpolation=cv2.INTER_AREA)
-        delta_s = np.empty((sh, sw, 3), dtype=np.float32)
-        for ch in range(3):
-            f_low = cv2.GaussianBlur(f_s[:, :, ch] * m_s, (0, 0), sigma_s) / den_s
-            t_low = cv2.GaussianBlur(t_s[:, :, ch] * m_s, (0, 0), sigma_s) / den_s
-            delta_s[:, :, ch] = t_low - f_low
+        # Both images use the same linear filter and mask. Blur their
+        # signed difference once instead of filtering six separate planes.
+        delta_s = (t_s - f_s) * m_s[:, :, None]
+        delta_s = cv2.GaussianBlur(delta_s, (0, 0), sigma_s)
+        delta_s /= den_s[:, :, None]
+        cv2.multiply(delta_s, (strength, 0.55 * strength, 0.55 * strength), dst=delta_s)
         delta = cv2.resize(delta_s, (w_in, h_in), interpolation=cv2.INTER_LINEAR)
-        for ch, gain in ((0, strength), (1, 0.55 * strength), (2, 0.55 * strength)):
-            f_lab[:, :, ch] = np.clip(
-                f_lab[:, :, ch] + gain * delta[:, :, ch] * m,
-                0.0,
-                255.0,
-            )
+        cv2.multiply(delta, cv2.merge((m, m, m)), dst=delta)
+        cv2.add(f_lab, delta, dst=f_lab)
+        np.clip(f_lab, 0.0, 255.0, out=f_lab)
     else:
         den = cv2.GaussianBlur(m_bin, (0, 0), sigma) + 1e-4
         for ch, gain in ((0, strength), (1, 0.55 * strength), (2, 0.55 * strength)):
@@ -1248,7 +1767,7 @@ def _match_local_shading(
                 0.0,
                 255.0,
             )
-    return cv2.cvtColor(np.rint(f_lab).astype(np.uint8), cv2.COLOR_LAB2BGR)
+    return f_lab
 
 
 def _jaw_forehead_mask(size: int, pts68_crop: np.ndarray) -> np.ndarray | None:
@@ -1561,9 +2080,10 @@ def _align_face(
 
 def _generator_template(model: str, boost: int) -> np.ndarray:
     """Template căn chỉnh 5 mốc theo không gian crop của generator (×boost)."""
+    model = normalize_swap_model(model)
     if model == "facedancer":
         return ARC_DST * ((256.0 / 112.0) * float(int(boost)))
-    if model == "hyperswap":
+    if model in {"hyperswap", "hififace", "ghost3", "ghost2", "reswapper"}:
         return ARC128_DST * (2.0 * int(boost))
     return ARC128_DST * float(int(boost))
 
@@ -1846,6 +2366,8 @@ def _eye_exclusion_mask_512(
     crop_size: int,
     pts68_crop: np.ndarray | None = None,
     eye_centers_512: tuple[np.ndarray, np.ndarray] | None = None,
+    *,
+    region: tuple[slice, slice] | None = None,
 ) -> np.ndarray:
     """Mặt nạ bool 512×512 loại trừ hoàn toàn hai mắt/mí mắt khỏi gọng kính.
 
@@ -1854,14 +2376,17 @@ def _eye_exclusion_mask_512(
     kết hợp hình học 68 điểm 2DFAN-4 (hoặc tâm mắt căn chỉnh) để không bao giờ
     đè đồng tử/mí mắt của ảnh đích lên mắt người nguồn.
     """
-    excl = (
-        cv2.dilate(
-            ((cls == 4) | (cls == 5)).astype(np.uint8),
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)),
-        )
-        > 0
-    )
+    if region is None:
+        region = (slice(None), slice(None))
+    selected = cls[region]
+    eye_labels = ((selected == 4) | (selected == 5)).astype(np.uint8)
     geom = np.zeros((512, 512), dtype=np.uint8)
+    if cv2.countNonZero(eye_labels):
+        cv2.dilate(
+            eye_labels,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)),
+            dst=geom[region],
+        )
     scale = 512.0 / max(float(crop_size), 1.0)
     if (
         pts68_crop is not None
@@ -1912,7 +2437,20 @@ def _eye_exclusion_mask_512(
                 255,
                 -1,
             )
-    return excl | (geom > 0)
+    return geom > 0
+
+
+def _resize_binary_512(mask: np.ndarray, size: int) -> np.ndarray:
+    """Convert a 0/255 mask to float coverage without rounding partial edges."""
+    if size == 256:
+        # At exactly half scale bilinear interpolation averages four samples.
+        # Keep bytes through the reduction, then restore 0, .25, .5, .75 or 1.
+        reduced = cv2.resize(mask, (256, 256), interpolation=cv2.INTER_AREA)
+        return cv2.LUT(reduced, _QUARTER_COVERAGE)
+    full = (mask != 0).astype(np.float32)
+    if size == 512:
+        return full
+    return cv2.resize(full, (size, size), interpolation=cv2.INTER_LINEAR)
 
 
 def _extract_glasses_rim_512(
@@ -1921,12 +2459,15 @@ def _extract_glasses_rim_512(
     size: int,
     *,
     eye_excl: np.ndarray | None = None,
+    region: tuple[slice, slice] | None = None,
 ) -> np.ndarray | None:
     """Tách mặt nạ vành gọng kính (cả gọng tối & gọng sáng/kim loại), trừ hai mắt."""
-    glasses_u8 = (cls == 6).astype(np.uint8) * 255
-    if int(np.count_nonzero(glasses_u8)) < 400:
+    area = region if region is not None else (slice(None), slice(None))
+    glasses_u8 = cv2.compare(cls[area], 6, cv2.CMP_EQ)
+    if cv2.countNonZero(glasses_u8) < 400:
         return None
     excl = eye_excl if eye_excl is not None else _eye_exclusion_mask_512(cls, size)
+    excl = excl[area]
     inner_thin = cv2.erode(
         glasses_u8,
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)),
@@ -1937,10 +2478,9 @@ def _extract_glasses_rim_512(
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23)),
     )
     outer_band = (glasses_u8 > 0) & (inner_deep == 0)
-    gray512 = cv2.cvtColor(
-        cv2.resize(crop_bgr, (512, 512), interpolation=cv2.INTER_LINEAR),
-        cv2.COLOR_BGR2GRAY,
-    )
+    if crop_bgr.shape[:2] != (512, 512):
+        crop_bgr = cv2.resize(crop_bgr, (512, 512), interpolation=cv2.INTER_LINEAR)
+    gray512 = cv2.cvtColor(crop_bgr[area], cv2.COLOR_BGR2GRAY)
     bh = cv2.morphologyEx(
         gray512,
         cv2.MORPH_BLACKHAT,
@@ -1952,13 +2492,14 @@ def _extract_glasses_rim_512(
     rim = cv2.morphologyEx(rim, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     rim = cv2.dilate(rim, np.ones((3, 3), np.uint8))
     rim[excl] = 0
-    frac = float(np.mean(rim > 0))
+    frac = cv2.countNonZero(rim) / cls.size
     if frac < 0.001 or frac > 0.16:
         return None
-    rim_f = rim.astype(np.float32) / 255.0
-    if size != 512:
-        rim_f = cv2.resize(rim_f, (size, size), interpolation=cv2.INTER_LINEAR)
-    return np.clip(rim_f, 0.0, 1.0).astype(np.float32)
+    if region is not None:
+        full = np.zeros(cls.shape, np.uint8)
+        full[area] = rim
+        rim = full
+    return _resize_binary_512(rim, size)
 
 
 def _parse_bisenet_layer(
@@ -1967,55 +2508,85 @@ def _parse_bisenet_layer(
     *,
     pts68_crop: np.ndarray | None = None,
     eye_centers_512: tuple[np.ndarray, np.ndarray] | None = None,
+    live_r18: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None] | None:
     """Chạy BiSeNet 19-lớp trên crop BGR → ``(face_bi, pure_skin, lens, rim)``."""
     try:
-        cls = predict_bisenet_classes(crop_bgr)
+        if live_r18:
+            crop_bgr = _r18_image(crop_bgr)
+            cls = predict_bisenet18_classes(crop_bgr, require_cuda=True)
+        else:
+            cls = predict_bisenet_classes(crop_bgr)
     except Exception:
+        if live_r18:
+            raise
         logging.getLogger(__name__).debug("bisenet mask bỏ qua", exc_info=True)
         return None
-    face_bi = np.isin(cls, _BISENET_FACE_CLASSES).astype(np.float32)
-    skin_bi = (cls == 1).astype(np.float32)
-    eye_excl = _eye_exclusion_mask_512(
-        cls, size, pts68_crop=pts68_crop, eye_centers_512=eye_centers_512
-    )
-    lens_bi = ((cls == 6).astype(np.uint8) & (~eye_excl)).astype(np.float32)
-    rim_mask = _extract_glasses_rim_512(cls, crop_bgr, size, eye_excl=eye_excl)
-    if size != 512:
-        face_bi = cv2.resize(face_bi, (size, size), interpolation=cv2.INTER_LINEAR)
-        skin_bi = cv2.resize(skin_bi, (size, size), interpolation=cv2.INTER_NEAREST)
-        lens_bi = cv2.resize(lens_bi, (size, size), interpolation=cv2.INTER_LINEAR)
+    if live_r18:
+        face_bi = _resize_binary_512(cv2.LUT(cls, _R18_FACE_BYTES), size)
+    else:
+        face_bi = np.isin(cls, _BISENET_FACE_CLASSES).astype(np.float32)
+        if size != 512:
+            face_bi = cv2.resize(face_bi, (size, size), interpolation=cv2.INTER_LINEAR)
+    # Nearest-neighbour label sampling commutes with the skin predicate.
+    sampled = cls if size == 512 else cv2.resize(cls, (size, size), interpolation=cv2.INTER_NEAREST)
+    skin_bi = cv2.compare(sampled, 1, cv2.CMP_EQ)
+    glasses = cv2.compare(cls, 6, cv2.CMP_EQ)
+    lens_bi = rim_mask = None
+    if cv2.countNonZero(glasses):
+        region = None
+        if live_r18:
+            # The two radius-six operations of the black hat need a 12 px
+            # halo. This also covers the 11 px erosion and the eye dilation.
+            x, y, w, h = cv2.boundingRect(glasses)
+            region = (slice(max(0, y - 12), y + h + 12), slice(max(0, x - 12), x + w + 12))
+        eye_excl = _eye_exclusion_mask_512(
+            cls, size, pts68_crop=pts68_crop, eye_centers_512=eye_centers_512, region=region,
+        )
+        glasses[eye_excl] = 0
+        lens_bi = _resize_binary_512(glasses, size)
+        rim_mask = _extract_glasses_rim_512(cls, crop_bgr, size, eye_excl=eye_excl, region=region)
     skin_ero = (
         cv2.erode(
-            (skin_bi > 0.5).astype(np.uint8),
+            skin_bi,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
         )
         > 0
     )
     pure_skin = skin_ero if int(np.count_nonzero(skin_ero)) >= 128 else None
-    lens_mask = (
-        np.clip(lens_bi, 0.0, 1.0).astype(np.float32)
-        if float(np.max(lens_bi)) > 0.02
-        else None
-    )
-    return np.clip(face_bi, 0.0, 1.0), pure_skin, lens_mask, rim_mask
+    if lens_bi is not None and float(np.max(lens_bi)) <= 0.02:
+        lens_bi = None
+    return face_bi, pure_skin, lens_bi, rim_mask
 
 
-def _parse_xseg_layer(crop_bgr: np.ndarray, size: int) -> np.ndarray | None:
+def _parse_xseg_layer(
+    crop_bgr: np.ndarray, size: int, *, live_cuda: bool = False,
+) -> np.ndarray | None:
     """Chạy XSeg tách che khuất gọng kính/tóc mái → ``x_sharp`` [0, 1] hoặc ``None``."""
     try:
-        sess = _xseg_session()
-        c256 = cv2.resize(crop_bgr, (256, 256), interpolation=cv2.INTER_LINEAR)[
-            :, :, ::-1
-        ]
-        inp_x = np.ascontiguousarray((c256.astype(np.float32) / 255.0)[None])
+        sess = _live_xseg_session() if live_cuda else _xseg_session()
+        c256 = cv2.resize(crop_bgr, (256, 256), interpolation=cv2.INTER_LINEAR)
+        if live_cuda and c256.dtype == np.uint8:
+            inp_x = cv2.LUT(cv2.cvtColor(c256, cv2.COLOR_BGR2RGB), _XSEG_RGB_LUT)[None]
+        else:
+            inp_x = np.ascontiguousarray((c256[:, :, ::-1].astype(np.float32) / 255.0)[None])
         inp_name = sess.get_inputs()[0].name
-        x_out = np.asarray(sess.run(None, {inp_name: inp_x})[0])[0, :, :, 0]
+        if live_cuda:
+            if sess.get_providers()[0] != "CUDAExecutionProvider":
+                raise RuntimeError("XSeg trực tiếp cần CUDA")
+            pred = _session_run(sess, {inp_name: inp_x})[0]
+            if pred.shape != (1, 256, 256, 1) or not np.isfinite(pred).all():
+                raise ValueError("XSeg trả mặt nạ không hợp lệ")
+        else:
+            pred = sess.run(None, {inp_name: inp_x})[0]
+        x_out = np.asarray(pred)[0, :, :, 0]
         x_mask = np.clip(x_out, 0.0, 1.0).astype(np.float32)
         if size != 256:
             x_mask = cv2.resize(x_mask, (size, size), interpolation=cv2.INTER_LINEAR)
         return np.clip((x_mask - 0.32) / 0.48, 0.0, 1.0).astype(np.float32)
     except Exception:
+        if live_cuda:
+            raise
         logging.getLogger(__name__).debug("xseg mask bỏ qua", exc_info=True)
         return None
 
@@ -2034,14 +2605,20 @@ def _clear_glasses_region_mask(
     """
     if lens_mask is None or rim_mask is None:
         return None
-    lens_sel = (lens_mask > 0.15) & (rim_mask <= 0.15)
-    if not np.any(lens_sel):
+    lens_sel = cv2.bitwise_and(
+        cv2.compare(lens_mask, 0.15, cv2.CMP_GT), cv2.compare(rim_mask, 0.15, cv2.CMP_LE)
+    )
+    pixels = cv2.countNonZero(lens_sel)
+    if not pixels:
         return None
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    if float(gray[lens_sel].mean()) < 45.0:
+    # Compare the sum directly so an exact mean of 45 stays transparent.
+    if cv2.sumElems(cv2.bitwise_and(gray, gray, mask=lens_sel))[0] < 45 * pixels:
         return None
     size = int(crop_bgr.shape[0])
-    seed = ((lens_mask > 0.05) | (rim_mask > 0.05)).astype(np.uint8) * 255
+    seed = cv2.bitwise_or(
+        cv2.compare(lens_mask, 0.05, cv2.CMP_GT), cv2.compare(rim_mask, 0.05, cv2.CMP_GT)
+    )
     k = max(5, (size // 20) | 1)
     closed = cv2.morphologyEx(
         seed,
@@ -2050,18 +2627,24 @@ def _clear_glasses_region_mask(
     )
     # Bao lồi từng cụm (mỗi bên mắt kính) để lấp kín hoàn toàn tròng + mắt
     # ngay cả khi viền trên của gọng mảnh bị hở vài pixel.
-    num_labels, labels = cv2.connectedComponents(closed)
-    filled = np.zeros((size, size), dtype=np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
+    # Interior pixels cannot be hull vertices. Count the entire component
+    # but pass only its boundary to convexHull, including image-edge pixels.
+    edge = cv2.subtract(
+        closed, cv2.erode(closed, None, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    )
+    filled = np.zeros_like(closed)
     for lbl in range(1, num_labels):
-        ys, xs = np.where(labels == lbl)
-        if ys.size < 16:
+        x, y, w, h, area = stats[lbl]
+        if area < 16:
             continue
-        pts = np.stack([xs, ys], axis=1).astype(np.int32)
-        cv2.fillConvexPoly(filled, cv2.convexHull(pts), 255)
-    if not np.any(filled):
+        box = np.s_[y:y + h, x:x + w]
+        boundary = cv2.bitwise_and(edge[box], cv2.compare(labels[box], lbl, cv2.CMP_EQ))
+        cv2.fillConvexPoly(filled[box], cv2.convexHull(cv2.findNonZero(boundary)), 255)
+    if not cv2.countNonZero(filled):
         return None
     filled = cv2.dilate(filled, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    return (filled.astype(np.float32) / 255.0).clip(0.0, 1.0)
+    return (filled != 0).astype(np.float32)
 
 
 def _parse_crop_semantics(
@@ -2070,6 +2653,7 @@ def _parse_crop_semantics(
     *,
     eye_centers_512: tuple[np.ndarray, np.ndarray] | None = None,
     use_xseg: bool = True,
+    live_r18: bool = False,
 ) -> tuple[
     np.ndarray | None,
     np.ndarray | None,
@@ -2077,8 +2661,12 @@ def _parse_crop_semantics(
     np.ndarray | None,
 ]:
     """Phân đoạn BiSeNet 19-lớp + XSeg + viền hàm → (sem, pure_skin, lens, rim)."""
-    has_bi = bisenet_available()
-    has_xs = bool(use_xseg) and xseg_available()
+    # The opt-in path requires both models. Never silently mix the R34
+    # fallback or stale masks into a per-frame R18 result.
+    if live_r18 and not use_xseg:
+        raise ValueError("BiSeNet R18 trực tiếp cần XSeg")
+    has_bi = live_r18 or bisenet_available()
+    has_xs = live_r18 or (bool(use_xseg) and xseg_available())
     if not has_bi and not has_xs and pts68_crop is None:
         return None, None, None, None
     size = int(crop_bgr.shape[0])
@@ -2093,13 +2681,17 @@ def _parse_crop_semantics(
             size,
             pts68_crop=pts68_crop,
             eye_centers_512=eye_centers_512,
+            live_r18=live_r18,
         )
         if bi_out is not None:
             face_bi, pure_skin, lens_mask, rim_mask = bi_out
             mask *= face_bi
 
     if has_xs:
-        x_sharp = _parse_xseg_layer(crop_bgr, size)
+        x_sharp = (
+            _parse_xseg_layer(crop_bgr, size, live_cuda=True)
+            if live_r18 else _parse_xseg_layer(crop_bgr, size)
+        )
         if x_sharp is not None:
             clear_glasses = _clear_glasses_region_mask(crop_bgr, lens_mask, rim_mask)
             if clear_glasses is not None:
@@ -2114,7 +2706,10 @@ def _parse_crop_semantics(
         if jaw_mask is not None:
             mask *= jaw_mask
 
-    mask = cv2.GaussianBlur(mask, (0, 0), max(1.5, size * 0.015))
+    # Live R18 is already feathered once in frame space. Blurring here
+    # first leaks the face through fingers and moving fringe at crop scale.
+    if not live_r18:
+        mask = cv2.GaussianBlur(mask, (0, 0), max(1.5, size * 0.015))
     mask[:2, :] = 0.0
     mask[-2:, :] = 0.0
     mask[:, :2] = 0.0
@@ -2130,6 +2725,168 @@ def _semantic_occlusion_mask(
     return _parse_crop_semantics(crop_bgr, pts68_crop=pts68_crop)[0]
 
 
+def _decode_generator_output(
+    output: Any, target_hw: tuple[int, int]
+) -> np.ndarray:
+    """Decode common ONNX generator outputs (NCHW/NHWC, [0,1]/[-1,1]/255) to BGR u8."""
+    arr = np.asarray(output)
+    if arr.ndim == 4:
+        arr = arr[0]
+    if arr.ndim != 3:
+        raise ValueError(f"generator output phải là 3D/4D, nhận {arr.shape}")
+    if arr.shape[0] in (1, 3) and arr.shape[-1] not in (1, 3):
+        arr = arr.transpose(1, 2, 0)
+    if arr.shape[-1] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    arr = arr[:, :, :3].astype(np.float32)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        raise ValueError("generator output không có giá trị hữu hạn")
+    lo, hi = float(finite.min()), float(finite.max())
+    if -0.08 <= lo and hi <= 1.08:
+        rgb = arr
+    elif -1.08 <= lo and hi <= 1.08:
+        rgb = arr * 0.5 + 0.5
+    elif hi > 2.5:
+        rgb = arr / 255.0
+    else:
+        rgb = np.clip(arr, 0.0, 1.0)
+    rgb = np.clip(rgb, 0.0, 1.0)
+    bgr = (rgb * 255.0 + 0.5).astype(np.uint8)[:, :, ::-1].copy()
+    th, tw = int(target_hw[0]), int(target_hw[1])
+    if bgr.shape[:2] != (th, tw):
+        bgr = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_CUBIC)
+    return np.ascontiguousarray(bgr)
+
+
+def _run_generic_generator(
+    session: Any,
+    embedding: np.ndarray,
+    crop_bgr: np.ndarray,
+    *,
+    norm: str = "minus1",
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Adapter ONNX generator 256px (HifiFace/GHOST/ReSwapper) theo tensor shape.
+
+    Tự nhận layout NCHW/NHWC và chuẩn hóa đầu vào/ra trong miền phổ biến; không
+    suy diễn model khác khi thiếu file. ``norm='minus1'`` dùng [-1,1] RGB,
+    ``norm='unit'`` dùng [0,1] RGB.
+    """
+    inputs = list(session.get_inputs())
+    if not inputs:
+        raise ValueError("generator ONNX không có input")
+    image_inp = None
+    emb_inp = None
+    for inp in inputs:
+        shape = list(getattr(inp, "shape", []) or [])
+        rank = len(shape)
+        if rank == 4 and image_inp is None:
+            image_inp = inp
+        elif rank == 2 and emb_inp is None:
+            emb_inp = inp
+    if image_inp is None:
+        image_inp = inputs[0]
+    if emb_inp is None:
+        for inp in inputs:
+            if inp is image_inp:
+                continue
+            shape = list(getattr(inp, "shape", []) or [])
+            if len(shape) <= 2:
+                emb_inp = inp
+                break
+    shape = list(getattr(image_inp, "shape", []) or [])
+    ch_dim = shape[1] if len(shape) == 4 and isinstance(shape[1], int) else None
+    last_dim = shape[-1] if len(shape) == 4 and isinstance(shape[-1], int) else None
+    use_nchw = ch_dim == 3 or last_dim not in (3,)
+    rgb = crop_bgr[:, :, ::-1].astype(np.float32)
+    if norm == "unit":
+        rgb = rgb / 255.0
+    else:
+        rgb = (rgb / 127.5) - 1.0
+    tensor = (
+        np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])
+        if use_nchw
+        else np.ascontiguousarray(rgb[None])
+    )
+    feed: dict[str, np.ndarray] = {image_inp.name: tensor}
+    if emb_inp is not None:
+        emb = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
+        expected = list(getattr(emb_inp, "shape", []) or [])
+        want = expected[1] if len(expected) >= 2 and isinstance(expected[1], int) and expected[1] > 0 else emb.shape[1]
+        if emb.shape[1] != want:
+            if emb.shape[1] > want:
+                emb = emb[:, :want]
+            else:
+                raise ValueError(f"embedding {emb.shape[1]} != {want}")
+        feed[emb_inp.name] = np.ascontiguousarray(emb)
+    outputs = _session_run(session, feed)
+    if not outputs:
+        raise ValueError("generator ONNX không trả output")
+    face_bgr = _decode_generator_output(outputs[0], crop_bgr.shape[:2])
+    mask = None
+    if len(outputs) > 1:
+        mask_arr = np.asarray(outputs[1], dtype=np.float32)
+        if mask_arr.ndim == 4:
+            mask_arr = mask_arr[0]
+        if mask_arr.ndim == 3:
+            mask_arr = mask_arr[0] if mask_arr.shape[0] == 1 else mask_arr[:, :, 0]
+        if mask_arr.ndim == 2 and mask_arr.size:
+            if float(np.nanmax(mask_arr)) > 1.5 and float(np.nanmin(mask_arr)) >= -0.1:
+                mask_arr = mask_arr / 255.0
+            mask_arr = np.clip(mask_arr, 0.0, 1.0).astype(np.float32)
+            if mask_arr.shape[:2] != crop_bgr.shape[:2]:
+                mask_arr = cv2.resize(
+                    mask_arr, (crop_bgr.shape[1], crop_bgr.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            mask = mask_arr
+    return face_bgr, mask
+
+
+def _run_hififace(
+    session: Any, embedding: np.ndarray, crop_bgr: np.ndarray
+) -> tuple[np.ndarray, np.ndarray | None]:
+    return _run_generic_generator(session, embedding, crop_bgr, norm="minus1")
+
+
+def _run_ghost(
+    session: Any, embedding: np.ndarray, crop_bgr: np.ndarray
+) -> tuple[np.ndarray, np.ndarray | None]:
+    return _run_generic_generator(session, embedding, crop_bgr, norm="minus1")
+
+
+def _run_reswapper(
+    session: Any, embedding: np.ndarray, crop_bgr: np.ndarray
+) -> tuple[np.ndarray, np.ndarray | None]:
+    return _run_generic_generator(session, embedding, crop_bgr, norm="unit")
+
+
+def _run_gpen_256(session: Any, crop_bgr: np.ndarray) -> np.ndarray:
+    """GPEN-BFR-256 crop enhancer (256×256, cùng họ màu BGR)."""
+    target_hw = crop_bgr.shape[:2]
+    size = 256
+    tile = cv2.resize(crop_bgr, (size, size), interpolation=cv2.INTER_LINEAR)
+    inputs = list(session.get_inputs())
+    if not inputs:
+        raise ValueError("GPEN ONNX không có input")
+    inp = inputs[0]
+    shape = list(getattr(inp, "shape", []) or [])
+    ch_dim = shape[1] if len(shape) == 4 and isinstance(shape[1], int) else None
+    last_dim = shape[-1] if len(shape) == 4 and isinstance(shape[-1], int) else None
+    use_nchw = ch_dim == 3 or last_dim not in (3,)
+    rgb = (tile[:, :, ::-1].astype(np.float32) / 127.5) - 1.0
+    tensor = (
+        np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])
+        if use_nchw
+        else np.ascontiguousarray(rgb[None])
+    )
+    out = _session_run(session, {inp.name: tensor})[0]
+    enhanced = _decode_generator_output(out, (size, size))
+    if target_hw != (size, size):
+        enhanced = cv2.resize(enhanced, (target_hw[1], target_hw[0]), interpolation=cv2.INTER_CUBIC)
+    return enhanced
+
+
 def _run_inswapper(
     swap_session: Any, embedding: np.ndarray, tile_bgr: np.ndarray
 ) -> np.ndarray:
@@ -2140,7 +2897,7 @@ def _run_inswapper(
     feed = {"target": chw}
     if "source" in input_names:
         feed["source"] = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
-    face = np.asarray(swap_session.run(None, feed)[0])
+    face = np.asarray(_session_run(swap_session, feed)[0])
     if face.ndim == 4:
         face = face[0]
     if face.shape[0] == 3:
@@ -2160,8 +2917,12 @@ def _embedding_from_aligned(aligned_112: np.ndarray) -> np.ndarray:
         crop=False,
     )
     input_name = arc.get_inputs()[0].name
-    emb = arc.run(None, {input_name: blob})[0]
+    emb = _session_run(arc, {input_name: blob})[0]
     return np.asarray(emb, dtype=np.float32).reshape(1, -1)
+
+
+# Preserve the original float32 operation order for every possible byte.
+_HYPER_RGB_LUT = (np.arange(256, dtype=np.float32) / 255.0 - 0.5) / 0.5
 
 
 def _run_hyperswap(
@@ -2172,24 +2933,35 @@ def _run_hyperswap(
     Trả về ảnh mặt ghép CHƯA composite lên nền để bước paste-back áp mask một
     lần duy nhất (tránh lỗi bình phương mask làm co vùng má/trán/cằm).
     """
-    crop_rgb = crop_bgr[:, :, ::-1].astype(np.float32)
-    inp = (crop_rgb / 255.0 - 0.5) / 0.5
-    chw = np.ascontiguousarray(inp.transpose(2, 0, 1)[None])
+    if crop_bgr.dtype == np.uint8:
+        # Reorder bytes once, then normalize directly into planar float32.
+        h, w = crop_bgr.shape[:2]
+        rgb = np.ascontiguousarray(crop_bgr[:, :, ::-1].transpose(2, 0, 1))
+        chw = cv2.LUT(rgb.reshape(3 * h, w), _HYPER_RGB_LUT).reshape(1, 3, h, w)
+    else:
+        crop_rgb = crop_bgr[:, :, ::-1].astype(np.float32)
+        inp = (crop_rgb / 255.0 - 0.5) / 0.5
+        chw = np.ascontiguousarray(inp.transpose(2, 0, 1)[None])
     input_names = {i.name for i in session.get_inputs()}
     feed = {"target": chw}
     if "source" in input_names:
         feed["source"] = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
-    outputs = session.run(None, feed)
+    outputs = _session_run(session, feed)
     out = np.asarray(outputs[0])
     if out.ndim == 4:
         out = out[0]
-    if out.shape[0] == 3:
-        out = out.transpose(1, 2, 0)
     face_rgb = (np.clip(out * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
-    face_bgr = face_rgb[:, :, ::-1].copy()
+    if out.shape[0] == 3:
+        face_bgr = cv2.merge((face_rgb[2], face_rgb[1], face_rgb[0]))
+    else:
+        face_bgr = face_rgb[:, :, ::-1].copy()
     mask = None
     if len(outputs) > 1:
         mask_arr = np.asarray(outputs[1])
+        # Clipping infinities would turn a failed inference into a plausible
+        # opaque or transparent mask, losing the error before the live gate.
+        if not np.isfinite(mask_arr).all():
+            raise ValueError("Mặt nạ HyperSwap không hợp lệ")
         if mask_arr.ndim == 4:
             mask_arr = mask_arr[0]
         if mask_arr.shape[0] == 1:
@@ -2204,7 +2976,7 @@ def _embedding_from_aligned_facedancer(aligned_112_bgr: np.ndarray) -> np.ndarra
     rgb = aligned_112_bgr[:, :, ::-1].astype(np.float32) / 255.0
     blob = np.ascontiguousarray(rgb[None])
     in_name = sess.get_inputs()[0].name
-    emb = np.asarray(sess.run(None, {in_name: blob})[0], dtype=np.float32)
+    emb = np.asarray(_session_run(sess, {in_name: blob})[0], dtype=np.float32)
     return emb.reshape(1, -1)
 
 
@@ -2217,7 +2989,7 @@ def _run_facedancer(
     emb = np.ascontiguousarray(embedding.astype(np.float32).reshape(1, -1))
     inputs = sess.get_inputs()
     out = np.asarray(
-        sess.run(None, {inputs[0].name: blob, inputs[1].name: emb})[0],
+        _session_run(sess, {inputs[0].name: blob, inputs[1].name: emb})[0],
         dtype=np.float32,
     )
     if out.ndim == 4:
@@ -2236,6 +3008,24 @@ class VideoColorConfig:
         return self.hyperswap_2x_lut and model == "hyperswap" and boost == 2
 
 
+def _detect_donor_face(source_bgr: np.ndarray) -> FaceDetection | None:
+    """Resolve overlapping partial YuNet boxes on large, single headshots."""
+    primary = detect_primary_face_details(source_bgr)
+    if primary is None or primary[1] >= 0.90 or max(source_bgr.shape[:2]) <= 640:
+        return primary
+    # YuNet maps these landmarks back to original pixels. Do not switch
+    # people on group photos, even when a second detection scores higher.
+    reduced = detect_faces_details(source_bgr, detect_max_side=640)
+    if len(reduced) != 1 or reduced[0][1] <= primary[1]:
+        return primary
+    eyes = primary[2][:2]
+    span = float(np.linalg.norm(eyes[0] - eyes[1]))
+    displacement = np.linalg.norm(reduced[0][2][:2] - eyes, axis=1)
+    if span > 0 and float(displacement.max()) <= 0.25 * span:
+        return reduced[0]
+    return primary
+
+
 class NeuralFaceSwapper:
     """Bọc session ONNX: chuẩn bị embedding nguồn MỘT lần, swap từng khung.
 
@@ -2248,7 +3038,12 @@ class NeuralFaceSwapper:
     def __init__(self, model: str = "auto", *, load_arcface: bool = True) -> None:
         if model == "auto":
             model = "hyperswap" if hyperswap_available() else "inswapper"
-        if model not in {"inswapper", "hyperswap", "facedancer"}:
+        model = normalize_swap_model(model)
+        supported = {
+            "inswapper", "hyperswap", "facedancer",
+            "hififace", "ghost3", "ghost2", "reswapper",
+        }
+        if model not in supported:
             raise ValueError(f"model không hỗ trợ: {model!r}")
         issue = neural_swap_error(model)
         if issue is not None:
@@ -2266,12 +3061,20 @@ class NeuralFaceSwapper:
                 _arcface_session()
             if model == "hyperswap":
                 _hyper_session()
+            elif model == "hififace":
+                _hifi_session()
+            elif model == "ghost3":
+                _ghost3_session()
+            elif model == "ghost2":
+                _ghost2_session()
+            elif model == "reswapper":
+                _reswapper_session()
             else:
                 _inswapper_session()
 
     def source_identity(self, source_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return the generator embedding and alignment points without parsing accessories."""
-        det = detect_primary_face_details(source_bgr)
+        det = _detect_donor_face(source_bgr)
         if det is None:
             raise ValueError("Không phát hiện được mặt trên ảnh nguồn.")
         _bbox, _conf, pts = det
@@ -2280,10 +3083,14 @@ class NeuralFaceSwapper:
             embedding = _embedding_from_aligned_facedancer(aligned)
         else:
             embedding = _embedding_from_aligned(aligned)
-            if self.model == "hyperswap":
+            if self.model in {"hyperswap", "hififace", "ghost3", "ghost2"}:
                 embedding = embedding / (np.linalg.norm(embedding) + 1e-9)
             else:
-                emap = _load_emap()
+                emap = (
+                    _load_reswapper_emap()
+                    if self.model == "reswapper"
+                    else _load_emap()
+                )
                 if emap is not None:
                     # Reference InsightFace inswapper.py: latent = normed_embedding;
                     # latent = latent @ emap; latent /= ||latent||. Bước normalize
@@ -2298,7 +3105,7 @@ class NeuralFaceSwapper:
                     # Fail-closed: inswapper với raw L2 embedding cho mặt rác
                     # (cos_src ≈ 0, đo 04/12) — không bao giờ fallback im lặng.
                     raise ValueError(
-                        "inswapper thiếu emap — không dùng raw L2 embedding "
+                        f"{self.model} thiếu emap — không dùng raw L2 embedding "
                         "(neural_swap_error lẽ ra phải chặn từ constructor)"
                     )
         return embedding, pts
@@ -2360,7 +3167,8 @@ class NeuralFaceSwapper:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, int]:
         is_hyper = self.model == "hyperswap"
         is_fd = self.model == "facedancer"
-        size = (256 if (is_hyper or is_fd) else 128) * boost
+        is_3d_gen = self.model in {"hififace", "ghost3", "ghost2", "reswapper"}
+        size = (256 if (is_hyper or is_fd or is_3d_gen) else 128) * boost
         dst_tpl = _generator_template(self.model, boost)
         aligned, mat = _align_face(
             target_bgr, pts_arr, dst_tpl, size, matrix=align_matrix
@@ -2378,6 +3186,30 @@ class NeuralFaceSwapper:
             def _infer(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
                 return _run_facedancer(sess, embedding, tile), None
 
+        elif self.model == "hififace":
+            sess = _hifi_session()
+
+            def _infer(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+                return _run_hififace(sess, embedding, tile)
+
+        elif self.model == "ghost3":
+            sess = _ghost3_session()
+
+            def _infer(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+                return _run_ghost(sess, embedding, tile)
+
+        elif self.model == "ghost2":
+            sess = _ghost2_session()
+
+            def _infer(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+                return _run_ghost(sess, embedding, tile)
+
+        elif self.model == "reswapper":
+            sess = _reswapper_session()
+
+            def _infer(tile: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+                return _run_reswapper(sess, embedding, tile)
+
         else:
             sess = _inswapper_session()
 
@@ -2390,7 +3222,7 @@ class NeuralFaceSwapper:
 
         # Strided sub-pixel tiling theo chuẩn FaceFusion pixel-boost.
         face_bgr = np.zeros((size, size, 3), np.uint8)
-        mask_buf = np.zeros((size, size), np.float32) if is_hyper else None
+        mask_buf = np.zeros((size, size), np.float32) if (is_hyper or is_3d_gen) else None
         saw_mask = False
         for ty in range(boost):
             for tx in range(boost):
@@ -2768,7 +3600,7 @@ class NeuralFaceSwapper:
         meta = {
             "engine": (
                 f"{self.model}_256+arcface_w600k"
-                if self.model == "hyperswap"
+                if self.model in {"hyperswap", "hififace", "ghost3", "ghost2", "reswapper"}
                 else "inswapper_128+arcface_w600k"
             ),
             "boost": boost,

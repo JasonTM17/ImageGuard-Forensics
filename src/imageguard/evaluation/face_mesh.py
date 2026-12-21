@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -11,6 +12,11 @@ import cv2
 import numpy as np
 
 from imageguard.core.paths import model_root
+from imageguard.evaluation.face_3dmm import (
+    FaceObservation3D,
+    extract_pose_from_matrix,
+    metric_vertices_from_pose,
+)
 from imageguard.forensics.ml.face_detect import cached_sha256_file
 
 FACE_MESH_PATH = model_root() / "models" / "face_landmarker.task"
@@ -158,19 +164,50 @@ def lip_opening(contour: np.ndarray) -> tuple[float, float]:
     return width, abs(cross) / (width * width)
 
 
-def eye_opening(contour: np.ndarray) -> tuple[float, float]:
-    """Eye width and lid separation with head roll removed."""
+def signed_eye_opening(contour: np.ndarray) -> tuple[float, float]:
+    """Eye width and roll-independent gap, negative for crossed eyelids."""
     axis = contour[8] - contour[0]
     width_sq = float(axis @ axis)
     if width_sq < 1.0:
         return 0.0, 0.0
     rise = contour[4] - contour[12]
-    return float(np.sqrt(width_sq)), abs(float(axis[0] * rise[1] - axis[1] * rise[0])) / width_sq
+    return float(np.sqrt(width_sq)), float(axis[0] * rise[1] - axis[1] * rise[0]) / width_sq
 
 
-def visible_iris(mesh: np.ndarray, eye_index: int, eye: np.ndarray) -> np.ndarray | None:
+def eye_opening(contour: np.ndarray) -> tuple[float, float]:
+    """Eye width and lid separation with head roll removed."""
+    width, gap = signed_eye_opening(contour)
+    return width, abs(gap)
+
+
+def _release_closing_lids(points: np.ndarray, delta: np.ndarray, ramp: np.ndarray) -> None:
+    """Pass a narrowing aperture through the noise filter one eye at a time."""
+    # Individually subpixel movements of opposing lids can add up to a
+    # blink. Require three pairs to converge along the rolled eye normal,
+    # so a rigid translation or jitter of one landmark cannot trigger it.
+    for ids in EYE_CONTOURS:
+        x, y = points[ids[8]] - points[ids[0]]
+        width_sq = float(x * x + y * y)
+        if width_sq < 64:
+            continue
+        a, b = points[ids[4]] - points[ids[12]]
+        gap = float(x * b - y * a)
+        if not 0 <= gap < (EYE_CLOSED_RATIO + 0.08) * width_sq:
+            continue
+        # In projected units the minimum is 0.35 px or 1.5% of eye width.
+        threshold = max(0.35 * math.sqrt(width_sq), 0.015 * width_sq)
+        for i in (4, 3, 5):
+            dx, dy = delta[ids[i]] - delta[ids[-i]]
+            if y * dx - x * dy <= threshold:
+                break
+        else:
+            ramp[[ids[i] for i in (3, 4, 5, 11, 12, 13)]] = 1.0
+
+
+def iris_inside_lids(mesh: np.ndarray, eye_index: int, eye: np.ndarray) -> np.ndarray | None:
+    """Check containment only. Callers decide which apertures are usable."""
     index = IRIS_CENTERS[eye_index]
-    if index >= len(mesh) or not np.isfinite(eye).all() or eye_opening(eye)[1] <= EYE_CLOSED_RATIO:
+    if index >= len(mesh) or not np.isfinite(eye).all():
         return None
     center = mesh[index]
     if (
@@ -181,8 +218,50 @@ def visible_iris(mesh: np.ndarray, eye_index: int, eye: np.ndarray) -> np.ndarra
     return None
 
 
+def visible_iris(mesh: np.ndarray, eye_index: int, eye: np.ndarray) -> np.ndarray | None:
+    center = iris_inside_lids(mesh, eye_index, eye)
+    if center is None or eye_opening(eye)[1] <= EYE_CLOSED_RATIO:
+        return None
+    return center
+
+
+def lid_spline_controls(source: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Bound opposing TPS displacements as either eye closes or reopens.
+
+    Almost coincident lid controls demanding opposite motions can invert
+    the map far beyond the aperture. Keep the translation of each pair
+    and limit its differential to a quarter of the narrower gap. The
+    actual contours and iris visibility still come from the observations.
+    """
+    result = source
+    for ids in EYE_CONTOURS:
+        src = np.take(source, ids, axis=0)
+        dst = np.take(target, ids, axis=0)
+        sw, so = eye_opening(src)
+        tw, to = eye_opening(dst)
+        gap = min(so, to)
+        if min(sw, tw) < 5 or gap >= EYE_CLOSED_RATIO + 0.08:
+            continue
+        if not np.isfinite(src).all() or not np.isfinite(dst).all():
+            continue
+        t = min(1.0, (EYE_CLOSED_RATIO + 0.08 - gap) / 0.08)
+        weight = t * t * (3.0 - 2.0 * t)
+        if result is source:
+            result = source.copy()
+        for i, j in ((3, 13), (4, 12), (5, 11)):
+            a, b = src[i] - src[j], dst[i] - dst[j]
+            difference = a - b
+            limit = 0.25 * min(math.hypot(*a), math.hypot(*b))
+            distance = math.hypot(*difference)
+            if distance > limit:
+                correction = difference * (0.5 * weight * (1.0 - limit / distance))
+                result[ids[i]] -= correction
+                result[ids[j]] += correction
+    return result
+
+
 def expression_control_pairs(
-    source: np.ndarray, target: np.ndarray, *, limit: float,
+    source: np.ndarray, target: np.ndarray, *, limit: float, controls: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Add eyelid, brow and visible iris constraints without trusting missing points."""
     src_parts, dst_parts = [], []
@@ -199,6 +278,18 @@ def expression_control_pairs(
             & (np.linalg.norm(dst - (dst_eye[0] + dst_eye[8]) * 0.5, axis=1) <= dst_width)
             & (np.linalg.norm(src - dst, axis=1) <= limit)
         )
+        if controls is not None and controls is not source:
+            # The first four detail controls are two lower and two upper
+            # lid points in reverse order. Never let a rejected partner
+            # modify a good point or pull it outside the original bounds.
+            corrected = np.take(controls, indices[:4], axis=0)
+            inside = (
+                (np.linalg.norm(corrected - (src_eye[0] + src_eye[8]) * 0.5, axis=1) <= src_width)
+                & (np.linalg.norm(corrected - dst[:4], axis=1) <= limit)
+                & valid[:4]
+            )
+            pair = inside & inside[::-1]
+            np.copyto(src[:4], corrected, where=pair[:, None])
         src_parts.append(src[valid])
         dst_parts.append(dst[valid])
         src_iris = visible_iris(source, side, src_eye)
@@ -274,6 +365,19 @@ class FaceMeshTracker:
         self._input_config = input_config
         self.view_direction: FaceViewDirection | None = None
         self.depth: np.ndarray | None = None
+        # Metric 6-DoF pose / 3DMM-compatible observation (MediaPipe matrix path).
+        self.transform_matrix: np.ndarray | None = None
+        self.pose_matrix: np.ndarray | None = None
+        self.rotation: np.ndarray | None = None
+        self.translation: np.ndarray | None = None
+        self.euler_angles: tuple[float, float, float] | None = None
+        self.euler_deg: tuple[float, float, float] | None = None
+        self.pitch: float | None = None
+        self.yaw: float | None = None
+        self.roll: float | None = None
+        self.metric_vertices: np.ndarray | None = None
+        self.vertices_3d: np.ndarray | None = None
+        self.observation_3d: FaceObservation3D | None = None
         # Native creation deadlocks when two threads construct landmarkers
         # concurrently (observed: LiveFaceDetector stuck in create_from_options
         # while the neural worker built its refinement tracker). Serialize it
@@ -291,13 +395,84 @@ class FaceMeshTracker:
                 )
             )
         self._last_ms = -1
+        self._live_points: np.ndarray | None = None
+        self._live_size: tuple[int, int] | None = None
+
+    def _steady_mesh(self, points: np.ndarray, elapsed_ms: int, size: tuple[int, int]) -> np.ndarray:
+        """Damp subpixel detector noise before deriving both crop and paste anchors."""
+        previous = self._live_points
+        if (
+            previous is not None and previous.shape == points.shape
+            and self._live_size == size and 0 < elapsed_ms <= 180
+        ):
+            # A fixed amount of smoothing would make the eyes and mouth trail
+            # a turn. Release the whole mesh on head movement, or individual
+            # vertices immediately on a blink, gaze change or lip movement.
+            span = float(np.linalg.norm(points[263] - points[33]))
+            radius = min(1.6, max(0.55, span * 0.009))
+            delta = points - previous
+            rigid = delta[[33, 133, 362, 263, 1, 6]]
+            # Fade the history for all vertices together on a pan so one
+            # brow cannot lag behind its eye corner. A single noisy anchor
+            # can still release independently without moving both brows.
+            pan = np.median(rigid, axis=0)
+            travel = float(np.linalg.norm(pan))
+            if travel < 1.2 * radius:
+                # Roll and zoom move opposite sides in opposite directions.
+                # Confirm the eye-span change against both temples so a single
+                # noisy corner cannot release the entire face.
+                across = rigid[3] - rigid[0]
+                wide = delta[454] - delta[234]
+                separation = float(across @ across)
+                if separation > (0.8 * radius) ** 2:
+                    # Discount motion perpendicular to the change at the eyes.
+                    cross = abs(float(across[0] * wide[1] - across[1] * wide[0]))
+                    # Both corners must move away from the common pan in
+                    # opposite directions. One eye and cheek can jump together
+                    # under an occluding hand while the other side stays put.
+                    left = float(across @ (pan - rigid[0]))
+                    right = float(across @ (rigid[3] - pan))
+                    support = min(left, right, 0.5 * (float(across @ wide) - cross))
+                    travel = max(travel, support / math.sqrt(separation))
+            if travel < 1.2 * radius and np.count_nonzero(
+                np.max(np.abs(rigid), axis=1) >= 2.0 * radius
+            ) < 2:
+                distance = cv2.magnitude(delta[:, 0], delta[:, 1])
+                # Let retained distance fall linearly from radius to zero.
+                # A linear gain gave d*(2-d/r) with slope near -2 at
+                # release, alternating long and short steps on a steady pan.
+                ramp = np.clip(2.0 - 2.0 * radius / np.maximum(distance, radius), 0.0, 1.0)
+                _release_closing_lids(points, delta, ramp)
+                history = min(0.87, 0.8 ** (elapsed_ms / 50.0))
+                # Full damping below 0.4r. Above it the common lag falls
+                # as (1.2r - travel)/2 and reaches zero at 1.2r.
+                if travel > 0.4 * radius:
+                    history *= (1.2 * radius - travel) / (2.0 * travel)
+                points = points - delta * (history * (1.0 - ramp))
+        self._live_points = points.copy()
+        self._live_size = size
+        return points
 
     def detect(
         self, frame: np.ndarray, *, foreground: FaceBox | None = None,
+        timestamp_ms: int | None = None,
     ) -> tuple[FaceDetection, np.ndarray] | None:
         self.view_direction = None
         self.depth = None
+        self.transform_matrix = None
+        self.pose_matrix = None
+        self.rotation = None
+        self.translation = None
+        self.euler_angles = None
+        self.euler_deg = None
+        self.pitch = None
+        self.yaw = None
+        self.roll = None
+        self.metric_vertices = None
+        self.vertices_3d = None
+        self.observation_3d = None
         height, width = frame.shape[:2]
+        last_ms = self._last_ms
         if (
             not self._still and foreground is not None and self._input_config.foreground_window
             and frame.shape == (720, 1280, 3) and frame.dtype == np.uint8
@@ -317,27 +492,75 @@ class FaceMeshTracker:
         if self._still:
             result = self._engine.detect(image)
         else:
-            self._last_ms = max(self._last_ms + 1, time.monotonic_ns() // 1_000_000)
+            # Filtering depends on the capture clock. Inference completion
+            # intervals also include scheduling jitter and offline decode time.
+            capture_ms = time.monotonic_ns() // 1_000_000 if timestamp_ms is None else int(timestamp_ms)
+            self._last_ms = max(self._last_ms + 1, capture_ms)
             result = self._engine.detect_for_video(image, self._last_ms)
         faces = result.face_landmarks
         if not faces or len(faces[0]) < 468:
+            self._live_points = None
             return None
         points = np.array([(point.x * width, point.y * height) for point in faces[0]], np.float32)
         if not np.isfinite(points).all():
+            self._live_points = None
             return None
+        if self._track_view and not self._still:
+            points = self._steady_mesh(points, self._last_ms - last_ms, (height, width))
         lo = np.maximum(np.floor(points.min(axis=0)), 0).astype(int)
         hi = np.minimum(np.ceil(points.max(axis=0)), (width, height)).astype(int)
         size = hi - lo
         if size.min() < 24:
+            self._live_points = None
             return None
-        if self._track_view and result.facial_transformation_matrixes:
-            self.view_direction = _view_from_face_transform(result.facial_transformation_matrixes[0])
+        matrices = getattr(result, "facial_transformation_matrixes", None)
+        if self._track_view and matrices:
+            self.view_direction = _view_from_face_transform(matrices[0])
             # The landmark model expresses depth on the same relative scale as X.
             depth = np.array([point.z for point in faces[0]], dtype=np.float32) * width
             if np.isfinite(depth).all():
                 self.depth = depth
+        if matrices:
+            self._update_metric_pose(faces[0], points, matrices[0], (height, width))
         bbox = int(lo[0]), int(lo[1]), int(size[0]), int(size[1])
         return (bbox, 1.0, mesh_anchors(points)), points
+
+    def _update_metric_pose(
+        self,
+        landmarks: list,
+        points: np.ndarray,
+        matrix: np.ndarray,
+        image_size: tuple[int, int],
+    ) -> None:
+        """Expose SO(3) pose, Euler degrees and metric 3D vertices from MediaPipe."""
+        try:
+            pose = extract_pose_from_matrix(matrix)
+        except (TypeError, ValueError):
+            pose = None
+        if pose is None:
+            return
+        rotation, translation, pitch, yaw, roll = pose
+        matrix_arr = np.asarray(matrix, dtype=np.float64).copy()
+        self.transform_matrix = matrix_arr
+        self.pose_matrix = matrix_arr.copy()
+        self.rotation = rotation
+        self.translation = translation
+        self.euler_angles = (pitch, yaw, roll)
+        self.euler_deg = self.euler_angles
+        self.pitch, self.yaw, self.roll = pitch, yaw, roll
+        relative_z = np.array([point.z for point in landmarks], dtype=np.float64)
+        vertices = metric_vertices_from_pose(points, relative_z, matrix_arr, image_size)
+        if vertices is not None:
+            self.metric_vertices = vertices
+            self.vertices_3d = vertices
+        self.observation_3d = _build_observation_3d(
+            points,
+            vertices,
+            matrix_arr,
+            self.euler_angles,
+            rotation,
+            translation,
+        )
 
     def close(self) -> None:
         self._engine.close()
@@ -357,41 +580,123 @@ def _view_from_face_transform(matrix: np.ndarray) -> FaceViewDirection | None:
     return x / length, y / length, z / length
 
 
-def generated_face_offsets(
+def _build_observation_3d(
+    points: np.ndarray,
+    vertices: np.ndarray | None,
+    matrix: np.ndarray,
+    euler: tuple[float, float, float],
+    rotation: np.ndarray,
+    translation: np.ndarray,
+) -> FaceObservation3D:
+    """Assemble a FaceObservation3D from MediaPipe landmarks and metric pose."""
+    pitch, yaw, roll = euler
+    anchors = None
+    if vertices is not None and len(vertices) >= 468:
+        anchors = np.vstack(
+            (
+                vertices[[33, 133]].mean(axis=0),
+                vertices[[362, 263]].mean(axis=0),
+                vertices[[1, 61, 291]],
+            )
+        ).astype(np.float64)
+    ear_left = ear_right = mar = 0.0
+    max_eye_index = max(max(contour) for contour in EYE_CONTOURS)
+    if len(points) > max_eye_index:
+        ear_left = float(eye_opening(np.take(points, EYE_CONTOURS[0], axis=0))[1])
+        ear_right = float(eye_opening(np.take(points, EYE_CONTOURS[1], axis=0))[1])
+    if len(points) > max(INNER_LIP_CONTOUR):
+        _, mar = lip_opening(np.take(points, INNER_LIP_CONTOUR, axis=0))
+        mar = float(mar)
+    iris = None
+    gaze = None
+    if len(points) > max(IRIS_CENTERS):
+        candidate = np.asarray(points, dtype=np.float64)[list(IRIS_CENTERS)]
+        if np.isfinite(candidate).all():
+            iris = candidate.copy()
+            anchors_2d = mesh_anchors(points).astype(np.float64)
+            eye_widths = np.array(
+                [
+                    eye_opening(np.take(points, EYE_CONTOURS[0], axis=0))[0],
+                    eye_opening(np.take(points, EYE_CONTOURS[1], axis=0))[0],
+                ],
+                dtype=np.float64,
+            )
+            if np.isfinite(eye_widths).all() and (eye_widths > 1e-3).all():
+                gaze = (iris - anchors_2d[:2]) / eye_widths[:, None]
+    return FaceObservation3D(
+        rotation=rotation,
+        translation=translation,
+        pitch=pitch,
+        yaw=yaw,
+        roll=roll,
+        vertices=vertices,
+        normals=None,
+        anchors=anchors,
+        ear_left=ear_left,
+        ear_right=ear_right,
+        mar=mar,
+        gaze=gaze,
+        iris=iris,
+        confidence=1.0,
+        source="mediapipe_face_mesh",
+        matrix=matrix.copy(),
+        landmarks_2d=np.asarray(points, dtype=np.float64).copy(),
+        expression=np.array((ear_left, ear_right, mar), dtype=np.float64),
+    )
+
+
+def generated_face_offsets_status(
     shape: tuple[int, int], generated_mesh: np.ndarray, target_mesh: np.ndarray
-) -> np.ndarray | None:
-    """Inverse displacement from the camera-aligned crop to the generated crop."""
-    from imageguard.evaluation.neural_swap import _tps_crop_offsets
+) -> tuple[np.ndarray | None, str]:
+    """Return ``(offsets, reason)`` while preserving the public ``None`` contract.
+
+    ``reason == "aligned"`` means the generated mesh already matches the target
+    within the 1.25 px tolerance: no warp field is needed, and the caller can
+    safely use a zero displacement field to keep the fast same-frame path.
+    ``"ok"`` carries a non-zero TPS field; any other reason is a rejected fit.
+    """
+    from imageguard.evaluation.neural_swap import _expand_tps_offsets, _tps_crop_offsets
 
     if any(points.shape not in ((468, 2), (478, 2)) for points in (generated_mesh, target_mesh)):
-        return None
+        return None, "invalid_shape"
     target = np.take(target_mesh, MESH_CONTROL_POINTS, axis=0)
     source = np.take(generated_mesh, MESH_CONTROL_POINTS, axis=0)
     if not (np.isfinite(source).all() and np.isfinite(target).all()):
-        return None
+        return None, "nonfinite"
     anchors = mesh_anchors(target_mesh)
     eye_span = float(np.linalg.norm(anchors[0] - anchors[1]))
     delta = target - source
     error = np.linalg.norm(delta, axis=1)
     if eye_span < 20.0 or float(np.median(error)) > 0.20 * eye_span:
-        return None
+        return None, "eye_span_or_delta"
     inliers = mesh_fit_inliers(error, 0.32 * eye_span, allow_perimeter_change=True)
     if inliers is None:
-        return None
+        return None, "no_inliers"
+    controls = lid_spline_controls(generated_mesh, target_mesh)
     src_detail, dst_detail = expression_control_pairs(
-        generated_mesh, target_mesh, limit=0.24 * eye_span,
+        generated_mesh, target_mesh, limit=0.24 * eye_span, controls=controls,
     )
     detail_error = np.linalg.norm(src_detail - dst_detail, axis=1).max(initial=0.0)
     if max(float(error[inliers].max()), detail_error) < 1.25:
-        return None
+        return None, "aligned"
     # Correct eyes, nose and mouth more strongly than baseline jaw shape.
     strength = np.array([0.8] * 12 + [0.9] * 12 + [0.38] * 8, dtype=np.float32)[:, None]
+    if controls is not generated_mesh:
+        source = np.take(controls, MESH_CONTROL_POINTS, axis=0)
+        delta = target - source
     desired = source + delta * strength
     offsets = _tps_crop_offsets(
         shape, np.vstack((source[inliers], src_detail)), np.vstack((desired[inliers], dst_detail)),
         grid_step=6, reg=7.5,
     )
     if offsets is None:
-        return None
-    height, width = shape
-    return cv2.resize(cv2.merge(offsets), (width, height), interpolation=cv2.INTER_CUBIC)
+        return None, "no_tps"
+    return _expand_tps_offsets(offsets, shape, cv2.INTER_CUBIC), "ok"
+
+
+def generated_face_offsets(
+    shape: tuple[int, int], generated_mesh: np.ndarray, target_mesh: np.ndarray
+) -> np.ndarray | None:
+    """Inverse displacement from the camera-aligned crop to the generated crop."""
+    offsets, _reason = generated_face_offsets_status(shape, generated_mesh, target_mesh)
+    return offsets

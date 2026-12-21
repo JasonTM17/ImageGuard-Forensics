@@ -35,8 +35,10 @@ def _raster(
     tip = xy[:, 0]
     u_edge, v_edge = xy[:, 1] - tip, xy[:, 2] - tip
     area = _cross(u_edge, v_edge)
-    left = np.clip(np.ceil(xy.min(axis=1)), 0, _SIZE).astype(np.intp)
-    right = np.clip(np.floor(xy.max(axis=1)), -1, _SIZE - 1).astype(np.intp)
+    lo = np.minimum(np.minimum(tip, xy[:, 1]), xy[:, 2])
+    hi = np.maximum(np.maximum(tip, xy[:, 1]), xy[:, 2])
+    left = np.clip(np.ceil(lo), 0, _SIZE).astype(np.intp)
+    right = np.clip(np.floor(hi), -1, _SIZE - 1).astype(np.intp)
     size = np.maximum(right - left + 1, 0)
     counts = size[:, 0] * size[:, 1]
     # Front-facing triangles have negative signed area in the image's Y-down coordinates.
@@ -46,16 +48,21 @@ def _raster(
 
     face = np.repeat(np.arange(len(triangles)), counts)
     offset = np.arange(len(face)) - np.repeat(np.cumsum(counts) - counts, counts)
-    col = left[face, 0] + offset % size[face, 0]
-    row = left[face, 1] + offset // size[face, 0]
-    point = np.column_stack((col, row)).astype(np.float32) - tip[face]
-    u = _cross(point, v_edge[face]) / area[face]
-    v = _cross(u_edge[face], point) / area[face]
+    # Only nonempty boxes occur in face. Gather one coordinate at a
+    # time to avoid materializing a pair of edge vectors per pixel.
+    row, col = np.divmod(offset, size[:, 0][face])
+    col += left[:, 0][face]
+    row += left[:, 1][face]
+    dx = col.astype(np.float32) - tip[:, 0][face]
+    dy = row.astype(np.float32) - tip[:, 1][face]
+    denominator = area[face]
+    u = (dx * v_edge[:, 1][face] - dy * v_edge[:, 0][face]) / denominator
+    v = (u_edge[:, 0][face] * dy - u_edge[:, 1][face] * dx) / denominator
     inside = (u >= -1e-5) & (v >= -1e-5) & (u + v <= 1.00001)
     face = face[inside]
     pixel = row[inside] * _SIZE + col[inside]
     weights = np.column_stack((1.0 - u[inside] - v[inside], u[inside], v[inside]))
-    depth = np.einsum("ij,ij->i", triangles[face, :, 2], weights)
+    depth = np.einsum("ij,ij->i", np.take(triangles[:, :, 2], face, axis=0), weights)
     nearest = np.full(_SIZE**2, np.inf, dtype=np.float32)
     np.minimum.at(nearest, pixel, depth)
     visible = depth == nearest[pixel]
@@ -82,7 +89,7 @@ class FaceSurfaceReference:
         indices = _triangles()
         if indices is None or not np.isfinite(points).all():
             return None
-        faces = _grid_points(points, _SIZE / grid_size)[indices]
+        faces = np.take(_grid_points(points, _SIZE / grid_size), indices, axis=0)
         pixels, owners, _, depth = _raster(faces)
         if not len(pixels):
             return None
@@ -101,11 +108,11 @@ class FaceSurfaceReference:
             return None
         grid_size = fallback.shape[0]
         scale = _SIZE / grid_size
-        target = _grid_points(points, scale)[indices]
+        target = np.take(_grid_points(points, scale), indices, axis=0)
         pixels, faces, weights, nearest = _raster(target)
         if not len(pixels):
             return None
-        source = np.einsum("ijk,ij->ik", self.faces[faces], weights)
+        source = np.einsum("ijk,ij->ik", np.take(self.faces, faces, axis=0), weights)
         current_xy = np.column_stack((pixels % _SIZE, pixels // _SIZE)).astype(np.float32)
         shift = source[:, :2] - current_xy
 

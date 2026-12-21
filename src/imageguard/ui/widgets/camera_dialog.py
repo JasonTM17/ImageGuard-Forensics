@@ -263,16 +263,22 @@ class CameraCaptureDialog(QDialog):
         self._operation: str | None = None
         self._closed = False
         self._live_timer = QTimer(self)
-        self._live_timer.setInterval(80)
+        self._live_timer.setInterval(33)
         self._live_timer.timeout.connect(self._on_live_tick)
         self._live_cap = None
+        self._live_running = False
+        self._live_frame_lock = threading.Lock()
+        self._live_latest_frame: np.ndarray | None = None
+        self._live_frame_seq = 0
+        self._live_shown_seq = 0
+        self._live_reader_thread: threading.Thread | None = None
         self._live_tick_count = 0
         self._live_last_ts = 0.0
         self._live_fps = 0.0
         self._live_face = None
         self.captured_path: Path | None = None
         self.setWindowTitle(strings.CAMERA_DIALOG_TITLE)
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(680)
         self._build()
 
     def _build(self) -> None:
@@ -327,11 +333,11 @@ class CameraCaptureDialog(QDialog):
 
         self.lbl_preview = QLabel("Chưa có ảnh xem trước")
         self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_preview.setMinimumHeight(180)
+        self.lbl_preview.setMinimumSize(560, 315)
         self.lbl_preview.setStyleSheet(
             "border:1px solid #d1d5db; background:#f9fafb; color:#6b7280;"
         )
-        lay.addWidget(self.lbl_preview)
+        lay.addWidget(self.lbl_preview, 1)
 
         self.lbl_err = QLabel("")
         self.lbl_err.setWordWrap(True)
@@ -444,6 +450,52 @@ class CameraCaptureDialog(QDialog):
         else:
             self.start_live_preview()
 
+    def _preview_target_size(self) -> tuple[int, int, float]:
+        rect = self.lbl_preview.contentsRect()
+        pw = max(420, int(rect.width()))
+        ph = max(236, int(rect.height()))
+        dpr = max(
+            1.0,
+            float(self.devicePixelRatioF() if hasattr(self, "devicePixelRatioF") else 1.0),
+        )
+        return pw, ph, dpr
+
+    def _set_preview_bgr(self, bgr: np.ndarray) -> bool:
+        if not isinstance(bgr, np.ndarray) or bgr.size == 0 or bgr.ndim != 3:
+            return False
+        pw, ph, dpr = self._preview_target_size()
+        tw = max(1, round(pw * dpr))
+        th = max(1, round(ph * dpr))
+        h, w = bgr.shape[:2]
+        scale = min(tw / max(1, w), th / max(1, h), 1.0)
+        if scale < 1.0:
+            nw = max(1, round(w * scale))
+            nh = max(1, round(h * scale))
+            render = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+        else:
+            render = bgr
+        pix = ndarray_to_qpixmap(render)
+        if pix.isNull():
+            return False
+        if dpr > 1.0:
+            pix.setDevicePixelRatio(dpr)
+        self.lbl_preview.setPixmap(pix)
+        return True
+
+    def _live_reader_loop(self, cap) -> None:
+        while self._live_running and not self._closed:
+            try:
+                ok, frame = cap.read()
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("live reader error ignored: %s", exc)
+                break
+            if ok and isinstance(frame, np.ndarray) and frame.size > 0:
+                with self._live_frame_lock:
+                    self._live_latest_frame = frame
+                    self._live_frame_seq += 1
+            else:
+                time.sleep(0.005)
+
     def start_live_preview(self) -> None:
         if self._worker is not None or self._closed or self._live_timer.isActive():
             return
@@ -458,16 +510,38 @@ class CameraCaptureDialog(QDialog):
             self.lbl_err.setText(f"Không mở được thiết bị camera (index={idx}) để xem trực tiếp.")
             return
         self._live_cap = cap
+        with self._live_frame_lock:
+            self._live_latest_frame = None
+            self._live_frame_seq = 0
+            self._live_shown_seq = 0
+        self._live_running = True
         self._live_tick_count = 0
         self._live_last_ts = time.perf_counter()
         self._live_fps = 0.0
         self._live_face = None
+        reader = threading.Thread(
+            target=self._live_reader_loop,
+            args=(cap,),
+            name="CameraLiveReader",
+            daemon=True,
+        )
+        self._live_reader_thread = reader
+        reader.start()
         self.btn_live.setText(strings.CAMERA_BTN_LIVE_STOP)
         self._live_timer.start()
 
     def stop_live_preview(self) -> None:
         if self._live_timer.isActive():
             self._live_timer.stop()
+        self._live_running = False
+        reader = self._live_reader_thread
+        self._live_reader_thread = None
+        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+            reader.join(timeout=0.4)
+        with self._live_frame_lock:
+            self._live_latest_frame = None
+            self._live_frame_seq = 0
+            self._live_shown_seq = 0
         if self._live_cap is not None:
             try:
                 self._live_cap.release()
@@ -483,9 +557,17 @@ class CameraCaptureDialog(QDialog):
         if cap is None or self._closed:
             self.stop_live_preview()
             return
-        ok, frame = cap.read()
-        if not ok or frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
-            return
+        if self._live_reader_thread is not None:
+            with self._live_frame_lock:
+                seq = self._live_frame_seq
+                frame = self._live_latest_frame
+            if frame is None or seq == self._live_shown_seq:
+                return
+            self._live_shown_seq = seq
+        else:
+            ok, frame = cap.read()
+            if not ok or frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+                return
         self._live_tick_count += 1
         now = time.perf_counter()
         dt = now - self._live_last_ts
@@ -494,7 +576,7 @@ class CameraCaptureDialog(QDialog):
             inst = 1.0 / dt
             self._live_fps = inst if self._live_fps <= 0 else 0.75 * self._live_fps + 0.25 * inst
 
-        if self._live_tick_count % 3 == 1:
+        if self._live_tick_count % 5 == 1:
             try:
                 from imageguard.forensics.ml.face_detect import (
                     detect_primary_face_details,
@@ -519,16 +601,7 @@ class CameraCaptureDialog(QDialog):
             status_line=status,
             warning_line=warn,
         )
-        pix = ndarray_to_qpixmap(hud)
-        if not pix.isNull():
-            self.lbl_preview.setPixmap(
-                pix.scaled(
-                    420,
-                    180,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
+        self._set_preview_bgr(hud)
         diag = (
             f"{strings.CAMERA_LIVE_RUNNING.format(fps=self._live_fps)}\n"
             f"Luma: {luma:.1f}/255 · Bão hòa: {clip_hi:.1f}% · Độ nét: {sharp:.0f}"
@@ -572,17 +645,24 @@ class CameraCaptureDialog(QDialog):
         self._sync_inputs()
 
     def _show_frame_preview(self, raw: bytes) -> bool:
+        frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+        if frame is not None and self._set_preview_bgr(frame):
+            return True
         pix = QPixmap()
         if not pix.loadFromData(raw):
             return False
-        self.lbl_preview.setPixmap(
-            pix.scaled(
-                420,
-                180,
+        pw, ph, dpr = self._preview_target_size()
+        tw, th = max(1, round(pw * dpr)), max(1, round(ph * dpr))
+        if pix.width() > tw or pix.height() > th:
+            pix = pix.scaled(
+                tw,
+                th,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-        )
+        if dpr > 1.0:
+            pix.setDevicePixelRatio(dpr)
+        self.lbl_preview.setPixmap(pix)
         return True
 
     def _retake_capture(self) -> None:

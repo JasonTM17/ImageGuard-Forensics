@@ -1,18 +1,28 @@
-"""Protect connected dark glasses in the current camera image during fast compositing."""
+"""Protect physical rims in the current camera image during fast compositing."""
 
 from __future__ import annotations
 
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from enum import IntEnum
 
 import cv2
 import numpy as np
+
+from imageguard.evaluation.face_mesh import (
+    BROW_CONTOURS,
+    EYE_CONTOURS,
+    FaceViewDirection,
+)
 
 # Eye centers at (52, 36) and (132, 36), horizontal separation 80 samples.
 _SIZE = (184, 86)
 _LENS_SIZE = (184, 104)
 _BLACKHAT = cv2.getStructuringElement(cv2.MORPH_RECT, (19, 19))
+_WIRE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+_WIRE_PAD = np.ones((3, 3), np.uint8)
+_WIRE_BANDS = ((4, 23), (154, 112))  # left edges of each outer wall and arc
 _CLOSE = np.ones((5, 5), np.uint8)
 _WALL_WIDTH = np.ones((1, 11), np.uint8)
 _TEMPLE_PAD = (64, 44)
@@ -57,9 +67,66 @@ class EyewearConfig:
     profile_window_s: float = 0.5
     turn_bridge: bool = True
     recover_eye_texture: bool = True
+    # Preserve the physical frame while keeping the generated face visible
+    # through transparent glass. Opaque occlusions still take precedence.
+    rim_only: bool = False
+    # Full-face overlays can paint an entire occluder when the mesh is late.
+    recheck_obstruction: bool = False
+    # False lets the generated face keep its own glasses/lens pixels (stronger
+    # source identity on thick real frames); True overlays the camera lens/rim.
+    protect_rims: bool = True
 
 
-def _rim_support(gray: np.ndarray) -> np.ndarray | None:
+def _restore_crossing_rims(support: np.ndarray, ink: np.ndarray) -> None:
+    """Recover a thin upper bar across an eye only on a confirmed pair of glasses."""
+    # In the eye-aligned patch each aperture has radii (21, 9).
+    # Require narrow strokes immediately outside BOTH sides. A lash or
+    # pupil within the aperture alone must never reveal the camera eye.
+    for cx in (52, 132):
+        sides = support[21:49, cx - 26:cx + 27]
+        if not sides[:, :5].any() or not sides[:, -5:].any():
+            continue
+        anchors = []
+        for strip in (sides[:, :5], sides[:, -5:]):
+            strong = strip > 0.5
+            rows = np.flatnonzero(strong.sum(axis=1) >= 3)
+            if not 2 <= len(rows) <= 8 or rows[-1] - rows[0] >= len(rows):
+                break
+            anchors.append((21 + float(rows.mean()), len(rows)))
+        if len(anchors) != 2:
+            continue
+        (left, a), (right, b) = anchors
+        if abs(left - right) > 9 or abs(a - b) > 3:
+            continue
+        # Fit a shallow arc between confirmed anchors outside the aperture.
+        cols = np.arange(cx - 24, cx + 25)
+        t = (cols - cx) / 24
+        line = (left + right) * 0.5 + (right - left) * 0.5 * t
+        arcs = line + np.arange(-4, 3)[:, None] * (1 - t * t)
+        contrast = ink[np.rint(arcs).astype(np.intp), cols]
+        evidence = np.minimum(contrast, 48).sum(axis=1)
+        best = int(evidence.argmax())
+        if np.count_nonzero(contrast[best] >= 20) < 44:
+            continue
+        # Centre a flat-topped stroke, avoiding a bias to its upper edge.
+        center = arcs[evidence >= 0.97 * evidence[best]].mean(axis=0)
+        roi = np.s_[23:50, cx - 24:cx + 25]
+        distance = np.abs(np.arange(23, 50)[:, None] - center)
+        radius = min(3.0, 0.25 * (a + b))
+        weight = np.clip(radius + 0.5 - distance, 0, 1)
+        # A wide lash can cover most of the arc while remaining detached
+        # at both ends. Never fill gaps or include disconnected components.
+        stroke = (ink[roi] > 15) & (weight > 0)
+        _, labels = cv2.connectedComponents(stroke.astype(np.uint8))
+        ends = np.where(support[roi][:, (0, -1)] > 0.5, labels[:, (0, -1)], 0)
+        joined = (set(ends[:, 0]) & set(ends[:, 1])) - {0}
+        if len(joined) != 1:
+            continue
+        actual = np.clip((ink[roi].astype(np.float32) - 10) / 26, 0, 1)
+        np.maximum(support[roi], weight * actual * (labels == joined.pop()), out=support[roi])
+
+
+def _rim_support(gray: np.ndarray, *, rim_only: bool = False) -> np.ndarray | None:
     """Require a bridge, both nose-side edges and both lower rims."""
     ink = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, _BLACKHAT)
     bridge = cv2.blur(ink[13:43, 85:99], (9, 3))[:, 5:9]
@@ -82,6 +149,7 @@ def _rim_support(gray: np.ndarray) -> np.ndarray | None:
     bottom = max(78, y + 51) if gray.shape[0] == _LENS_SIZE[1] else 78
     ink[bottom:] = 0
     ink[:, :6] = ink[:, -6:] = 0
+    original = ink.copy() if rim_only else None
     for x in (52, 132):
         cv2.ellipse(ink, (x, 36), (21, 9), 0, 0, 360, 0, -1)
     connected = cv2.morphologyEx(cv2.compare(ink, 15, cv2.CMP_GT), cv2.MORPH_CLOSE, _CLOSE)
@@ -103,7 +171,10 @@ def _rim_support(gray: np.ndarray) -> np.ndarray | None:
             ends = np.where(selected[strip][-1], arcs[-1], 0)
             for label in set(ends[:28]) & set(ends[56:]) - {0}:
                 selected[strip] |= arcs == label
-    return selected * np.clip((ink.astype(np.float32) - 10) / 26, 0, 1)
+    support = selected * np.clip((ink.astype(np.float32) - 10) / 26, 0, 1)
+    if original is not None:
+        _restore_crossing_rims(support, original)
+    return support
 
 
 def _blurred_rims(gray: np.ndarray) -> np.ndarray | None:
@@ -197,7 +268,7 @@ def _bridge_offset(mesh: np.ndarray, matrix: np.ndarray, x0: int, y0: int) -> fl
     return float(offset)
 
 
-def _side_bridge(gray: np.ndarray, offset: float) -> tuple[np.ndarray | None, int]:
+def _side_bridge(gray: np.ndarray, offset: float, *, rim_only: bool = False) -> tuple[np.ndarray | None, int]:
     """Retry the same bilateral rim check around a displaced nose bridge."""
     shift = round(float(offset))
     # Restore local contrast on the shadowed side for detection only. Keep
@@ -208,7 +279,7 @@ def _side_bridge(gray: np.ndarray, offset: float) -> tuple[np.ndarray | None, in
         normalized, np.float32([[1, 0, -shift], [0, 1, 0]]), _LENS_SIZE,
         flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_REPLICATE,
     )
-    return _rim_support(centered), shift
+    return _rim_support(centered, rim_only=rim_only), shift
 
 
 def _temple_matrix(matrix: np.ndarray, offset: float) -> np.ndarray:
@@ -267,14 +338,14 @@ def _apply_layers(opacity: np.ndarray, layers: _RimLayers) -> bool:
 def _tracked_layers(
     camera: np.ndarray, mesh: np.ndarray, x0: int, y0: int,
     keep_lenses: bool, follow_bridge: bool, compact_lenses: bool, keep_temples: bool,
-    turn_bridge: bool = True, *, cancel: threading.Event | None = None,
+    turn_bridge: bool = True, *, cancel: threading.Event | None = None, rim_only: bool = False,
 ) -> _RimLayers:
     if mesh.shape not in ((468, 2), (478, 2)):
         return ()
     eyes = mesh[[33, 133, 362, 263]].reshape(2, 2, 2).mean(axis=1)
     return _eye_layers(
         camera, eyes, x0, y0, keep_lenses, mesh, follow_bridge, compact_lenses, keep_temples,
-        turn_bridge=turn_bridge, cancel=cancel,
+        turn_bridge=turn_bridge, cancel=cancel, rim_only=rim_only,
     )
 
 
@@ -293,14 +364,129 @@ def current_rims(
     camera: np.ndarray, mesh: np.ndarray, x0: int, y0: int,
     *, keep_lenses: bool, follow_bridge: bool, compact_lenses: bool,
     keep_temples: bool, pending: Future[_RimLayers] | None, turn_bridge: bool = True,
+    rim_only: bool = False,
 ) -> _RimLayers:
     """A late tracked check must fall back to checking this same camera image."""
     if pending is not None and pending.done() and not pending.cancelled() and pending.exception() is None:
         return pending.result()
     return _tracked_layers(
         camera, mesh, x0, y0, keep_lenses, follow_bridge, compact_lenses, keep_temples,
-        turn_bridge,
+        turn_bridge, rim_only=rim_only,
     )
+
+
+def _rim_plane(
+    mesh: np.ndarray, x0: int, y0: int, view: FaceViewDirection | None,
+) -> np.ndarray | None:
+    """Map the 80-sample rim plane to this camera ROI under weak perspective."""
+    if view is None or mesh.shape not in ((468, 2), (478, 2)) or not np.isfinite(mesh).all():
+        return None
+    vx, vy, vz = view
+    if not (0.995 <= vx * vx + vy * vy + vz * vz <= 1.005 and vz >= 0.75):
+        return None
+    left, right = mesh[[33, 133, 362, 263]].reshape(2, 2, 2).mean(axis=1)
+    dx, dy = (right - left) / 80.0
+    if dx < 0.5 or abs(dy) > dx:
+        return None
+    # Image X follows projected face X. The ray uses Y up and Z towards
+    # the camera. Divide by the foreshortened baseline squared to express
+    # Y and Z displacements in units of the observed eye separation.
+    q = 1.0 - vx * vx
+    depth = 80.0 * 14.0 / 63.0  # nominal rim clearance / eye span in mm
+    plane = np.float32([[1, vx * vy / q, -vx * vz * depth / q], [0, vz / q, vy * depth / q]])
+    matrix = np.float32([[dx, -dy], [dy, dx]]) @ plane
+    matrix[:, 2] += (left + right) * 0.5 - (x0, y0) - matrix[:, :2] @ (92, 36)
+    return matrix
+
+
+def _wire_stroke(band: np.ndarray, count: int) -> int:
+    """Pick the most sustained stroke, counting each column only once.
+
+    The wall bands are transposed. A thick, short glint on the cheek
+    must not win over the thin arc even if it has more bright pixels.
+    """
+    rows, cols = np.nonzero(band)
+    if len(cols) < 8:
+        return 0
+    width = band.shape[1]
+    occupied = np.zeros((count, width), np.uint8)
+    occupied[band[rows, cols], cols] = 1
+    spans = cv2.reduce(occupied, 1, cv2.REDUCE_SUM, dtype=cv2.CV_32S)
+    best = int(spans.argmax())
+    return best if spans[best, 0] >= 8 else 0
+
+
+def current_light_rims(
+    camera: np.ndarray, mesh: np.ndarray, x0: int, y0: int, view: FaceViewDirection | None,
+) -> _RimLayers:
+    """Look for a reflective wire frame only after dark rims and occluders."""
+    matrix = _rim_plane(mesh, x0, y0, view)
+    if matrix is None:
+        return ()
+    patch = cv2.warpAffine(
+        camera, matrix, _SIZE, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    shine = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, _WIRE)
+    # A nose highlight is narrow. Require a horizontal bridge and paired
+    # arcs. Compare with the noise floor below the eyes as well as the
+    # two flanks of the bridge so grain cannot pass by chance.
+    bridge = cv2.blur(shine[6:53, 79:105], (13, 3))[:, 10:16]
+    _, peak, _, (x, y) = cv2.minMaxLoc(bridge[6:-6])
+    if (
+        peak < 11 or peak < 7 + (int(bridge[y, x]) + int(bridge[y + 12, x])) / 2
+        or peak < 3 * cv2.mean(shine[50:81, 24:160])[0]
+    ):
+        return ()
+    y += 12
+    if np.count_nonzero(shine[y - 2:y + 3, 83:101].max(axis=0) > 9) < 13:
+        return ()
+    # A turn can hide one hinge. Require a strong upper arc on that
+    # side, and keep the lower-arc requirement on both sides.
+    missing_wall = False
+    for wall, arc in _WIRE_BANDS:
+        if np.count_nonzero(shine[16:49, wall:wall + 26].max(axis=1) > 16) < 7:
+            if missing_wall or np.count_nonzero(shine[4:26, arc:arc + 49].max(axis=0) > 10) < 24:
+                return ()
+            missing_wall = True
+        if np.count_nonzero(shine[51:80, arc:arc + 49].max(axis=0) > 10) < 12:
+            return ()
+    # Never fill an inferred outline. Keep only thin, locally supported
+    # reflections outside the lens interiors and the projected nose.
+    shine[:4] = shine[80:] = 0
+    shine[y + 9:, 84:100] = 0
+    for cx in (52, 132):
+        cv2.ellipse(shine, (cx, 36), (22, 13), 0, 0, 360, 0, -1)
+    shine[cv2.blur(shine, (5, 5)) < 5] = 0
+    # A valid pair of glasses does not validate every bright pixel on the
+    # cheeks. Keep strokes attached to the bridge, a wall or an arc. Never
+    # close gaps in the mask, which would also attach small moving glints.
+    count, labels = cv2.connectedComponents(cv2.compare(shine, 6, cv2.CMP_GT))
+    center = _wire_stroke(labels[y - 2:y + 3, 83:101], count)
+    if not center:
+        return ()
+    anchored = np.zeros(count, dtype=bool)
+    anchored[center] = True
+    for wall, arc in _WIRE_BANDS:
+        anchored[_wire_stroke(labels[16:49, wall:wall + 26].T, count)] = True
+        anchored[_wire_stroke(labels[4:26, arc:arc + 49], count)] = True
+        anchored[_wire_stroke(labels[51:80, arc:arc + 49], count)] = True
+    anchored[0] = False
+    shine[~anchored[labels]] = 0
+    support = np.clip((shine.astype(np.float32) - 6) / 18, 0, 1)
+    support = cv2.GaussianBlur(cv2.dilate(support, _WIRE_PAD), (3, 3), 0.6)
+    # The eye plane moves relative to the frame. Exclude actual lids and
+    # brows after feathering so neither can pick up a second camera edge.
+    inverse = cv2.invertAffineTransform(matrix)
+    for indices in (*EYE_CONTOURS, *BROW_CONTOURS):
+        points = np.take(mesh, indices, axis=0).astype(np.float32)
+        points -= (x0, y0)
+        polygon = np.rint(cv2.transform(points[None], inverse)[0]).astype(np.int32)
+        cv2.fillPoly(support, [polygon], 0)
+        # Protect the wider strip sampled by the brow stabilizer as well.
+        cv2.polylines(support, [polygon], True, 0, 12 if indices in BROW_CONTOURS else 4)
+    return _project_region(camera, support, matrix)
 
 
 def recover_blurred_rims(
@@ -368,33 +554,46 @@ def recover_profile_rims(
     return bool(layers) and _apply_layers(opacity, layers + _project_region(camera, _TEMPLE, temple))
 
 
+class LensMatch(IntEnum):
+    """A recheck can protect the full lens even in rim-only mode."""
+
+    NONE = 0
+    CLEAR = 1
+    OBSTRUCTED = 2
+
+
 def recheck_lenses(
     camera: np.ndarray, opacity: np.ndarray, eyes: np.ndarray, x0: int, y0: int,
     previous: np.ndarray, config: EyewearConfig, *,
     cancel: threading.Event | None = None,
-) -> bool:
+) -> LensMatch:
     """Use current image evidence only when both observed eyes stayed nearby."""
     if cancel is not None and cancel.is_set():
-        return False
+        return LensMatch.NONE
     span = float(np.linalg.norm(previous[1] - previous[0]))
     shift = float(np.linalg.norm(eyes - previous, axis=1).max())
     if not (span > 0 and shift <= config.max_eye_shift_ratio * span):
-        return False
-    return _apply_layers(
-        opacity,
-        _eye_layers(
-            camera, eyes, x0, y0, True, None, False, config.compact_lenses, cancel=cancel,
-        ),
+        return LensMatch.NONE
+    layers = _eye_layers(
+        camera, eyes, x0, y0, True, None, False, config.compact_lenses,
+        cancel=cancel, rim_only=config.rim_only,
+        recheck_obstruction=config.recheck_obstruction,
     )
+    if not _apply_layers(opacity, layers):
+        return LensMatch.NONE
+    return LensMatch.OBSTRUCTED if layers[0].obstructed else LensMatch.CLEAR
+
+
+_LensResult = tuple[np.ndarray, LensMatch] | None
 
 
 def _lens_opacity(
     camera: np.ndarray, eyes: np.ndarray, x0: int, y0: int, previous: np.ndarray, config: EyewearConfig,
     cancel: threading.Event | None = None,
-) -> np.ndarray | None:
+) -> _LensResult:
     opacity = np.ones(camera.shape[:2], np.float32)
-    if recheck_lenses(camera, opacity, eyes, x0, y0, previous, config, cancel=cancel):
-        return opacity
+    if match := recheck_lenses(camera, opacity, eyes, x0, y0, previous, config, cancel=cancel):
+        return opacity, match
     return None
 
 
@@ -402,22 +601,23 @@ def _lens_opacity(
 class LensCheck:
     """One capture only. The blend may have cropped the render ROI further."""
 
-    job: Future[np.ndarray | None]
+    job: Future[_LensResult]
     left: int
     top: int
 
-    def apply_ready(self, opacity: np.ndarray, x: int, y: int) -> bool:
+    def apply_ready(self, opacity: np.ndarray, x: int, y: int) -> LensMatch:
         if not self.job.done() or self.job.cancelled() or self.job.exception() is not None:
-            return False
-        support = self.job.result()
-        if support is None:
-            return False
+            return LensMatch.NONE
+        result = self.job.result()
+        if result is None:
+            return LensMatch.NONE
+        support, match = result
         dx, dy = x - self.left, y - self.top
         h, w = opacity.shape
         if dx < 0 or dy < 0 or dx + w > support.shape[1] or dy + h > support.shape[0]:
-            return False
+            return LensMatch.NONE
         opacity *= support[dy : dy + h, dx : dx + w]
-        return True
+        return match
 
 
 class LensWorker:
@@ -425,7 +625,7 @@ class LensWorker:
 
     def __init__(self) -> None:
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-lenses")
-        self._busy: Future[np.ndarray | None] | Future[_RimLayers] | None = None
+        self._busy: Future[_LensResult] | Future[_RimLayers] | None = None
         self._cancel: threading.Event | None = None
 
     def cancel_pending(self) -> None:
@@ -442,7 +642,7 @@ class LensWorker:
         job = self._pool.submit(
             _tracked_layers, camera.copy(), mesh.copy(), x, y,
             config.keep_lenses, config.follow_bridge, config.compact_lenses, config.keep_temples,
-            config.turn_bridge, cancel=cancel,
+            config.turn_bridge, cancel=cancel, rim_only=config.rim_only,
         )
         self._busy = job
         self._cancel = cancel
@@ -473,9 +673,10 @@ def _eye_layers(
     camera: np.ndarray, eyes: np.ndarray, x0: int, y0: int,
     keep_lenses: bool, mesh: np.ndarray | None, follow_bridge: bool, compact_lenses: bool,
     keep_temples: bool = False, *, motion_only: bool = False, turn_bridge: bool = True,
-    cancel: threading.Event | None = None,
+    cancel: threading.Event | None = None, rim_only: bool = False,
+    recheck_obstruction: bool = False,
 ) -> _RimLayers:
-    """Only a current mesh can authorize a profile or single-lens recovery."""
+    """Require a current mesh for profiles. A bounded recheck may detect an obstruction."""
     if cancel is not None and cancel.is_set():
         return ()
     left, right = eyes
@@ -499,7 +700,7 @@ def _eye_layers(
         if cancel is not None and cancel.is_set():
             return ()
         return _project_region(camera, _lens_support(rim, compact=compact_lenses), matrix)
-    support = _rim_support(gray)
+    support = _rim_support(gray, rim_only=keep_lenses and rim_only)
     if cancel is not None and cancel.is_set():
         return ()
     shift = 0
@@ -508,26 +709,37 @@ def _eye_layers(
         if support is None or keep_temples:
             offset = _bridge_offset(mesh, matrix, x0, y0)
         if support is None and abs(offset) >= _SIDE_BRIDGE_START:
-            support, shift = _side_bridge(gray, offset)
+            support, shift = _side_bridge(gray, offset, rim_only=rim_only)
     if cancel is not None and cancel.is_set():
         return ()
     obstructed = False
-    if support is None and keep_lenses and mesh is not None:
+    # A stale-mesh recheck has already verified the eye displacement. If one
+    # rim just disappeared, check for a new obstruction in either lens mode.
+    if support is None and keep_lenses and (mesh is not None or rim_only or recheck_obstruction):
         support, shift = _obstructed_rim(patch, gray), 0
         if support is not None:
             obstructed = True
             offset = 0.0  # A mirrored single rim is not evidence of a visible arm.
-        elif turn_bridge and _PROFILE_START <= abs(offset) < _SIDE_BRIDGE_START:
+        elif mesh is not None and turn_bridge and _PROFILE_START <= abs(offset) < _SIDE_BRIDGE_START:
             # Check both rims at the projected bridge before falling back to
             # camera-only eyes during a turn. Never override an occluded lens.
-            support, shift = _side_bridge(gray, offset)
+            support, shift = _side_bridge(gray, offset, rim_only=rim_only)
     if cancel is not None and cancel.is_set():
         return ()
     if support is None:
         return ()
     temple = None
     if keep_lenses:
-        support = _lens_support(support, shift, compact=compact_lenses)
+        if not rim_only or obstructed:
+            support = _lens_support(support, shift, compact=compact_lenses)
+        else:
+            # Cover the generated outline immediately beside the real rim.
+            # Keep the aperture clear of this transition even on low glasses.
+            band = cv2.dilate(support, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            band = cv2.GaussianBlur(band, (5, 5), 0.85)
+            for cx in (52, 132):
+                cv2.ellipse(band, (cx - shift, 36), (21, 9), 0, 0, 360, 0, -1)
+            support = cv2.max(support, band)
         if cancel is not None and cancel.is_set():
             return ()
         if keep_temples and abs(offset) > _TEMPLE_START:

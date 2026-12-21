@@ -22,6 +22,137 @@ def _glasses(tilt, blink, bridge=True):
     return frame, cv2.transform(mesh[None], rot)[0] + [9, 17], rot
 
 
+def _light_glasses(yaw=0, pitch=0, roll=0, *, bridge=True):
+    """Project a wire frame 14 mm ahead of a synthetic 63 mm eye baseline."""
+    from imageguard.evaluation.face_mesh import BROW_CONTOURS, EYE_CONTOURS
+
+    rotation = cv2.Rodrigues(np.deg2rad([float(pitch), yaw, roll]))[0]
+    origin = np.array([120, 74])
+
+    def project(x, y, depth=0):
+        return origin + (rotation[:2] @ (x, -y, depth * 80 / 63)) * (1, -1)
+
+    frame = np.full((164, 240, 3), 135, np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+    for cx, eye, brow in zip((-40, 40), EYE_CONTOURS, BROW_CONTOURS, strict=True):
+        for indices, dy, radius in ((eye, 0, 5), (brow, -26, 3)):
+            t = np.arange(len(indices)) * 2 * np.pi / len(indices)
+            pts = [project(cx - 15 * np.cos(a), dy + radius * np.sin(a)) for a in t]
+            mesh[list(indices)] = pts
+            cv2.fillPoly(frame, [np.rint(pts).astype(np.int32)], (225, 225, 225))
+        arc = [project(cx + 33 * np.cos(a), 5 + 27 * np.sin(a), 14)
+               for a in np.linspace(0, 2 * np.pi, 160)]
+        cv2.polylines(frame, [np.rint(arc).astype(np.int32)], True, (238, 238, 238), 1, cv2.LINE_AA)
+    if bridge:
+        a, b = [np.rint(project(x, -6, 14)).astype(int) for x in (-11, 11)]
+        cv2.line(frame, a, b, (238, 238, 238), 1, cv2.LINE_AA)
+    return frame, mesh, tuple(rotation[2]), project
+
+
+@pytest.mark.parametrize("yaw,pitch,roll", [(0, 0, 0), (27, 13, -15), (-28, -9, 17)])
+def test_light_rim_follows_raised_plane_and_excludes_eyes_and_brows(yaw, pitch, roll):
+    from imageguard.evaluation import live_eyewear as le
+    from imageguard.evaluation.face_mesh import BROW_CONTOURS, EYE_CONTOURS
+
+    frame, mesh, view, project = _light_glasses(yaw, pitch, roll)
+    mesh += (9, 17)
+    matrix = le._rim_plane(mesh, 9, 17, view)
+    for x, y in [(0, -6), (40, 32), (-73, 5)]:
+        np.testing.assert_allclose(matrix @ [92 + x, 36 + y, 1], project(x, y, 14), atol=1e-4)
+    original = frame.copy()
+    alpha = np.ones(frame.shape[:2], np.float32)
+    assert le._apply_layers(alpha, le.current_light_rims(frame, mesh, 9, 17, view))
+    np.testing.assert_array_equal(frame, original)
+    for x, y in [(0, -6), (40, 32), (-40, 32), (-73, 5), (73, 5)]:
+        u, v = np.rint(project(x, y, 14)).astype(int)
+        assert alpha[v, u] < 0.25
+    for indices in (*EYE_CONTOURS, *BROW_CONTOURS):
+        area = np.zeros_like(alpha)
+        cv2.fillPoly(area, [np.rint(mesh[list(indices)] - (9, 17)).astype(np.int32)], 1)
+        if indices in BROW_CONTOURS:
+            area = cv2.dilate(area, np.ones((5, 5), np.uint8))
+        assert np.all(alpha[area > 0] == 1)
+    assert alpha[144, 120] == 1 and alpha[12, 10] == 1
+
+
+def test_light_rim_rejects_incomplete_evidence_and_invalid_pose():
+    from imageguard.evaluation import live_eyewear as le
+
+    frame, mesh, view, _ = _light_glasses()
+    for invalid in (None, (np.nan, 0, 1), (0, 0, 1.8), (0.96, 0, 0.28), (0, 0, -1)):
+        assert not le.current_light_rims(frame, mesh, 0, 0, invalid)
+    broken = mesh.copy()
+    broken[33, 0] = np.nan
+    assert not le.current_light_rims(frame, broken, 0, 0, view)
+    assert not le.current_light_rims(frame, mesh[:5], 0, 0, view)
+    assert not le.current_light_rims(_light_glasses(bridge=False)[0], mesh, 0, 0, view)
+    frame[:, 140:] = 135
+    assert not le.current_light_rims(frame, mesh, 0, 0, view)
+    noise = np.random.default_rng(219).normal(135, 14, frame.shape)
+    assert not le.current_light_rims(noise.astype(np.uint8), mesh, 0, 0, view)
+
+
+def test_light_rim_leaves_moving_cheek_highlights_outside_the_frame():
+    from imageguard.evaluation import live_eyewear as le
+
+    frame, mesh, view, _ = _light_glasses()
+    for cx, width in ((72, 3), (72, 8), (80, 15), (169, 11)):
+        live = frame.copy()
+        start = cx - width // 2
+        live[113:116, start:start + width] = 255
+        alpha = np.ones(frame.shape[:2], np.float32)
+        assert le._apply_layers(alpha, le.current_light_rims(live, mesh, 0, 0, view))
+        assert alpha[106, 80] < 0.25 and alpha[106, 160] < 0.25
+        assert np.all(alpha[111:118, start - 2:start + width + 2] == 1)
+
+
+def test_light_rim_rejects_grain_but_allows_a_dim_hinge():
+    from imageguard.evaluation import live_eyewear as le
+
+    frame, mesh, view, _ = _light_glasses()
+    rng = np.random.default_rng(56)
+    for level in (15, 20, 30):
+        for _ in range(16):
+            grain = np.clip(rng.normal(135, level, frame.shape), 0, 255).astype(np.uint8)
+            assert not le.current_light_rims(grain, mesh, 0, 0, view)
+    # Both arcs of the far lens remain visible while its hinge turns away.
+    frame[54:87, 182:] = 135
+    assert le.current_light_rims(frame, mesh, 0, 0, view)
+    frame[54:87, :58] = 135
+    assert not le.current_light_rims(frame, mesh, 0, 0, view)
+
+
+@pytest.mark.parametrize("v2,swap_eyes", [(True, True), (True, False), (False, True)])
+def test_light_rim_requires_current_view_and_explicit_v2_eye_swap(monkeypatch, v2, swap_eyes):
+    from imageguard.evaluation import tracker_compositor
+    from imageguard.evaluation.live_eyewear import EyewearConfig
+
+    monkeypatch.setattr(tracker_compositor, "_remove_extra_fringe",
+                        lambda *args: pytest.fail("wire reflection triggered hair restoration"))
+    frame, mesh, view, _ = _light_glasses()
+    pts = np.float32([[80, 74], [160, 74], [120, 92], [95, 120], [145, 120]])
+    crop = np.full_like(frame, 98)
+    comp = FaceTrackerCompositor(
+        fade_seconds=0, full_face=True, coherent_3d_mode=v2,
+        eyewear=EyewearConfig(rim_only=swap_eyes),
+    )
+    comp.update(crop, pts, face_crop=crop, crop_mat=np.eye(2, 3),
+                crop_mask=np.ones(frame.shape[:2], np.float32), mesh_view=view)
+    expected = v2 and swap_eyes
+    for image, current, ray, active in (
+        (frame, True, view, expected), (frame, False, view, False),
+        (frame, True, None, False), (np.full_like(frame, 135), True, view, False),
+    ):
+        out, state = comp.composite(image, pts, mesh_landmarks=mesh, mesh_current=current, mesh_view=ray)
+        assert state == "pasted"
+        assert bool(comp.last_decision.get("light_rim")) == active
+        assert comp._lens_confirmed_at is None
+        if active:
+            assert comp.last_decision["rim_only"]
+            assert out[68, 120, 0] > 185
+            assert out[74, 80, 0] < 130
+
+
 @pytest.mark.parametrize("tilt,blink", [(0, False), (17, True), (-19, False)])
 def test_lenses_preserve_webcam_eyes_and_exclude_inner_generated_rim(tilt, blink):
     frame, mesh, rot = _glasses(tilt, blink)
@@ -85,6 +216,66 @@ def test_temple_fades_in_at_the_edge_of_a_cropped_frame():
     assert weights[0] == weights[1] == weights[-1] == 1
     assert weights[1] > weights[2] > weights[3] > weights[4]
     assert weights[4] < 0.02
+
+
+def _crossing_glasses(tilt, height, bend, *, missing=False, wide_lash=False):
+    """Dark upper rim crosses the lid when the wearer looks over low lenses."""
+    from imageguard.evaluation.live_eyewear import _apply_layers, current_rims
+
+    frame = np.full((164, 240, 3), 165, np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[[33, 133, 362, 263]] = [[66, 74], [94, 74], [146, 74], [174, 74]]
+    for cx in (80, 160):
+        if wide_lash and cx == 80:
+            cv2.rectangle(frame, (63, 72), (97, 76), (32, 32, 32), -1)
+        else:
+            cv2.ellipse(frame, (cx, 74), (12, 3), 0, 0, 360, (32, 32, 32), -1)
+        cv2.polylines(frame, [np.int32([
+            [cx - 34, height], [cx - 34, 113], [cx + 34, 113], [cx + 34, height],
+        ])], False, (36, 36, 36), 3)
+        x = np.arange(-34, 35)
+        y = height - bend * (1 - (x / 34) ** 2)
+        pts = np.rint(np.column_stack((cx + x, y))).astype(np.int32)
+        # Even a dark lash between two stubs is not a continuous bar.
+        arcs = [pts[:13], pts[-13:]] if missing and cx == 80 else [pts]
+        cv2.polylines(frame, arcs, False, (30, 30, 30), 3)
+    cv2.line(frame, (114, 78), (126, 78), (24, 24, 24), 4)
+    rot = cv2.getRotationMatrix2D((120, 74), tilt, 1)
+    frame = cv2.warpAffine(frame, rot, (240, 164), borderMode=cv2.BORDER_REPLICATE)
+    mesh = cv2.transform(mesh[None], rot)[0]
+    layers = current_rims(
+        frame, mesh, 0, 0, keep_lenses=True, follow_bridge=False, compact_lenses=True,
+        keep_temples=False, pending=None, rim_only=True,
+    )
+    assert layers and not layers[0].obstructed
+    alpha = np.ones(frame.shape[:2], np.float32)
+    _apply_layers(alpha, layers)
+
+    def opacity(x, y):
+        col, row = np.rint(rot @ [x, y, 1]).astype(int)
+        return alpha[row, col]
+
+    return opacity
+
+
+@pytest.mark.parametrize("tilt", [0, 18, -21])
+@pytest.mark.parametrize("height,bend", [(69, 0), (74, 0), (77, 3)])
+def test_crossing_upper_rim_preserves_only_the_observed_bar(tilt, height, bend):
+    opacity = _crossing_glasses(tilt, height, bend)
+    for cx in (80, 160):
+        for dx in (-13, 0, 13):
+            y = height - bend * (1 - (dx / 34) ** 2)
+            assert opacity(cx + dx, y) < 0.15
+        assert opacity(cx, 81) > 0.95
+        if height == 69:
+            assert opacity(cx, 74) > 0.95  # still the generated iris
+
+
+@pytest.mark.parametrize("tilt,wide_lash", [(0, False), (-15, False), (0, True)])
+def test_crossing_gap_does_not_preserve_an_isolated_lash_or_disable_other_eye(tilt, wide_lash):
+    opacity = _crossing_glasses(tilt, 74, 0, missing=True, wide_lash=wide_lash)
+    assert opacity(80, 74) > 0.95
+    assert opacity(160, 74) < 0.15
 
 
 def test_low_sitting_glasses_follow_the_bridge_below_the_eye_line():
@@ -552,25 +743,155 @@ def test_stale_lens_recheck_survives_one_failed_frame_and_stops_after_grace(
     assert len(calls) == 2
 
 
-def test_live_compositor_disables_model_eyes_for_consistent_glasses(monkeypatch) -> None:
-    from PySide6.QtWidgets import QApplication
+@pytest.mark.parametrize("metric", [False, True])
+def test_clear_lens_policy_follows_explicit_full_face_and_respects_override(metric):
+    from imageguard.evaluation.live_eyewear import EyewearConfig
 
+    default = FaceTrackerCompositor(coherent_3d_mode=metric)
+    assert not default.eyewear.rim_only
+    studio = FaceTrackerCompositor(full_face=True, coherent_3d_mode=metric)
+    assert not studio.eyewear.rim_only
+    rim_only = EyewearConfig(rim_only=True)
+    override = FaceTrackerCompositor(full_face=True, coherent_3d_mode=metric, eyewear=rim_only)
+    assert override.eyewear is rim_only
+    assert override.eyewear.rim_only
+
+
+@pytest.mark.parametrize("side", [80, 160])
+@pytest.mark.parametrize("mode", ["1", "tracked"])
+def test_full_face_does_not_paint_over_late_obstruction(monkeypatch, side, mode):
+    monkeypatch.setenv("IMAGEGUARD_LIVE_RECHECK_LENSES", mode)
+    frame, mesh, _ = _glasses(0, False)
+    pts = np.float32([[80, 74], [160, 74], [120, 92], [95, 120], [145, 120]])
+    crop = np.full_like(frame, 120)
+    comp = FaceTrackerCompositor(fade_seconds=0, full_face=True)
+    comp.update(crop, pts, face_crop=crop, crop_mat=np.eye(2, 3),
+                crop_mask=np.ones(frame.shape[:2], np.float32))
+    try:
+        comp.composite(frame, pts, mesh_landmarks=mesh - [9, 17], mesh_current=True)
+        assert comp.last_decision["camera_rim"]
+        clear, _ = comp.composite(frame, pts)
+        # Real lenses/rim stay from camera so a second generated rim cannot
+        # appear inside a clear lens; the generated face fills around it.
+        np.testing.assert_array_equal(clear[74, side], frame[74, side])
+        assert comp.last_decision["rim_only"] is False
+        cv2.rectangle(frame, (side - 36, 70), (side + 36, 160), (126, 99, 78), -1)
+        covered, _ = comp.composite(frame, pts)
+        np.testing.assert_array_equal(covered[90, side], frame[90, side])
+        assert comp.last_decision["rim_only"] is False
+    finally:
+        comp.reset()
+
+
+@pytest.mark.parametrize("pipeline", ["v1", "v2"])
+@pytest.mark.parametrize("blink", [False, True])
+def test_studio_default_generates_full_face_without_lens_overlay(
+    monkeypatch, pipeline, blink,
+):
+    from types import SimpleNamespace
+
+    from imageguard.evaluation.face_mesh import BROW_CONTOURS, EYE_CONTOURS
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", pipeline)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_RECHECK_LENSES", "1")
+    dlg = SimpleNamespace(_live_comp=None, _live_pose_gate=None, _live_swap_eyes=False)
+    comp = LiveDemoStudioDialog._live_compositor(dlg)
+    assert not comp.eyewear.keep_lenses and not comp.eyewear.protect_rims
+    frame, mesh, _ = _glasses(0, blink)
+    mesh -= [9, 17]
+    for x, eye, brow in zip((80, 160), EYE_CONTOURS, BROW_CONTOURS, strict=True):
+        t = np.arange(16) * np.pi / 8
+        mesh[list(eye)] = np.column_stack((x - 14 * np.cos(t), 74 + (0.3 if blink else 5) * np.sin(t)))
+        t = np.arange(10) * np.pi / 5
+        mesh[list(brow)] = np.column_stack((x - 17 * np.cos(t), 37 + 4 * np.sin(t)))
+    points = np.float32([[80, 74], [160, 74], [120, 92], [95, 120], [145, 120]])
+    crop = np.full_like(frame, (25, 90, 180))
+    # Default lets the generated face keep its own glasses/eyes (no second rim).
+    cv2.line(crop, (70, 102), (90, 102), (10, 10, 10), 1)
+    comp._live_relight = False
+    comp.update(
+        crop, points, face_crop=crop, crop_mat=np.eye(2, 3),
+        crop_mask=np.ones(frame.shape[:2], np.float32), generated_mesh=mesh,
+    )
+    for current in (True, False):
+        out, state = comp.composite(frame, points, mesh_landmarks=mesh, mesh_current=current)
+        assert state == "pasted"
+        assert not comp.last_decision.get("camera_rim")
+        assert comp.last_decision.get("camera_lenses") is None
+        if current and not blink:
+            assert all(a > 0.90 for a in comp.last_decision["eye_alpha"])
+        for x in (80, 160):
+            for y in (74, 86):
+                np.testing.assert_array_equal(out[y, x], crop[y, x])
+            np.testing.assert_array_equal(out[37, x], crop[37, x])
+            np.testing.assert_array_equal(out[107, x], crop[107, x])
+        np.testing.assert_array_equal(out[68, 120], crop[68, 120])
+        np.testing.assert_array_equal(out[102, 80], crop[102, 80])
+
+
+def test_studio_v1_keeps_full_face_without_aperture_replacement(monkeypatch, qtbot, tmp_path) -> None:
     from imageguard.core.config import load_thresholds
     from imageguard.services.analysis_service import AnalysisService
     from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
 
-    QApplication.instance() or QApplication([])
-    import tempfile
-
-    dlg = LiveDemoStudioDialog(
-        AnalysisService(load_thresholds()), out_dir=tempfile.mkdtemp(prefix="ig_test_")
-    )
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v1")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SWAP_EYES", "0")
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(AnalysisService(load_thresholds()), out_dir=tmp_path)
+    qtbot.addWidget(dlg)
     try:
         comp = dlg._live_compositor()
+        assert comp.full_face and not comp.eyewear.rim_only
+        assert not comp.eyewear.keep_lenses and not comp.eyewear.protect_rims
         assert comp._model_eyes is False
         assert comp.eyewear.stale_recheck_gap_s >= 1.0
     finally:
         dlg.close()
+
+
+def test_studio_default_keeps_real_lenses_unless_generated_eyes_enabled(
+    monkeypatch, qtbot, tmp_path,
+) -> None:
+    from PySide6.QtCore import QSettings
+
+    from imageguard.core.config import load_thresholds
+    from imageguard.services.analysis_service import AnalysisService
+    from imageguard.ui.widgets import camera_utils
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    prefs = QSettings(str(tmp_path / "lens-default.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(camera_utils, "_settings", lambda: prefs)
+    monkeypatch.delenv("IMAGEGUARD_LIVE_SWAP_EYES", raising=False)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v1")
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(AnalysisService(load_thresholds()), out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+    try:
+        assert dlg._live_swap_eyes is False
+        assert not dlg.chk_swap_eyes.isChecked()
+        comp = dlg._live_compositor()
+        assert comp.full_face and not comp.eyewear.rim_only
+        assert not comp.eyewear.keep_lenses and not comp.eyewear.protect_rims
+        # Turning the option on opts into keeping the real camera rim with
+        # generated eyes; toggling drops the stale compositor.
+        dlg.chk_swap_eyes.setChecked(True)
+        assert dlg._live_swap_eyes is True
+        enabled = dlg._live_compositor()
+        assert enabled is not comp
+        assert enabled.full_face and enabled.eyewear.rim_only
+        assert enabled.eyewear.keep_lenses and enabled.eyewear.protect_rims
+    finally:
+        dlg.close()
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SWAP_EYES", "1")
+    dlg2 = LiveDemoStudioDialog(AnalysisService(load_thresholds()), out_dir=tmp_path)
+    qtbot.addWidget(dlg2)
+    try:
+        assert dlg2._live_swap_eyes is True
+        assert dlg2.chk_swap_eyes.isChecked()
+        assert dlg2._live_compositor().eyewear.rim_only is True
+    finally:
+        dlg2.close()
 
 
 def test_parallel_lens_check_never_queues_or_consumes_an_old_frame(monkeypatch):
@@ -611,14 +932,14 @@ def test_parallel_lens_check_never_queues_or_consumes_an_old_frame(monkeypatch):
     mask = np.ones((4, 6), np.float32)
     assert not old.apply_ready(mask, 13, 22)
     assert worker.start(*args) is None and len(submitted) == 1
-    old.job.set_result(np.zeros(frame.shape[:2], np.float32))
+    old.job.set_result((np.zeros(frame.shape[:2], np.float32), eyewear.LensMatch.CLEAR))
     current = worker.start(*args)
     assert not current.apply_ready(mask, 13, 22)
     assert np.all(mask == 1)
     support = np.ones(frame.shape[:2], np.float32)
     support[3, 5] = 0
-    current.job.set_result(support)
-    assert current.apply_ready(mask, 13, 22)
+    current.job.set_result((support, eyewear.LensMatch.OBSTRUCTED))
+    assert current.apply_ready(mask, 13, 22) == eyewear.LensMatch.OBSTRUCTED
     np.testing.assert_array_equal(mask, support[2:6, 3:9])
     failed = worker.start(*args)
     failed.job.set_exception(cv2.error("lens"))

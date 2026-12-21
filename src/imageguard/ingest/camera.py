@@ -46,20 +46,33 @@ def _validate_non_negative_int(value: int, name: str, minimum: int = 0) -> int:
     return value
 
 
-def _configure_hd_capture(cap: object, width: int = 1280, height: int = 720) -> None:
-    """Thử yêu cầu MJPG + HD (1280×720) + buffer nhỏ để tránh trễ khung; an toàn với mock."""
+def _configure_hd_capture(
+    cap: object, width: int = 1280, height: int = 720, fps: int = 30
+) -> None:
+    """Thử yêu cầu MJPG + HD (1280×720@30fps) + buffer nhỏ để tránh trễ/mờ; an toàn với mock."""
     set_prop = getattr(cap, "set", None)
     if not callable(set_prop):
         return
-    try:
-        set_prop(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-        set_prop(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-        # DirectShow can renegotiate back to YUY2 when the resolution changes.
-        set_prop(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
-            set_prop(cv2.CAP_PROP_BUFFERSIZE, 1)
-    except Exception:
-        logging.getLogger(__name__).debug("cấu hình HD capture bỏ qua", exc_info=True)
+    mjpg = cv2.VideoWriter_fourcc(*"MJPG")
+
+    def _try_set(prop: int, value: float) -> None:
+        try:
+            set_prop(prop, value)
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "bỏ qua thuộc tính camera prop=%s value=%s", prop, value, exc_info=True
+            )
+
+    # Request MJPG before dimensions so USB/DirectShow webcams advertise HD@30fps modes.
+    _try_set(cv2.CAP_PROP_FOURCC, mjpg)
+    _try_set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+    _try_set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+    if hasattr(cv2, "CAP_PROP_FPS"):
+        _try_set(cv2.CAP_PROP_FPS, int(fps))
+    # DirectShow can renegotiate back to YUY2 when the resolution changes.
+    _try_set(cv2.CAP_PROP_FOURCC, mjpg)
+    if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
+        _try_set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
 
 def _open_capture(device_index: int, *, hd: bool = True):

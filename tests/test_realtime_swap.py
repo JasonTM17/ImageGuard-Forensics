@@ -25,6 +25,34 @@ _ASSETS = (REPO / "data/camera_demo/dev0/camera_orig_f00.png").is_file() and (
 ).is_file()
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("planar", [True, False])
+def test_hyperswap_exact_pixels_on_strided_crop(monkeypatch, dtype, planar) -> None:
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import neural_swap as ns
+
+    pixels = np.arange(16 * 32 * 3, dtype=np.uint8).reshape(16, 32, 3)
+    crop = pixels.astype(dtype)[:, ::-1]
+    if dtype == np.float32:
+        crop += 0.25
+    rgb = (crop[:, :, ::-1].astype(np.float32) / 255.0 - 0.5) / 0.5
+    session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="target")])
+
+    def infer(_session, feed):
+        assert feed["target"].flags.c_contiguous
+        np.testing.assert_array_equal(feed["target"], rgb.transpose(2, 0, 1)[None])
+        out = (rgb * 1.3).transpose(2, 0, 1) if planar else rgb * 1.3
+        return [out[None], rgb[None, None, :, :, 0]]
+
+    monkeypatch.setattr(ns, "_session_run", infer)
+    face, mask = ns._run_hyperswap(session, np.zeros(512), crop)
+    expected = (np.clip(rgb * 1.3 * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
+    np.testing.assert_array_equal(face, expected[:, :, ::-1])
+    np.testing.assert_array_equal(mask, np.clip(rgb[:, :, 0], 0.0, 1.0))
+    assert face.flags.c_contiguous
+
+
 def test_stats_records_and_fps() -> None:
     st = RealtimeStats()
     assert st.fps == 0.0
@@ -316,6 +344,113 @@ def test_crop_only_skips_pixel_blend_and_keeps_mask_history(monkeypatch) -> None
     assert cropped._prev_mask_full is None
 
 
+@pytest.mark.parametrize("center,angle,scale,width", [
+    ((313, 238), 14, 1.4, 194),
+    ((34, 39), -24, 2.1, 287),
+    ((593, 461), 47, 1.8, 301),
+    ((278, 203), -4, 0.7, 126),
+])
+def test_compact_gate_samples_same_mask_as_full_projection(center, angle, scale, width):
+    frame = np.zeros((480, 640, 3), np.uint8)
+    crop = np.zeros((256, 256, 3), np.uint8)
+    mask = np.random.default_rng(17).random((256, 256), dtype=np.float32)
+    inv = cv2.getRotationMatrix2D((128, 128), angle, scale)
+    inv[:, 2] += np.array(center) - 128
+    x, y = center[0] - width // 2, center[1] - width // 2
+    args = frame, crop, cv2.invertAffineTransform(inv), (x, y, width, width + 10), mask
+    _, full = RealtimeFaceSwapper._composite(*args, crop_only=True)
+    actual, compact = RealtimeFaceSwapper._composite(*args, crop_only=True, compact_gate=True)
+    assert actual is crop and isinstance(compact, mod._ProjectedGateMask)
+    padded = cv2.copyMakeBorder(full, 500, 500, 500, 500, cv2.BORDER_CONSTANT)
+    for w, h in ((width, width + 10), (width + 53, width + 37), (117, 111)):
+        ref = padded[y + 500:y + 500 + h, x + 500:x + 500 + w]
+        sub = compact.sample(x, y, w, h)
+        np.testing.assert_allclose(sub, ref, atol=2e-6, rtol=0)
+        np.testing.assert_array_equal(sub > 0.5, ref > 0.5)
+    assert not compact.sample(-401, -310, 100, 120).any()
+
+
+def test_compact_gate_skips_full_mask_and_resets_history(monkeypatch):
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(mod, "_run_hyperswap", lambda _s, _e, aligned: (
+        np.full_like(aligned, 150), np.ones(aligned.shape[:2], np.float32),
+    ))
+    frame = np.full((360, 480, 3), 60, np.uint8)
+    pts = _tpl_pts5(240.0, 185.0, 1.25)
+    baseline, compact = (_build_synth_swapper(pts, (150, 90, 180, 195)) for _ in range(2))
+    compact._compact_gate = True
+    for width in (180, 186, 167):
+        detection = ((150, 90, width, width + 15), 0.95, pts)
+        before, ref = baseline.swap(frame, crop_only=True, face_detection=detection)
+        after, actual = compact.swap(frame, crop_only=True, face_detection=detection)
+        np.testing.assert_array_equal(after, before)
+        assert actual["gate_reason"] == ref["gate_reason"]
+        assert actual["occlusion_frac"] == ref["occlusion_frac"]
+        assert actual["maskf"] is None and ref["maskf"].shape == frame.shape[:2]
+        assert isinstance(compact._prev_mask_full, mod._ProjectedGateMask)
+    compact._detect = lambda _: None
+    assert compact.swap(frame, crop_only=True)[0] is None
+    assert compact._prev_mask_full is None and compact._prev_bbox is None
+
+
+@pytest.mark.parametrize("pipeline,sharpen,expected", [("v2", "1", 2), ("v2", "0", 2), ("v1", "1", 3)])
+def test_live_crop_lab_round_trips(monkeypatch, pipeline, sharpen, expected):
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", pipeline)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SHARPEN", sharpen)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    rng = np.random.default_rng(2150)
+    camera = rng.integers(60, 190, (240, 320, 3), dtype=np.uint8)
+    generated = rng.integers(75, 160, (256, 256, 3), dtype=np.uint8)
+    original = generated.copy()
+    monkeypatch.setattr(
+        mod, "_run_hyperswap", lambda *_: (generated, np.ones(generated.shape[:2], np.float32)),
+    )
+    sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
+    conversions = []
+    convert = cv2.cvtColor
+
+    def count(image, code, *args, **kwargs):
+        if code == cv2.COLOR_LAB2BGR:
+            conversions.append(code)
+        return convert(image, code, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "cvtColor", count)
+    crop, meta = sw.swap(camera, crop_only=True)
+    assert meta["swapped"] and crop.shape == generated.shape
+    np.testing.assert_array_equal(generated, original)
+    assert len(conversions) == expected
+
+
+@pytest.mark.parametrize("region", ["empty", "small", "flat", "textured"])
+def test_shared_lab_preserves_detail_and_leaves_inputs_untouched(region):
+    y, x = np.indices((128, 128))
+    level = np.full_like(x, 135) if region == "flat" else 95 + x // 3 + (x + y) % 7
+    face = np.stack([level - 16, level, level + 25], axis=2).astype(np.uint8)
+    camera = np.flip(face, axis=1).copy()
+    target = cv2.cvtColor(camera, cv2.COLOR_BGR2LAB).astype(np.float32)
+    mask = np.ones(x.shape, np.float32)
+    if region in ("small", "empty"):
+        mask.fill(0)
+        if region == "small":
+            mask[60:66, 60:66] = 1
+    inputs = (face, camera, target, mask)
+    originals = [arr.copy() for arr in inputs]
+    shaded = mod._match_local_shading(face, camera, mask, strength=0.60, target_lab=target)
+    reference = mod._sharpen_live_crop(shaded, target, mask)
+    result = mod._shade_and_sharpen_live_crop(*inputs)
+    for src, original in zip(inputs, originals, strict=True):
+        np.testing.assert_array_equal(src, original)
+    if region != "textured":
+        np.testing.assert_array_equal(result, reference)
+    else:
+        err = cv2.absdiff(reference, result)
+        assert err.mean(axis=(0, 1)).max() <= 1.0 and np.percentile(err, 99) <= 3
+        sharp = cv2.Laplacian(result, cv2.CV_32F).std()
+        assert sharp == pytest.approx(cv2.Laplacian(reference, cv2.CV_32F).std(), rel=0.10)
+
+
 def test_live_crop_does_not_bake_in_inference_frame_glasses_glare(monkeypatch) -> None:
     _stub_no_semantics(monkeypatch)
     monkeypatch.setattr(mod, "_hyper_session", lambda: None)
@@ -414,6 +549,202 @@ def test_facedancer_live_reuses_matching_camera_detection_and_preserves_lenses(
     _, full_meta = sw.swap(frame, mesh_landmarks=mesh, face_detection=det)
     assert len(detection_calls) == 1
     np.testing.assert_array_equal(full_meta["crop_rim"], rim)
+
+
+def test_live_tone_rejects_colour_speckle_but_keeps_contours_and_mask():
+    rng = np.random.default_rng(643)
+    target = np.full((96, 128, 3), (140, 136, 143), np.float32)
+    target[:, 58:66] = (60, 121, 125)
+    mask = np.ones(target.shape[:2], np.float32)
+    mask[:10] = 0
+    outputs = []
+    for _ in range(2):
+        lab = target + rng.normal(0, (4, 3, 3), target.shape).astype(np.float32)
+        original = lab.copy()
+        assert mod._sharpen_live_lab(lab, target, mask)
+        np.testing.assert_array_equal(lab[:10], original[:10])
+        np.testing.assert_array_equal(lab[:, 57:59, 1:], original[:, 57:59, 1:])
+        assert lab[16:, 57, 0].mean() - lab[16:, 58, 0].mean() >= 78
+        outputs.append(lab[16:, 8:47])
+    variation = np.std(outputs[0] - outputs[1], axis=(0, 1))
+    assert variation[0] < 4.0
+    assert max(variation[1:]) < 3.0
+
+
+def test_live_noise_flat_skin_rejects_sensor_grain_without_softening_rim() -> None:
+    rng = np.random.default_rng(73)
+    # Two independent sensor exposures of a motionless face.
+    base = np.full((128, 128), 130, np.float32)
+    base[:, 59:66] = 55
+    soft = cv2.GaussianBlur(base, (5, 5), 1.0)
+    mask = np.ones_like(base)
+    mask[:10] = 0
+    results = []
+    for _ in range(2):
+        lab = np.dstack([soft, base, base])
+        target = lab.copy()
+        target[..., 0] += rng.normal(0, 6, size=base.shape)
+        assert mod._sharpen_live_lab(lab, target, mask)
+        np.testing.assert_array_equal(lab[:10, :, 0], soft[:10])
+        np.testing.assert_array_equal(lab[..., 1], base)
+        assert np.mean(lab[15:, 57, 0] - lab[15:, 60, 0]) > (soft[0, 57] - soft[0, 60]) * 1.05
+        results.append(lab[15:, :45, 0])
+    assert np.std(results[0] - results[1]) < 0.6
+
+
+def test_sharpen_live_lab_boosts_clean_microtexture_instead_of_blurring() -> None:
+    # Build a clean mid-frequency skin pore / lip-line texture with low edge span
+    # (span < 3.5) and low pixel speckle — the old `-0.28` term blurred this!
+    yy, xx = np.mgrid[0:128, 0:128].astype(np.float32)
+    wave = 2.4 * np.sin(2.0 * np.pi * xx / 7.5) * np.cos(2.0 * np.pi * yy / 7.5)
+    base_l = 132.0 + wave
+    lab = np.dstack([base_l, np.full_like(base_l, 134.0), np.full_like(base_l, 146.0)])
+    target = lab.copy()
+    mask = np.ones_like(base_l)
+    assert mod._sharpen_live_lab(lab, target, mask)
+    before_std = float(np.std(base_l[16:-16, 16:-16]))
+    after_std = float(np.std(lab[16:-16, 16:-16, 0]))
+    assert after_std > before_std * 1.12
+
+
+def test_donor_eye_detail_precompute_and_apply_crop() -> None:
+    from imageguard.evaluation import eye_detail
+
+    hp = np.zeros((256, 256), dtype=np.float32)
+    hp[95:118, 82:108] = 6.0
+    crop = np.full((256, 256, 3), 120, dtype=np.uint8)
+    out = eye_detail.apply_donor_eye_detail_crop(crop, hp, strength=0.42)
+    assert out.shape == crop.shape and out.dtype == np.uint8
+    assert int(out[105, 95, 0]) > int(crop[105, 95, 0])
+    assert int(out[200, 200, 0]) == int(crop[200, 200, 0])
+    assert eye_detail.prepare_donor_eye_detail(np.zeros((32, 32, 3), np.uint8)) is None
+
+
+def test_realtime_swapper_precomputes_donor_eye_detail_with_valid_template(monkeypatch) -> None:
+    fake_hp = np.full((256, 256), 1.5, dtype=np.float32)
+    seen: list[tuple[tuple[int, ...], int]] = []
+
+    class _FakeBase:
+        def __init__(self, **_kw):
+            pass
+
+        def source_identity(self, _src):
+            return np.zeros((1, 512), dtype=np.float32), None
+
+        def prepare_source(self, _src):
+            return {"embedding": np.zeros((1, 512), dtype=np.float32)}
+
+    def _spy_prepare(_src, tpl=None, size=256, **_kw):
+        seen.append((tuple(np.asarray(tpl).shape), int(size)))
+        return fake_hp
+
+    monkeypatch.setattr(mod, "hyperswap_available", lambda: True)
+    monkeypatch.setattr(mod, "NeuralFaceSwapper", _FakeBase)
+    monkeypatch.setattr(mod, "prepare_donor_eye_detail", _spy_prepare)
+    src = np.full((128, 128, 3), 120, dtype=np.uint8)
+    sw = mod.RealtimeFaceSwapper(src, model="hyperswap", neutralize_donor=False, prefer_model_mask=True)
+    assert sw._donor_eye_detail is fake_hp
+    assert seen == [((5, 2), 256)]
+
+
+@pytest.mark.parametrize("angle,scale", [(-17, 1.15), (17, 0.85)])
+def test_anchor_basis_follows_roll_and_scale_without_lag(angle, scale):
+    sw = RealtimeFaceSwapper.__new__(RealtimeFaceSwapper)
+    points = np.float32([[80, 88], [180, 88], [137, 125], [94, 163], [166, 163]])
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[[33, 133, 362, 263, 1, 61, 291]] = points[[0, 0, 1, 1, 2, 3, 4]]
+    anchors = points + np.float32([[2, 5], [-2, 6], [1, 8], [4, -6], [-4, -6]])
+    sw._steady_crop_points(anchors, mesh, 0)
+    transform = cv2.getRotationMatrix2D((130, 110), angle, scale)
+    transform[:, 2] += (14, -2)
+    moved = cv2.transform(anchors[None], transform)[0]
+    current = cv2.transform(mesh[None], transform)[0]
+    result = sw._steady_crop_points(moved, current, 1 / 15)
+    np.testing.assert_allclose(result, moved, atol=0.01)
+    # A large local change (e.g. opening the mouth) must release immediately.
+    moved[3:, 1] += 16
+    result = sw._steady_crop_points(moved, current, 1 / 15)
+    np.testing.assert_allclose(result, moved, atol=0.01)
+
+
+def test_anchor_basis_damps_alternating_detector_jitter_at_live_cadence():
+    sw = RealtimeFaceSwapper.__new__(RealtimeFaceSwapper)
+    points = np.float32([[80, 88], [180, 88], [137, 125], [94, 163], [166, 163]])
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[[33, 133, 362, 263, 1, 61, 291]] = points[[0, 0, 1, 1, 2, 3, 4]]
+    sw._steady_crop_points(points, mesh, 0)
+    results = [
+        sw._steady_crop_points(points + np.float32([dx, 0]), mesh, 1 / 15)
+        for dx in (1.4, -1.4) * 15
+    ]
+    assert np.std(np.asarray(results)[:, 2, 0]) < 0.10
+    np.testing.assert_allclose(sw._steady_crop_points(points + 2, mesh, 0.4), points + 2)
+
+
+def test_capture_clock_controls_anchor_filter_across_irregular_model_delays(monkeypatch):
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(mod, "_run_hyperswap", lambda _, __, a: (a.copy(), np.ones(a.shape[:2], np.float32)))
+    points = _tpl_pts5(237.0, 185.0, 1.8)
+    bbox = (130, 70, 210, 230)
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[[33, 133, 362, 263, 1, 61, 291]] = points[[0, 0, 1, 1, 2, 3, 4]]
+    frame = np.full((360, 480, 3), 110, np.uint8)
+    now = [10.0]
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: now[0])
+
+    def sequence(delays):
+        sw = _build_synth_swapper(points, bbox)
+        sw._generated_mesh_unavailable = True
+        seen = []
+        stamps = (3.0, 3.06, 3.12, 3.18, 3.8, 3.7, None, 3.87)
+        for i, (delay, stamp) in enumerate(zip(delays, stamps, strict=True)):
+            now[0] += delay
+            raw = points + np.float32([1.4 * (-1) ** i, 0])
+            _, meta = sw.swap(
+                frame, crop_only=True, mesh_landmarks=mesh,
+                face_detection=(bbox, 0.95, raw), captured_at=stamp,
+            )
+            seen.append(meta["landmarks"])
+            if i >= 4:  # long gap, time reversal, and switching clock sources
+                np.testing.assert_allclose(seen[-1], raw, atol=1e-4)
+        return np.asarray(seen)
+
+    steady = sequence([0.06] * 8)
+    delayed = sequence([0.03, 0.21, 0.01, 0.16, 0.05, 0.11, 0.03, 0.08])
+    np.testing.assert_array_equal(steady, delayed)
+    assert np.std(steady[1:4, 2, 0]) < 0.4
+
+
+def test_live_noise_crop_tracks_mesh_motion_but_damps_detector_jitter(monkeypatch):
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(mod, "_run_hyperswap", lambda _, __, a: (a.copy(), np.ones(a.shape[:2], np.float32)))
+    points = _tpl_pts5(237.0, 185.0, 1.8)
+    bbox = (130, 70, 210, 230)
+    frame = np.full((360, 480, 3), 110, np.uint8)
+    sw = _build_synth_swapper(points, bbox)
+    sw._generated_mesh_unavailable = True
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[[33, 133, 362, 263, 1, 61, 291]] = points[[0, 0, 1, 1, 2, 3, 4]]
+    # A perspective-dependent lip corner can differ across detectors.
+    # It must not disengage stabilization of the eyes and nose.
+    mesh[291, 0] -= 0.24 * np.linalg.norm(points[1] - points[0])
+
+    def landmarks(dx, jitter):
+        move = np.float32([dx, 0])
+        _, meta = sw.swap(
+            frame, crop_only=True, mesh_landmarks=mesh + move,
+            face_detection=(bbox, 0.95, points + move + np.float32([jitter, 0])),
+        )
+        return np.asarray(meta["landmarks"])
+
+    landmarks(0, 0)
+    stationary = [landmarks(0, (-1) ** i * 1.6) for i in range(10)]
+    assert np.std(np.asarray(stationary)[:, 2, 0]) < 0.55
+    np.testing.assert_allclose(landmarks(19, 0), points + [19, 0], atol=0.55)
+    sw.reset()
+    np.testing.assert_allclose(landmarks(0, 2.0), points + [2, 0], atol=1e-4)
 
 
 def test_live_fallback_after_exact_mesh_uses_current_pose(monkeypatch) -> None:
@@ -539,6 +870,7 @@ def test_generated_face_fit_overlaps_postprocess_on_worker_thread(monkeypatch) -
     sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
     sw._fit_current_crop = fake_fit  # type: ignore[method-assign]
     monkeypatch.setattr(mod, "_match_local_shading", fake_postprocess)
+    monkeypatch.setattr(mod, "_shade_and_sharpen_live_crop", fake_postprocess)
     mesh = np.zeros((478, 2), np.float32)
     frame = np.zeros((240, 320, 3), np.uint8)
     crop, meta = sw.swap(
@@ -551,7 +883,151 @@ def test_generated_face_fit_overlaps_postprocess_on_worker_thread(monkeypatch) -
     assert entered_fit.is_set() and entered_post.is_set()
     assert seen["post_overlapped"] is True
     assert seen["thread"] != _threading.get_ident()
+    assert 0.0 <= meta["generated_fit_ms"] <= meta["ms"]
+    assert 0.0 <= meta["fit_wait_ms"] <= meta["ms"]
+    assert "organ_sync_ms" not in meta
     assert meta["crop_fit_offsets"].shape == (256, 256, 2)
+
+
+@pytest.fixture
+def generated_fit_case(monkeypatch):
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_FIT_ASYNC", "1")
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(mod, "_run_hyperswap", lambda _s, _e, aligned: (
+        aligned.copy(), np.ones(aligned.shape[:2], np.float32),
+    ))
+    points, box = _tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130)
+    swapper = _build_synth_swapper(points, box)
+
+    def run():
+        return swapper.swap(
+            np.zeros((240, 320, 3), np.uint8), crop_only=True,
+            mesh_landmarks=np.zeros((478, 2), np.float32), face_detection=(box, 0.95, points),
+        )
+
+    try:
+        yield swapper, run
+    finally:
+        swapper.close()
+
+
+def test_generated_face_fit_reuses_one_thread_without_reusing_images(generated_fit_case):
+    import threading
+    import weakref
+
+    swapper, run = generated_fit_case
+    threads, inputs = [], []
+
+    def fit(face, *_):
+        threads.append(threading.current_thread())
+        inputs.append(weakref.ref(face))
+        return None, 0.1 * len(threads), None, None
+
+    swapper._fit_current_crop = fit
+    for i in range(3):
+        assert run()[1]["generated_lip_opening"] == pytest.approx(0.1 * (i + 1))
+    assert len(threads) == 3 and len(set(threads)) == 1
+    assert threads[0] is not threading.current_thread()
+    assert all(ref() is None for ref in inputs[:-1])
+    swapper.close()
+    assert not threads[0].is_alive()
+    assert inputs[-1]() is None
+
+
+@pytest.mark.parametrize("failure", ["mask", "colour", "projection"])
+def test_generated_face_fit_finishes_before_error_leaves_swap(monkeypatch, generated_fit_case, failure):
+    import threading
+
+    swapper, run = generated_fit_case
+    started, failing, returned, finished = (threading.Event() for _ in range(4))
+    order = []
+
+    def fit(*_):
+        started.set()
+        if failing.wait(2):
+            # Let an unguarded swap return immediately. A guarded call must
+            # wait until the tracker releases this frame on its own.
+            returned.wait(0.1)
+            order.append("fit")
+        finished.set()
+        return None, None, None, None
+
+    def fail(*_args, **_kwargs):
+        assert started.wait(2)
+        failing.set()
+        raise ValueError("injected failure")
+
+    swapper._fit_current_crop = fit
+    if failure == "colour":
+        monkeypatch.setattr(mod, "_match_pure_skin_lab", fail)
+    else:
+        monkeypatch.setattr(swapper, "_blend_mask" if failure == "mask" else "_composite", fail)
+    with pytest.raises(ValueError, match="injected failure"):
+        run()
+    order.append("error")
+    returned.set()
+    assert finished.wait(2)
+    assert order == ["fit", "error"]
+
+
+def test_generated_face_fit_retires_after_close_times_out(generated_fit_case):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    swapper, run = generated_fit_case
+    entered, release = threading.Event(), threading.Event()
+    workers, order = [], []
+    swapper._generated_mesh = SimpleNamespace(close=lambda: order.append("closed"))
+
+    def fit(*_):
+        workers.append(threading.current_thread())
+        entered.set()
+        if release.wait(3):
+            order.append("fit")
+        return None, 0.3, None, None
+
+    swapper._fit_current_crop = fit
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        task = caller.submit(run)
+        try:
+            assert entered.wait(2)
+            swapper.close(timeout=0.01)
+            assert order == []
+        finally:
+            release.set()
+        assert task.result(timeout=3)[1]["generated_lip_opening"] == pytest.approx(0.3)
+    assert order == ["fit", "closed"]
+    assert not workers[0].is_alive()
+    assert swapper._fit_pool is None
+    swapper.close()
+    assert order == ["fit", "closed"]
+
+
+def test_generated_face_fit_thread_start_failure_does_not_replay_old_job(monkeypatch, generated_fit_case):
+    import threading
+
+    swapper, run = generated_fit_case
+    calls = []
+    start = threading.Thread.start
+
+    def fail_start(thread):
+        if thread.name.startswith("LiveGeneratedFit"):
+            raise RuntimeError("cannot start a thread")
+        return start(thread)
+
+    def fit(*_):
+        calls.append(threading.current_thread())
+        return None, 0.1 * len(calls), None, None
+
+    swapper._fit_current_crop = fit
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fail_start)
+        assert run()[1]["generated_lip_opening"] == pytest.approx(0.1)
+    assert calls == [threading.current_thread()]
+    assert run()[1]["generated_lip_opening"] == pytest.approx(0.2)
+    assert len(calls) == 2 and calls[1] is not calls[0]
 
 
 def test_generated_face_fit_sync_fallback_keeps_offsets(monkeypatch) -> None:
@@ -581,7 +1057,114 @@ def test_generated_face_fit_sync_fallback_keeps_offsets(monkeypatch) -> None:
         face_detection=((100, 60, 120, 130), 0.95, _tpl_pts5(160.0, 130.0, 0.9)),
     )
     assert crop is not None
+    assert meta["fit_wait_ms"] == 0.0
+    assert 0.0 <= meta["generated_fit_ms"] <= meta["ms"]
     assert meta["crop_fit_offsets"].shape == (256, 256, 2)
+
+
+@pytest.mark.parametrize(
+    "pipeline,provider,opt_in,active",
+    [("v1", "cuda", "1", False), ("v2", "cpu", "1", False),
+     ("v2", "cuda", "0", False), ("v2", "cuda", "1", True)],
+)
+def test_bisenet18_only_explicit_v2_cuda(monkeypatch, pipeline, provider, opt_in, active):
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", pipeline)
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", provider)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_R18", opt_in)
+    monkeypatch.setattr(mod, "hyperswap_available", lambda: True)
+    monkeypatch.setattr(mod, "NeuralFaceSwapper", lambda **kwargs: None)
+    sw = RealtimeFaceSwapper(
+        np.zeros((1, 1, 3), np.uint8), model="hyperswap", mask_every=10,
+        async_mask=True, prefer_model_mask=True, use_xseg=True, source_embedding=np.ones(512),
+    )
+    assert sw._live_r18 is active
+    assert sw._async_mask is not active and sw._mask_every == (1 if active else 10)
+
+
+@pytest.mark.parametrize("bad", [np.inf, -np.inf, np.nan])
+def test_bisenet18_rejects_nonfinite_raw_generator_mask(monkeypatch, bad):
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import neural_swap as ns
+
+    session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="target")])
+    crop = np.zeros((256, 256, 3), np.uint8)
+    mask = np.ones((1, 1, 256, 256), np.float32)
+    mask[0, 0, 90, 95] = bad
+    monkeypatch.setattr(ns, "_session_run", lambda *_: [np.zeros((1, 3, 256, 256), np.float32), mask])
+    with pytest.raises(ValueError, match="HyperSwap"):
+        ns._run_hyperswap(session, np.zeros(512), crop)
+
+
+@pytest.mark.parametrize("bad", [np.inf, -np.inf, np.nan])
+def test_bisenet18_rejects_nonfinite_direct_mask_before_parsing(monkeypatch, bad):
+    from imageguard.evaluation import neural_swap as ns
+
+    sw = _build_synth_swapper(_tpl_pts5(240, 185, 1.25), (150, 90, 180, 195))
+    sw._prefer_model_mask = sw._live_r18 = True
+    mask = np.ones((256, 256), np.float32)
+    mask[90, 95] = bad
+    monkeypatch.setattr(ns, "_parse_crop_semantics", lambda *a, **kw: pytest.fail("invalid mask"))
+    with pytest.raises(ValueError, match="HyperSwap"):
+        sw._blend_mask(np.zeros((256, 256, 3), np.uint8), mask, 256, False, use_xseg=True)
+
+
+def test_bisenet18_intersects_current_frame_before_model_shortcut(monkeypatch):
+    from imageguard.evaluation import neural_swap as ns
+
+    sw = _build_synth_swapper(_tpl_pts5(240, 185, 1.25), (150, 90, 180, 195))
+    sw._prefer_model_mask = sw._async_mask = sw._live_r18 = True
+    size = 256
+    model = np.full((size, size), 0.75, np.float32)
+    model[90:100, :] = 0.0
+    rim = np.zeros_like(model)
+    rim[50:54] = 1
+    lens = np.zeros_like(model)
+    lens[54:82] = 1
+    eyes = (np.array([170, 213]), np.array([310, 213]))
+    calls = []
+
+    def parse(current, **kwargs):
+        assert kwargs["live_r18"] and kwargs["use_xseg"] and kwargs["eye_centers_512"] is eyes
+        calls.append(int(current[0, 0, 0]))
+        sem = np.ones_like(model)
+        sem[:, calls[-1]] = 0.0
+        return sem, sem > 0, lens, rim
+
+    monkeypatch.setattr(ns, "_parse_crop_semantics", parse)
+    for x in (60, 130):
+        crop = np.full((size, size, 3), x, np.uint8)
+        mask, _, glass, edge = sw._blend_mask(crop, model, size, False, eyes, use_xseg=True)
+        assert mask[70, x] == 0 and mask[70, 190 - x] == 0.75
+        assert mask[95, 80] == 0 and mask[0, 80] == 0
+        assert glass is lens and edge is rim
+    assert calls == [60, 130] and sw._mask_cache is None and sw.stats.mask_refreshes == 2
+    assert model[70, 60] == model[0, 80] == 0.75
+    model.fill(0)
+    with pytest.raises(ValueError, match="HyperSwap"):
+        sw._blend_mask(crop, model, size, False, eyes, use_xseg=True)
+    assert calls == [60, 130]
+
+
+def test_bisenet18_stale_crop_does_not_disable_camera_rim_or_smooth_masks(monkeypatch):
+    from imageguard.evaluation import neural_swap as ns
+
+    pts, bounds = _tpl_pts5(240, 185, 1.25), (150, 90, 180, 195)
+    sw = _build_synth_swapper(pts, bounds)
+    sw._model = "hyperswap"
+    sw._prefer_model_mask = sw._live_r18 = sw._use_xseg = True
+    sw._generated_mesh_unavailable = True
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    model = np.ones((256, 256), np.float32)
+    monkeypatch.setattr(mod, "_run_hyperswap", lambda *_: (np.full((256, 256, 3), 100, np.uint8), model))
+    monkeypatch.setattr(sw._temporal, "smooth_mask", lambda *_: pytest.fail("stale mask"))
+    rim = np.zeros_like(model)
+    rim[90:94, 60:150] = 1
+    monkeypatch.setattr(ns, "_parse_crop_semantics", lambda *a, **kw: (model, None, None, rim))
+    frame = np.full((360, 480, 3), 85, np.uint8)
+    _, meta = sw.swap(frame, crop_only=True, face_detection=(bounds, 0.95, pts))
+    assert meta["swapped"] and meta["r18_xseg_ms"] >= 0
+    assert meta["crop_rim"] is None and not meta["mask_cached"]
 
 
 def test_hyperswap_live_reuses_detection_and_prefers_model_mask(monkeypatch) -> None:
@@ -1282,6 +1865,145 @@ def test_swap_applies_restore_on_cadence(monkeypatch, crop_only) -> None:
     assert isinstance(metas[0].get("face_crop"), np.ndarray)
     assert isinstance(metas[0].get("crop_mat"), np.ndarray)
     assert isinstance(metas[0].get("crop_mask"), np.ndarray)
+
+
+def test_realtime_uses_donor_bank_embedding_by_yaw(monkeypatch) -> None:
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    captured: list[np.ndarray] = []
+
+    def fake_hyper(_session, embedding, aligned):
+        captured.append(np.asarray(embedding, np.float32).copy())
+        return aligned.copy(), np.ones(aligned.shape[:2], np.float32)
+
+    monkeypatch.setattr(mod, "_run_hyperswap", fake_hyper)
+    frame = np.zeros((240, 320, 3), np.uint8)
+    cv2.circle(frame, (160, 120), 70, (150, 160, 170), -1)
+    pts = _tpl_pts5(160.0, 130.0, 0.9)
+    sw = _build_synth_swapper(pts, (100, 60, 120, 130))
+
+    class Bank:
+        def __init__(self) -> None:
+            self.yaws: list[float] = []
+
+        def query(self, yaw: float) -> np.ndarray:
+            self.yaws.append(float(yaw))
+            return np.full((1, 512), float(yaw) + 1.0, np.float32)
+
+    bank = Bank()
+    sw._donor_bank = bank
+    sw._embedding = np.zeros((1, 512), np.float32)
+    out, meta = sw.swap(frame)
+    assert out is not None and meta["swapped"] is True
+    assert meta["donor_bank"]["used"] is True
+    assert bank.yaws == [pytest.approx(meta["donor_bank"]["yaw_deg"], abs=0.011)]
+    np.testing.assert_allclose(captured[-1], np.full((1, 512), bank.yaws[0] + 1.0, np.float32))
+
+    class FailingBank:
+        def query(self, yaw: float) -> np.ndarray:
+            raise RuntimeError("bank unavailable")
+
+    sw._donor_bank = FailingBank()
+    fallback = np.full((1, 512), 7.0, np.float32)
+    sw._embedding = fallback
+    out2, meta2 = sw.swap(frame)
+    assert out2 is not None
+    assert meta2["donor_bank"] == {"used": False, "reason": "RuntimeError"}
+    np.testing.assert_array_equal(captured[-1], fallback)
+
+
+def test_realtime_constructor_accepts_donor_bank_without_single_image_prepare(monkeypatch) -> None:
+    monkeypatch.setattr(mod, "hyperswap_available", lambda: True)
+    monkeypatch.setattr(mod, "neural_swap_error", lambda _model=None: None)
+    monkeypatch.setattr(mod, "donor_neutralization_enabled", lambda: False)
+    base_calls: list[dict] = []
+
+    class FakeBase:
+        def __init__(self, model, load_arcface=True) -> None:
+            base_calls.append({"model": model, "load_arcface": load_arcface})
+
+        def prepare_source(self, _bgr):
+            pytest.fail("single-image source_identity/prepare_source must not run for a bank")
+
+    class Bank:
+        def __init__(self) -> None:
+            self.yaws: list[float] = []
+
+        def query(self, yaw: float) -> np.ndarray:
+            self.yaws.append(float(yaw))
+            return np.full((1, 512), 3.0 + float(yaw), np.float32)
+
+    monkeypatch.setattr(mod, "NeuralFaceSwapper", FakeBase)
+    bank = Bank()
+    sw = RealtimeFaceSwapper(
+        np.zeros((32, 32, 3), np.uint8),
+        model="hyperswap",
+        donor_bank=bank,
+        neutralize_donor=False,
+    )
+    assert bank.yaws == [0.0]
+    np.testing.assert_array_equal(sw._embedding, np.full((1, 512), 3.0, np.float32))
+    assert sw._cacheable_embedding is False
+    assert base_calls == [{"model": "hyperswap", "load_arcface": False}]
+    with pytest.raises(TypeError, match="query"):
+        RealtimeFaceSwapper(
+            np.zeros((32, 32, 3), np.uint8),
+            model="hyperswap",
+            donor_bank=object(),
+            neutralize_donor=False,
+        )
+
+
+def test_gpen_restore_crop_prefers_gpen_and_fails_closed(monkeypatch) -> None:
+    crop = np.full((64, 64, 3), 120, np.uint8)
+    monkeypatch.setattr(mod, "gpen_available", lambda: False)
+    out, ok = mod._gpen_restore_crop(crop)
+    assert out is crop and ok is False
+
+    monkeypatch.setattr(mod, "gpen_available", lambda: True)
+    monkeypatch.setattr(mod, "_gpen_session", lambda: object())
+    monkeypatch.setattr(mod, "_run_gpen_256", lambda _s, img: np.full_like(img, 55))
+    out, ok = mod._gpen_restore_crop(crop)
+    assert ok is True and float(out.mean()) == 55.0
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("gpen failed")
+
+    monkeypatch.setattr(mod, "_run_gpen_256", _boom)
+    out, ok = mod._gpen_restore_crop(crop)
+    assert ok is False and out is crop
+
+
+def test_swap_crop_restore_uses_gpen_when_available(monkeypatch) -> None:
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(
+        mod,
+        "_run_hyperswap",
+        lambda _s, _e, aligned: (
+            aligned.copy(),
+            np.ones(aligned.shape[:2], np.float32),
+        ),
+    )
+    monkeypatch.setattr(mod, "gpen_available", lambda: True)
+    monkeypatch.setattr(mod, "_gpen_session", lambda: object())
+    monkeypatch.setattr(
+        mod, "_run_gpen_256", lambda _s, img: np.full_like(img, 33)
+    )
+    monkeypatch.setattr(
+        mod,
+        "_gfpgan_restore_crop",
+        lambda *_a, **_k: pytest.fail("GFPGAN must not run when GPEN succeeds"),
+    )
+    frame = np.zeros((240, 320, 3), np.uint8)
+    cv2.circle(frame, (160, 120), 70, (150, 160, 170), -1)
+    sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
+    sw._restore = True
+    sw._restore_every = 1
+    sw._swap_index = 0
+    out, meta = sw.swap(frame, crop_only=True)
+    assert out is not None and float(out.mean()) == 33.0
+    assert meta["restored"] is True and out is meta["face_crop"]
 
 
 def test_live_restore_crop_failure_is_fail_closed(monkeypatch) -> None:

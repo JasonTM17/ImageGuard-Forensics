@@ -24,6 +24,7 @@ import math
 import os
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
@@ -43,27 +44,42 @@ from imageguard.evaluation.face_mesh import (
     FaceViewDirection,
     expression_control_pairs,
     eye_opening,
+    lid_spline_controls,
     lip_opening,
+    mesh_anchors,
     mesh_fit_inliers,
 )
 from imageguard.evaluation.face_surface import FaceSurfaceReference
-from imageguard.evaluation.live_eye_texture import recover_eye_texture
+from imageguard.evaluation.live_eye_texture import (
+    BrowHistory,
+    align_reopening_eyes,
+    align_visible_irises,
+    recover_eye_texture,
+    stabilize_brows,
+    sync_closed_lids,
+)
 from imageguard.evaluation.live_eyewear import (
     EyewearConfig,
+    LensMatch,
     LensWorker,
     _apply_layers,
+    current_light_rims,
     current_rims,
     recheck_lenses,
     recover_blurred_rims,
     recover_profile_rims,
 )
-from imageguard.evaluation.live_smile import model_smile
+from imageguard.evaluation.live_smile import enamel_weight, model_smile
 from imageguard.evaluation.neural_swap import (
     OneEuroLandmarkFilter,
+    _expand_tps_offsets,
     _tps_crop_offsets,
     _warp_crop_roi_bounds,
     umeyama_similarity,
 )
+
+if TYPE_CHECKING:
+    from imageguard.evaluation.face_renderer_3d import BlendWorkspace
 
 LIVE_MOTION_SIZE = 128
 _RIGID_FACE_POINTS = (33, 133, 362, 263, 6, 1)
@@ -99,8 +115,11 @@ def _affine_crop_maps(
     )
 
 
-def live_closeup_render_enabled() -> bool:
-    return os.environ.get("IMAGEGUARD_LIVE_CLOSEUP_RENDER", "1") == "1"
+def live_closeup_render_enabled(*, coherent_3d_mode: bool = False) -> bool:
+    raw = os.environ.get("IMAGEGUARD_LIVE_CLOSEUP_RENDER")
+    if raw is not None:
+        return raw.strip() == "1"
+    return not coherent_3d_mode
 
 
 def live_blink_detail_enabled() -> bool:
@@ -179,6 +198,25 @@ class PoseDeltaGate:
         return cls(enabled=enabled, max_delta_deg=max_delta)
 
 
+def _camera_region(
+    frame: np.ndarray, x: int, y: int, width: int, height: int, scale: float,
+) -> np.ndarray:
+    """Match a crop of the 3/4 working grid without resampling the background."""
+    if scale == 1.0:
+        return frame[y:y + height, x:x + width]
+    if scale != 0.75:
+        raise ValueError("unsupported live render scale")
+    # Align to 8 source pixels (6 output pixels). Even offsets preserve
+    # resize rounding at odd-sized camera borders, including ties to even.
+    left, top = x // 6 * 8, y // 6 * 8
+    right, bottom = (x + width + 2) // 3 * 4, (y + height + 2) // 3 * 4
+    patch = cv2.resize(
+        frame[top:bottom, left:right], None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA,
+    )
+    dx, dy = x % 6, y % 6
+    return patch[dy:dy + height, dx:dx + width]
+
+
 def _expand_face_layer(
     face: np.ndarray, alpha: np.ndarray, x: int, y: int, scale: float, frame_shape: tuple[int, int],
     render_shape: tuple[int, int],
@@ -192,13 +230,24 @@ def _expand_face_layer(
     native_to_layer = np.float32(((scale, 0, (left + 0.5) * scale - 0.5 - x),
                                  (0, scale, (top + 0.5) * scale - 0.5 - y)))
     size = right - left, bottom - top
-    face = cv2.warpAffine(
-        face,
-        native_to_layer,
-        size,
-        flags=cv2.WARP_INVERSE_MAP | cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_REPLICATE,
-    )
+    if scale == 0.75:
+        # Three samples on the working grid span four camera pixels. Pad
+        # through aligned blocks so separable cubic resize hits exactly the
+        # old affine sample centres, including a two-pixel border on each side.
+        px, py = 3 + x % 3, 3 + y % 3
+        padded = cv2.copyMakeBorder(
+            face, py, 3 + (-(height + py)) % 3, px, 3 + (-(width + px)) % 3, cv2.BORDER_REPLICATE,
+        )
+        expanded = cv2.resize(
+            padded, (padded.shape[1] // 3 * 4, padded.shape[0] // 3 * 4), interpolation=cv2.INTER_CUBIC,
+        )
+        dx, dy = left - (x - px) // 3 * 4, top - (y - py) // 3 * 4
+        face = expanded[dy:dy + size[1], dx:dx + size[0]]
+    else:
+        face = cv2.warpAffine(
+            face, native_to_layer, size, flags=cv2.WARP_INVERSE_MAP | cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
     # Replicate coverage at camera boundaries; outside an interior layer,
     # zero remains the correct alpha. The extra sample covers resize rounding.
     edge_left = int(x == 0)
@@ -666,18 +715,685 @@ def _iris_position(iris: np.ndarray, eye: np.ndarray) -> np.ndarray:
     return np.array((delta @ axis, delta @ normal)) / float(axis @ axis)
 
 
+def _organ_alpha_ratio(
+    alpha: np.ndarray, mesh: np.ndarray, left: int, top: int, rim: np.ndarray | None,
+) -> float | None:
+    """Measure low alpha in the brow and lip polygons before foreground compositing."""
+    from imageguard.evaluation.facefit_3d_metrics import ALPHA_CUTOUT_THRESHOLD
+
+    if mesh.shape not in ((468, 2), (478, 2)):
+        return None
+    eligible = np.zeros(alpha.shape, np.uint8)
+    for indices in (*BROW_CONTOURS, OUTER_LIP_CONTOUR, INNER_LIP_CONTOUR):
+        points = np.take(mesh, indices, axis=0)
+        points = points[np.any(points != 0, axis=1)]
+        if len(points) < 3 or not np.isfinite(points).all():
+            continue
+        polygon = np.rint(points - (left, top)).astype(np.int32)
+        cv2.fillPoly(eligible, [polygon], 0 if indices == INNER_LIP_CONTOUR else 255)
+    if rim is not None:
+        eligible[rim > 0.05] = 0
+    total = cv2.countNonZero(eligible)
+    if not total:
+        return None
+    low = cv2.compare(alpha, ALPHA_CUTOUT_THRESHOLD, cv2.CMP_LT)
+    return cv2.countNonZero(cv2.bitwise_and(low, eligible)) / total
+
+
+def _smooth_motion_cells(field: np.ndarray, bad: np.ndarray, size: int) -> np.ndarray:
+    """Taper the repair into the surrounding displacement, never into RGB."""
+    # Two box passes give a triangular kernel with finite support. Include
+    # both ends of each failed edge in the full-weight part of the repair.
+    halo = cv2.dilate(bad, np.ones((2 * size + 1, 2 * size + 1), np.uint8))
+    kernel = (size, size)
+    weight = cv2.blur(cv2.blur(halo.astype(field.dtype), kernel), kernel)
+    smooth = cv2.blur(cv2.blur(field, kernel), kernel)
+    delta = cv2.multiply(cv2.subtract(smooth, field), cv2.merge((weight, weight)))
+    return cv2.add(field, delta)
+
+
+def _ordered_offsets(
+    offsets: np.ndarray, *, local_motion: bool = False, tracked: bool = False,
+) -> np.ndarray:
+    """Keep the inverse mesh ordered during a strong blink or jaw movement.
+
+    Check both one-sided derivatives in each direction. A bilinear cell's
+    determinant is affine within the cell, so all four corners must pass.
+    Smooth just the residual field, never the colour crop or the rigid pose.
+    """
+    if not np.isfinite(offsets).all():
+        return np.zeros_like(offsets)
+    if min(offsets.shape[:2]) < 2:
+        return offsets
+    field = offsets
+    bad = None
+    # Residual flow can stop abruptly at unreliable pixels on a turn.
+    # Leave extra room for resampling and the generated-face warp until
+    # the next measured mesh. Preserve measured lid and lip movement.
+    min_area, max_area = (0.28, 2.3) if local_motion and tracked else (0.15, 3.0)
+    levels = (0, 3, 7, 13, 19) if local_motion else (0.0, 1.2, 2.5, 5.0)
+    for level in levels:
+        if local_motion and bad is not None:
+            field = _smooth_motion_cells(field, bad, int(level))
+        elif level:
+            field = cv2.GaussianBlur(field, (0, 0), level)
+        dx, dy = cv2.split(field)
+        a = cv2.subtract(dx[:, 1:], dx[:, :-1])
+        b = cv2.subtract(dx[1:], dx[:-1])
+        c = cv2.subtract(dy[:, 1:], dy[:, :-1])
+        d = cv2.subtract(dy[1:], dy[:-1])
+        a += 1.0
+        d += 1.0
+        # Certify all four corners at once when the global lower bound
+        # on a*d - b*c clears the margin. Keep the exact test near it.
+        amin, dmin = float(a.min()), float(d.min())
+        if amin > 0 and dmin > 0:
+            cross = cv2.norm(b, cv2.NORM_INF) * cv2.norm(c, cv2.NORM_INF)
+            # Allow for float32 product rounding, including cancellation
+            # on large shears. Only the exact test decides close cases.
+            # The bound uses Python doubles. Never let it certify inf - inf
+            # in the original grid's precision.
+            diagonal = amin * dmin
+            if (
+                diagonal < float(np.finfo(a.dtype).max)
+                and diagonal - cross > min_area + 0.001 + 1e-6 * cross
+                and (not local_motion or float(a.max()) * float(d.max()) + cross < max_area - 0.001)
+            ):
+                return field
+        # A rapid turn can skip several source pixels even without a fold.
+        # For local motion, also bound expansion relative to the rigid cell area.
+        # Recheck every seam after each pass before accepting the field.
+        bad = None
+        for rows in (slice(None, -1), slice(1, None)):
+            for cols in (slice(None, -1), slice(1, None)):
+                det = cv2.subtract(cv2.multiply(a[rows], d[:, cols]), cv2.multiply(c[rows], b[:, cols]))
+                if float(det.min()) > min_area and (not local_motion or float(det.max()) < max_area):
+                    continue
+                if bad is None:
+                    bad = np.zeros(field.shape[:2], np.uint8)
+                bad[:-1, :-1] |= ~(det > min_area)
+                if local_motion:
+                    bad[:-1, :-1] |= det >= max_area
+        if bad is None:
+            return field
+    # Even a depth discontinuity must not turn a lip inside out. Bound
+    # the displacement gradient's infinity norm below one in this case.
+    gradient = max(np.max(np.abs(a - 1)), np.max(np.abs(b)),
+                   np.max(np.abs(c)), np.max(np.abs(d - 1)))
+    if not np.isfinite(gradient):
+        return np.zeros_like(field)
+    return field * (0.35 / max(0.35, float(gradient)))
+
+
+def _grid_corners_positive(
+    du: np.ndarray, dv: np.ndarray, eu: np.ndarray, ev: np.ndarray,
+) -> bool:
+    """Certify all edge pairings, including rotations past 45 degrees."""
+    # Every one-sided corner determinant is du * ev - dv * eu. The
+    # extrema of a product on two intervals are attained at endpoints.
+    def products(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float, float]:
+        lo, hi, _, _ = cv2.minMaxLoc(x)
+        left, right, _, _ = cv2.minMaxLoc(y)
+        return lo * left, lo * right, hi * left, hi * right
+
+    diagonal = products(du, ev)
+    cross = products(dv, eu)
+    # Finite coordinates can still overflow during subtraction or
+    # multiplication. Leave those and float32 cancellation to the exact test.
+    if not all(abs(p) < 1e30 for p in (*diagonal, *cross)):
+        return False
+    lower, upper = min(diagonal), max(cross)
+    return lower - upper > 1e-6 * (1.0 + abs(lower) + abs(upper))
+
+
+def _ordered_sample_grid(
+    grid: np.ndarray, crop_to_frame: np.ndarray, origin: tuple[int, int],
+    *, workspace: BlendWorkspace | None = None,
+) -> np.ndarray:
+    """Check the final pixel grid after motion and generated offsets are resampled.
+
+    Ordered input fields can still acquire a small inversion from discrete
+    interpolation. Repair coordinates only, before the single RGB lookup.
+    """
+    h, w = grid.shape[:2]
+
+    def rigid_grid() -> np.ndarray:
+        affine = cv2.merge(_affine_crop_maps(crop_to_frame, (w, h), origin))
+        return affine.astype(np.float64) if grid.dtype == np.float64 else affine
+
+    # A sheared cell can have a positive infinite determinant at every
+    # affected corner. Reject non-finite samples before any early success.
+    if not np.isfinite(grid).all():
+        return rigid_grid()
+    if min(h, w) < 2:
+        return grid
+
+    def inverted_cells(uv: np.ndarray) -> np.ndarray | None:
+        # A centred derivative can miss a reversal between adjacent samples.
+        # Only the initial grid is full sized. Local repairs have their
+        # own bounds and must not borrow a differently shaped plane.
+        scratch = None
+        if uv is grid and uv.dtype == np.float32 and workspace is not None:
+            scratch = workspace.borrow(h, w)
+        if scratch is None:
+            u, v = cv2.split(uv)
+            du = dv = eu = ev = None
+        else:
+            # Each BGR buffer is contiguous, even when the pool has slack
+            # between buffers. Pack two coordinates and four derivatives.
+            u, v, dx = scratch[0].reshape(3, h, w)
+            dy, eu, ev = scratch[1].reshape(3, h, w)
+            u, v = cv2.split(uv, (u, v))
+            du = dx.ravel()[:h * (w - 1)].reshape(h, w - 1)
+            dv = dy.ravel()[:h * (w - 1)].reshape(h, w - 1)
+            eu, ev = eu[:-1], ev[:-1]
+        du = cv2.subtract(u[:, 1:], u[:, :-1], dst=du)
+        dv = cv2.subtract(v[:, 1:], v[:, :-1], dst=dv)
+        eu = cv2.subtract(u[1:], u[:-1], dst=eu)
+        ev = cv2.subtract(v[1:], v[:-1], dst=ev)
+        if uv is grid and uv.dtype == np.float32 and _grid_corners_positive(du, dv, eu, ev):
+            return None
+        bad = None
+        for rows in (slice(None, -1), slice(1, None)):
+            for cols in (slice(None, -1), slice(1, None)):
+                det = cv2.subtract(cv2.multiply(du[rows], ev[:, cols]), cv2.multiply(dv[rows], eu[:, cols]))
+                if not np.min(det) > 0:
+                    if bad is None:
+                        bad = np.zeros(uv.shape[:2], np.uint8)
+                    bad[:-1, :-1] |= ~(det > 0)
+        return bad
+
+    bad = inverted_cells(grid)
+    if bad is None:
+        return grid
+    rigid = rigid_grid()
+    residual = cv2.subtract(grid, rigid)
+    # Preserve detail elsewhere on the face. Extend the correction if its
+    # perimeter introduces another inversion, then back off to the camera pose.
+    for size in (5, 11):
+        local = cv2.dilate(bad, np.ones((size, size), np.uint8))
+        x, y, width, height = cv2.boundingRect(local)
+        right, bottom = x + width, y + height
+        # Include one unchanged neighbour for all cells crossing the seam.
+        check = np.s_[max(0, y - 1):bottom + 1, max(0, x - 1):right + 1]
+        # Use full rows to preserve OpenCV's rounding across SIMD lanes.
+        # Pad by the kernel radius for the same vertical neighbourhood.
+        pad = size // 2
+        area = slice(max(0, y - pad), bottom + pad)
+        smooth = cv2.GaussianBlur(residual[area], (size, size), 0, borderType=cv2.BORDER_REPLICATE)
+        candidate = grid.copy()
+        cv2.copyTo(cv2.add(rigid[area], smooth), local[area], candidate[area])
+        remaining = inverted_cells(candidate[check])
+        if remaining is None:
+            return candidate
+        bad[check] |= remaining
+    for weight in (0.75, 0.5, 0.25):
+        candidate = cv2.addWeighted(rigid, 1 - weight, grid, weight, 0)
+        if inverted_cells(candidate) is None:
+            return candidate
+    return rigid
+
+
+def _add_luma_delta(roi: np.ndarray, delta: np.ndarray) -> None:
+    """Apply a rounded signed correction equally to BGR with byte saturation."""
+    channels = cv2.merge((delta, delta, delta))
+    # A normal camera ROI may have row padding. OpenCV cannot write to
+    # reversed or subsampled columns, so copy back for those views only.
+    if roi.dtype == np.uint8 and roi.strides[1:] == (3, 1) and roi.strides[0] >= roi.shape[1] * 3:
+        cv2.add(roi, channels, dst=roi, dtype=cv2.CV_8U)
+    else:
+        roi[:] = cv2.add(roi, channels, dtype=cv2.CV_8U)
+
+
+def _apply_live_sensor_micrograin(
+    warped_roi: np.ndarray,
+    camera_roi: np.ndarray,
+    eff_mask: np.ndarray,
+) -> bool:
+    """Blend edge-guarded camera sensor micrograin into flat interior swapped skin."""
+    if (
+        warped_roi.ndim != 3
+        or camera_roi.shape != warped_roi.shape
+        or eff_mask.shape[:2] != warped_roi.shape[:2]
+        or min(warped_roi.shape[:2]) < 48
+    ):
+        return False
+    cam_gray = cv2.cvtColor(camera_roi, cv2.COLOR_BGR2GRAY)
+    face_gray = cv2.cvtColor(warped_roi, cv2.COLOR_BGR2GRAY)
+    # Max minus min of byte samples is exact in a byte. Only the blur and
+    # signed residual need float precision on the live BGR path.
+    if cam_gray.dtype != face_gray.dtype:
+        cam_gray = cam_gray.astype(np.float32, copy=False)
+        face_gray = face_gray.astype(np.float32, copy=False)
+    gray = cam_gray.astype(np.float32, copy=False)
+    grain = gray - cv2.GaussianBlur(gray, (3, 3), 0.75)
+    edge_cam = cv2.morphologyEx(cam_gray, cv2.MORPH_GRADIENT, None)
+    edge_face = cv2.morphologyEx(face_gray, cv2.MORPH_GRADIENT, None)
+    flat = np.subtract(10.0, cv2.max(edge_cam, edge_face), dtype=np.float32)
+    flat /= 7.0
+    np.clip(flat, 0.0, 1.0, out=flat)
+    interior = eff_mask - 0.65
+    interior /= 0.30
+    np.clip(interior, 0.0, 1.0, out=interior)
+    grain *= 0.30
+    grain *= flat
+    delta = grain * interior
+    np.clip(delta, -4.0, 4.0, out=delta)
+    if cv2.norm(delta, cv2.NORM_INF) < 0.5:
+        return False
+    _add_luma_delta(warped_roi, np.rint(delta).astype(np.int16))
+    return True
+
+
+def _weighted_detail(
+    gray: np.ndarray,
+    weights_h: np.ndarray,
+    kernel: int,
+    sigma: float,
+    limit: float,
+) -> np.ndarray | None:
+    """Build one signed luma correction, reusing the two full-size work buffers."""
+    if not cv2.countNonZero(weights_h):
+        return None
+    weights = cv2.resize(weights_h, gray.shape[::-1], interpolation=cv2.INTER_LINEAR)
+    detail = cv2.GaussianBlur(gray, (kernel, kernel), sigma)
+    np.subtract(gray, detail, out=detail)
+    detail *= weights
+    np.clip(detail, -limit, limit, out=detail)
+    np.abs(detail, out=weights)
+    return detail if float(np.max(weights)) >= 0.5 else None
+
+
+def _apply_live_upscale_and_micrograin(
+    warped_roi: np.ndarray,
+    camera_roi: np.ndarray,
+    eff_mask: np.ndarray,
+    upscale: float,
+    *,
+    enable_deconv: bool = True,
+    enable_grain: bool = True,
+) -> tuple[bool, bool]:
+    """Restore full-face 256->720p/1080p upscale sharpness and sensor micrograin in one pass."""
+    if (
+        warped_roi.ndim != 3
+        or eff_mask.shape[:2] != warped_roi.shape[:2]
+        or min(warped_roi.shape[:2]) < 48
+    ):
+        return False, False
+    sharpen = enable_deconv and math.isfinite(upscale) and upscale > 1.08
+    grain = enable_grain and camera_roi.shape == warped_roi.shape
+    if not (sharpen or grain):
+        return False, False
+    rh, rw = warped_roi.shape[:2]
+    half = (rw // 2, rh // 2)
+    mask_h = cv2.resize(eff_mask, half, interpolation=cv2.INTER_AREA)
+    face_gray = cv2.cvtColor(warped_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    total = None
+    if sharpen:
+        sigma = min(1.85, max(0.95, 0.58 * upscale))
+        gain = min(0.65, (upscale - 1.05) * 0.48)
+        up_w_h = (mask_h - 0.20) * (1.0 / 0.55)
+        np.clip(up_w_h, 0.0, 1.0, out=up_w_h)
+        up_w_h *= gain
+        total = _weighted_detail(face_gray, up_w_h.astype(np.float32, copy=False), 0, sigma, 10.0)
+    did_deconv = total is not None
+    did_grain = False
+    if grain:
+        cam_gray = cv2.cvtColor(camera_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        face_h = cv2.resize(face_gray, half, interpolation=cv2.INTER_AREA)
+        cam_h = cv2.resize(cam_gray, half, interpolation=cv2.INTER_AREA)
+        edge_h = cv2.morphologyEx(cam_h, cv2.MORPH_GRADIENT, None)
+        np.maximum(edge_h, cv2.morphologyEx(face_h, cv2.MORPH_GRADIENT, None), out=edge_h)
+        flat_h = (10.0 - edge_h) * (1.0 / 7.0)
+        np.clip(flat_h, 0.0, 1.0, out=flat_h)
+        int_h = (mask_h - 0.65) * (1.0 / 0.30)
+        np.clip(int_h, 0.0, 1.0, out=int_h)
+        int_h *= flat_h
+        int_h *= 0.30
+        g_term = _weighted_detail(cam_gray, int_h.astype(np.float32, copy=False), 3, 0.75, 4.0)
+        if g_term is not None:
+            did_grain = True
+            if total is None:
+                total = g_term
+            else:
+                # Only two active effects can cancel each other or exceed the combined cap.
+                total += g_term
+                if float(np.max(np.abs(total))) < 0.5:
+                    return False, False
+                np.clip(total, -12.0, 12.0, out=total)
+    if total is None:
+        return False, False
+    np.rint(total, out=total)
+    _add_luma_delta(warped_roi, total.astype(np.int16))
+    return did_deconv, did_grain
+
+
+def _reconstruct_sh_normals_grid(
+    mesh_landmarks: np.ndarray,
+    mesh_depth: np.ndarray,
+    x0: int,
+    y0: int,
+    rw: int,
+    rh: int,
+    grid: int = 24,
+) -> np.ndarray | None:
+    """Reconstruct a smooth coarse (grid, grid, 3) normal field from 3D mesh depth."""
+    pts = np.asarray(mesh_landmarks[:468], dtype=np.float32)
+    depth = np.asarray(mesh_depth[:468], dtype=np.float32).reshape(-1)
+    if pts.shape != (468, 2) or depth.shape != (468,):
+        return None
+    valid = np.isfinite(pts).all(axis=1) & np.isfinite(depth)
+    if int(np.count_nonzero(valid)) < 64:
+        return None
+    pts_v = pts[valid]
+    z_v = depth[valid]
+    z_scale = float(grid) / float(max(rw, rh, 1))
+    z_rel = (z_v - float(np.median(z_v))) * z_scale
+    lx = np.clip(np.rint((pts_v[:, 0] - float(x0)) * ((grid - 1) / float(max(1, rw - 1)))), 0, grid - 1).astype(np.int32)
+    ly = np.clip(np.rint((pts_v[:, 1] - float(y0)) * ((grid - 1) / float(max(1, rh - 1)))), 0, grid - 1).astype(np.int32)
+    z_sum = np.zeros((grid, grid), dtype=np.float32)
+    w_sum = np.zeros((grid, grid), dtype=np.float32)
+    np.add.at(z_sum, (ly, lx), z_rel)
+    np.add.at(w_sum, (ly, lx), 1.0)
+    z_blur = cv2.GaussianBlur(z_sum, (5, 5), 1.5)
+    w_blur = cv2.GaussianBlur(w_sum, (5, 5), 1.5)
+    z_field = z_blur / np.maximum(w_blur, np.float32(1e-4))
+    dz_dy, dz_dx = np.gradient(z_field)
+    dz_dx = np.clip(dz_dx, -2.5, 2.5)
+    dz_dy = np.clip(dz_dy, -2.5, 2.5)
+    normals = np.dstack((-dz_dx, -dz_dy, np.ones((grid, grid), dtype=np.float32)))
+    norm = np.linalg.norm(normals, axis=-1, keepdims=True)
+    return (normals / np.maximum(norm, np.float32(1e-6))).astype(np.float32, copy=False)
+
+
+def _apply_3d_sh_relighting(
+    comp: FaceTrackerCompositor,
+    warped_roi: np.ndarray,
+    camera_roi: np.ndarray,
+    eff_mask: np.ndarray,
+    mesh_landmarks: np.ndarray,
+    mesh_depth: np.ndarray,
+    x0: int,
+    y0: int,
+) -> bool:
+    """Apply smoothed 3D spherical-harmonics relighting inside the swapped face ROI."""
+    rh, rw = warped_roi.shape[:2]
+    if min(rw, rh) < 48 or camera_roi.shape != warped_roi.shape:
+        comp._sh_ratio_small = None
+        return False
+    grid = 24
+    mask_small = cv2.resize(eff_mask, (grid, grid), interpolation=cv2.INTER_AREA)
+    skin_small = mask_small > 0.55
+    if int(np.count_nonzero(skin_small)) < 48:
+        comp._sh_ratio_small = None
+        return False
+    # Do not reuse a cached lighting ratio after a geometry or exposure gap.
+    pts_check = np.asarray(mesh_landmarks[:468], dtype=np.float32)
+    depth_check = np.asarray(mesh_depth[:468], dtype=np.float32).reshape(-1)
+    if pts_check.shape != (468, 2) or depth_check.shape != (468,):
+        comp._sh_ratio_small = None
+        return False
+    depth_valid = np.isfinite(pts_check).all(axis=1) & np.isfinite(depth_check)
+    if int(np.count_nonzero(depth_valid)) < 64:
+        comp._sh_ratio_small = None
+        return False
+    relighter = comp._sh_relighter
+    if relighter is None:
+        from imageguard.evaluation.sh_relighting import SphericalHarmonicsRelighter
+
+        relighter = SphericalHarmonicsRelighter(
+            ratio_min=0.78,
+            ratio_max=1.26,
+            min_samples=64,
+            max_samples=160,
+            ema_alpha=0.35,
+        )
+        comp._sh_relighter = relighter
+    cam_small = cv2.resize(camera_roi, (grid, grid), interpolation=cv2.INTER_AREA)
+    cam_float = cam_small.astype(np.float32)
+    luma_small = cam_float @ np.array([0.114, 0.587, 0.299], dtype=np.float32)
+    min_luma = float(getattr(relighter, "min_luma", 30.0))
+    max_luma = float(getattr(relighter, "max_luma", 245.0))
+    valid_cam = (
+        skin_small
+        & (luma_small >= min_luma)
+        & (cam_float.max(axis=2) <= max_luma)
+    )
+    if int(np.count_nonzero(valid_cam)) < 4:
+        comp._sh_ratio_small = None
+        return False
+    comp._sh_step = int(getattr(comp, "_sh_step", 0)) + 1
+    if comp._sh_ratio_small is None or comp._sh_step % 2 == 1:
+        normals = _reconstruct_sh_normals_grid(mesh_landmarks, mesh_depth, x0, y0, rw, rh, grid=grid)
+        if normals is None:
+            comp._sh_ratio_small = None
+            return False
+        face_small = cv2.resize(warped_roi, (grid, grid), interpolation=cv2.INTER_AREA)
+        donor_fit = relighter.update_donor(face_small, normals, skin_small)
+        target_fit = relighter.update_target(cam_small, normals, skin_small)
+        if donor_fit is None or target_fit is None or not relighter.has_lighting:
+            comp._sh_ratio_small = None
+            return False
+        comp._sh_ratio_small = relighter.light_ratio(normals, normals)
+    ratio_small = comp._sh_ratio_small
+    if ratio_small is None or float(np.max(np.abs(ratio_small - 1.0))) < 0.015:
+        return False
+    # Interpolate the lighting, then apply the current pixel's coverage.
+    # Downsampling the coverage smears the gain over protected rims and hair.
+    # Only the resized copy is scratch. The cached ratio stays unmasked.
+    # Lighting finishes before the same compositor borrows these planes
+    # for blending. No view into them can survive this call.
+    workspace = getattr(comp, "_blend_workspace", None)
+    ratio_dst = weight_dst = mask_dst = None
+    if workspace is not None and eff_mask.dtype == ratio_small.dtype == np.float32:
+        buffers = workspace.borrow(rh, rw)
+        if buffers is not None:
+            ratio_dst, weight_dst, scratch = buffers
+            mask_dst = scratch.reshape(3, rh, rw)[0]
+    ratio_full = cv2.resize(ratio_small, (rw, rh), dst=ratio_dst, interpolation=cv2.INTER_LINEAR)
+    blend_w = np.clip(eff_mask, 0.0, 1.0, out=mask_dst)
+    blend_w *= 0.65
+    ratio_full -= 1.0
+    ratio_full *= cv2.merge((blend_w, blend_w, blend_w), dst=weight_dst)
+    ratio_full += 1.0
+    if warped_roi.flags.c_contiguous:
+        cv2.multiply(warped_roi, ratio_full, dst=warped_roi, scale=1.0, dtype=cv2.CV_8U)
+    else:
+        warped_roi[:] = cv2.multiply(warped_roi, ratio_full, scale=1.0, dtype=cv2.CV_8U)
+    return True
+
+
+def _balance_lens_exposure(
+    face: np.ndarray, camera: np.ndarray, alpha: np.ndarray, mesh: np.ndarray, left: int, top: int,
+) -> None:
+    """Match excess eye brightness behind clear lenses using one scalar per eye."""
+    for indices in EYE_CONTOURS:
+        contour = np.take(mesh, indices, axis=0)
+        if not np.isfinite(contour).all() or eye_opening(contour)[1] <= EYE_CLOSED_RATIO:
+            continue
+        poly = np.rint(contour - (left, top)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(poly)
+        if w < 10 or h < 4 or x < 0 or y < 0 or x + w > face.shape[1] or y + h > face.shape[0]:
+            continue
+        area = np.s_[y:y + h, x:x + w]
+        valid = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(valid, [poly], 1, offset=(-x, -y))
+        valid[alpha[area] < 0.9] = 0
+        if cv2.countNonZero(valid) < 0.35 * w * h:
+            continue
+        roi = face[area]
+        luma = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        target = cv2.cvtColor(camera[area], cv2.COLOR_BGR2GRAY)
+        excess = cv2.mean(luma, mask=valid)[0] - cv2.mean(target, mask=valid)[0] - 10.0
+        if excess <= 0:
+            continue
+        # Protect specular points and feather inside the lids. Neither the
+        # camera's iris texture nor the rim is pasted onto the generated eye.
+        weight = cv2.GaussianBlur(valid.astype(np.float32), (5, 5), 1.0)
+        weight *= valid * np.clip((230.0 - luma.astype(np.float32)) / 45.0, 0, 1)
+        delta = np.rint(weight * -min(34.0, 0.6 * excess)).astype(np.int16)
+        _add_luma_delta(roi, delta)
+
+
+def _tracked_detail_aligned(
+    mesh: np.ndarray, pose: np.ndarray, span: float, patch: _Patched,
+    grid: np.ndarray, left: int, top: int,
+) -> bool:
+    """Require both pose agreement and a valid back-map into the fitted texture."""
+    if (
+        patch.generated_mesh is None or patch.mesh_crop is None or mesh.shape != patch.mesh_crop.shape
+        or mesh.shape not in ((468, 2), (478, 2)) or span < 12 or not np.isfinite(mesh).all()
+    ):
+        return False
+    anchors = mesh_anchors(mesh)
+    if np.max(np.linalg.norm(anchors - pose, axis=1)) > 0.09 * span:
+        return False
+    # A rigid correction moves mesh and detection together. Check the actual
+    # sampling grid too, since flow can carry a lid or lip away from the mask.
+    local = np.asarray(anchors - (left, top), dtype=np.float32)
+    if np.any(local < 0) or np.any(local >= (grid.shape[1] - 1, grid.shape[0] - 1)):
+        return False
+    sampled = cv2.remap(grid, local[:, None, :], None, cv2.INTER_LINEAR)[:, 0]
+    expected = mesh_anchors(patch.generated_mesh)
+    limit = 0.12 * np.linalg.norm(expected[1] - expected[0])
+    return bool(limit > 0 and np.max(np.linalg.norm(sampled - expected, axis=1)) <= limit)
+
+
+def _restore_feature_detail(
+    face: np.ndarray, alpha: np.ndarray, mesh: np.ndarray, left: int, top: int, span: float,
+    *, tracked: bool = False,
+) -> None:
+    """Restore mid-frequency contrast lost in successive lid/lip and pose warps."""
+    gains = (1.0, 1.0, 1.0)
+    if tracked:
+        # Projected corner distances are roll invariant. As the far eye
+        # narrows, a rigid update overstates its detail and the lip edge.
+        # Keep the near eye in focus and taper the other two continuously.
+        widths = [math.dist(mesh[i], mesh[j]) for i, j in ((33, 133), (362, 263))]
+        ratio = min(widths) / max(1.0, *widths)
+        reduced = 0.85 * _smoothstep(ratio, 0.60, 0.72)
+        gains = (reduced, 0.85, reduced) if widths[0] < widths[1] else (0.85, reduced, reduced)
+    for indices, amount, gain_scale in zip(
+        (*EYE_CONTOURS, OUTER_LIP_CONTOUR), (0.82, 0.82, 0.48), gains, strict=True,
+    ):
+        if gain_scale == 0:
+            continue
+        pts = np.take(mesh, indices, axis=0)
+        if not np.isfinite(pts).all():
+            continue
+        poly = np.rint(pts - (left, top)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(poly)
+        if not 9 <= w <= 1.35 * span or not 2 <= h <= 0.85 * span or cv2.contourArea(poly) < 5:
+            continue
+        sigma = min(2.0, max(1.15, span * 0.020))
+        pad = math.ceil(4 * sigma)
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(face.shape[1], x + w + pad), min(face.shape[0], y + h + pad)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        roi = face[y0:y1, x0:x1]
+        coverage = np.zeros(roi.shape[:2], np.float32)
+        cv2.fillPoly(coverage, [poly], 1.0, offset=(-x0, -y0))
+        coverage = cv2.GaussianBlur(coverage, (0, 0), sigma)
+        coverage *= np.clip((alpha[y0:y1, x0:x1] - 0.65) / 0.35, 0, 1)
+        # Use only generated luminance, excluding camera texture, sensor
+        # noise and high-contrast rims. Limit channel change near edges.
+        luma = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        band = cv2.GaussianBlur(luma, (3, 3), 0.55) - cv2.GaussianBlur(luma, (0, 0), sigma)
+        magnitude = np.abs(band)
+        gain = np.clip((magnitude - 0.6) / 2.0, 0, 1) * coverage
+        detail = np.clip(band * amount, -12, 12) * gain
+        if indices != OUTER_LIP_CONTOUR and (opening := eye_opening(pts)[1]) > 0.18:
+            # Resolve soft edges inside the aperture. Avoid sharpening
+            # isolated sensor noise, clipped highlights or the skin.
+            edge = np.clip((magnitude - 1.0) / 3.0, 0.0, 1.0) * coverage * coverage
+            edge *= np.clip((225.0 - luma) / 35.0, 0, 1)
+            edge *= np.clip((luma - 18.0) / 30.0, 0, 1)
+            detail = np.clip(detail + edge * band * (0.75 * _smoothstep(opening, 0.18, 0.22)), -12, 12)
+        if tracked:
+            detail *= gain_scale
+        if indices == OUTER_LIP_CONTOUR:
+            inner = np.take(mesh, INNER_LIP_CONTOUR, axis=0)
+            if np.isfinite(inner).all():
+                width, opening = lip_opening(inner)
+                if 0.2 * span <= width <= 1.3 * span and 0.06 < opening <= 1.0:
+                    # Avoid a second sharpening halo along the teeth. Roll off
+                    # reflections and lift only neutral midtones, never the gaps.
+                    aperture = np.zeros_like(coverage)
+                    contour = np.rint(inner - (left + x0, top + y0)).astype(np.int32)
+                    cv2.fillPoly(aperture, [contour], 1.0)
+                    if tracked:
+                        # Stale contours cannot tell teeth from tongue or glare.
+                        detail *= 1.0 - aperture
+                    else:
+                        aperture *= cv2.GaussianBlur(aperture, (5, 5), 0.9)
+                        aperture *= min(1.0, (opening - 0.06) / 0.08)
+                        tone = np.clip((175.0 - luma) * 0.17, -12, 9) * enamel_weight(roi)
+                        detail += aperture * (tone * coverage - detail)
+        delta = np.rint(detail).astype(np.int16)
+        _add_luma_delta(roi, delta)
+
+
+def _eye_alpha(
+    alpha: np.ndarray, mesh: np.ndarray, left: int, top: int,
+) -> tuple[float | None, float | None]:
+    """Mean final blend weights within each visible eyelid, before hand occlusion."""
+    def measure(indices: tuple[int, ...]) -> float | None:
+        points = np.take(mesh, indices, axis=0)
+        if not np.isfinite(points).all():
+            return None
+        polygon = np.rint(points - (left, top)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(polygon)
+        if w < 4 or h < 2 or cv2.contourArea(polygon) < 3:
+            return None
+        if x < 0 or y < 0 or x + w > alpha.shape[1] or y + h > alpha.shape[0]:
+            return None
+        local = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(local, [polygon], 255, offset=(-x, -y))
+        return round(cv2.mean(alpha[y:y + h, x:x + w], mask=local)[0], 4)
+
+    return measure(EYE_CONTOURS[0]), measure(EYE_CONTOURS[1])
+
+
+def _usable_face_oval(mesh: np.ndarray, eye_span: float) -> np.ndarray | None:
+    if mesh.shape not in ((468, 2), (478, 2)):
+        return None
+    oval = np.take(mesh, FACE_OVAL_CONTOUR, axis=0).astype(np.float32, copy=False)
+    if not np.isfinite(oval).all():
+        return None
+    if int(np.count_nonzero(np.linalg.norm(oval, axis=1) > 1e-3)) < len(FACE_OVAL_CONTOUR):
+        return None
+    if cv2.contourArea(oval) < 0.40 * eye_span * eye_span:
+        return None
+    return oval
+
+
+def _visible_oval_bounds(
+    bounds: tuple[int, int, int, int], mesh: np.ndarray, eye_span: float, sigma: float,
+) -> tuple[int, int, int, int]:
+    """Discard only pixels outside both the oval feather and its sampling halo."""
+    oval = _usable_face_oval(mesh, eye_span)
+    if oval is None:
+        return bounds
+    x, y, w, h = cv2.boundingRect(oval)
+    # Allow for oval dilation, the two Gaussian supports and half-grid rounding.
+    pad = math.ceil(max(3, 0.06 * eye_span) + 4 * max(2, 0.025 * eye_span) + 4 * sigma) + 8
+    x0, y0, x1, y1 = bounds
+    left = x0 + max(0, (x - pad - x0) // 2) * 2
+    top = y0 + max(0, (y - pad - y0) // 2) * 2
+    right = x1 - max(0, (x1 - x - w - pad) // 2) * 2
+    bottom = y1 - max(0, (y1 - y - h - pad) // 2) * 2
+    if min(right - left, bottom - top) < 160:
+        return bounds
+    return left, top, right, bottom
+
+
 def _clip_to_face_oval(
     alpha: np.ndarray, mesh: np.ndarray, left: int, top: int, eye_span: float
 ) -> None:
     """Clip swapped border to the current frame's 36-point face oval on head turns."""
-    if mesh.shape not in ((468, 2), (478, 2)):
-        return
-    oval = np.take(mesh, FACE_OVAL_CONTOUR, axis=0).astype(np.float32, copy=False)
-    if not np.isfinite(oval).all():
-        return
-    if int(np.count_nonzero(np.linalg.norm(oval, axis=1) > 1e-3)) < len(FACE_OVAL_CONTOUR):
-        return
-    if cv2.contourArea(oval) < 0.40 * eye_span * eye_span:
+    oval = _usable_face_oval(mesh, eye_span)
+    if oval is None:
         return
     h, w = alpha.shape[:2]
     local = oval - (float(left), float(top))
@@ -699,9 +1415,10 @@ def _clip_to_face_oval(
             poly_s, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_s, k_s)),
         )
         soft_s = cv2.GaussianBlur(dil_s, (0, 0), max(1.0, sigma * sc))
+        # Keep the same 2:1 sample centres when the tracked width is odd.
         soft = cv2.resize(
-            soft_s, (w, h), interpolation=cv2.INTER_LINEAR,
-        ).astype(np.float32)
+            soft_s, (sw * 2, sh * 2), interpolation=cv2.INTER_LINEAR,
+        )[:h, :w].astype(np.float32)
     else:
         poly = np.zeros((h, w), dtype=np.uint8)
         cv2.fillPoly(poly, [np.round(local * 16.0).astype(np.int32)], 255, lineType=cv2.LINE_AA, shift=4)
@@ -709,6 +1426,65 @@ def _clip_to_face_oval(
         dil = cv2.dilate(poly, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
         soft = cv2.GaussianBlur(dil, (0, 0), sigma).astype(np.float32)
     alpha *= soft * (1.0 / 255.0)
+
+
+def _keep_camera_forehead(
+    alpha: np.ndarray, mesh: np.ndarray, left: int, top: int, eye_span: float,
+) -> bool:
+    """Leave camera hair/forehead above the eyebrow line.
+
+    The generator preserves the target's fringe/forehead, which mixes donor
+    skin with the target's hair into blotchy patches.  Above the current
+    eyebrows the camera image is already correct and identity-neutral; start
+    the generated face at the brow line with a soft transition instead.
+    """
+    if mesh.shape not in ((468, 2), (478, 2)):
+        return False
+    brows = np.take(mesh, BROW_CONTOURS[0] + BROW_CONTOURS[1], axis=0).astype(np.float32)
+    if not np.isfinite(brows).all():
+        return False
+    h, w = alpha.shape[:2]
+    if h < 4 or w < 4:
+        return False
+    # Fit in camera coordinates. A cropped ROI must not change the brow line.
+    order = np.argsort(brows[:, 0])
+    xs, ys = brows[order, 0], brows[order, 1]
+    if not math.isfinite(eye_span) or eye_span <= 0 or xs[-1] - xs[0] < 0.5 * eye_span:
+        return False
+    # Sample the upper envelope (top of each brow arch), then fit a smooth
+    # curve across brow x-range.  Six x-bins tolerate roll/pitch corners.
+    edges = np.linspace(float(xs[0]), float(xs[-1]), 7)
+    env_x: list[float] = []
+    env_y: list[float] = []
+    for i in range(6):
+        sel = (xs >= edges[i]) & ((xs < edges[i + 1]) if i < 5 else True)
+        if np.any(sel):
+            k = int(np.argmin(ys[sel]))
+            env_x.append(float(xs[sel][k]))
+            env_y.append(float(ys[sel][k]))
+    if len(env_x) < 4:
+        return False
+    try:
+        coef = np.polyfit(
+            np.asarray(env_x, dtype=np.float32),
+            np.asarray(env_y, dtype=np.float32),
+            2 if len(env_x) >= 5 else 1,
+        )
+    except (np.linalg.LinAlgError, ValueError, TypeError):
+        return False
+    cols = np.arange(left, left + w, dtype=np.float32)
+    # End the transition above both brow arches. Do not extrapolate the
+    # quadratic into the temples or blur camera skin back over the brows.
+    line = np.polyval(coef, np.clip(cols, env_x[0], env_x[-1]))
+    overshoot = max(0.0, float(np.max(np.polyval(coef, xs) - ys)))
+    end = (line - overshoot - max(2.0, 0.02 * eye_span) - top).astype(np.float32)
+    bottom = min(h, max(0, int(np.ceil(end.max()))))
+    if bottom:
+        rows = np.arange(bottom, dtype=np.float32)[:, None]
+        blend = (rows - end) / max(4.0, 0.10 * eye_span) + 1.0
+        np.clip(blend, 0.0, 1.0, out=blend)
+        alpha[:bottom] *= blend * blend * (3.0 - 2.0 * blend)
+    return True
 
 
 def _preserve_revealed_cheeks(
@@ -754,15 +1530,14 @@ def _adapt_live_lighting(
     h, w = alpha.shape[:2]
     if min(h, w) < 16 or warped_roi.dtype != np.uint8:
         return warped_roi
-    # Strided sampling (~64 samples per axis) avoids three full-ROI INTER_AREA
-    # resizes; mean/std on ~3–4k pixels is stable enough for lighting gains.
+    # A strided sample changes phase as the face moves by even one pixel.
+    # Accumulate all visible pixels in native code to avoid tint flicker.
     step = max(1, int(np.ceil(max(h, w) / 64.0)))
-    a_s = alpha[::step, ::step]
-    sel = a_s > 0.70
-    if int(np.count_nonzero(sel)) < 24:
+    sel = cv2.compare(alpha, 0.70, cv2.CMP_GT)
+    if cv2.countNonZero(sel) < 24 * step**2:
         return warped_roi
-    w_sel = warped_roi[::step, ::step][sel].astype(np.float32)
-    c_sel = camera_roi[::step, ::step][sel].astype(np.float32)
+    w_mean, w_std = cv2.meanStdDev(warped_roi, mask=sel)
+    c_mean, c_std = cv2.meanStdDev(camera_roi, mask=sel)
     # Per-channel affine transfer in BGR via one 256-entry LUT: equivalent
     # brightness/tone adaptation without two full-ROI BGR<->LAB conversions.
     bins = np.arange(256, dtype=np.float32)
@@ -770,10 +1545,8 @@ def _adapt_live_lighting(
     bins_u8 = np.arange(256, dtype=np.uint8)
     identity = True
     for ch in range(3):
-        wv = w_sel[:, ch]
-        cv_vals = c_sel[:, ch]
-        wm, cm = float(wv.mean()), float(cv_vals.mean())
-        ws, cs = float(wv.std()), float(cv_vals.std())
+        wm, cm = float(w_mean[ch, 0]), float(c_mean[ch, 0])
+        ws, cs = float(w_std[ch, 0]), float(c_std[ch, 0])
         gain = (
             1.0 + 0.42 * (float(np.clip(cs / ws, 0.78, 1.25)) - 1.0)
             if ws > 2.0 and cs > 2.0
@@ -817,21 +1590,30 @@ def _add_cheek_detail(
         cv2.fillPoly(region, [local], 255)
         skin = cv2.bitwise_and(region, cv2.compare(alpha[area], 0.75, cv2.CMP_GE))
         core = cv2.erode(skin, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
-        if cv2.countNonZero(core) == 0:
+        cx, cy, cw, ch = cv2.boundingRect(core)
+        if not cw:
             continue
-        luma = cv2.cvtColor(camera[area], cv2.COLOR_BGR2GRAY)
+        # The erosion guarantees five real neighbours on every side.
+        # Both the coarse blur and fine blur + grain filter reach exactly
+        # that far. Keep this halo for filtering, write only the visible box.
+        x0, y0 = x0 + cx, y0 + cy
+        sample = camera[y0 - margin:y0 + ch + margin, x0 - margin:x0 + cw + margin]
+        inner = np.s_[margin:-margin, margin:-margin]
+        luma = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
         fine = cv2.GaussianBlur(luma, (5, 5), 0.65)
         coarse = cv2.GaussianBlur(luma, (11, 11), 2.0)
-        detail = cv2.subtract(fine, coarse, dtype=cv2.CV_32F)
+        detail = cv2.subtract(fine[inner], coarse[inner], dtype=cv2.CV_32F)
         # Strong edges can be glasses, hair or a shadow. Keep only gentle detail.
         gain = np.clip((10.0 - np.abs(detail)) / 5.0, 0.0, 1.0)
-        feather = cv2.GaussianBlur(core, (5, 5), 1.0) / 255.0
+        # Suppress fine-grained camera noise before adding cheek detail.
+        # Structured skin variation survives the small blur more consistently.
+        grain = cv2.blur(cv2.absdiff(luma, fine).astype(np.float32), (7, 7))
+        gain *= np.clip((3.0 - grain[inner]) / 1.8, 0.12, 1.0)
+        core = core[cy:cy + ch, cx:cx + cw]
+        feather = cv2.GaussianBlur(core, (5, 5), 1.0, borderType=cv2.BORDER_CONSTANT) / 255.0
         feather[core == 0] = 0.0
         correction = np.rint(detail * gain * feather * 0.9).astype(np.int16)
-        cv2.add(
-            face[area], cv2.merge((correction, correction, correction)),
-            dst=face[area], dtype=cv2.CV_8U,
-        )
+        _add_luma_delta(face[y0:y0 + ch, x0:x0 + cw], correction)
 
 
 def correct_stale_pose_transform(
@@ -1012,6 +1794,7 @@ class _Patched:
     mesh_view: FaceViewDirection | None = None
     mesh_depth: np.ndarray | None = None
     surface_reference: FaceSurfaceReference | None = None
+    frame_to_crop: np.ndarray | None = None
 
 
 class FaceTrackerCompositor:
@@ -1031,8 +1814,17 @@ class FaceTrackerCompositor:
         parallel_lenses: bool = False,
         pose_gate: PoseDeltaGate | None = None,
         model_eyes: bool | None = None,
+        coherent_3d_mode: bool | None = None,
+        full_face: bool = False,
     ) -> None:
         self._patched: _Patched | None = None
+        if coherent_3d_mode is None:
+            coherent_3d_mode = (
+                os.environ.get("IMAGEGUARD_LIVE_3D_PIPELINE", "v1").strip().lower() == "v2"
+            )
+        self.coherent_3d_mode = bool(coherent_3d_mode)
+        self._blend_workspace = None
+        self.full_face = full_face or self.coherent_3d_mode
         self._pose_gate = pose_gate if pose_gate is not None else PoseDeltaGate.from_env()
         self.max_jump = float(max_jump)  # tỷ lệ so với khoảng cách 2 mắt
         self.pad = float(pad)
@@ -1041,8 +1833,16 @@ class FaceTrackerCompositor:
         lens_mode = os.environ.get("IMAGEGUARD_LIVE_RECHECK_LENSES", "tracked" if parallel_lenses else "0")
         self._lens_worker: LensWorker | None = None
         self._lens_confirmed_at: float | None = None
+        self._brow_history: BrowHistory = {}
         self._lens_confirmed_eyes: np.ndarray | None = None
         self.eyewear = eyewear or EyewearConfig(
+            # Keep the whole real lens/rim from camera so generated glasses
+            # cannot be drawn a second time inside clear lenses. Generated
+            # pixels fill the face around the glasses; an obstruction still
+            # protects the full lens. rim_only stays opt-in for explicit
+            # callers (e.g. tests/diagnostics that request generated eyes).
+            rim_only=False,
+            recheck_obstruction=self.full_face,
             keep_lenses=os.environ.get("IMAGEGUARD_LIVE_KEEP_LENSES", "1") == "1",
             follow_bridge=os.environ.get("IMAGEGUARD_LIVE_FOLLOW_BRIDGE", "1") == "1",
             recheck_lenses=lens_mode == "1",
@@ -1055,7 +1855,13 @@ class FaceTrackerCompositor:
             keep_temples=os.environ.get("IMAGEGUARD_LIVE_KEEP_TEMPLES", "1") == "1",
             recover_eye_texture=os.environ.get("IMAGEGUARD_LIVE_EYE_TEXTURE", "1") == "1",
         )
-        self._closeup_render = live_closeup_render_enabled()
+        self._closeup_render = live_closeup_render_enabled(
+            coherent_3d_mode=self.coherent_3d_mode
+        )
+        self._closeup_active = False
+        self._sh_relighter: Any = None
+        self._sh_ratio_small: np.ndarray | None = None
+        self._sh_step = 0
         self._blink_detail = live_blink_detail_enabled()
         self._model_eyes = (
             bool(model_eyes)
@@ -1069,6 +1875,7 @@ class FaceTrackerCompositor:
         self._last_pts: np.ndarray | None = None
         self._last_pts_ts: float | None = None
         self._confirmed_pose: tuple[np.ndarray, float] | None = None
+        self._jump_pending = False
         self._last_filter_ts: float | None = None
         # W5 (12/2026): số khung liên tiếp được ngoại suy mốc theo vận tốc thay vì
         # flash khung thật khi mốc nhảy xa/mất dấu (0 = hành vi cũ).
@@ -1100,16 +1907,24 @@ class FaceTrackerCompositor:
         self._pose_gate = gate
 
     def reset(self) -> None:
+        self._blend_workspace = None
+        self._brow_history.clear()
         self._lens_confirmed_at = None
         self._lens_confirmed_eyes = None
         if self._lens_worker is not None:
             self._lens_worker.close()
             self._lens_worker = None
         self._patched = None
+        self._closeup_active = False
+        if self._sh_relighter is not None:
+            self._sh_relighter.reset()
+        self._sh_ratio_small = None
+        self._sh_step = 0
         self._missed = 0
         self._last_pts = None
         self._last_pts_ts = None
         self._confirmed_pose = None
+        self._jump_pending = False
         self._last_filter_ts = None
         self._grace_left = 0
         self._vel = None
@@ -1234,6 +2049,15 @@ class FaceTrackerCompositor:
                 )
                 kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
                 r_clean = cv2.dilate(r_clean, kernel)
+            fit_offsets = None
+            if (
+                self.fade_s == 0.0 and crop_fit_offsets is not None
+                and crop_fit_offsets.shape == (ch, cw, 2)
+                and crop_fit_offsets.dtype == np.float32 and np.isfinite(crop_fit_offsets).all()
+            ):
+                fit_offsets = crop_fit_offsets.copy()
+                if self.coherent_3d_mode:
+                    fit_offsets = _ordered_offsets(fit_offsets)
             self._patched = _Patched(
                 face_rgb=np.ascontiguousarray(face_crop).copy(),
                 box=(0, 0, cw, ch),
@@ -1247,15 +2071,8 @@ class FaceTrackerCompositor:
                 rim=r_clean,
                 orig_pts=pts.copy(),
                 is_clean_crop=True,
-                fit_offsets=(
-                    crop_fit_offsets.copy()
-                    if self.fade_s == 0.0
-                    and crop_fit_offsets is not None
-                    and crop_fit_offsets.shape == (ch, cw, 2)
-                    and crop_fit_offsets.dtype == np.float32
-                    and np.isfinite(crop_fit_offsets).all()
-                    else None
-                ),
+                frame_to_crop=mat_a.copy(),
+                fit_offsets=fit_offsets,
                 generated_lip_opening=generated_lip_opening if self.fade_s == 0.0 else None,
                 generated_anchors=(
                     generated_anchors.astype(np.float32)
@@ -1327,6 +2144,7 @@ class FaceTrackerCompositor:
         mesh_current: bool = False,
         mesh_view: FaceViewDirection | None = None,
         mesh_depth: np.ndarray | None = None,
+        render_scale: float = 1.0,
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """Estimate the residual motion after the global five-point alignment."""
         if p.motion_ref is None or p.motion_support is None:
@@ -1339,6 +2157,7 @@ class FaceTrackerCompositor:
         to_frame[:, :2] *= scale
         frame_to_grid = cv2.invertAffineTransform(to_frame)
         fitted = False
+        estimated_motion = not mesh_current
         if mesh_current:
             inverse = self._mesh_motion(p, mesh_landmarks, frame_to_grid, True)
             if mesh_landmarks is not None and mesh_depth is not None and mesh_view is not None:
@@ -1359,7 +2178,17 @@ class FaceTrackerCompositor:
                     and bool(np.isfinite(mesh_depth).all())
                 )
             if inverse is None:
-                inverse = self._flow_motion(frame_bgr, p.motion_ref, p.motion_support, to_frame)
+                # The mesh belongs to this frame but could not drive the
+                # warp. The residual now comes from optical flow alone.
+                estimated_motion = True
+                # Fallback flow reads the native camera. Only the mask and
+                # motion grid use scaled coordinates during a close-up.
+                sample = to_frame
+                if render_scale != 1.0:
+                    sample = to_frame.copy()
+                    sample[:, 2] += 0.5 * (1.0 - render_scale)
+                    sample /= render_scale
+                inverse = self._flow_motion(frame_bgr, p.motion_ref, p.motion_support, sample)
         else:
             # Stale mesh is only a similarity-transformed copy of the texture mesh:
             # its TPS residual is near-identity and would hide the real mouth/eye
@@ -1370,11 +2199,31 @@ class FaceTrackerCompositor:
                 inverse = self._mesh_motion(p, mesh_landmarks, frame_to_grid, False)
         if inverse is None:
             return None
+        # Repair a compressed or stretched cheek locally in both pipelines.
+        # Smoothing the entire motion field also moves the opposite eye.
+        # Estimated motion needs the stricter area bounds even on a fresh frame.
+        if self.full_face:
+            inverse = _ordered_offsets(inverse, local_motion=True, tracked=estimated_motion)
         to_roi = to_frame.copy()
         to_roi[:, 2] += crop_to_roi[:, 2] - crop_to_frame[:, 2]
-        offset_x, offset_y = cv2.split(
-            cv2.warpAffine(inverse, to_roi, roi_size, flags=cv2.INTER_LINEAR)
+        # Continue displacement across the padded crop. A jump to zero
+        # can fold the grid in the feather and displace the whole face.
+        # The separate alpha warp still uses zero outside its support.
+        # Only the interleaved warp is transient. The two coordinate
+        # maps must survive subsequent grid checks, lighting and blending.
+        w, h = roi_size
+        dst = None
+        if self._blend_workspace is not None and inverse.dtype == np.float32:
+            scratch = self._blend_workspace.borrow(h, w)
+            if scratch is not None:
+                dst = scratch[0].ravel()[:2 * h * w].reshape(h, w, 2)
+        warped = cv2.warpAffine(
+            inverse, to_roi, roi_size, dst=dst, flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE if self.full_face else cv2.BORDER_CONSTANT,
         )
+        maps = None if dst is None else (np.empty((h, w), np.float32), np.empty((h, w), np.float32))
+        offset_x, offset_y = cv2.split(warped, maps)
+        del warped
         matrix = cv2.invertAffineTransform(crop_to_roi)
         rows = np.arange(roi_size[1], dtype=np.float32)[:, None]
         cols = np.arange(roi_size[0], dtype=np.float32)
@@ -1457,8 +2306,19 @@ class FaceTrackerCompositor:
             return None
         prior, current = prior[inliers], current[inliers]
         if mesh_current:
+            # Global placement is already in frame_to_grid. Do not amplify
+            # subpixel residuals through a TPS solve on an otherwise still
+            # face. Check every vertex, including lids, irises and lips.
+            if (
+                np.isfinite(current_mesh).all() and np.isfinite(prior_mesh).all()
+                and np.max(np.abs(current_mesh - prior_mesh)) <= 0.15
+            ):
+                return np.zeros((n, n, 2), dtype=np.float32)
+            controls = lid_spline_controls(prior_mesh, current_mesh)
+            if controls is not prior_mesh:
+                prior = np.take(controls, MESH_CONTROL_POINTS, axis=0)[inliers]
             src_details, dst_details = expression_control_pairs(
-                prior_mesh, current_mesh, limit=0.12 * n,
+                prior_mesh, current_mesh, limit=0.12 * n, controls=controls,
             )
             prior = np.vstack((prior, src_details))
             current = np.vstack((current, dst_details))
@@ -1474,7 +2334,7 @@ class FaceTrackerCompositor:
         )
         if offsets is None:
             return None
-        return cv2.resize(cv2.merge(offsets), (n, n), interpolation=cv2.INTER_LINEAR)
+        return _expand_tps_offsets(offsets, (n, n), cv2.INTER_LINEAR)
 
     def _flow_motion(
         self, frame_bgr: np.ndarray, reference: np.ndarray, support: np.ndarray, to_frame: np.ndarray
@@ -1533,6 +2393,7 @@ class FaceTrackerCompositor:
         mesh_current: bool = False,
         mesh_view: FaceViewDirection | None = None,
         mesh_depth: np.ndarray | None = None,
+        frame_sync: bool = False,
     ) -> tuple[np.ndarray, str]:
         """Trả ``(khung hiển thị, trạng thái)``; trạng thái ∈ pasted/held/none.
 
@@ -1544,11 +2405,17 @@ class FaceTrackerCompositor:
             "mesh_present": mesh_landmarks is not None,
             "mesh_current": bool(mesh_current),
         }
+        lighting_step = self._sh_step
         out, state = self._composite(
             frame_bgr, landmarks,
             mesh_landmarks=mesh_landmarks, mesh_current=mesh_current,
             mesh_view=mesh_view, mesh_depth=mesh_depth,
+            frame_sync=frame_sync,
         )
+        # A held frame or a missing mesh bypasses the lighting helper.
+        # Only adjacent valid observations may share the fitted ratio.
+        if self._sh_step == lighting_step:
+            self._sh_ratio_small = None
         self._decision["state"] = state
         self.last_decision = dict(self._decision)
         return out, state
@@ -1588,8 +2455,11 @@ class FaceTrackerCompositor:
         mesh_current: bool = False,
         mesh_view: FaceViewDirection | None = None,
         mesh_depth: np.ndarray | None = None,
+        frame_sync: bool = False,
     ) -> tuple[np.ndarray, str]:
         self.stats["frames"] += 1
+        # A missed observation or rejected frame invalidates both brow anchors.
+        prior_brows, self._brow_history = self._brow_history, {}
         p = self._patched
         if p is None:
             self._decision["reason"] = "no_texture"
@@ -1634,6 +2504,10 @@ class FaceTrackerCompositor:
                 recv = self._lm_filter.filter(recv, dt=dt_f)
         if recv is not None:
             cur = recv
+        elif self._jump_pending:
+            self.stats["held_back"] += 1
+            self._decision["reason"] = "jump_too_far"
+            return frame_bgr, "held"
         elif self._last_pts is not None and self._missed < self._max_missed:
             self._missed += 1
             cur = self._last_pts
@@ -1662,21 +2536,42 @@ class FaceTrackerCompositor:
         if jump > self.max_jump * eye:
             # W5 (12/2026): trong hạn mức grace, ngoại suy mốc theo vận tốc để tiếp
             # tục dán mặt thay vì flash khung thật giữa chừng quay đầu nhanh.
-            if recv is not None and self._grace_left > 0 and self._last_pts is not None:
+            # In v2 an observation outside the track invalidates the old
+            # velocity. Extrapolating here paints a second face on the frame.
+            if (
+                not self.full_face and recv is not None
+                and self._grace_left > 0 and self._last_pts is not None
+            ):
                 cur = self._extrapolate(now)
                 extrapolated_jump = True
                 eye = float(np.linalg.norm(cur[1] - cur[0])) or 1.0
             else:
+                self._jump_pending = self.full_face
                 self.stats["held_back"] += 1
                 self._decision["reason"] = "jump_too_far"
                 self._decision["jump_norm"] = round(jump / eye, 3)
                 return frame_bgr, "held"
+        # Same exposure and same geometry: invert the actual crop matrix.
+        # Keep generated-to-target fit, rim protection and occlusion handling.
+        direct = (
+            frame_sync and self.coherent_3d_mode and exact_pose and recv is not None
+            and not extrapolated_jump and p.frame_to_crop is not None and p.is_clean_crop
+            and p.fit_offsets is not None and p.generated_mesh is not None
+            and p.mesh_view is not None and mesh_view is not None
+            and p.mesh_depth is not None and mesh_depth is not None
+            and mesh_depth.shape == p.mesh_depth.shape and np.isfinite(mesh_depth).all()
+            and np.linalg.det(p.frame_to_crop[:, :2]) > 1e-8
+            and np.array_equal(cv2.transform(mesh_landmarks[None], p.frame_to_crop)[0], p.mesh_crop)
+        )
         try:
-            pose_source, pose_target = p.pts, cur
-            if self.fade_s == 0.0:
-                pose_mesh = mesh_landmarks if recv is not None and not extrapolated_jump else None
-                pose_source, pose_target = self._rigid_pose_points(p, cur, pose_mesh, eye)
-            mat = umeyama_similarity(pose_source, pose_target)
+            if direct:
+                mat = cv2.invertAffineTransform(p.frame_to_crop)
+            else:
+                pose_source, pose_target = p.pts, cur
+                if self.fade_s == 0.0:
+                    pose_mesh = mesh_landmarks if recv is not None and not extrapolated_jump else None
+                    pose_source, pose_target = self._rigid_pose_points(p, cur, pose_mesh, eye)
+                mat = umeyama_similarity(pose_source, pose_target)
         except ValueError:
             self.stats["held_back"] += 1
             self._decision["reason"] = "degenerate_transform"
@@ -1715,36 +2610,46 @@ class FaceTrackerCompositor:
         rw, rh = x1 - x0, y1 - y0
         render_scale = 1.0
         native_eye_span = eye
-        render_frame = frame_bgr
-        if (
-            self._closeup_render and exact_pose and not extrapolated_jump and p.mask_bounds is not None
-            and min(rw, rh) >= 360 and max(rw, rh) >= 512
-        ):
+        render_shape = (h, w)
+        # Small changes to the generated mask used to alternate the sampling
+        # grid on a stationary face. Leave close-up mode only after retreating
+        # beyond a separate exit threshold. A stale pose always stays native.
+        if self._closeup_render and exact_pose and not extrapolated_jump and p.mask_bounds is not None:
+            short, long = (328, 464) if self._closeup_active else (360, 512)
+            self._closeup_active = min(rw, rh) >= short and max(rw, rh) >= long
+        else:
+            self._closeup_active = False
+        if self._closeup_active:
             # The generated face is 256 px. The lower working grid still
             # oversamples it for a close-up while keeping the camera native.
             render_scale = 0.75
-            render_frame = cv2.resize(
-                frame_bgr, None, fx=render_scale, fy=render_scale, interpolation=cv2.INTER_AREA,
-            )
+            render_shape = (round(h * render_scale), round(w * render_scale))
             mat = mat * render_scale
             mat[:, 2] += (render_scale - 1.0) * 0.5
             mesh_landmarks = (mesh_landmarks + 0.5) * render_scale - 0.5
             if mesh_depth is not None:
                 mesh_depth = mesh_depth * render_scale
             x0, y0 = int(x0 * render_scale), int(y0 * render_scale)
-            x1 = min(render_frame.shape[1], int(np.ceil(x1 * render_scale)))
-            y1 = min(render_frame.shape[0], int(np.ceil(y1 * render_scale)))
+            x1 = min(render_shape[1], int(np.ceil(x1 * render_scale)))
+            y1 = min(render_shape[0], int(np.ceil(y1 * render_scale)))
             rw, rh = x1 - x0, y1 - y0
             eye *= render_scale
             sigma *= render_scale
         self._decision["render_scale"] = render_scale
+        if (
+            self.full_face and p.is_clean_crop and exact_pose and not extrapolated_jump
+            and p.fit_offsets is not None and mesh_landmarks is not None and min(rw, rh) >= 240
+        ):
+            x0, y0, x1, y1 = _visible_oval_bounds(
+                (x0, y0, x1, y1), mesh_landmarks, eye, sigma,
+            )
+            rw, rh = x1 - x0, y1 - y0
         mat_roi = mat.copy()
         mat_roi[0, 2] -= float(x0)
         mat_roi[1, 2] -= float(y0)
         # Overlap the first missing mesh's lens check with the face warp.
         # Only this call holds the ticket. A late mask cannot cross frames.
         lens_check = None
-        serial_eyes = None
         stale_eyes = None
         lens_reference = (
             self._lens_confirmed_eyes
@@ -1761,20 +2666,20 @@ class FaceTrackerCompositor:
         ):
             eyes = np.asarray(landmarks, dtype=np.float32).reshape(5, 2)[:2]
             stale_eyes = eyes
-            if self.eyewear.recheck_lenses:
-                serial_eyes = eyes
-            else:
+            if not self.eyewear.recheck_lenses:
                 if self._lens_worker is None:
                     self._lens_worker = LensWorker()
                 lens_check = self._lens_worker.start(
-                    render_frame[y0:y1, x0:x1], eyes, x0, y0, lens_reference, self.eyewear,
+                    frame_bgr[y0:y1, x0:x1], eyes, x0, y0, lens_reference, self.eyewear,
                 )
         motion_maps = None
-        if recv is not None and not extrapolated_jump and p.motion_ref is not None:
+        if direct:
+            self._decision.update(frame_sync_direct=True, fit_3d=True)
+        elif recv is not None and not extrapolated_jump and p.motion_ref is not None:
             try:
                 motion_maps = self._live_motion_maps(
-                    render_frame, p, mat, mat_roi, (rw, rh),
-                    mesh_landmarks, mesh_current, mesh_view, mesh_depth,
+                    frame_bgr, p, mat, mat_roi, (rw, rh),
+                    mesh_landmarks, mesh_current, mesh_view, mesh_depth, render_scale,
                 )
             except cv2.error:
                 pass
@@ -1793,7 +2698,17 @@ class FaceTrackerCompositor:
             )
 
         live_mesh_crop = p.mask_bounds is not None
-        sample_visible_rgb = p.fit_offsets is not None or (live_mesh_crop and motion_maps is not None)
+        # Use the same pixel-centred remap when a close-up has no residual
+        # motion. Affine rasterization rounds differently as mask bounds move.
+        sample_visible_rgb = p.fit_offsets is not None or (
+            live_mesh_crop and (motion_maps is not None or self._closeup_active)
+        )
+        if self.full_face and motion_maps is not None and p.fit_offsets is None:
+            # Flow can also drive a square crop without any mesh. Guard it
+            # before the early RGB warp, in the coordinate system of mat.
+            motion_maps = cv2.split(_ordered_sample_grid(
+                cv2.merge(motion_maps), mat, (x0, y0), workspace=self._blend_workspace,
+            ))
         warped_roi = (
             None
             if sample_visible_rgb
@@ -1870,34 +2785,46 @@ class FaceTrackerCompositor:
             and not extrapolated_jump
         ):
             _clip_to_face_oval(eff_mask, mesh_landmarks, x0, y0, eye)
-            if p.mesh_view is not None and mesh_view is not None:
-                revealed = _preserve_revealed_cheeks(
-                    eff_mask, mesh_landmarks, p.mesh_view, mesh_view, x0, y0, eye,
-                )
-                if any(revealed):
-                    self._decision["revealed_cheek"] = revealed
-            nose_strength, lip_strength = _texture_alignment_strengths(
-                mesh_landmarks, p, mat_roi, motion_maps, (rh, rw), x0, y0
-            )
-            if self._model_smile and self.fade_s == 0.0 and p.generated_mesh is not None:
-                smile = model_smile(mesh_landmarks, p.generated_mesh, p.face_rgb, eff_mask, x0, y0, eye)
-            _keep_visible_mouth(
-                eff_mask, mesh_landmarks, x0, y0, eye, p.generated_lip_opening, lip_strength,
-                pixel_scale=render_scale,
-            )
-            if nose_strength > 0.0:
-                contour = np.take(mesh_landmarks, NOSE_CONTOUR, axis=0).astype(np.float32, copy=False)
-                if np.isfinite(contour).all() and 0.01 * eye**2 <= cv2.contourArea(contour) <= eye**2:
-                    _preserve_camera_region(
-                        eff_mask, contour, x0, y0, 0.9 * nose_strength,
-                        margin=round(0.06 * eye * nose_strength),
+            if not self.full_face:
+                if p.mesh_view is not None and mesh_view is not None:
+                    revealed = _preserve_revealed_cheeks(
+                        eff_mask, mesh_landmarks, p.mesh_view, mesh_view, x0, y0, eye,
                     )
-            if self.fade_s == 0.0:
+                    if any(revealed):
+                        self._decision["revealed_cheek"] = revealed
+                nose_strength, lip_strength = _texture_alignment_strengths(
+                    mesh_landmarks, p, mat_roi, motion_maps, (rh, rw), x0, y0
+                )
+                if self._model_smile and self.fade_s == 0.0 and p.generated_mesh is not None:
+                    smile = model_smile(mesh_landmarks, p.generated_mesh, p.face_rgb, eff_mask, x0, y0, eye)
+                _keep_visible_mouth(
+                    eff_mask, mesh_landmarks, x0, y0, eye, p.generated_lip_opening, lip_strength,
+                    pixel_scale=render_scale,
+                )
+                if nose_strength > 0.0:
+                    contour = np.take(mesh_landmarks, NOSE_CONTOUR, axis=0).astype(np.float32, copy=False)
+                    if np.isfinite(contour).all() and 0.01 * eye**2 <= cv2.contourArea(contour) <= eye**2:
+                        _preserve_camera_region(
+                            eff_mask, contour, x0, y0, 0.9 * nose_strength,
+                            margin=round(0.06 * eye * nose_strength),
+                        )
+            else:
+                self._decision["full_face"] = True
+                if self.coherent_3d_mode:
+                    self._decision["coherent_3d_mode"] = True
+                self._decision["frankenstein_cutout_ratio"] = _organ_alpha_ratio(
+                    eff_mask, mesh_landmarks, x0, y0, soft_rim if p.rim is not None else None,
+                )
+                if self._model_smile and self.fade_s == 0.0 and p.generated_mesh is not None:
+                    smile = model_smile(mesh_landmarks, p.generated_mesh, p.face_rgb, eff_mask, x0, y0, eye)
+            if self.fade_s == 0.0 and not self.full_face:
                 if self._model_eyes and self.eyewear.keep_lenses and p.generated_mesh is not None:
                     # Keep the model brows and eyes only if this exact frame
                     # later confirms glasses. Retain all prior occlusion masks.
                     model_alpha = eff_mask.copy()
                 _keep_visible_eyes(eff_mask, mesh_landmarks, p, mat_roi, motion_maps, x0, y0, eye)
+        if self.full_face and mesh_landmarks is not None:
+            _keep_camera_forehead(eff_mask, mesh_landmarks, x0, y0, eye)
         if cv2.minMaxLoc(eff_mask)[1] <= 0.0:
             self.stats["held_back"] += 1
             self._decision["reason"] = "mask_empty"
@@ -1905,6 +2832,7 @@ class FaceTrackerCompositor:
         out = frame_bgr.copy()
         tracked_lenses = None
         adjusted = None
+        camera_roi = None
         if sample_visible_rgb:
             # Finish camera-space alpha first. Only pixels with nonzero alpha
             # need the composed bicubic RGB sample, including the soft edges.
@@ -1921,16 +2849,52 @@ class FaceTrackerCompositor:
                     if self._lens_worker is None:
                         self._lens_worker = LensWorker()
                     cx, cy = x0 + left, y0 + top
+                    camera_roi = _camera_region(frame_bgr, cx, cy, width, height, render_scale)
                     tracked_lenses = self._lens_worker.track(
-                        render_frame[cy:cy + height, cx:cx + width], mesh_landmarks, cx, cy, self.eyewear,
+                        camera_roi, mesh_landmarks, cx, cy, self.eyewear,
                     )
                 if motion_maps is None:
-                    mx, my = _affine_crop_maps(mat_roi, (width, height), (left, top))
+                    mx, my = _affine_crop_maps(mat, (width, height), (x0 + left, y0 + top))
                 else:
                     mx, my = (coords[area] for coords in motion_maps)
                 if p.fit_offsets is not None:
-                    adjusted = cv2.remap(p.fit_offsets, mx, my, cv2.INTER_LINEAR)
+                    adjusted = cv2.remap(
+                        p.fit_offsets, mx, my, cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REPLICATE if self.full_face else cv2.BORDER_CONSTANT,
+                    )
                     cv2.add(adjusted, cv2.merge((mx, my)), dst=adjusted)
+                    # Even a frame-synchronous crop can jitter relative to the
+                    # current brow. Correct the texture, never the tracked pose.
+                    if (
+                        self.full_face and self._smooth
+                        and exact_pose and recv is not None and p.generated_mesh is not None
+                        and mesh_landmarks is not None and len(mesh_landmarks) >= 468
+                    ):
+                        if confirmed is None or not 0 <= now - confirmed[1] <= 0.25:
+                            prior_brows = {}
+                        self._brow_history = stabilize_brows(
+                            adjusted, eff_mask[area], p.face_rgb, mesh_landmarks,
+                            mat, (x0 + left, y0 + top), eye, prior_brows, jump / native_eye_span,
+                        )
+                    # Rotation can turn a valid shear on the motion lattice
+                    # into a reversed corner on the final RGB sampling grid.
+                    if self.full_face:
+                        adjusted = _ordered_sample_grid(
+                            adjusted, mat, (x0 + left, y0 + top), workspace=self._blend_workspace,
+                        )
+                    if (
+                        self.full_face and mesh_current and not extrapolated_jump
+                        and mesh_landmarks is not None and len(mesh_landmarks) >= 468
+                        and p.mesh_crop is not None and p.generated_mesh is not None
+                    ):
+                        self._decision["reopened_eyes"] = align_reopening_eyes(
+                            adjusted, eff_mask[area], mesh_landmarks, p.mesh_crop,
+                            p.generated_mesh, x0 + left, y0 + top, eye, p.face_rgb.shape[:2],
+                        )
+                        self._decision["aligned_irises"] = align_visible_irises(
+                            adjusted, eff_mask[area], mesh_landmarks, p.generated_mesh,
+                            x0 + left, y0 + top, eye, p.face_rgb.shape[:2],
+                        )
                     warped_roi = cv2.remap(
                         p.face_rgb, adjusted, None, cv2.INTER_CUBIC,
                         borderMode=cv2.BORDER_REFLECT_101,
@@ -1947,7 +2911,8 @@ class FaceTrackerCompositor:
                     model_alpha = model_alpha[area]
         if warped_roi is not None:
             region = np.s_[y0:y1, x0:x1]
-            camera_roi = render_frame[region]
+            if camera_roi is None:
+                camera_roi = _camera_region(frame_bgr, x0, y0, x1 - x0, y1 - y0, render_scale)
             if (
                 mesh_current and mesh_landmarks is not None and p.mesh_crop is not None
                 and not extrapolated_jump
@@ -1960,7 +2925,7 @@ class FaceTrackerCompositor:
                 if model_alpha is not None:
                     cv2.max(model_alpha, eff_mask, dst=model_alpha)
             if (
-                self._blink_detail and self.fade_s == 0.0 and p.is_clean_crop
+                not self.full_face and self._blink_detail and self.fade_s == 0.0 and p.is_clean_crop
                 and mesh_current and mesh_landmarks is not None and not extrapolated_jump
             ):
                 # Keep the change local after lighting has been matched on the
@@ -1969,21 +2934,33 @@ class FaceTrackerCompositor:
                     warped_roi, camera_roi, mesh_landmarks, p.generated_mesh, x0, y0, eye,
                 )
             # A generated rim can move inside the camera lens on a turn.
+            rims = ()
             if (
                 self.fade_s == 0.0 and p.is_clean_crop
+                and self.eyewear.protect_rims
                 and (self.eyewear.keep_lenses or (p.rim is None and p.mesh_crop is not None))
                 and mesh_current and mesh_landmarks is not None
                 and not extrapolated_jump
-                and (rims := current_rims(
+            ):
+                rims = current_rims(
                     camera_roi, mesh_landmarks, x0, y0,
                     keep_lenses=self.eyewear.keep_lenses,
                     follow_bridge=self.eyewear.follow_bridge,
                     compact_lenses=self.eyewear.compact_lenses,
                     keep_temples=self.eyewear.keep_temples, pending=tracked_lenses,
                     turn_bridge=self.eyewear.turn_bridge,
-                ))
-            ):
+                    rim_only=self.eyewear.rim_only,
+                )
+                if (
+                    not rims and self.coherent_3d_mode and p.rim is None
+                    and self.eyewear.keep_lenses and self.eyewear.rim_only
+                ):
+                    rims = current_light_rims(camera_roi, mesh_landmarks, x0, y0, mesh_view)
+                    if rims:
+                        self._decision["light_rim"] = True
+            if rims:
                 self._decision["camera_rim"] = True
+                self._decision["rim_only"] = self.eyewear.rim_only and not rims[0].obstructed
                 self._decision["camera_lenses"] = self.eyewear.keep_lenses
                 if model_alpha is not None and p.generated_mesh is not None and not rims[0].obstructed:
                     lens_mask = np.ones(eff_mask.shape, np.float32)
@@ -1997,7 +2974,8 @@ class FaceTrackerCompositor:
                     cv2.multiply(model_alpha, lens_mask, dst=eff_mask)
                 else:
                     _apply_layers(eff_mask, rims)
-                if self.eyewear.keep_lenses:
+                # A wire reflection is evidence only for this precise pose.
+                if self.eyewear.keep_lenses and not self._decision.get("light_rim"):
                     self._lens_confirmed_at = now
                     self._lens_confirmed_eyes = np.asarray(
                         landmarks, dtype=np.float32,
@@ -2005,7 +2983,7 @@ class FaceTrackerCompositor:
             elif (
                 mesh_current and mesh_landmarks is not None and not extrapolated_jump
                 and self.fade_s == 0.0 and p.is_clean_crop and self.eyewear.keep_lenses
-                and self.eyewear.recover_motion and self._lens_confirmed_at is not None
+                and not self.eyewear.rim_only and self.eyewear.recover_motion and self._lens_confirmed_at is not None
                 and 0 <= now - self._lens_confirmed_at <= self.eyewear.max_gap_s
                 and self.last_decision.get("camera_lenses") and self.last_decision.get("mesh_current")
                 and recover_blurred_rims(camera_roi, eff_mask, mesh_landmarks, x0, y0, self.eyewear)
@@ -2015,6 +2993,7 @@ class FaceTrackerCompositor:
             elif (
                 mesh_current and mesh_landmarks is not None and not extrapolated_jump
                 and self.fade_s == 0.0 and p.is_clean_crop and self.eyewear.keep_lenses
+                and not self.eyewear.rim_only
                 and self.eyewear.recover_profile and self.eyewear.keep_temples and self.eyewear.follow_bridge
                 and self._lens_confirmed_at is not None
                 and 0 <= now - self._lens_confirmed_at <= self.eyewear.profile_window_s
@@ -2029,50 +3008,111 @@ class FaceTrackerCompositor:
                     and not lens_check.job.cancelled()
                     and lens_check.job.exception() is None
                 )
-                lens_applied = bool(
-                    lens_ready and lens_check is not None
-                    and lens_check.apply_ready(eff_mask, x0, y0)
-                )
                 if lens_check is not None and not lens_ready and self._lens_worker is not None:
                     # Worker missed the compose window under load: abandon it and
                     # check this frame synchronously so camera lenses/eyes never
                     # flicker for one frame (late worker output is never applied).
                     self._lens_worker.cancel_pending()
-                if lens_applied or (
-                    serial_eyes is not None and confirmed is not None
-                    and lens_reference is not None
-                    and recheck_lenses(
-                        camera_roi, eff_mask, serial_eyes, x0, y0, lens_reference, self.eyewear,
-                    )
-                ) or (
-                    stale_eyes is not None and serial_eyes is None and not lens_ready
-                    and confirmed is not None and lens_reference is not None
-                    and recheck_lenses(
+                match = LensMatch.NONE
+                if lens_ready and lens_check is not None:
+                    match = lens_check.apply_ready(eff_mask, x0, y0)
+                elif stale_eyes is not None and lens_reference is not None:
+                    match = recheck_lenses(
                         camera_roi, eff_mask, stale_eyes, x0, y0, lens_reference, self.eyewear,
                     )
-                ):
+                if match:
                     # Leave mesh_current false: recheck dùng landmarks 5 điểm hiện tại
                     # và không gia hạn _lens_confirmed_at, nên chỉ kéo dài tối đa tới
                     # stale_recheck_gap_s kể từ lần xác nhận lens thật gần nhất.
                     self._decision.update(camera_rim=True, camera_lenses=True, lens_recheck=True)
+                    self._decision["rim_only"] = self.eyewear.rim_only and match == LensMatch.CLEAR
             if (
                 self._keep_hairline and mesh_current and mesh_landmarks is not None
                 and self._decision.get("camera_lenses") and not extrapolated_jump
+                # A bright wire must not switch on hair restoration above
+                # the stabilized brows when a reflection comes and goes.
+                and not self._decision.get("light_rim")
             ):
                 _remove_extra_fringe(eff_mask, camera_roi, warped_roi, mesh_landmarks, x0, y0, eye)
+            if self.full_face and mesh_current and mesh_landmarks is not None and len(mesh_landmarks) >= 468:
+                self._decision["eye_alpha"] = _eye_alpha(eff_mask, mesh_landmarks, x0, y0)
+                if p.is_clean_crop and self.fade_s == 0.0:
+                    if (
+                        self.coherent_3d_mode and self._live_relight
+                        and self._decision.get("rim_only") and not extrapolated_jump
+                    ):
+                        _balance_lens_exposure(warped_roi, camera_roi, eff_mask, mesh_landmarks, x0, y0)
+                    _restore_feature_detail(warped_roi, eff_mask, mesh_landmarks, x0, y0, eye)
+                    if not extrapolated_jump and (
+                        not self._decision.get("camera_lenses") or self._decision.get("rim_only")
+                    ):
+                        self._decision["closed_lids"] = sync_closed_lids(
+                            warped_roi, camera_roi, eff_mask, mesh_landmarks, p.generated_mesh,
+                            x0, y0, eye, clear_lenses=self.eyewear.rim_only,
+                            reference=p.mesh_crop,
+                        )
+            elif (
+                self.full_face and not mesh_current and self.fade_s == 0.0 and p.is_clean_crop
+                and recv is not None and not extrapolated_jump and mesh_landmarks is not None
+                and motion_maps is not None and adjusted is not None
+                and _tracked_detail_aligned(mesh_landmarks, recv, eye, p, adjusted, x0, y0)
+            ):
+                # Contrast only, after occlusions. Do not renew a lens match,
+                # transfer camera detail, or promote the pose to a 3D fit.
+                _restore_feature_detail(warped_roi, eff_mask, mesh_landmarks, x0, y0, eye, tracked=True)
+                self._decision["tracked_detail"] = True
+            if (
+                self.coherent_3d_mode and self._live_relight and mesh_current
+                and not extrapolated_jump and mesh_landmarks is not None
+                and mesh_depth is not None and len(mesh_landmarks) >= 468
+                and len(mesh_depth) >= 468
+                and os.environ.get("IMAGEGUARD_LIVE_SH_RELIGHT", "1") == "1"
+                and _apply_3d_sh_relighting(
+                    self, warped_roi, camera_roi, eff_mask,
+                    mesh_landmarks, mesh_depth, x0, y0,
+                )
+            ):
+                self._decision["sh_relight"] = True
+            if self.coherent_3d_mode and mesh_current and not extrapolated_jump:
+                upscale_factor = float(math.hypot(float(mat_roi[0, 0]), float(mat_roi[1, 0])))
+                did_up, did_gr = _apply_live_upscale_and_micrograin(
+                    warped_roi,
+                    camera_roi,
+                    eff_mask,
+                    upscale_factor,
+                    enable_deconv=os.environ.get("IMAGEGUARD_LIVE_UPSCALE_SHARPEN", "1") == "1",
+                    enable_grain=os.environ.get("IMAGEGUARD_LIVE_MICROGRAIN", "1") == "1",
+                )
+                if did_up:
+                    self._decision["upscale_sharpen"] = True
+                if did_gr:
+                    self._decision["sensor_micrograin"] = True
             if render_scale < 1.0:
                 warped_roi, eff_mask, region = _expand_face_layer(
-                    warped_roi, eff_mask, x0, y0, render_scale, (h, w), render_frame.shape[:2],
+                    warped_roi, eff_mask, x0, y0, render_scale, (h, w), render_shape,
                 )
                 camera_roi = frame_bgr[region]
-            cv2.blendLinear(
-                warped_roi,
-                camera_roi,
-                eff_mask,
-                cv2.subtract(1.0, eff_mask),
-                dst=out[region],
-            )
+            if self.coherent_3d_mode:
+                from imageguard.evaluation.face_renderer_3d import (
+                    BlendWorkspace,
+                    fast_two_band_blend_roi,
+                )
+
+                if self._blend_workspace is None:
+                    self._blend_workspace = BlendWorkspace()
+                fast_two_band_blend_roi(
+                    warped_roi, camera_roi, eff_mask, out=out[region], workspace=self._blend_workspace,
+                )
+            else:
+                cv2.blendLinear(
+                    warped_roi,
+                    camera_roi,
+                    eff_mask,
+                    cv2.subtract(1.0, eff_mask),
+                    dst=out[region],
+                )
         if recv is not None and not extrapolated_jump:
+            self._jump_pending = False
             self._update_velocity(recv, now)
             self._last_pts = recv.copy()
             self._confirmed_pose = self._last_pts, now

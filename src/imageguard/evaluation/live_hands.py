@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import cv2
@@ -20,6 +20,10 @@ from imageguard.forensics.ml.face_detect import cached_sha256_file
 
 HAND_PATH = model_root() / "models" / "hand_landmarker.task"
 HAND_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
+# Trim weak Gaussian tails without making float temporaries at camera resolution.
+_HAND_ALPHA = np.clip((np.arange(256, dtype=np.float32) / 255 - 0.10) / 0.80, 0, 1)
+_TIP_CROSS_SECTION = np.linspace(-1.4, 1.4, 29, dtype=np.float32)[None, None, :, None]
+_TIP_DEPTHS = np.float32([0.0, 0.2, 0.4])[None, :, None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +36,7 @@ class HandConfig:
     wait_s: float = 0.004
     finger_radii: tuple[float, ...] = (0.145, 0.13, 0.13, 0.12, 0.11)
     tip_scale: float = 0.86
-    feather: float = 0.024
+    feather: float = 0.012
     # Bàn tay phủ ra ngoài các khớp xương; bù thêm biên để lòng bàn tay
     # không bị trong suốt ở mép (fake face không lộ qua viền tay).
     palm_margin: float = 0.06
@@ -40,10 +44,22 @@ class HandConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class _HandMotion:
+    """Small detector view paired with the original joints, never a render result."""
+
+    shape: tuple[int, int]
+    gray: np.ndarray
+    joints: tuple[np.ndarray, ...]
+    config: HandConfig
+
+
+@dataclass(frozen=True, slots=True)
 class HandMask:
     area: tuple[slice, slice]
     opacity: np.ndarray
     count: int = 1
+    observed_at: float = 0.0
+    motion: _HandMotion | None = None
 
 
 def combine_hands(masks: list[HandMask]) -> HandMask | None:
@@ -62,10 +78,51 @@ def combine_hands(masks: list[HandMask]) -> HandMask | None:
     return HandMask(np.s_[top:bottom, left:right], opacity, len(masks))
 
 
+def _tip_radii(
+    points: np.ndarray, shape: tuple[int, int], gray: np.ndarray, radii: np.ndarray,
+) -> np.ndarray:
+    """Trim excess coverage only when both sides of a digit have visible edges."""
+    # Sample three cross sections per tip on the current detector view. One
+    # remap reads all five digits, without filtering the actual camera image.
+    tips = points[4::4].astype(np.float32)
+    axes = tips - points[3::4]
+    length = np.linalg.norm(axes, axis=1)
+    axes /= np.maximum(length[:, None], 1.0)
+    origins = tips[:, None, :] - axes[:, None, :] * radii[:, None, None] * _TIP_DEPTHS
+    normals = np.column_stack((-axes[:, 1], axes[:, 0])) * radii[:, None]
+    rays = origins[:, :, None, :] + normals[:, None, None, :] * _TIP_CROSS_SECTION
+    size = np.float32(gray.shape[::-1])
+    scale = size / np.float32(shape[::-1])
+    coords = np.asarray((rays + 0.5) * scale - 0.5, np.float32)
+    inside = ((coords >= 0) & (coords < size - 1)).all(axis=(1, 2, 3))
+    usable = inside & (radii * scale.min() >= 5) & (length >= radii)
+    if not usable.any():
+        return radii
+    lines = cv2.remap(gray, coords.reshape(-1, 29, 2), None, cv2.INTER_LINEAR)
+    profile = np.median(lines.reshape(5, 3, 29), axis=1).astype(np.float32)
+    sides = np.stack([profile[:, 14::-1], profile[:, 14:]], axis=1)
+    outer = sides[:, :, 12:].mean(axis=2)
+    contrast = sides[:, :, :4].mean(axis=2) - outer
+    strength = np.abs(contrast).min(axis=1)
+    usable &= (strength > 32) & (contrast[:, 0] * contrast[:, 1] > 0)
+    # Integrate coverage in tenths of a radius, counting the centre only
+    # once. Keep the wider side and a small margin for joint localisation.
+    coverage = (sides - outer[:, :, None]) / np.where(usable[:, None], contrast, 1)[:, :, None]
+    widths = (np.clip(coverage[:, :, :12], 0, 1).sum(axis=2) - 0.5) * 0.1
+    usable &= widths.min(axis=1) >= 0.55
+    # Fade in at the contrast threshold so exposure noise cannot toggle
+    # between the nominal radius and the full correction on successive frames.
+    confidence = np.clip((strength - 32) / 24, 0, 1)
+    trim = np.clip(1 - widths.max(axis=1) - 0.065, 0, 0.20)
+    return radii * np.where(usable, 1 - confidence * trim, 1)
+
+
 def hand_mask(
     points: np.ndarray,
     shape: tuple[int, int],
     cfg: HandConfig,
+    *,
+    gray: np.ndarray | None = None,
 ) -> HandMask | None:
     """Fill the palm and separate tapered fingers, leaving open gaps untouched."""
     if points.shape != (21, 2) or not np.isfinite(points).all():
@@ -86,25 +143,169 @@ def hand_mask(
     x, y = max(0, x - pad), max(0, y - pad)
     if right <= x or bottom <= y:
         return None
-    mask = np.zeros((bottom - y, right - x), np.uint8)
-    xy = np.rint(points - (x, y)).astype(np.int32)
-    palm = np.zeros_like(mask)
-    cv2.fillConvexPoly(palm, cv2.convexHull(xy[[0, 1, 2, 5, 9, 13, 17]]), 255)
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (2 * palm_margin + 1, 2 * palm_margin + 1)
-    )
-    palm = cv2.dilate(palm, kernel)
-    np.maximum(mask, palm, out=mask)
+    # Bound the cost of rasterising a close hand. Only the mask is scaled.
+    width, height = right - x, bottom - y
+    scale = min(1.0, 160.0 / span)
+    mask = np.zeros((max(1, round(height * scale)), max(1, round(width * scale))), np.uint8)
+    xy = np.rint((points - (x, y)) * scale).astype(np.int32)
+    palm_margin = max(1, round(palm_margin * scale))
+    # A round stroke expands the hull without a large dilation kernel at 720p.
+    hull = cv2.convexHull(xy[[0, 1, 2, 5, 9, 13, 17]])
+    cv2.fillConvexPoly(mask, hull, 255)
+    cv2.polylines(mask, [hull], True, 255, 2 * palm_margin)
+    tips = None
+    if gray is not None:
+        radii = np.float32(cfg.finger_radii) * (span * cfg.tip_scale)
+        radii[0] *= 0.88
+        tips = _tip_radii(points, shape, gray, radii)
     for i, ratio in enumerate(cfg.finger_radii):
         chain = xy[1 + 4 * i : 5 + 4 * i]
-        radius = span * ratio
+        radius = span * ratio * scale
+        # The thumb is wider at its base. Taper its last segment more so a
+        # bent thumb doesn't uncover a strip of camera lips along its side.
+        tip_scale = cfg.tip_scale * 0.88 if i == 0 else cfg.tip_scale
         for j, (a, b) in enumerate(itertools.pairwise(chain)):
-            r = max(1, round(radius * (1 - (1 - cfg.tip_scale) * j / 2)))
+            width_px = radius * (1 - (1 - tip_scale) * j / 2)
+            if j == 2 and tips is not None:
+                width_px = min(width_px, float(tips[i]) * scale)
+            r = max(1, round(width_px))
             cv2.line(mask, a, b, 255, 2 * r)
-    soft = cv2.GaussianBlur(mask, (0, 0), sigma)
-    # Truncate the weak Gaussian tails so neighbouring fingers stay separate.
-    opacity = np.clip((soft.astype(np.float32) / 255.0 - 0.10) / 0.80, 0.0, 1.0)
+    soft = cv2.GaussianBlur(mask, (0, 0), sigma * scale)
+    opacity = cv2.LUT(soft, _HAND_ALPHA)
+    if scale < 1.0:
+        opacity = cv2.resize(opacity, (width, height))
     return HandMask(np.s_[y:bottom, x:right], opacity)
+
+
+def _match_tip_cap(
+    source: np.ndarray, target: np.ndarray, center: np.ndarray,
+    expected: np.ndarray, radius: int,
+) -> np.ndarray | None:
+    """Find an unambiguous, high-contrast tip in a small detector-space window."""
+    x, y = np.rint(center).astype(int)
+    h, w = source.shape
+    if min(x, y, w - 1 - x, h - 1 - y) < radius:
+        return None
+    area = np.s_[y - radius:y + radius + 1, x - radius:x + radius + 1]
+    patch = source[area]
+    if cv2.meanStdDev(patch)[1].item() < 12 or cv2.mean(cv2.absdiff(patch, target[area]))[0] < 6:
+        return None
+    a, b = np.rint(expected).astype(int)
+    pad = 2 * radius
+    left, top = max(0, a - pad), max(0, b - pad)
+    search = target[top:b + pad + 1, left:a + pad + 1]
+    if min(search.shape) < 2 * radius + 1:
+        return None
+    scores = cv2.matchTemplate(search, patch, cv2.TM_CCOEFF_NORMED)
+    _, best, _, (px, py) = cv2.minMaxLoc(scores)
+    if best < 0.84:
+        return None
+    # Adjacent shifts are the same peak. Reject a second plausible fingertip.
+    cv2.circle(scores, (px, py), max(3, radius // 2), -1, -1)
+    if cv2.minMaxLoc(scores)[1] >= best - 0.035:
+        return None
+    return np.float32([left + radius + px, top + radius + py])
+
+
+def _recover_tip(
+    before: np.ndarray, current: np.ndarray, joint: np.ndarray,
+    tip: np.ndarray, predicted: np.ndarray, radius: int,
+) -> np.ndarray | None:
+    # Match the cap away from the moving knuckle and the neighbouring lip.
+    axis = tip - joint
+    length = np.linalg.norm(axis)
+    if length < radius:
+        return None
+    offset = axis * (0.6 * radius / length)
+    center = tip + offset
+    hit = _match_tip_cap(before, current, center, predicted + offset, radius)
+    if hit is None:
+        return None
+    back = _match_tip_cap(current, before, hit, center, radius)
+    if back is None or np.linalg.norm(back - center) > 1.5:
+        return None
+    return hit - offset
+
+
+def track_cached_hand(frame: np.ndarray, hand: HandMask) -> HandMask | None:
+    """Re-locate fingers on this capture, always starting from the detector frame."""
+    ref = hand.motion
+    if ref is None:
+        return hand
+    if frame.shape[:2] != ref.shape:
+        return None
+    h, w = ref.shape
+    size = ref.gray.shape[::-1]
+    current = cv2.cvtColor(cv2.resize(frame, size), cv2.COLOR_BGR2GRAY)
+    scale = np.float32(size) / np.float32([w, h])
+    start = np.concatenate(ref.joints) * scale
+    lk = {
+        "winSize": (21, 21), "maxLevel": 2,
+        "criteria": (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 12, 0.03),
+    }
+    try:
+        end, status, error = cv2.calcOpticalFlowPyrLK(ref.gray, current, start, None, **lk)
+        valid = (status.ravel() > 0) & (error.ravel() <= 22.0)
+        valid &= ((end >= 0) & (end < size) & (start >= 0) & (start < size)).all(axis=1)
+        forward = valid.copy()
+        if valid.any():
+            back, reverse, _ = cv2.calcOpticalFlowPyrLK(current, ref.gray, end[valid], None, **lk)
+            # Reject a tip that slid onto a lip edge or jumped to another finger.
+            valid[valid] = (reverse.ravel() > 0) & (np.linalg.norm(back - start[valid], axis=1) <= 1.5)
+    except cv2.error:
+        return hand
+    warped = []
+    moved = False
+    for i, points in enumerate(ref.joints):
+        group = slice(21 * i, 21 * (i + 1))
+        good = valid[group].copy()
+        delta = (end[group] - start[group]) / scale
+        span = max(np.linalg.norm(points[0] - points[9]), np.linalg.norm(points[5] - points[17]))
+        good &= np.linalg.norm(delta, axis=1) <= 0.85 * span
+        # Fast motion can lose a correctly located tip on the reverse pass.
+        # Retry only failed tips with a plausible forward flow, never a lost hand.
+        if good.any():
+            for tip in (4, 8, 12, 16, 20):
+                j = group.start + tip
+                if good[tip] or not forward[j]:
+                    continue
+                if not 0.04 * span <= np.linalg.norm(delta[tip]) <= 0.85 * span:
+                    continue
+                width = span * scale.min() * ref.config.finger_radii[tip // 4 - 1]
+                radius = round(float(np.clip(width * 0.72, 7, 18)))
+                hit = _recover_tip(ref.gray, current, start[j - 1], start[j], end[j], radius)
+                if hit is not None and ((hit >= 0) & (hit < size)).all():
+                    delta[tip] = (hit - start[j]) / scale
+                    good[tip] = np.linalg.norm(delta[tip]) <= 0.85 * span
+        if not good.any():
+            # A featureless but unchanged hand still needs protection. Drop a
+            # lost track if the underlying camera pixels have clearly changed.
+            samples = start[group].astype(np.int32)
+            x, y = samples[((samples >= 0) & (samples < size)).all(axis=1)].T
+            if len(x) and np.median(cv2.absdiff(ref.gray[y, x], current[y, x])) > 32:
+                moved = True
+                continue
+            warped.append(points)
+            continue
+        # The wrist or a knuckle can be off screen. Fill those gaps from the
+        # palm, but allow each visible fingertip to move independently.
+        palm = good.copy()
+        palm[[3, 4, 7, 8, 11, 12, 15, 16, 19, 20]] = False
+        shift = np.median(delta[palm], axis=0) if palm.sum() >= 3 else np.zeros(2, np.float32)
+        delta[~good] = shift
+        for tip in (4, 8, 12, 16, 20):
+            if good[tip] and not good[tip - 1]:
+                delta[tip - 1] = (delta[tip] + delta[tip - 2]) * 0.5
+            elif good[tip - 1] and not good[tip]:
+                delta[tip] = delta[tip - 1]
+        delta[np.linalg.norm(delta, axis=1) < 1.5] = 0
+        moved |= bool(delta.any())
+        warped.append(points + delta)
+    if not moved:
+        return hand
+    return combine_hands([
+        mask for pts in warped if (mask := hand_mask(pts, ref.shape, ref.config, gray=current))
+    ])
 
 
 def hand_overlaps_face(
@@ -232,13 +433,21 @@ class LiveHands:
             )
             self._last_ms = max(self._last_ms + 1, time.monotonic_ns() // 1_000_000)
             hands = self._engine.detect_for_video(image, self._last_ms).hand_landmarks
+            if not hands:
+                return None, (time.perf_counter() - start) * 1000
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             masks = []
+            joints = []
             for group in hands:
                 points = np.array([(p.x * w, p.y * h) for p in group], np.float32)
-                mask = hand_mask(points, (h, w), self.config)
+                mask = hand_mask(points, (h, w), self.config, gray=gray)
                 if mask is not None:
                     masks.append(mask)
+                    joints.append(points)
             result = combine_hands(masks)
+            if result is not None:
+                motion = _HandMotion((h, w), gray, tuple(joints), self.config)
+                result = replace(result, observed_at=start, motion=motion)
         except Exception:
             # Lỗi inference tạm thời ở một khung không được tắt bàn tay cả phiên.
             logging.getLogger(__name__).warning(

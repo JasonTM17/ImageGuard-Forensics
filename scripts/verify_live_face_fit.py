@@ -48,9 +48,10 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
 DEFAULT_TARGET = REPO / "data/demo_samples/demo_live_orig_364d33d2.png"
-DEFAULT_DONORS = (
-    REPO / "data/demo_output/sources/web_portrait_02.jpg",
-    REPO / "data/demo_output/sources/web_portrait_01.jpg",
+_SOURCE_DIR = REPO / "data/demo_output/sources"
+DEFAULT_DONORS = tuple(
+    path if path.is_file() else _SOURCE_DIR / "legacy" / path.name
+    for path in (_SOURCE_DIR / "web_portrait_02.jpg", _SOURCE_DIR / "web_portrait_01.jpg")
 )
 
 # Tham số realtime giống hệt live_demo_dialog._get_realtime_swapper + compositor.

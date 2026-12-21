@@ -1,4 +1,4 @@
-"""Map the model's lip texture to a smile without copying its teeth."""
+"""Map generated lip texture and control highlights inside the mouth."""
 
 from __future__ import annotations
 
@@ -20,6 +20,15 @@ _J = np.roll(_I, -1)
 _N = len(_I)
 # Each inner lip point corresponds to the outer point with the same index.
 _STRIP = np.vstack((np.stack((_I, _J, _I + _N), 1), np.stack((_J, _J + _N, _I + _N), 1)))
+
+
+def enamel_weight(bgr: np.ndarray) -> np.ndarray:
+    """Soft support for light, low-chroma pixels inside an open mouth."""
+    b, g, r = cv2.split(bgr)
+    lo = cv2.min(cv2.min(b, g), r)
+    hi = cv2.max(cv2.max(b, g), r)
+    neutral = np.clip((46.0 - (hi - lo).astype(np.float32)) / 24.0, 0.0, 1.0)
+    return neutral * np.clip((lo.astype(np.float32) - 76.0) / 42.0, 0.0, 1.0)
 
 
 @dataclass(slots=True)

@@ -203,6 +203,28 @@ def test_tps_grid_kernel_matches_dense_coordinates(nx: int, ny: int) -> None:
     np.testing.assert_array_equal(actual, expected)
 
 
+def test_tps_grid_bounds_scratch_and_keeps_last_partial_row_block(monkeypatch):
+    # Include anchors at coincident and nearly coincident points across blocks.
+    grid = np.linspace(0, 255, 43)
+    points = np.random.default_rng(92).uniform(-2, 257, (68, 2))
+    points[:3] = [[0, 0], [255, 255], [grid[2], grid[-1] - 1e-6]]
+    xx, yy = np.meshgrid(grid, grid)
+    r2 = (xx.ravel()[:, None] - points[:, 0]) ** 2 + (yy.ravel()[:, None] - points[:, 1]) ** 2
+    expected = np.where(r2 > 1e-10, r2 * np.log(np.maximum(r2, 1e-10)) * 0.5, 0.0)
+    sizes = []
+    log = np.log
+
+    def measured_log(values, **kwargs):
+        sizes.append(values.size)
+        return log(values, **kwargs)
+
+    monkeypatch.setattr(neural_swap.np, "log", measured_log)
+    actual = neural_swap._tps_grid_kernel(grid, grid, points)
+    assert sum(sizes) == r2.size
+    assert max(sizes) <= 32_768
+    np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize(("shape", "step"), [((128, 128), 4), ((256, 256), 6), ((91, 137), 7)])
 def test_tps_grid_switch_preserves_offsets(monkeypatch, shape, step) -> None:
     rng = np.random.default_rng(31)
@@ -581,6 +603,31 @@ def test_hyperswap_path_prefers_1c_over_1a(
     assert neural_swap.hyperswap_path() == p1a
     p1c.write_bytes(b"c" * 32)
     assert neural_swap.hyperswap_path() == p1c
+
+
+def test_live_tone_shading_matches_separate_lab_filters():
+    rng = np.random.default_rng(75)
+    face, camera = rng.integers(24, 220, (2, 256, 256, 3), dtype=np.uint8)
+    mask = np.zeros((256, 256), np.float32)
+    cv2.circle(mask, (121, 122), 92, 1, -1)
+    mask = cv2.GaussianBlur(mask, (15, 15), 3)
+    target = cv2.cvtColor(camera, cv2.COLOR_BGR2LAB).astype(np.float32)
+    reference = cv2.cvtColor(face, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    def small(plane):
+        return cv2.resize(plane, (64, 64), interpolation=cv2.INTER_AREA)
+
+    def low(plane):
+        return cv2.GaussianBlur(plane, (0, 0), 64 * 0.14)
+
+    visible = small((mask > 0.15).astype(np.float32))
+    den = low(visible) + 1e-4
+    for ch, scale in enumerate((0.6, 0.33, 0.33)):
+        before = low(small(reference[:, :, ch]) * visible) / den
+        after = low(small(target[:, :, ch]) * visible) / den
+        reference[:, :, ch] += cv2.resize(after - before, (256, 256)) * mask * scale
+    actual = neural_swap._local_shading_lab(face, camera, mask, 0.6, target_lab=target)
+    np.testing.assert_allclose(actual, reference.clip(0, 255), atol=0.001, rtol=0)
 
 
 def test_lab_color_helpers_avoid_redundant_target_bgr2lab(

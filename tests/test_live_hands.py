@@ -1,9 +1,12 @@
 """Live finger occlusion, frame ownership and camera retirement."""
 
 import threading
+import time
 from concurrent.futures import Future
+from dataclasses import replace
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 
@@ -15,6 +18,205 @@ def _open_hand() -> np.ndarray:
     for x in (50, 100, 150, 200, 250):
         points.extend((x, y) for y in (160, 125, 90, 55))
     return np.asarray(points, np.float32)
+
+
+def _thumb_frame(shift):
+    # A bent thumb crossing a stationary, dark line (the mouth).
+    points = _open_hand() + np.float32([60, 0])
+    points[1:5] = [[138, 166], [108, 142], [92 + shift / 2, 103], [86 + shift, 65]]
+    image = np.full((280, 384, 3), 77, np.uint8)
+    cv2.line(image, (46, 68), (134, 68), (34, 35, 60), 6)
+    hull = cv2.convexHull(points[[0, 1, 2, 5, 9, 13, 17]].astype(np.int32))
+    cv2.fillConvexPoly(image, hull, (155, 185, 220))
+    for digit in points[1:].reshape(5, 4, 2).astype(np.int32):
+        cv2.polylines(image, [digit], False, (155, 185, 220), 26)
+        cv2.circle(image, digit[-1], 9, (174, 200, 240), -1)
+    return image, points
+
+
+def _detect_mask(frame, *groups):
+    h, w = frame.shape[:2]
+    landmarks = [[SimpleNamespace(x=x / w, y=y / h) for x, y in pts] for pts in groups]
+    worker = hands.LiveHands()
+    worker._mp = SimpleNamespace(Image=lambda **kwargs: None, ImageFormat=SimpleNamespace(SRGB=1))
+    worker._engine = SimpleNamespace(
+        detect_for_video=lambda *_: SimpleNamespace(hand_landmarks=landmarks)
+    )
+    try:
+        mask, _ = worker._detect(frame)
+        assert mask is not None
+        return mask
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("shift", [0, -23, 23])
+@pytest.mark.parametrize("invert", [False, True])
+def test_tip_edge_stops_at_finger_without_erasing_the_lip(shift, invert):
+    previous, points = _thumb_frame(0)
+    current, _ = _thumb_frame(shift)
+    region = np.s_[35:95, 28:140]
+    # The fixture draws the hand brighter than the mouth and the background.
+    visible = current[region][..., 0] > 130
+    if invert:
+        previous, current = 255 - previous, 255 - current
+    cached = _detect_mask(previous, points)
+    hand = hands.track_cached_hand(current, cached) if shift else cached
+    assert hand is not None
+    alpha = np.zeros(current.shape[:2], np.float32)
+    alpha[hand.area] = hand.opacity
+    assert alpha[region][visible].mean() > 0.97
+    assert np.abs(alpha[region] - visible).mean() < 0.035
+
+
+@pytest.mark.parametrize(("shift", "blur"), [(-40, 1), (40, 1), (-28, 9), (40, 9)])
+def test_fast_thumb_keeps_tip_and_releases_lip_after_motion(shift, blur):
+    previous, points = _thumb_frame(0)
+    current, _ = _thumb_frame(shift)
+    current = cv2.blur(current, (blur, 1))
+    original = current.copy()
+    cached = _detect_mask(previous, points)
+    joints = cached.motion.joints[0].copy()
+    tracked = hands.track_cached_hand(current, cached)
+    assert tracked is not None
+    shown = np.zeros_like(current)
+    hands.preserve_hand(current, shown, tracked)
+    x = 86 + shift
+    np.testing.assert_array_equal(shown[62:69, x - 3:x + 4], current[62:69, x - 3:x + 4])
+    assert not shown[62:69, 83:90].any()
+    np.testing.assert_array_equal(current, original)
+    np.testing.assert_array_equal(cached.motion.joints[0], joints)
+
+
+def test_tip_recovery_rejects_ambiguous_stationary_flat_and_clipped_patches():
+    before = np.full((70, 120), 50, np.uint8)
+    center, predicted = np.float32([25, 35]), np.float32([80, 35])
+    cv2.circle(before, (25, 35), 5, 220, -1)
+    after = np.full_like(before, 50)
+    cv2.circle(after, (80, 35), 5, 220, -1)
+    match = hands._match_tip_cap
+    np.testing.assert_array_equal(match(before, after, center, predicted, 14), predicted)
+    assert match(before, after, predicted, center, 14) is None
+    assert match(before, after, np.float32([12, 35]), predicted, 14) is None
+    assert match(before, np.maximum(before, after), center, predicted, 14) is None
+    # Two equal peaks inside the search window provide no reliable correspondence.
+    after.fill(50)
+    for x in (67, 93):
+        cv2.circle(after, (x, 35), 5, 220, -1)
+    assert match(before, after, center, predicted, 14) is None
+
+
+def test_tip_edge_keeps_geometry_without_two_visible_edges():
+    frame, points = _thumb_frame(0)
+    faint = np.full_like(frame, 140)
+    faint[frame[..., 0] > 130] = 155
+    clipped = np.roll(frame, -83, axis=1)
+    for image, joints in ((faint, points), (clipped, points - [83, 0])):
+        hand = _detect_mask(image, joints)
+        original = hands.hand_mask(joints, image.shape[:2], hands.HandConfig())
+        # The thumb is low contrast or clipped. Other digits may still be visible.
+        y, x = hand.area
+        right = int(joints[4, 0]) + 24 - x.start
+        thumb = np.s_[:88 - y.start, :right]
+        assert original.opacity[thumb].max() == 1
+        np.testing.assert_array_equal(hand.opacity[thumb], original.opacity[thumb])
+
+
+def test_hand_flow_is_bounded_to_original_capture_and_releases_lost_foreground():
+    frame, pts = _thumb_frame(0)
+    cached = _detect_mask(frame, pts)
+    assert hands.track_cached_hand(frame, cached) is cached
+    assert hands.track_cached_hand(frame[:-1], cached) is None
+    assert hands.track_cached_hand(np.full_like(frame, 77), cached) is None
+    featureless = np.full_like(frame, 165)
+    still = _detect_mask(featureless, pts)
+    assert hands.track_cached_hand(featureless, still) is still
+
+
+def test_inconsistent_large_motion_cannot_restore_a_lost_hand(monkeypatch):
+    image, pts = _thumb_frame(0)
+    cached = _detect_mask(image, pts)
+    # Every shift is reversible but too large to represent a tracked hand.
+    def jump(_before, _after, points, _output, **_kwargs):
+        end = points.copy()
+        end[:, 0] = (end[:, 0] + 192) % 384
+        return end, np.ones((len(end), 1), np.uint8), np.zeros((len(end), 1), np.float32)
+
+    monkeypatch.setattr(cv2, "calcOpticalFlowPyrLK", jump)
+    assert hands.track_cached_hand(np.full_like(image, 77), cached) is None
+
+
+def test_close_hands_track_individual_tips_in_opposite_directions():
+    frame, joints = _thumb_frame(0)
+    a, _ = _thumb_frame(-28)
+    b, _ = _thumb_frame(28)
+    before = cv2.resize(np.hstack([frame, frame]), (1536, 560))
+    current = cv2.resize(np.hstack([a, b]), (1536, 560))
+    mask = _detect_mask(before, joints * 2, (joints + [384, 0]) * 2)
+    tracked = hands.track_cached_hand(current, mask)
+    assert tracked is not None and tracked.count == 2
+    out = np.zeros_like(current)
+    hands.preserve_hand(current, out, tracked)
+    for orig, shift in ((86, -28), (470, 28)):
+        tip = (orig + shift) * 2
+        np.testing.assert_array_equal(out[130, tip], current[130, tip])
+        assert not out[130, orig * 2].any()
+
+
+@pytest.mark.parametrize("shift", [-23, 23, None, "lost"])
+def test_cached_thumb_follows_motion_and_releases_previous_lip_pixels(
+    qtbot, tmp_path, monkeypatch, shift,
+):
+    from imageguard.ui.app import build_services
+    from imageguard.ui.widgets import live_demo_dialog as studio
+
+    monkeypatch.setattr(studio.LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _: None)
+    service, *_ = build_services(db_path=tmp_path / "demo.db", artifacts_root=tmp_path / "art")
+    dlg = studio.LiveDemoStudioDialog(service, out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+    before, landmarks = _thumb_frame(0)
+    current = np.full_like(before, 77) if shift == "lost" else _thumb_frame(shift or 0)[0]
+    original = current.copy()
+    detected = _detect_mask(before, landmarks)
+    if shift is None:
+        # Arrival of a late result cannot start the mask's lifetime over.
+        detected = replace(detected, observed_at=time.perf_counter() - 10.0)
+    dlg._live_last_hand = detected
+    dlg._live_last_hand_at = detected.observed_at
+    dlg._live_hands = SimpleNamespace(
+        submit=lambda _: None, latest=lambda: (detected, 1), close=lambda: None,
+    )
+    guard = []
+
+    def compose(*args):
+        guard.append(args[-1])
+        return (np.full_like(current, 125), "", True), {}
+
+    monkeypatch.setattr(dlg, "_compose_live_frame", compose)
+    presented = []
+    monkeypatch.setattr(
+        dlg, "_present_live_frame", lambda _, output, *_args: presented.append(output[0])
+    )
+    det = ((70, 50, 32, 32), 1.0, np.ones((5, 2), np.float32))
+    assert studio._live_hand_blocks_model(detected, det)
+    try:
+        dlg._submit_live_render(object(), current, det, None, False, 2, 0, waiting_message="")
+        qtbot.waitUntil(lambda: len(presented) == 1, timeout=2500)
+        out = presented[0]
+        if shift in (None, "lost"):
+            assert guard == [False]
+            assert (out == 125).all()
+            if shift is None:
+                assert dlg._live_last_hand is None
+            assert not dlg._live_hand_covers_face
+            return
+        np.testing.assert_array_equal(out[65, 86 + shift], original[65, 86 + shift])
+        assert (out[65, 86] == 125).all()
+        np.testing.assert_array_equal(out[65, 160], original[65, 160])
+        np.testing.assert_array_equal(current, original)
+        assert dlg._live_last_hand is detected
+    finally:
+        dlg.close()
 
 
 def test_live_studio_workers_auto_delete_enabled(qtbot):
@@ -171,6 +373,14 @@ def test_live_hands_submit_default_pacing_all_engines(
             )
         assert len(submitted) == 2  # mặc định dò khung 1,3; khung 2 dùng mask cache
         submitted.clear()
+        dlg._live_hand_covers_face = True
+        dlg._live_last_hand_at = time.perf_counter()
+        dlg._submit_live_render(
+            object(), frame, ((0, 0, 8, 8), 1.0, np.ones((5, 2), np.float32)),
+            None, False, 4, 0.0, waiting_message="",
+        )
+        assert len(submitted) == 1  # Che mặt thì dò cả khung chẵn khi bộ dò rảnh.
+        submitted.clear()
         dlg._live_hand_frame = 0
         monkeypatch.setenv("IMAGEGUARD_LIVE_HANDS_EVERY", "1")
         for seq in (4, 145):
@@ -179,6 +389,72 @@ def test_live_hands_submit_default_pacing_all_engines(
                 None, False, seq, 0.0, waiting_message="",
             )
         assert len(submitted) == 2
+    finally:
+        dlg._live_render_job = None
+        dlg.close()
+
+
+@pytest.mark.parametrize("fps", [9.0, 30.0])
+@pytest.mark.parametrize("during_render", [False, True])
+def test_idle_pacing_counts_each_detection_once_and_recovers_thumb(
+    qtbot, tmp_path, monkeypatch, fps, during_render,
+):
+    from imageguard.ui.app import build_services
+    from imageguard.ui.widgets import live_demo_dialog as studio
+
+    monkeypatch.delenv("IMAGEGUARD_LIVE_HANDS_EVERY", raising=False)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_HANDS_MAX_AGE_MS", "250")
+    monkeypatch.setattr(studio.LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _: None)
+    svc, *_ = build_services(db_path=tmp_path / "demo.db", artifacts_root=tmp_path / "art")
+    dlg = studio.LiveDemoStudioDialog(svc)
+    qtbot.addWidget(dlg)
+    dlg._live_fps = fps
+    runner = dlg._live_hands = hands.LiveHands()
+    runner._disabled = False
+    frame, points = _thumb_frame(0)
+    empty = np.full_like(frame, 77)
+    mask = _detect_mask(frame, points)
+    det = ((70, 50, 32, 32), 1.0, np.ones((5, 2), np.float32))
+    jobs, submitted, pending = [], [], []
+    monkeypatch.setattr(dlg._live_render_pool, "start", jobs.append)
+    pool_submit = runner._pool.submit
+
+    def submit(fn, *args):
+        if fn != runner._detect:
+            return pool_submit(fn, *args)
+        submitted.append(dlg._live_hand_frame)
+        future = Future()
+        value = mask if args[0] is frame else None
+        if during_render:
+            pending.append((future, value))
+        else:
+            future.set_result((value, 1.0))
+        return future
+
+    def compose(*args):
+        if pending:
+            future, value = pending.pop()
+            future.set_result((value, 1.0))
+        return (np.full_like(frame, 125), "", True), {}
+
+    monkeypatch.setattr(runner._pool, "submit", submit)
+    monkeypatch.setattr(dlg, "_compose_live_frame", compose)
+    counts, detected = [], []
+    try:
+        for seq in range(1, 46):
+            raw = empty if seq < 43 else frame
+            dlg._submit_live_render(object(), raw, det, None, False, seq, 0, waiting_message="")
+            job = jobs.pop()
+            result = job._task(job._emit_progress, job.cancelled)
+            dlg._live_render_job = None
+            counts.append(dlg._live_hand_idle_frames)
+            if result.decision.get("hand_pixels"):
+                detected.append(seq)
+                np.testing.assert_array_equal(result.output[0][65, 86], frame[65, 86])
+        assert counts[:40] == [i for i in range(1, 21) for _ in range(2)]
+        assert submitted[:21] == list(range(1, 42, 2))
+        assert detected == ([43, 44, 45] if fps == 9 else [45])
+        assert counts[-1] == 0
     finally:
         dlg._live_render_job = None
         dlg.close()

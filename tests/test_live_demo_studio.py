@@ -144,6 +144,30 @@ def test_render_comparison_plate_with_mask() -> None:
     assert plate.shape[1] >= 1000 and plate.shape[0] >= 480
 
 
+def test_generated_portrait_label_and_existing_default_are_preserved(tmp_path):
+    directory = tmp_path / "demo_output" / "sources"
+    directory.mkdir(parents=True)
+    for name in ("web_portrait_01.jpg", "web_portrait_vn_01.png"):
+        (directory / name).touch(exist_ok=False)
+    sources = list_demo_source_faces(tmp_path)
+    assert sources[0][1].name == "web_portrait_01.jpg"
+    assert sources[1] == ("Nam Việt Nam · Ảnh AI (VN 01)", directory / "web_portrait_vn_01.png")
+
+
+def test_new_portrait_pack_has_friendly_order_and_excludes_archived_files(tmp_path):
+    directory = tmp_path / "demo_output" / "sources"
+    archive = directory / "legacy"
+    archive.mkdir(parents=True)
+    (archive / "web_portrait_01.jpg").touch(exist_ok=False)
+    names = ["vn_01", "vn_02", "vn_03", "vn_04", "kr_01", "jp_01"]
+    for name in reversed(names):
+        (directory / f"web_portrait_{name}.png").touch(exist_ok=False)
+    sources = list_demo_source_faces(tmp_path)
+    assert [p.name for _, p in sources] == [f"web_portrait_{name}.png" for name in names]
+    assert all("Ảnh AI" in label for label, _ in sources)
+    assert len({label for label, _ in sources}) == len(names)
+
+
 def test_list_demo_source_faces_and_prepared_swap() -> None:
     donors = list_demo_source_faces()
     assert isinstance(donors, list)
@@ -603,8 +627,16 @@ def test_live_demo_studio_lifecycle_stops_capture_and_requests_model_shutdown(
 ) -> None:
     from threading import Event
 
+    from imageguard.evaluation import live_swap_process
     from imageguard.ui.widgets import live_demo_dialog as live
 
+    priority = []
+
+    def change(expected, target):
+        priority.append((expected, target))
+        return True
+
+    monkeypatch.setattr(live_swap_process, "_change_live_priority", change)
     analysis, _ = services
     monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
     monkeypatch.setattr(LiveDemoStudioDialog, "_det_worker", lambda _self, _gen: None)
@@ -635,6 +667,56 @@ def test_live_demo_studio_lifecycle_stops_capture_and_requests_model_shutdown(
     assert not dlg._live_timer.isActive()
     assert released.is_set()
     assert shutdown == [True]
+    assert priority == [(0x20, 0x8000), (0x8000, 0x20)]
+
+
+@pytest.mark.parametrize("failed", ["LiveCameraReader", "LiveFaceDetector"])
+def test_live_priority_is_not_held_when_a_worker_cannot_start(qtbot, services, monkeypatch, failed):
+    import threading
+
+    from imageguard.evaluation import live_swap_process
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    opened, released, priority = [], [], []
+    start = threading.Thread.start
+
+    class Capture:
+        def isOpened(self):
+            return True
+
+        def read(self):
+            return False, None
+
+        def release(self):
+            released.append(threading.current_thread())
+
+    def open_capture(_index):
+        opened.append(threading.current_thread())
+        return Capture()
+
+    def start_worker(thread):
+        if thread.name == failed:
+            raise RuntimeError("thread unavailable")
+        return start(thread)
+
+    def change(expected, target):
+        priority.append((expected, target))
+        return True
+
+    monkeypatch.setattr(live, "_open_capture", open_capture)
+    monkeypatch.setattr(live_swap_process, "_change_live_priority", change)
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    monkeypatch.setattr(threading.Thread, "start", start_worker)
+    dlg.start_live_preview()
+    qtbot.waitUntil(lambda: dlg._cam_reader_thread is None)
+    assert not dlg._live_running.is_set() and not dlg._live_opening
+    assert not dlg._live_timer.isActive() and dlg._det_thread is None
+    assert dlg.btn_live.isEnabled() and not dlg.lbl_err.isHidden()
+    assert priority == []
+    assert len(opened) == int(failed == "LiveFaceDetector")
+    assert released == opened
 
 
 def test_live_qt_preview_preserves_image_layout_and_owns_pixels(monkeypatch) -> None:
@@ -1066,8 +1148,91 @@ def test_live_preview_bounds_capped_only_under_load(
         dlg._live_apply_ewma_ms = 60.0
         bounds = dlg._live_preview_bounds()
         assert bounds is not None and bounds[0] <= 640 and bounds[1] <= 360
+        # A visible local-only session should not collapse to half resolution.
+        monkeypatch.setattr(dlg, "isVisible", lambda: True)
+        dlg.chk_live_swap.setChecked(True)
+        dlg._live_apply_ewma_ms = 60.0
+        assert dlg._live_preview_bounds() == (1000, 560)
         monkeypatch.setattr(dlg, "isMinimized", lambda: True)
         assert dlg._live_preview_bounds() is None
+    finally:
+        dlg.close()
+
+
+def test_local_preview_keeps_native_pixels_at_fractional_dpi(qtbot, services, monkeypatch):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    captured = []
+    try:
+        dlg.chk_live_swap.setChecked(True)
+        dlg.chk_virtual_cam.setChecked(False)
+        dlg.chk_hud.setChecked(False)
+        monkeypatch.setattr(dlg, "isVisible", lambda: True)
+        monkeypatch.setattr(dlg, "_live_preview_bounds", lambda: (1056, 637))
+        monkeypatch.setattr(dlg.lbl_live, "devicePixelRatioF", lambda: 1.25)
+        monkeypatch.setattr(dlg, "_maybe_kick_next_live_tick", lambda: None)
+        monkeypatch.setattr(dlg, "_start_live_preview_job", lambda r, m: captured.append(m))
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        frame[:, ::2] = (91, 140, 181)
+        dlg._live_render_job = (object(), dlg._live_swap_gen, frame, 0.0)
+        result = live._LiveRenderResult(
+            raw=frame, output=(frame, "", True), decision={"compositor_state": "pasted"},
+            started_at=0.0, swap_ms=1.0,
+        )
+        dlg._on_live_render_done("live-render", result, "")
+        image = dlg._build_live_preview(frame, frame, **captured[0]).image
+        assert (image.width(), image.height()) == (1280, 720)
+        assert image.devicePixelRatio() == 1.25
+        assert image.deviceIndependentSize().width() <= 1056
+        assert image.pixelColor(640, 360).getRgb() == (181, 140, 91, 255)
+        assert image.pixelColor(641, 360).getRgb() == (0, 0, 0, 255)
+    finally:
+        dlg.close()
+
+
+@pytest.mark.parametrize("dpr", [1.0, 1.25])
+def test_virtual_camera_preview_stays_full_size_across_load_thresholds(qtbot, services, monkeypatch, dpr):
+    from PySide6.QtCore import QSignalBlocker
+
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    queued, sent = [], []
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    frame[:, ::2] = (91, 140, 181)
+    try:
+        dlg.chk_live_swap.setChecked(True)
+        dlg.chk_hud.setChecked(False)
+        with QSignalBlocker(dlg.chk_virtual_cam):
+            dlg.chk_virtual_cam.setChecked(True)
+        monkeypatch.setattr(dlg, "isVisible", lambda: True)
+        monkeypatch.setattr(dlg, "isMinimized", lambda: False)
+        monkeypatch.setattr(dlg, "_preview_fit_bounds", lambda *_: (1056, 637))
+        monkeypatch.setattr(dlg.lbl_live, "devicePixelRatioF", lambda: dpr)
+        monkeypatch.setattr(dlg, "_send_virtual_camera", lambda bgr, **kw: sent.append(bgr))
+        monkeypatch.setattr(dlg, "_maybe_kick_next_live_tick", lambda: None)
+        monkeypatch.setattr(dlg, "_start_live_preview_job", lambda result, meta: queued.append(meta))
+        for cost, preview_cost in ((10, 4), (119, 4), (10, 20), (10, 4)):
+            dlg._live_apply_ewma_ms = cost
+            dlg._live_preview_ewma_ms = preview_cost
+            dlg._live_render_job = (object(), dlg._live_swap_gen, frame, 0.0)
+            result = live._LiveRenderResult(
+                raw=frame, output=(frame, "", True), decision={"compositor_state": "pasted"},
+                started_at=0.0, swap_ms=cost,
+            )
+            dlg._on_live_render_done("live-render", result, "")
+        assert len(sent) == len(queued) == 4 and all(bgr is frame for bgr in sent)
+        assert [q["bounds"] for q in queued] == [(1056, 637)] * 4
+        for meta in queued:
+            image = dlg._build_live_preview(frame, frame, **meta).image
+            assert image.devicePixelRatio() == dpr
+            assert (image.width(), image.height()) == ((1280, 720) if dpr == 1.25 else (1056, 594))
+            assert 1024 <= image.deviceIndependentSize().width() <= 1056
     finally:
         dlg.close()
 
@@ -1075,6 +1240,8 @@ def test_live_preview_bounds_capped_only_under_load(
 def test_live_hold_frozen_sends_actual_frame_without_waiting(
     qtbot, services, monkeypatch,
 ) -> None:
+    import time
+
     from imageguard.ui.widgets import live_demo_dialog as live
 
     monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
@@ -1099,6 +1266,10 @@ def test_live_hold_frozen_sends_actual_frame_without_waiting(
         monkeypatch.setattr(dlg, "_vcam", FakePublisher())
         dlg._live_swap_ready = False
         frame = np.full((32, 48, 3), 177, np.uint8)
+        dlg._last_pasted_frame = frame
+        dlg._last_pasted_at = time.perf_counter()
+        dlg._last_pasted_gen = dlg._live_swap_gen
+        dlg._live_comp_texture = (dlg._live_swap_gen, 1, dlg._last_pasted_at)
         dlg._send_virtual_camera(frame, allow_frozen=True)
         assert submitted[-1][0] is frame and submitted[-1][1] is False
         dlg._send_virtual_camera(frame)
@@ -1628,6 +1799,39 @@ def test_preview_done_after_error_is_discarded(qtbot, services, monkeypatch):
     finally:
         release.set()
         dlg.close()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
+def test_studio_worker_releases_completed_frame_even_if_pool_keeps_wrapper(qtbot, outcome):
+    import gc
+    import weakref
+
+    from imageguard.ui.widgets.live_demo_dialog import _StudioWorker
+
+    completed = []
+
+    def make_worker():
+        frame = np.zeros((32, 40, 3), np.uint8)
+
+        def render(_progress, _cancel):
+            if outcome == "failure":
+                raise ValueError("invalid frame")
+            return frame.shape
+
+        return weakref.ref(frame), _StudioWorker("live-render", render)
+
+    ref, worker = make_worker()
+    worker.signals.completed.connect(lambda *args: completed.append(args))
+    if outcome == "cancelled":
+        worker.cancelled.set()
+    assert ref() is not None
+    worker.run()
+    gc.collect()
+    assert ref() is None
+    (op, value, error), = completed
+    assert op == "live-render"
+    assert value == ((32, 40, 3) if outcome == "success" else None)
+    assert bool(error) == (outcome == "failure")
 
 
 def test_reset_keeps_preview_worker_reference_until_completion(
@@ -2901,6 +3105,50 @@ def test_live_camera_frame_signal_ticks_immediately_only_when_idle(
         dlg.close()
 
 
+def test_guard_hold_previews_same_paste_without_new_landmarks(qtbot, services, monkeypatch):
+    import time
+
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    sent, previews = [], []
+    raw = np.full((32, 40, 3), 12, np.uint8)
+    pasted = np.full_like(raw, 177)
+    dlg._live_face = ((2, 2, 28, 28), np.ones((5, 2)))
+    dlg._last_pasted_frame = pasted
+    dlg._last_pasted_gen = dlg._live_swap_gen
+    dlg._last_pasted_at = time.perf_counter()
+    dlg._live_comp_texture = (dlg._live_swap_gen, 2, dlg._last_pasted_at)
+    dlg._live_render_job = (object(), dlg._live_swap_gen, raw, 0.0)
+    monkeypatch.setattr(dlg, "_maybe_kick_next_live_tick", lambda: None)
+    monkeypatch.setattr(dlg, "_live_preview_throttled", lambda: False)
+    monkeypatch.setattr(dlg, "_send_virtual_camera", lambda img, **kw: sent.append(img))
+    monkeypatch.setattr(dlg, "_start_live_preview_job", lambda r, m: previews.append((r, m)))
+    try:
+        result = live._LiveRenderResult(
+            raw, (raw, "", False), {"compositor_state": "held", "reason": "stale_profile"}, 0.0, 1.0,
+        )
+        dlg._on_live_render_done("live-render", result, "")
+        shown, meta = previews[0]
+        assert sent[0] is pasted and shown.output[0] is pasted
+        assert shown.raw is raw and not shown.output[2] and meta["face"] is None
+        assert dlg._last_pasted_at == dlg._live_comp_texture[2]
+        from types import SimpleNamespace
+
+        presented = []
+        dlg._last_pasted_at -= 1
+        dlg._live_preview_job = (
+            SimpleNamespace(cancelled=SimpleNamespace(is_set=lambda: False)), dlg._live_swap_gen, 88,
+        )
+        monkeypatch.setattr(dlg, "_present_live_frame", lambda *args: presented.append(args))
+        dlg._on_live_preview_done("live-preview:88", (dlg._live_swap_gen, shown, live._LivePreview(None)), "")
+        assert not presented
+    finally:
+        dlg.close()
+
+
 def test_live_render_done_kicks_next_render_before_preview_job(
     qtbot, services, monkeypatch,
 ) -> None:
@@ -3720,6 +3968,70 @@ def test_shutdown_closes_unused_prewarmed_mesh_tracker(
     assert dlg._mesh_prewarmed_video is None
 
 
+def test_capture_clock_pairs_camera_and_mesh_for_delayed_v1_inference(
+    qtbot, services, tmp_path, monkeypatch,
+):
+    from threading import Thread
+
+    from imageguard.forensics.ml import face_detect
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v1")
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    frame = np.zeros((240, 320, 3), np.uint8)
+    det = ((60, 40, 125, 150), 0.98, np.full((5, 2), 115, np.float32))
+    mesh = np.zeros((478, 2), np.float32)
+    observed = []
+    calls = []
+
+    class Tracker:
+        depth = np.ones(478, np.float32)
+        view_direction = (0.0, 0.0, 1.0)
+
+        def detect(self, image, *, foreground, timestamp_ms=None):
+            observed.append(timestamp_ms)
+            return det, mesh
+
+        def close(self):
+            pass
+
+    class Swapper:
+        def swap(self, image, **kwargs):
+            calls.append((image, kwargs))
+            return image, {"landmarks": det[2]}
+
+    donor = tmp_path / "source.png"
+    donor.touch(exist_ok=False)
+    monkeypatch.setattr(face_detect, "detect_faces_details", lambda *_: [det])
+    monkeypatch.setattr(dlg, "_get_realtime_swapper", lambda *_a, **_k: Swapper())
+    dlg._live_running.set()
+    dlg._live_mesh_requested = True
+    dlg._live_effective_engine = "neural"
+    dlg._mesh_prewarmed_video = Tracker()
+    dlg._cam_latest_frame, dlg._cam_frame_seq, dlg._cam_latest_at = frame, 3, 7.231
+    worker = Thread(target=dlg._det_worker, args=(dlg._live_open_gen,), daemon=True)
+    worker.start()
+    try:
+        qtbot.waitUntil(lambda: dlg._det_latest is not None)
+        assert observed == [7231]
+        # A newer camera frame has arrived, but its mesh isn't ready yet.
+        with dlg._cam_frame_lock:
+            dlg._cam_latest_at = 7.299
+        dlg._schedule_live_neural_swap(donor)
+        qtbot.waitUntil(lambda: not dlg._live_neural_busy)
+        assert len(calls) == 1 and calls[0][0] is frame
+        assert calls[0][1]["mesh_landmarks"] is mesh
+        assert calls[0][1]["captured_at"] == 7.231
+    finally:
+        dlg._live_running.clear()
+        with dlg._cam_frame_lock:
+            dlg._cam_frame_cond.notify_all()
+        worker.join(timeout=2.0)
+        dlg.close()
+
+
 def test_det_worker_keeps_yunet_anchors_when_mesh_present(
     qtbot, services, monkeypatch,
 ) -> None:
@@ -3771,6 +4083,184 @@ def test_det_worker_keeps_yunet_anchors_when_mesh_present(
         assert det is yunet_det
         np.testing.assert_allclose(det[2], yunet_pts)
         assert dlg._live_mesh_latest is not None
+        assert dlg._live_mesh_latest[2] is mesh
+    finally:
+        dlg._live_running.clear()
+        with dlg._cam_frame_lock:
+            dlg._cam_frame_cond.notify_all()
+        worker.join(timeout=2.0)
+        dlg.close()
+
+
+@pytest.mark.parametrize("has_dense_pose", [True, False])
+def test_det_worker_uses_optional_onnx_pose_with_dense_mesh(
+    qtbot, services, monkeypatch, has_dense_pose,
+) -> None:
+    from threading import Thread
+
+    from imageguard.evaluation import face_3dmm
+    from imageguard.evaluation.face_mesh import mesh_anchors
+    from imageguard.evaluation.insight_tracker import anchors68
+    from imageguard.forensics.ml import face_detect
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v2")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_ONNX_TRACKER", "1")
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    yunet_pts = np.float32([[60, 50], [140, 50], [100, 80], [75, 105], [125, 105]])
+    yunet_box = (50, 30, 100, 90)
+    yunet_det = (yunet_box, 0.95, yunet_pts)
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[[33, 133, 362, 263]] = ((61, 50), (79, 50), (121, 50), (139, 50))
+    mesh[[1, 61, 291]] = ((101, 77), (78, 104), (122, 104))
+    mesh_anchor_pts = mesh_anchors(mesh).astype(np.float32)
+    frame = np.full((120, 200, 3), 90, np.uint8)
+    captured: dict = {"called": 0}
+
+    class FakeTracker:
+        depth = np.zeros(478, np.float32)
+        view_direction = (0.0, 0.0, 1.0)
+        observation_3d = face_3dmm.FaceObservation3D.from_pose(
+            np.eye(3), np.array([0.0, 0.0, -55.0]),
+            landmarks_2d=mesh, source="mediapipe_face_mesh",
+        ) if has_dense_pose else None
+
+        def detect(self, frame, *, foreground=None):
+            return ((yunet_box, 1.0, mesh_anchor_pts.copy()), mesh)
+
+        def close(self):
+            pass
+
+    pts68 = np.zeros((68, 2), np.float32)
+    pts68[[36, 39, 42, 45]] = ((61, 50), (79, 50), (121, 50), (139, 50))
+    pts68[[30, 33, 48, 54]] = ((100, 75), (100, 85), (78, 105), (122, 105))
+    obs = face_3dmm.FaceObservation3D(
+        rotation=np.eye(3), translation=np.array([0.0, 0.0, -55.0]),
+        anchors=np.tile(np.array([0.0, 0.0, -55.0]), (5, 1)),
+        source="insightface_68", landmarks_2d=pts68, detected_box=yunet_box,
+    )
+    expected_anchors = anchors68(pts68)
+    assert not np.array_equal(mesh_anchor_pts, expected_anchors)
+
+    class FakeModels:
+        def __init__(self) -> None:
+            self.sessions = {"scrfd": object(), "1k3d68": object(), "2d106det": object()}
+
+        def close(self):
+            captured["models_closed"] = True
+
+    class FakeModelsClass:
+        @staticmethod
+        def discover(*_a, **_k):
+            return FakeModels()
+
+    class FakeOnnxTracker:
+        def __init__(self, **kwargs) -> None:
+            captured["init"] = kwargs
+
+        def detect_observation(self, frame, *, foreground=None):
+            captured["called"] += 1
+            captured["foreground"] = foreground
+            return obs
+
+        def close(self):
+            captured["closed"] = True
+
+    monkeypatch.setattr(face_3dmm, "Onnx3DModels", FakeModelsClass)
+    monkeypatch.setattr(face_3dmm, "Unified3DTracker", FakeOnnxTracker)
+    monkeypatch.setattr(
+        face_detect, "detect_faces_details", lambda frame, _max_side: [yunet_det]
+    )
+    dlg._live_running.set()
+    dlg._live_mesh_requested = True
+    dlg._mesh_prewarmed_video = FakeTracker()
+    with dlg._cam_frame_lock:
+        dlg._cam_latest_frame, dlg._cam_frame_seq = frame, 1
+        dlg._cam_frame_cond.notify_all()
+    worker = Thread(target=dlg._det_worker, args=(dlg._live_open_gen,), daemon=True)
+    worker.start()
+    try:
+        qtbot.waitUntil(lambda: dlg._det_latest is not None and dlg._det_latest[0] == 1)
+        det = dlg._det_latest[2]
+        assert det[0] == yunet_box and det[1] == pytest.approx(0.95)
+        if has_dense_pose:
+            np.testing.assert_allclose(det[2], expected_anchors)
+            assert dlg._live_metric_pose is not None
+        else:
+            np.testing.assert_allclose(det[2], yunet_pts)
+            assert dlg._live_metric_pose is None
+        assert dlg._live_mesh_latest is not None and dlg._live_mesh_latest[2] is mesh
+        stats = dlg._det_worker_stats
+        assert stats["pose_source"] == ("onnx_hybrid" if has_dense_pose else "yunet")
+        assert stats["onnx_pose"] is True
+        assert captured["init"]["use_insightface"] is True
+        assert captured["init"]["allow_mediapipe_fallback"] is False
+        assert captured["called"] >= 1
+    finally:
+        dlg._live_running.clear()
+        with dlg._cam_frame_lock:
+            dlg._cam_frame_cond.notify_all()
+        worker.join(timeout=2.0)
+        assert captured.get("closed") is True
+        dlg.close()
+
+
+def test_mesh_status_reason_tracks_each_capture_and_recovers(qtbot, services, monkeypatch):
+    from threading import Thread
+
+    from imageguard.forensics.ml import face_detect
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_YUNET_EVERY", "1")
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    det = ((60, 40, 120, 150), 0.94, np.full((5, 2), 110, np.float32))
+    mesh = np.zeros((478, 2), np.float32)
+
+    class Tracker:
+        depth = np.ones(478, np.float32)
+        view_direction = (0.0, 0.0, 1.0)
+
+        def detect(self, frame, **_kwargs):
+            seq = frame[0, 0, 0]
+            if seq == 4:
+                return None
+            if seq == 5:
+                return ((235, 20, 50, 60), det[1], det[2]), mesh
+            if seq == 6:
+                raise RuntimeError("transient")
+            return det, mesh
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(face_detect, "detect_faces_details", lambda image, *_: [] if image[0, 0, 0] == 3 else [det])
+    dlg._live_running.set()
+    worker = Thread(target=dlg._det_worker, args=(dlg._live_open_gen,), daemon=True)
+    worker.start()
+    try:
+        statuses = ("off", "warming", "no_face", "no_mesh", "box_mismatch", "error", "matched")
+        for seq, status in enumerate(statuses, 1):
+            dlg._live_mesh_requested = seq != 1
+            if seq == 3:
+                with dlg._mesh_prewarm_lock:
+                    dlg._mesh_prewarmed_video = Tracker()
+            with dlg._cam_frame_lock:
+                dlg._cam_latest_frame = np.full((240, 320, 3), seq, np.uint8)
+                dlg._cam_frame_seq = seq
+                dlg._cam_frame_cond.notify_all()
+            qtbot.waitUntil(lambda i=seq: dlg._det_latest is not None and dlg._det_latest[0] == i)
+            assert dlg._det_worker_stats["mesh_status"] == status
+            assert (dlg._live_mesh_latest is not None) == (status == "matched")
+        # A previous camera can finish after this one at the same sequence.
+        current = dlg._det_worker_stats
+        gen = dlg._live_open_gen
+        dlg._publish_live_detection(
+            gen - 1, seq, dlg._cam_latest_frame, None, None, worker_stats={"mesh_status": "error"},
+        )
+        assert dlg._det_worker_stats is current and current["generation"] == gen
         assert dlg._live_mesh_latest[2] is mesh
     finally:
         dlg._live_running.clear()
@@ -4192,3 +4682,35 @@ def test_live_engine_ignores_scroll(qtbot, services, monkeypatch):
     combo.setCurrentIndex(combo.findData("poisson"))
     assert dlg._requested_engine() == "poisson"
     dlg.close()
+
+
+def test_live_pipeline_selector_switches_v1_v2_and_telemetry(qtbot, services, monkeypatch) -> None:
+    import os
+
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    monkeypatch.delenv("IMAGEGUARD_LIVE_3D_PIPELINE", raising=False)
+    monkeypatch.setattr(live, "load_live_pipeline_preference", lambda default="v1": default)
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    try:
+        assert hasattr(dlg, "cmb_live_pipeline")
+        assert "IMAGEGUARD_LIVE_3D_PIPELINE" not in os.environ
+        assert dlg.cmb_live_pipeline.currentData() == "v1"
+
+        retired = []
+        monkeypatch.setattr(dlg, "_retire_live_model", lambda: retired.append(True))
+        monkeypatch.setattr(dlg, "_sync_idle_model", lambda: None)
+
+        dlg.cmb_live_pipeline.setCurrentIndex(dlg.cmb_live_pipeline.findData("v2"))
+        assert os.environ["IMAGEGUARD_LIVE_3D_PIPELINE"] == "v2"
+        assert retired
+        assert dlg._live_comp is None
+
+        dlg.cmb_live_pipeline.setCurrentIndex(dlg.cmb_live_pipeline.findData("v1"))
+        assert os.environ["IMAGEGUARD_LIVE_3D_PIPELINE"] == "v1"
+        assert len(retired) >= 2
+    finally:
+        os.environ.pop("IMAGEGUARD_LIVE_3D_PIPELINE", None)
+        dlg.close()

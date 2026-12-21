@@ -240,6 +240,37 @@ def test_five_point_crop_veto_keeps_measured_angle_and_occlusion() -> None:
     assert yaw == pytest.approx(-35, abs=0.01) and occ == 1.0
 
 
+@pytest.mark.parametrize("yaw", [-65, -35, 35, 65])
+@pytest.mark.parametrize(("pitch", "roll"), [(-12, 25), (12, -25)])
+def test_five_point_fallback_recovers_projected_pose(monkeypatch, yaw, pitch, roll):
+    points = _project_five_points(yaw, pitch, roll)
+    monkeypatch.setattr(cv2, "solvePnP", lambda *a, **kw: (False, None, None))
+    ok, measured, _, reason = frame_gate(points, _FRONTAL_BBOX)
+    assert measured == pytest.approx(yaw, abs=0.02)
+    if abs(yaw) > GATE_YAW_DEG:
+        assert not ok and reason == "yaw"
+
+
+@pytest.mark.parametrize("failure", ["empty", "error", "behind", "nonfinite"])
+def test_five_point_missing_pose_must_not_accept_a_guessed_angle(monkeypatch, failure):
+    def backup(*args, **kwargs):
+        if failure == "error":
+            raise cv2.error("no result")
+        if failure == "empty":
+            return 0, (), (), None
+        return 1, (np.zeros((3, 1)),), (np.zeros((3, 1)),), None
+
+    monkeypatch.setattr(cv2, "solvePnP", lambda *a, **kw: (False, None, None))
+    monkeypatch.setattr(cv2, "solvePnPGeneric", backup)
+    depth = np.nan if failure == "nonfinite" else -300.0
+    monkeypatch.setattr(cv2, "solvePnPRefineLM", lambda *a, **kw: (
+        np.zeros((3, 1)), np.array([[0.0], [0.0], [depth]]),
+    ))
+    assert frame_gate(_FRONTAL_PTS, _FRONTAL_BBOX) == (False, 0.0, 0.0, "degenerate")
+    # A valid current metric pose is independent of either five-point solver.
+    assert frame_gate(_FRONTAL_PTS, _FRONTAL_BBOX, metric_yaw_deg=-34) == (True, -34.0, 0.0, "no_mask")
+
+
 def test_five_point_fallback_tracks_eye_axis(monkeypatch: pytest.MonkeyPatch) -> None:
     def unavailable(*args: object, **kwargs: object) -> None:
         raise cv2.error("unavailable")

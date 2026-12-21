@@ -28,6 +28,8 @@ sys.path.insert(0, str(REPO / "src"))
 
 DEFAULT_TARGET = REPO / "data/demo_samples/demo_live_orig_364d33d2.png"
 DEFAULT_DONOR = REPO / "data/demo_output/sources/web_portrait_01.jpg"
+if not DEFAULT_DONOR.is_file():
+    DEFAULT_DONOR = DEFAULT_DONOR.parent / "legacy" / DEFAULT_DONOR.name
 
 
 def _imread(p: Path) -> np.ndarray:

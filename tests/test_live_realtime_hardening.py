@@ -75,6 +75,23 @@ def test_cuda_dll_dirs_discovers_nvidia_wheel_bins(
     assert str(cudnn_bin) in dirs
 
 
+def test_runtime_picker_recognizes_trt_wheel_without_path_override(monkeypatch, tmp_path):
+    root = tmp_path / "packages"
+    folder = root / "tensorrt_libs" / "bin"
+    folder.mkdir(parents=True)
+    name = "nvinfer_10.dll" if sys.platform == "win32" else "libnvinfer.so.10"
+    with (folder / name).open("xb") as file:
+        file.write(b"synthetic runtime marker")
+    fake = types.SimpleNamespace(get_available_providers=lambda: ["TensorrtExecutionProvider"])
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    monkeypatch.setattr(sysconfig, "get_paths", lambda: {"purelib": str(root)})
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "empty-prefix"))
+    monkeypatch.delenv("IMAGEGUARD_CUDA_DLL_DIRS", raising=False)
+    monkeypatch.setenv("PATH", "")
+    assert ns.tensorrt_runtime_available()
+    assert str(folder) in ns._cuda_dll_dirs()
+
+
 def test_make_session_attaches_cuda_heuristic_option(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -84,6 +101,9 @@ def test_make_session_attaches_cuda_heuristic_option(
         def __init__(self, path, sess_options=None, providers=None):
             captured["path"] = path
             captured["providers"] = providers
+
+        def disable_fallback(self):
+            captured["strict"] = True
 
         def get_providers(self):
             return ["CUDAExecutionProvider", "CPUExecutionProvider"]
@@ -107,10 +127,154 @@ def test_make_session_attaches_cuda_heuristic_option(
     assert ns._session_providers()[0] == "CUDAExecutionProvider"
 
     ns._make_session("dummy.onnx")
+    assert captured.get("strict") is True
     provs = captured["providers"]
     assert isinstance(provs, list)
     assert provs[0] == ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"})
     assert provs[1] == "CPUExecutionProvider"
+
+
+def test_hyper_graph_is_scoped_to_explicit_live_cuda(monkeypatch):
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    monkeypatch.delenv("IMAGEGUARD_ORT_IO_BINDING", raising=False)
+    monkeypatch.delenv("IMAGEGUARD_LIVE_CUDA_GRAPH", raising=False)
+    assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
+    with ns.live_model_worker():
+        assert ns._use_hyper_graph(ns.HYPER_1C_PATH)
+        assert not ns._use_hyper_graph(ns.HYPER_PATH)
+        for mode in ("tensorrt", "auto", "cpu"):
+            monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", mode)
+            assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
+        monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+        monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "off")
+        assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
+        monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+        monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "0")
+        assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
+    monkeypatch.delenv("IMAGEGUARD_LIVE_CUDA_GRAPH")
+    assert not ns._use_hyper_graph(ns.HYPER_1C_PATH)
+
+
+@pytest.mark.parametrize("failure", ["init", "capture", "replay", "owner", "cpu"])
+def test_live_hyper_graph_uses_fresh_cuda_session_after_failure(monkeypatch, failure):
+    import threading
+
+    from imageguard.forensics.ml import ort_runtime
+
+    monkeypatch.setattr(ns, "_hyper_session_obj", None)
+    monkeypatch.setattr(ns, "hyperswap_path", lambda: ns.HYPER_1C_PATH)
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+    sessions, calls = [], []
+
+    def make(path, *, cuda_graph=False):
+        assert path == ns.HYPER_1C_PATH
+        sessions.append(cuda_graph)
+        if cuda_graph and failure == "init":
+            raise RuntimeError("capture unavailable")
+        provider = "CPUExecutionProvider" if not cuda_graph and failure == "cpu" else "CUDAExecutionProvider"
+        return types.SimpleNamespace(
+            graph=cuda_graph,
+            get_providers=lambda: [provider],
+            get_provider_options=lambda: {provider: {"enable_cuda_graph": "1"}},
+            run=lambda *_: pytest.fail("must use a runner"),
+        )
+
+    class Runner:
+        def __init__(self, session, *, fixed_graph=False):
+            self.graph = session.graph
+            assert self.graph == fixed_graph
+
+        def run(self, feed, outputs):
+            calls.append(self.graph)
+            if self.graph and (failure in {"capture", "cpu"} or failure == "replay" and len(calls) == 2):
+                raise RuntimeError("GPU failure")
+            return [feed["source"].copy()]
+
+    monkeypatch.setattr(ns, "_make_session", make)
+    monkeypatch.setattr(ort_runtime, "OrtGpuIoRunner", Runner)
+    with ns.live_model_worker():
+        session = ns._hyper_session()
+        assert ns.live_graph_active() == (failure != "init")
+        if failure == "init":
+            assert not session.graph and sessions == [True, False]
+            return
+        if failure == "owner":
+            monkeypatch.setattr(session, "_owner", threading.Thread())
+        if failure == "cpu":
+            with pytest.raises(RuntimeError, match="requires CUDA"):
+                ns._session_run(session, {"source": np.zeros(2)})
+            assert calls == [True]
+            return
+        for index in range(3):
+            latent = np.array([index], dtype=np.float32)
+            np.testing.assert_array_equal(ns._session_run(session, {"source": latent})[0], latent)
+        assert sessions == [True, False] and not ns.live_graph_active()
+        assert calls == {
+            "owner": [False, False, False],
+            "capture": [True, False, False, False],
+            "replay": [True, True, False, False],
+        }[failure]
+
+
+def test_graph_failure_then_binding_and_ep_failure_never_retries_cpu(monkeypatch):
+    sessions = []
+    cpu_retries = []
+
+    class Session:
+        def __init__(self, path, sess_options, providers):
+            self.auto_retry = True
+            self.options = providers[0][1]
+            sessions.append(self)
+
+        def get_providers(self):
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        def get_provider_options(self):
+            return {"CUDAExecutionProvider": self.options}
+
+        def disable_fallback(self):
+            self.auto_retry = False
+
+        def io_binding(self):
+            raise RuntimeError("device buffers unavailable")
+
+        def run_with_iobinding(self, binding):
+            pytest.fail("binding unavailable")
+
+        def run(self, names, feed):
+            assert not self.options.get("enable_cuda_graph")
+            if self.auto_retry:
+                cpu_retries.append(feed)
+                return []
+            raise RuntimeError("EPFail")
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.SimpleNamespace(InferenceSession=Session))
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    monkeypatch.setattr(ns, "_ort_options", lambda *_: None)
+    monkeypatch.setattr(ns, "_session_providers", lambda *_: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    graph = ns._LiveHyperGraph(ns.HYPER_1C_PATH)
+    with pytest.raises(RuntimeError, match="EPFail"):
+        graph.run({"source": np.ones(2, np.float32)}, None)
+    assert len(sessions) == 2 and not cpu_retries
+    assert all(not session.auto_retry for session in sessions)
+
+
+def test_live_graph_primed_on_the_worker_thread(monkeypatch):
+    import threading
+
+    from imageguard.evaluation import live_swap_process
+
+    calls = []
+    monkeypatch.setattr(ns, "live_graph_active", lambda: True)
+    monkeypatch.setattr(ns, "active_session_providers", lambda: {"hyperswap": ["CUDAExecutionProvider"]})
+    monkeypatch.setattr(live_swap_process, "_prime_hyper_kernel", lambda: calls.append(threading.current_thread()))
+    monkeypatch.setenv("IMAGEGUARD_LIVE_KERNEL_PREFETCH", "1")
+    models = _LiveModels()
+    assert models._start_kernel_prefetch() is None
+    assert models._start_kernel_prefetch() is None
+    assert calls == [threading.current_thread()]
 
 
 def test_compact_frame_roi_matches_full_frame_swap_pixels() -> None:
@@ -207,6 +371,64 @@ def test_compositor_set_pose_gate_toggles_live() -> None:
     assert state_off_again == "pasted"
 
 
+@pytest.mark.parametrize("available_on_open", [False, True])
+def test_missing_trt_cannot_interrupt_cuda_preview(monkeypatch, tmp_path, available_on_open):
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    from imageguard.core.config import load_thresholds
+    from imageguard.services.analysis_service import AnalysisService
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    QApplication.instance() or QApplication([])
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    monkeypatch.setattr(ns, "tensorrt_runtime_available", lambda: available_on_open)
+    dlg = LiveDemoStudioDialog(AnalysisService(cfg=load_thresholds()), out_dir=tmp_path)
+    try:
+        picker = dlg.cmb_swap_provider
+        idx = picker.findData("tensorrt")
+        assert picker.model().item(idx).isEnabled() == available_on_open
+        worker = dlg._live_model_process
+        generation = dlg._live_swap_gen
+        monkeypatch.setattr(ns, "tensorrt_runtime_available", lambda: False)
+        # A restored index can select even a disabled Qt row programmatically.
+        picker.setCurrentIndex(idx)
+        assert picker.currentData() == "cuda"
+        assert not picker.model().item(idx).isEnabled()
+        assert os.environ["IMAGEGUARD_SWAP_PROVIDER"] == "cuda"
+        assert dlg._live_model_process is worker
+        assert dlg._live_swap_gen == generation
+    finally:
+        dlg.close()
+
+
+def test_trt_progress_shows_elapsed_until_real_provider_ready(monkeypatch, tmp_path):
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    from imageguard.core.config import load_thresholds
+    from imageguard.services.analysis_service import AnalysisService
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    QApplication.instance() or QApplication([])
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "tensorrt")
+    monkeypatch.setattr(ns, "tensorrt_runtime_available", lambda: True)
+    dlg = LiveDemoStudioDialog(AnalysisService(cfg=load_thresholds()), out_dir=tmp_path)
+    try:
+        status = {"state": "warming", "stage": "trt_compile", "elapsed_ms": 52300}
+        monkeypatch.setattr(dlg._live_model_process, "warm_status", lambda: status)
+        dlg._refresh_ep_pill_from_cache()
+        label = dlg.lbl_rt_ep.text()
+        assert "TensorRT" in label and "52 s" in label
+        assert dlg._trt_progress_timer.isActive()
+        status.update(state="ready", stage="ready", providers={"hyperswap": ["TensorrtExecutionProvider"]})
+        dlg._refresh_ep_pill_from_cache()
+        assert not dlg._trt_progress_timer.isActive()
+        assert "TensorRT" in dlg.lbl_rt_ep.text() and "52 s" not in dlg.lbl_rt_ep.text()
+    finally:
+        dlg.close()
+
+
 def test_dialog_cpu_red_banner_not_suppressed_by_telemetry_warn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -286,6 +508,29 @@ def test_dialog_cpu_red_banner_not_suppressed_by_telemetry_warn(
         assert "#fef3c7" in dlg.lbl_warning.styleSheet()
     finally:
         dlg.close()
+
+
+def test_large_portrait_refines_split_face_only_when_both_eyes_agree(monkeypatch):
+    img = np.zeros((1254, 1254, 3), np.uint8)
+    eyes = np.array([[500, 544], [760, 540], [630, 718], [515, 813], [745, 813]], np.float32)
+    partial = ((326, 193, 577, 576), 0.65, eyes)
+    full = ((332, 248, 547, 776), 0.94, eyes + 8)
+    monkeypatch.setattr(ns, "detect_primary_face_details", lambda _: partial)
+    reduced = [full]
+
+    def detect(src, detect_max_side):
+        assert src is img and detect_max_side == 640
+        return reduced
+
+    monkeypatch.setattr(ns, "detect_faces_details", detect)
+    assert ns._detect_donor_face(img) is full
+    reduced.append(partial)
+    assert ns._detect_donor_face(img) is partial
+    reduced[:] = [(full[0], full[1], eyes + 200)]
+    assert ns._detect_donor_face(img) is partial
+    reduced[:] = [(full[0], 0.63, eyes)]
+    assert ns._detect_donor_face(img) is partial
+    assert ns._detect_donor_face(img[:512, :512]) is partial
 
 
 def test_donor_embedding_disk_cache_roundtrip_and_invalidation(

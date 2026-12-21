@@ -54,6 +54,46 @@ def save_preferred_camera(index: int) -> None:
         logging.getLogger(__name__).debug("save_preferred_camera skipped", exc_info=True)
 
 
+def load_swap_eyes_preference() -> bool:
+    """Keep webcam eyes for a new profile until the user chooses otherwise."""
+    try:
+        return int(_settings().value("live/swap_eyes", 0)) == 1
+    except (ValueError, TypeError, RuntimeError, OSError):
+        return False
+
+
+def save_swap_eyes_preference(checked: bool) -> None:
+    """Remember the user's lens choice independently of the camera and output."""
+    try:
+        _settings().setValue("live/swap_eyes", int(checked))
+    except (RuntimeError, OSError):
+        import logging
+
+        logging.getLogger(__name__).debug("save_swap_eyes_preference skipped", exc_info=True)
+
+
+def load_live_pipeline_preference(default: str = "v1") -> str:
+    """Load the saved live 3D pipeline choice (``'v1'`` or ``'v2'``)."""
+    try:
+        val = str(_settings().value("live/pipeline_3d", default) or default).strip().lower()
+        return val if val in ("v1", "v2") else default
+    except (ValueError, TypeError, RuntimeError, OSError):
+        return default
+
+
+def save_live_pipeline_preference(mode: str) -> None:
+    """Persist the user's live 3D pipeline choice (``'v1'`` or ``'v2'``)."""
+    val = str(mode or "").strip().lower()
+    if val not in ("v1", "v2"):
+        return
+    try:
+        _settings().setValue("live/pipeline_3d", val)
+    except (RuntimeError, OSError):
+        import logging
+
+        logging.getLogger(__name__).debug("save_live_pipeline_preference skipped", exc_info=True)
+
+
 def resolve_camera_index(preferred: int, available: list[int]) -> tuple[int, bool]:
     """Chọn camera: ưu tiên ``preferred`` nếu còn trong ``available``.
 
@@ -86,8 +126,8 @@ def _hud_font(size: int = 14) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 @lru_cache(maxsize=24)
 def _hud_text_overlay(
     status_line: str, warning_line: str, width: int, height: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Render HUD text once per unique string; reuse RGBA as alpha+BGR arrays."""
+) -> tuple[tuple[slice, slice], np.ndarray, np.ndarray] | None:
+    """Cache only the text bounds and its premultiplied BGR weights."""
     rgba = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(rgba)
     font = _hud_font(14)
@@ -98,10 +138,21 @@ def _hud_text_overlay(
         lines.append((warning_line.strip(), (253, 224, 71, 255)))
     for idx, (text, color) in enumerate(lines):
         draw.text((10, 6 + idx * 22), text, fill=color, font=font)
-    arr = np.asarray(rgba, dtype=np.uint8)
+    box = rgba.getbbox()
+    if box is None:
+        return None
+    x0, y0, x1, y1 = box
+    arr = np.asarray(rgba.crop(box), dtype=np.uint8)
     alpha = arr[..., 3:4].astype(np.float32) * (1.0 / 255.0)
     color_bgr = arr[..., 2::-1].astype(np.float32)
-    return alpha, color_bgr
+    return np.s_[y0:y1, x0:x1], cv2.merge((1.0 - alpha,) * 3), color_bgr * alpha
+
+
+@lru_cache(maxsize=4)
+def _hud_tint(width: int, height: int, dtype: np.dtype) -> np.ndarray:
+    tint = np.full((height, width, 3), (15, 23, 42), dtype=dtype)
+    tint.setflags(write=False)
+    return tint
 
 
 def draw_live_hud(
@@ -144,12 +195,28 @@ def draw_live_hud(
     if bar_h <= 0 or w <= 0:
         return canvas
     bar = canvas[:bar_h]
-    tint = np.empty_like(bar)
-    tint[:] = (15, 23, 42)
+    tint = _hud_tint(w, bar_h, bar.dtype)
     cv2.addWeighted(tint, 0.62, bar, 0.38, 0.0, dst=bar)
-    alpha, color_bgr = _hud_text_overlay(
+    overlay = _hud_text_overlay(
         status_line.strip(), warning_line.strip(), w, bar_h,
     )
-    blended = bar.astype(np.float32) * (1.0 - alpha) + color_bgr * alpha
-    bar[:] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
+    # Camera frames are bytes, so the tinted pixels outside the text box
+    # are already final. Preserve whole-strip rounding for other dtypes.
+    if bar.dtype == np.uint8:
+        if overlay is None:
+            return canvas
+        region, gain, text = overlay
+        bar = bar[region]
+        blended = bar.astype(np.float32)
+        blended *= gain
+        blended += text
+    else:
+        blended = bar.astype(np.float32)
+        if overlay is not None:
+            region, gain, text = overlay
+            blended[region] *= gain
+            blended[region] += text
+    blended += 0.5
+    np.clip(blended, 0.0, 255.0, out=blended)
+    bar[:] = blended.astype(np.uint8)
     return canvas

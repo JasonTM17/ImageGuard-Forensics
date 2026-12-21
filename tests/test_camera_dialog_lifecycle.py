@@ -267,3 +267,75 @@ def test_discard_capture_artifacts_keeps_frame_missing_hash(tmp_path):
     assert not primary.exists()
     assert not manifest.exists()
     assert other.exists()
+
+
+def test_camera_dialog_hidpi_preview_and_background_reader(qtbot, monkeypatch, device):
+    dialog, _path, *_ = device
+    assert dialog._live_timer.interval() == 33
+    assert dialog.lbl_preview.minimumWidth() >= 560
+    assert dialog.lbl_preview.minimumHeight() >= 315
+
+    # Crisp HiDPI preview: does not crush to 420x180 and calls setDevicePixelRatio(2.0).
+    from PySide6.QtGui import QPixmap
+
+    dpr_calls: list[float] = []
+    orig_set_dpr = QPixmap.setDevicePixelRatio
+
+    def _spy_dpr(self, ratio: float) -> None:
+        dpr_calls.append(float(ratio))
+        orig_set_dpr(self, ratio)
+
+    monkeypatch.setattr(QPixmap, "setDevicePixelRatio", _spy_dpr)
+    monkeypatch.setattr(dialog, "devicePixelRatioF", lambda: 2.0)
+    big = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    assert dialog._set_preview_bgr(big) is True
+    pix = dialog.lbl_preview.pixmap()
+    assert pix is not None and not pix.isNull()
+    assert pix.width() > 420
+    assert pix.height() > 180
+    assert dpr_calls and dpr_calls[-1] == pytest.approx(2.0)
+
+    # Small frame should not be upscaled softly (reset DPR to 1.0 to check raw pixels).
+    monkeypatch.setattr(dialog, "devicePixelRatioF", lambda: 1.0)
+    small = np.full((120, 160, 3), 90, dtype=np.uint8)
+    assert dialog._set_preview_bgr(small) is True
+    small_pix = dialog.lbl_preview.pixmap()
+    assert small_pix is not None and small_pix.width() == 160 and small_pix.height() == 120
+
+    # Background reader thread delivers frames without blocking the GUI tick.
+    gui_tid = threading.get_ident()
+    reader_tids: list[int] = []
+    stop_evt = threading.Event()
+    frame = np.full((240, 320, 3), 130, dtype=np.uint8)
+
+    class _FakeLiveCap:
+        def __init__(self) -> None:
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            reader_tids.append(threading.get_ident())
+            stop_evt.wait(0.01)
+            return True, frame.copy()
+
+        def release(self) -> None:
+            self.released = True
+
+    fake_cap = _FakeLiveCap()
+    monkeypatch.setattr(camera, "_open_capture", lambda _idx: fake_cap)
+    monkeypatch.setattr(camera, "detect_exposure_warning", lambda _f: None)
+
+    dialog.start_live_preview()
+    try:
+        qtbot.waitUntil(lambda: dialog._live_frame_seq >= 1, timeout=2000)
+        assert reader_tids and all(tid != gui_tid for tid in reader_tids)
+        dialog._on_live_tick()
+        assert dialog._live_shown_seq >= 1
+        assert "FPS" in dialog.lbl_probe_info.text()
+    finally:
+        stop_evt.set()
+        dialog.stop_live_preview()
+    assert fake_cap.released is True
+    assert dialog._live_reader_thread is None

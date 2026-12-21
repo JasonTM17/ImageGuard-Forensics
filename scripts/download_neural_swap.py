@@ -1,4 +1,4 @@
-"""Tải & xác thực 2 model neural face-swap vào ``models/`` (pin SHA-256).
+"""Tải và xác thực model neural face-swap hoặc bộ bám mặt 3D (pin SHA-256).
 
 - ``inswapper_128.onnx`` — InsightFace inswapper (face-swap generator, ONNX CPU)
 - ``w600k_r50.onnx`` — ArcFace w600k (embedding mặt nguồn cho inswapper)
@@ -9,6 +9,8 @@ tải lúc runtime — chỉ chạy script này một lần.
 
   .\\.venv\\Scripts\\python.exe scripts\\download_neural_swap.py
   .\\.venv\\Scripts\\python.exe scripts\\download_neural_swap.py --check
+  .\\.venv\\Scripts\\python.exe scripts\\download_neural_swap.py --tracker-3d
+  .\\.venv\\Scripts\\python.exe scripts\\download_neural_swap.py --bisenet18
 """
 
 from __future__ import annotations
@@ -21,6 +23,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from imageguard.core.paths import model_root
+from imageguard.evaluation.live_face_parser import (
+    R18_FILENAME,
+    R18_SHA256,
+    R18_SIZE,
+    XSEG_SHA256,
+    XSEG_SIZE,
+)
 
 try:  # chạy trực tiếp (scripts/) hoặc import qua package test
     from scripts.download_models import (
@@ -42,6 +51,19 @@ except ModuleNotFoundError:  # pragma: no cover - đường chạy script trực
 class HfSpec:
     spec: ModelSpec
     url: str | None = None
+
+
+BISENET18 = HfSpec(
+    ModelSpec(
+        key="bisenet18",
+        filename=R18_FILENAME,
+        size=R18_SIZE,
+        sha256=R18_SHA256,
+        license_note="BiSeNet R18 v2, CelebAMask-HQ — nghiên cứu phi thương mại",
+        role="Phân đoạn 19 lớp cho thử nghiệm ghép mặt trực tiếp",
+    ),
+    "https://github.com/yakhyo/face-parsing/releases/download/weights/resnet18_v2.onnx",
+)
 
 
 NEURAL_SPECS: tuple[HfSpec, ...] = (
@@ -150,8 +172,8 @@ NEURAL_SPECS: tuple[HfSpec, ...] = (
         ModelSpec(
             key="xseg",
             filename="xseg_1.onnx",
-            size=70_324_286,
-            sha256="c4d1498b8a03b5fe2a3a5d2ef2a0402ab03bd51edaf5b2d8d5fb764702a97dd3",
+            size=XSEG_SIZE,
+            sha256=XSEG_SHA256,
             license_note="XSeg-1 (DeepFaceLab / FaceFusion) — GPL-3.0 / nghiên cứu",
             role="Occlusion-aware face mask (giữ kính, tay, tóc che mặt)",
         ),
@@ -171,6 +193,34 @@ NEURAL_SPECS: tuple[HfSpec, ...] = (
         "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/2dfan4.onnx",
     ),
 )
+
+
+_TRACKER_LICENSE = "InsightFace buffalo_m — nghiên cứu phi thương mại"
+TRACKER_ARCHIVE = HfSpec(
+    ModelSpec(
+        "buffalo_m", "buffalo_m.zip", 275_951_529,
+        "d98264bd8f2dc75cbc2ddce2a14e636e02bb857b3051c234b737bf3b614edca9",
+        _TRACKER_LICENSE, "Ba model nhận thức 3D",
+    ),
+    "https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_m.zip",
+)
+TRACKER_MEMBERS = {
+    "buffalo_m/det_2.5g.onnx": ModelSpec(
+        "scrfd", "scrfd_2.5g_bnkps.onnx", 3_292_009,
+        "041f73f47371333d1d17a6fee6c8ab4e6aecabefe398ff32cca4e2d5eaee0af9",
+        _TRACKER_LICENSE, "SCRFD-2.5G",
+    ),
+    "buffalo_m/1k3d68.onnx": ModelSpec(
+        "1k3d68", "1k3d68.onnx", 143_607_619,
+        "df5c06b8a0c12e422b2ed8947b8869faa4105387f199c477af038aa01f9a45cc",
+        _TRACKER_LICENSE, "Mốc 3D",
+    ),
+    "buffalo_m/2d106det.onnx": ModelSpec(
+        "2d106det", "2d106det.onnx", 5_030_888,
+        "f001b856447c413801ef5c42091ed0cd516fcd21f2d6b79635b1e733a7109dbf",
+        _TRACKER_LICENSE, "106 mốc 2D",
+    ),
+}
 
 
 def _models_dir() -> Path:
@@ -197,6 +247,9 @@ def fetch(spec: HfSpec, models_dir: Path, force: bool = False) -> str:
         raise ValueError(f"{spec.spec.filename}: xác thực cục bộ thất bại ({reason})")
     if ok and not force:
         return "verified_existing"
+    no_clobber = spec.spec.key == "bisenet18" and not force
+    if no_clobber and reason != "missing":
+        raise FileExistsError("BiSeNet R18 đã có và khác bản đã xác minh")
     ctx = ssl.create_default_context()
     opener = urllib.request.build_opener(
         _HttpsOnlyRedirectHandler(),
@@ -235,11 +288,45 @@ def fetch(spec: HfSpec, models_dir: Path, force: bool = False) -> str:
             )
         if digest.hexdigest() != spec.spec.sha256:
             raise ValueError(f"{spec.spec.filename}: sha256 không khớp pin")
-        tmp_path.replace(dest)
+        if no_clobber:
+            # A local weight may also appear while the download is in flight.
+            os.link(tmp_path, dest)
+        else:
+            tmp_path.replace(dest)
         return "downloaded"
     finally:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+
+
+def fetch_tracker(models_dir: Path, *, force: bool = False) -> None:
+    """Stage only named members. Validate the complete set before replacing any file."""
+    import shutil
+    import tempfile
+    import zipfile
+
+    destinations = {key: _safe_dest_path(models_dir, spec.filename) for key, spec in TRACKER_MEMBERS.items()}
+    missing = {
+        key for key, spec in TRACKER_MEMBERS.items()
+        if force or not verify_local_file(destinations[key], spec)[0]
+    }
+    if not missing:
+        return
+    with tempfile.TemporaryDirectory(dir=models_dir, prefix=".tracker-") as name:
+        staging = Path(name)
+        fetch(TRACKER_ARCHIVE, staging)
+        archive = staging / TRACKER_ARCHIVE.spec.filename
+        with zipfile.ZipFile(archive) as bundle:
+            for key, spec in TRACKER_MEMBERS.items():
+                if bundle.namelist().count(key) != 1 or bundle.getinfo(key).file_size != spec.size:
+                    raise ValueError(f"{spec.filename}: mục ZIP không hợp lệ")
+                staged = _safe_dest_path(staging, spec.filename)
+                with bundle.open(key) as source, staged.open("xb") as target:
+                    shutil.copyfileobj(source, target, length=1024 * 1024)
+                if not verify_local_file(staged, spec)[0]:
+                    raise ValueError(f"{spec.filename}: sai SHA-256")
+        for key in missing:
+            (staging / TRACKER_MEMBERS[key].filename).replace(destinations[key])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -249,11 +336,26 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true", help="chỉ verify, không tải")
     ap.add_argument("--force", action="store_true", help="tải lại")
+    selection = ap.add_mutually_exclusive_group()
+    selection.add_argument("--tracker-3d", action="store_true", help="chỉ xử lý SCRFD, 1k3d68 và 2d106det")
+    selection.add_argument("--bisenet18", action="store_true", help="chỉ xử lý BiSeNet R18 v2 (nghiên cứu)")
     args = ap.parse_args(argv)
 
     dest_dir = _models_dir()
     failures = 0
-    for spec in NEURAL_SPECS:
+    if args.tracker_3d:
+        if not args.check:
+            try:
+                fetch_tracker(dest_dir, force=args.force)
+            except Exception as exc:  # noqa: BLE001 - never expose signed download links
+                print(f"FAIL buffalo_m ({type(exc).__name__})", file=sys.stderr)
+                return 1
+        for member in TRACKER_MEMBERS.values():
+            ok, reason = verify_local_file(_safe_dest_path(dest_dir, member.filename), member)
+            print(f"{'OK ' if ok else 'BAD'}  {member.filename}: {reason}")
+            failures += int(not ok)
+        return int(failures > 0)
+    for spec in (BISENET18,) if args.bisenet18 else NEURAL_SPECS:
         dest = _safe_dest_path(dest_dir, spec.spec.filename)
         if args.check:
             ok, reason = verify_local_file(dest, spec.spec)
@@ -274,12 +376,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"{status:18s} {spec.spec.filename} ({spec.spec.size} bytes)")
         except Exception as exc:  # noqa: BLE001 - báo gọn cho CLI
-            print(f"FAIL               {spec.spec.filename}: {exc}")
+            detail = type(exc).__name__ if args.bisenet18 else str(exc)
+            print(f"FAIL               {spec.spec.filename}: {detail}")
             failures += 1
     if failures:
         print(f"{failures} mục thất bại", file=sys.stderr)
         return 1
-    if not args.check:
+    if not args.check and not args.bisenet18:
         print(
             f"xong — model tại {dest_dir}; dùng "
             "scripts/demo_camera_video_deepfake.py --neural"

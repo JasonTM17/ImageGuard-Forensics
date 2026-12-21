@@ -7,13 +7,14 @@ Chạy:
     .\\.venv\\Scripts\\python.exe scripts\\send_live_deepfake_camera.py
     .\\.venv\\Scripts\\python.exe scripts\\send_live_deepfake_camera.py --camera 0 --seconds 600
 
-Trong Meet: camera → **OBS Virtual Camera**. Khi script in ``LIVE_STREAMING`` thì
-mặt đã được gắn; vài giây đầu hiển thị màn hình "đang khởi động" để không lộ mặt thật.
+Dùng ``--pipeline v2`` để căn tư thế 3D và ghép trên cùng khung.
+OBS nhận bảng chờ khi đang khởi động, mất khuôn mặt hoặc chưa ghép được.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import queue
 import sys
 import threading
@@ -24,6 +25,7 @@ import cv2
 import numpy as np
 
 from imageguard.core.paths import data_root
+from imageguard.evaluation.live_metric_pose import metric_pose_enabled
 from imageguard.evaluation.neural_swap import neural_swap_error
 from imageguard.evaluation.realtime_swap import RealtimeFaceSwapper
 from imageguard.evaluation.tracker_compositor import FaceTrackerCompositor
@@ -35,6 +37,32 @@ from imageguard.forensics.ml.face_detect import detect_primary_face_details
 from imageguard.ingest.camera import open_camera_capture
 
 _DEFAULT_FACE = data_root() / "deepfake-coc-pilot" / "case-04.png"
+_DONOR_BANK_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp"})
+
+
+def _donor_files(path: Path) -> list[Path]:
+    if not path.is_dir():
+        return [path]
+    return sorted(
+        (
+            item
+            for item in path.iterdir()
+            if item.is_file() and item.suffix.lower() in _DONOR_BANK_SUFFIXES
+        ),
+        key=lambda item: item.name.lower(),
+    )
+
+
+def _resolve_view_synthesizer(spec: str | None):
+    from imageguard.evaluation.donor_bank import resolve_view_synthesizer
+
+    return resolve_view_synthesizer(spec)
+
+
+def _open_donor_bank(path: Path, *, view_synthesizer=None):
+    from imageguard.evaluation.donor_bank import DonorLatentBank
+
+    return DonorLatentBank(path, view_synthesizer=view_synthesizer)
 
 
 def _placeholder(width: int, height: int, text: str) -> np.ndarray:
@@ -52,20 +80,101 @@ def _placeholder(width: int, height: int, text: str) -> np.ndarray:
     return frame
 
 
+def _virtual_output(camera, candidate, state, waiting):
+    # Both "none" and "held" can return the unmodified input from composite().
+    if state != "pasted" or candidate is None or np.shares_memory(camera, candidate):
+        return waiting
+    return candidate
+
+
+class _LockedCompositor:
+    """Serialize metric-frame updates and 30 FPS intermediate reprojection."""
+
+    def __init__(self, target, lock: threading.Lock) -> None:
+        self._target = target
+        self._lock = lock
+
+    def update(self, *args, **kwargs):
+        with self._lock:
+            return self._target.update(*args, **kwargs)
+
+    def composite(self, *args, **kwargs):
+        with self._lock:
+            return self._target.composite(*args, **kwargs)
+
+    def reset(self):
+        with self._lock:
+            return self._target.reset()
+
+    def __getattr__(self, name: str):
+        return getattr(self._target, name)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--face", type=Path, default=_DEFAULT_FACE)
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--model", default="hyperswap")
     parser.add_argument("--seconds", type=float, default=600.0, help="0 = vô hạn")
-    parser.add_argument("--fps", type=int, default=12)
+    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--pipeline", choices=("v1", "v2"), default="v2" if metric_pose_enabled() else "v1")
+    parser.add_argument(
+        "--donor-view-synth",
+        "--donor-view-synthesizer",
+        dest="donor_view_synth",
+        default=None,
+        metavar="MODULE:CALLABLE",
+        help=(
+            "Hàm tổng hợp góc nhìn (image_bgr, yaw_deg) cho DonorLatentBank khi "
+            "--face là thư mục; dạng module:callable, builtin/liveportrait4d "
+            "(LivePortrait 4D nếu có weights) hoặc off/none"
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.fps <= 0:
+        parser.error("--fps phải lớn hơn 0")
 
+    # Spawned workers read the pipeline/view-synth from their environment. An
+    # explicit CLI selection must win over inherited settings in both processes.
+    key = "IMAGEGUARD_LIVE_3D_PIPELINE"
+    previous = os.environ.get(key)
+    os.environ[key] = args.pipeline
+    synth_key = "IMAGEGUARD_DONOR_VIEW_SYNTH"
+    previous_synth = os.environ.get(synth_key)
+    if args.donor_view_synth is not None:
+        os.environ[synth_key] = args.donor_view_synth
+    try:
+        return _run(args)
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+        if args.donor_view_synth is not None:
+            if previous_synth is None:
+                os.environ.pop(synth_key, None)
+            else:
+                os.environ[synth_key] = previous_synth
+
+
+def _run(args: argparse.Namespace) -> int:
+    synth_spec = (
+        getattr(args, "donor_view_synth", None)
+        if getattr(args, "donor_view_synth", None) is not None
+        else os.environ.get("IMAGEGUARD_DONOR_VIEW_SYNTH")
+    )
+    try:
+        view_synthesizer = _resolve_view_synthesizer(synth_spec)
+    except (ValueError, TypeError, AttributeError, ImportError) as exc:
+        print(f"view_synthesizer không hợp lệ: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
     face_path = Path(args.face)
-    raw = np.fromfile(str(face_path), dtype=np.uint8) if face_path.is_file() else None
+    donor_files = _donor_files(face_path)
+    face_file = donor_files[0] if donor_files else face_path
+    raw = np.fromfile(str(face_file), dtype=np.uint8) if face_file.is_file() else None
     source_bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw is not None else None
     if source_bgr is None:
-        print(f"Không đọc được ảnh mặt nguồn: {face_path}", file=sys.stderr)
+        print(f"Không đọc được ảnh mặt nguồn: {face_file}", file=sys.stderr)
         return 2
     if neural_swap_error(args.model) is not None:
         print(
@@ -87,7 +196,21 @@ def main(argv: list[str] | None = None) -> int:
     h, w = frame0.shape[:2]
     print(f"CAMERA {args.camera} {w}x{h}", flush=True)
 
-    swapper = RealtimeFaceSwapper(
+    metric = args.pipeline == "v2"
+    donor_bank = None
+    if not metric and face_path.is_dir():
+        try:
+            donor_bank = _open_donor_bank(
+                face_path, view_synthesizer=view_synthesizer
+            )
+        except Exception as exc:  # noqa: BLE001 - báo rõ lỗi cấu hình nguồn
+            print(
+                f"Không nạp được ngân hàng ảnh nguồn: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            cap.release()
+            return 2
+    swapper = None if metric else RealtimeFaceSwapper(
         source_bgr,
         model=str(args.model),
         boost=1,
@@ -98,13 +221,73 @@ def main(argv: list[str] | None = None) -> int:
         detect_max_side=480,
         async_mask=True,
         max_reproj_px=5.5,
+        donor_bank=donor_bank,
     )
-    comp = FaceTrackerCompositor(max_jump=1.15, smooth=True, max_missed_frames=3)
+    comp = FaceTrackerCompositor(
+        max_jump=1.15, smooth=True, max_missed_frames=3,
+        fade_seconds=0.0 if metric else 0.18, live_relight=metric, coherent_3d_mode=metric,
+        model_eyes=metric,
+    )
     comp_lock = threading.Lock()
-    swap_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=1)
+    swap_q: queue.Queue[tuple[float, np.ndarray] | None] = queue.Queue(maxsize=1)
     stop = threading.Event()
     swap_ready = threading.Event()
     swap_stats = {"count": 0, "ms": 0.0}
+    latest: tuple[float, np.ndarray] | None = None
+    last_loss = 0.0
+    model_process = None
+    worker_failed = threading.Event()
+
+    def metric_loop() -> None:
+        nonlocal latest
+        try:
+            from imageguard.evaluation.face_3dmm import Onnx3DModels, Unified3DTracker
+            from imageguard.evaluation.live_3d_frame import (
+                LiveForeground,
+                render_metric_frame,
+            )
+
+            model_process.prepare_realtime(face_path, args.model, False, 1)
+            foreground = LiveForeground()
+            # Discover local ONNX weights: when the InsightFace stack exists,
+            # combine its pose with MediaPipe's dense 478-point surface; when
+            # missing, Unified3DTracker degrades to the MediaPipe fallback.
+            models = Onnx3DModels.discover()
+            with Unified3DTracker(
+                models=models,
+                use_insightface=True,
+                hybrid_dense=True,
+            ) as tracker:
+                while not stop.is_set():
+                    try:
+                        item = swap_q.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        break
+                    started_at = time.perf_counter()
+                    captured, image = item
+                    output = render_metric_frame(
+                        image, tracker, model_process, _LockedCompositor(comp, comp_lock),
+                        timestamp_ms=round(captured * 1000),
+                        foreground=foreground,
+                    )
+                    with comp_lock:
+                        latest = (captured, output) if output is not None and captured > last_loss else None
+                    if output is not None:
+                        swap_stats["count"] += 1
+                        swap_stats["ms"] = (time.perf_counter() - started_at) * 1000.0
+                        if not swap_ready.is_set():
+                            swap_ready.set()
+                            print("SWAP_READY", flush=True)
+        except Exception as exc:  # noqa: BLE001 - terminate the sender on any worker failure
+            if not stop.is_set():
+                print(f"SWAP_ERROR {type(exc).__name__}", file=sys.stderr, flush=True)
+                worker_failed.set()
+        finally:
+            with comp_lock:
+                comp.reset()
+            stop.set()
 
     def swap_loop() -> None:
         while not stop.is_set():
@@ -116,11 +299,14 @@ def main(argv: list[str] | None = None) -> int:
                 break
             try:
                 t0 = time.perf_counter()
-                swapped, meta = swapper.swap(item)
+                captured, image = item
+                swapped, meta = swapper.swap(image)
                 swap_stats["ms"] = (time.perf_counter() - t0) * 1000.0
                 if swapped is not None and meta.get("swapped"):
                     landmarks = np.asarray(meta.get("landmarks"), dtype=np.float32)
                     with comp_lock:
+                        if captured <= last_loss:
+                            continue
                         comp.update(
                             swapped,
                             landmarks,
@@ -148,34 +334,77 @@ def main(argv: list[str] | None = None) -> int:
             f"VCAM_READY {sender.device} ({sender.backend}) {w}x{h}@{args.fps}fps",
             flush=True,
         )
-        swap_thread = threading.Thread(target=swap_loop, name="deepfake-swap", daemon=True)
+        if metric:
+            from imageguard.evaluation.live_swap_process import LiveSwapProcess
+
+            model_process = LiveSwapProcess()
+        swap_thread = threading.Thread(
+            target=metric_loop if metric else swap_loop, name="deepfake-swap", daemon=True,
+        )
         swap_thread.start()
         waiting = _placeholder(
-            w, h, "Dang khoi dong Deepfake... vui long cho 10-20 giay"
+            w, h, "Dang cho khung hinh da ghep..."
         )
         while True:
-            if stop.is_set():
+            if stop.is_set() or worker_failed.is_set():
                 break
             if args.seconds > 0 and time.perf_counter() - started >= args.seconds:
                 break
             ok, frame = cap.read()
+            captured_at = time.perf_counter()
             if not ok or frame is None:
-                time.sleep(0.02)
+                with comp_lock:
+                    last_loss = captured_at
+                    latest = None
+                    if not metric:
+                        comp.reset()
+                    swap_ready.clear()
+                sender.send(waiting, pace=False)
+                time.sleep(1.0 / args.fps)
                 continue
-            if swap_ready.is_set():
+            if metric:
+                with comp_lock:
+                    last = latest
+                age = (captured_at - last[0]) if last is not None else -1.0
+                stale_limit = max(0.045, 1.25 / max(1, args.fps))
+                if last is not None and 0.0 <= age <= stale_limit:
+                    shown = last[1]
+                elif (
+                    last is not None
+                    and stale_limit < age <= 0.45
+                    and getattr(comp, "_patched", None) is not None
+                ):
+                    det = detect_primary_face_details(frame, 480)
+                    if det is None:
+                        shown = waiting
+                    else:
+                        with comp_lock:
+                            candidate, state = comp.composite(frame, det[2])
+                        shown = _virtual_output(frame, candidate, state, waiting)
+                elif last is not None and 0.0 <= age <= 0.18:
+                    shown = last[1]
+                else:
+                    shown = waiting
+            elif swap_ready.is_set():
                 det = detect_primary_face_details(frame, 640)
                 with comp_lock:
-                    shown, _state = comp.composite(
-                        frame, None if det is None else det[2]
-                    )
+                    if det is None:
+                        comp.reset()
+                        shown = waiting
+                    else:
+                        candidate, state = comp.composite(frame, det[2])
+                        shown = _virtual_output(frame, candidate, state, waiting)
             else:
                 shown = waiting
             sender.send(shown, pace=False)
             frames += 1
-            try:
-                swap_q.put_nowait(frame.copy())
-            except queue.Full:
-                pass
+            # Keep one pending input. Replace an older queued capture under load.
+            if swap_q.full():
+                try:
+                    swap_q.get_nowait()
+                except queue.Empty:
+                    pass
+            swap_q.put_nowait((captured_at, frame.copy()))
             next_t += 1.0 / max(1, args.fps)
             sleep = next_t - time.perf_counter()
             if sleep > 0:
@@ -200,16 +429,19 @@ def main(argv: list[str] | None = None) -> int:
             swap_q.put_nowait(None)
         except queue.Full:
             pass
+        if model_process is not None:
+            model_process.close(wait=True)
         if swap_thread is not None:
             swap_thread.join(timeout=5.0)
-        with comp_lock:
-            comp.reset()
-        swapper.close()
+        if swapper is not None:
+            with comp_lock:
+                comp.reset()
+            swapper.close()
         if sender is not None:
             sender.close()
         cap.release()
     print(f"LIVE_STOPPED frames={frames}", flush=True)
-    return 0
+    return int(worker_failed.is_set())
 
 
 if __name__ == "__main__":
