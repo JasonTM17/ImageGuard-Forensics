@@ -118,7 +118,7 @@ SAMPLE_GALLERY_LABELS = {
 }
 DEMO_DIALOG_TITLE = "Bộ tạo kịch bản kiểm thử Forensics & Deepfake"
 A11Y_DEMO_SAMPLE = "Tạo ảnh mẫu tổng hợp để kiểm chứng phát hiện thao túng"
-DEMO_FACESWAP_RADIO = "5. Gắn Deepfake khuôn mặt (Face-Swap trên ảnh thật / Webcam)"
+DEMO_FACESWAP_RADIO = "6. Gắn Deepfake khuôn mặt (Face-Swap trên ảnh thật / Webcam)"
 DEMO_FACESWAP_DESC = (
     "Ghép khuôn mặt nguồn vào ảnh đích (Webcam/USB/ảnh chân dung) qua 5 mốc YuNet, "
     "khớp màu Lab và Poisson Seamless Cloning để kiểm thử phát hiện Deepfake trực tiếp."
@@ -413,7 +413,7 @@ LIVE_DEMO_DISCLAIMER = (
     "không khẳng định danh tính hay kết luận pháp lý."
 )
 DEMO_LIVE_COPYMOVE_RADIO = (
-    "6. Sao chép vùng tự động trên ảnh thật / Camera USB (Live Copy-Move)"
+    "7. Sao chép vùng tự động trên ảnh thật / Camera USB (Live Copy-Move)"
 )
 DEMO_LIVE_COPYMOVE_DESC = (
     "Tự động chọn vùng giàu chi tiết trên ảnh đang mở (hoặc ảnh chụp Camera USB) "
@@ -455,10 +455,11 @@ MEETING_GUARD_CAMERA = "Camera"
 MEETING_GUARD_WINDOW_REFRESH = "↻ Làm mới"
 MEETING_GUARD_WINDOW_TAG = "  · họp trực tuyến"
 MEETING_GUARD_WINDOW_HINT = (
-    "Tự dò cửa sổ Google Meet/Zoom/Teams theo tiêu đề và chọn sẵn cửa sổ họp. "
-    "Vào họp xong bấm ↻ Làm mới. Chỉ chụp đúng cửa sổ đã chọn nên ImageGuard "
-    "không che ô video và không dính nội dung màn hình khác."
+    "Kéo tab Meet ra cửa sổ riêng và để cửa sổ đó mở. Bạn có thể thu nhỏ "
+    "ImageGuard hoặc làm việc trong cửa sổ khác. Bấm Làm mới để dò lại nguồn."
 )
+MEETING_GUARD_WAIT_MINIMIZED = "Đang chờ bạn mở lại cửa sổ nguồn đã thu nhỏ."
+MEETING_GUARD_WAIT_TAB = "Đang chờ bạn quay lại tab cuộc họp đã chọn."
 MEETING_GUARD_ERR_NO_WINDOW = (
     "Không tìm thấy cửa sổ cuộc họp — mở Google Meet trong trình duyệt rồi bấm "
     "↻ Làm mới, hoặc chọn nguồn Màn hình cuộc họp."

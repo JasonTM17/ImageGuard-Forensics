@@ -37,7 +37,7 @@ def services(tmp_path: Path):
     return build_services(db_path=tmp_path / "t.db", artifacts_root=tmp_path / "art")
 
 
-@pytest.mark.parametrize("kind", ["copymove", "splicing", "deepfake", "clean"])
+@pytest.mark.parametrize("kind", ["copymove", "splicing", "deepfake", "clean", "jpeg"])
 def test_generate_demo_samples_valid_png(tmp_path: Path, kind: str) -> None:
     path, methods = generate_demo_sample(kind, out_dir=tmp_path)
     assert path.is_file()
@@ -54,6 +54,18 @@ def test_sample_generator_dialog_flow(qtbot, tmp_path: Path) -> None:
     assert dlg.generated_path is not None and dlg.generated_path.is_file()
     assert "deepfake" in dlg.recommended_methods
     assert {"deepfake_ml", "deepfake_screen", "deepfake_ensemble"} <= set(dlg.recommended_methods)
+
+
+def test_sample_generator_exposes_jpeg_sample(qtbot, tmp_path: Path) -> None:
+    dlg = SampleGeneratorDialog(out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+    assert hasattr(dlg, "rad_jpeg")
+    dlg.rad_jpeg.setChecked(True)
+    assert dlg._selected_kind() == "jpeg"
+    dlg.create_now()
+    assert dlg.generated_path is not None and dlg.generated_path.is_file()
+    assert dlg.generated_path.suffix == ".jpg"
+    assert "ela" in dlg.recommended_methods
 
 
 def test_analyze_gallery_opens_selected_jpeg(qtbot, services, tmp_path, monkeypatch) -> None:
@@ -309,14 +321,193 @@ def test_default_image_start_dir_prefers_sample_folders(
     sources_dir = tmp_path / "data" / "demo_output" / "sources"
     sources_dir.mkdir(parents=True)
     (sources_dir / "portrait.png").write_bytes(b"png")
-    assert Path(_default_image_start_dir()) == Path("data/demo_output/sources")
+    got_sources = Path(_default_image_start_dir())
+    assert got_sources.is_absolute() and got_sources == sources_dir.resolve()
 
     synth_dir = tmp_path / "data" / "synth_eval"
     synth_dir.mkdir(parents=True)
     (synth_dir / "sample_O.png").write_bytes(b"png")
-    assert Path(_default_image_start_dir()) == Path("data/synth_eval")
+    got_synth = Path(_default_image_start_dir())
+    assert got_synth.is_absolute() and got_synth == synth_dir.resolve()
 
     custom_dir = tmp_path / "custom_imgs"
     custom_dir.mkdir()
     current = custom_dir / "test.jpg"
-    assert Path(_default_image_start_dir(current)) == custom_dir
+    got_custom = Path(_default_image_start_dir(current))
+    assert got_custom.is_absolute() and got_custom == custom_dir.resolve()
+
+
+def test_sample_gallery_lists_and_selects_local_samples(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    import cv2
+
+    from imageguard.ui.widgets.sample_gallery import SampleGalleryDialog
+
+    monkeypatch.chdir(tmp_path)
+    img = np.full((64, 64, 3), 140, dtype=np.uint8)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    png_bytes = buf.tobytes()
+
+    synth_dir = tmp_path / "data" / "synth_eval"
+    synth_dir.mkdir(parents=True)
+    forged = synth_dir / "medium_0000_F.png"
+    forged.write_bytes(png_bytes)
+    (synth_dir / "medium_0000_M.png").write_bytes(png_bytes)
+
+    mf_dir = tmp_path / "data" / "modelforge_audit_holdout_fixed"
+    mf_dir.mkdir(parents=True)
+    mf_orig = mf_dir / "erase_0000_O.png"
+    mf_orig.write_bytes(png_bytes)
+
+    src_dir = tmp_path / "data" / "demo_output" / "sources"
+    src_dir.mkdir(parents=True)
+    portrait = src_dir / "portrait_01.png"
+    portrait.write_bytes(png_bytes)
+
+    dlg = SampleGalleryDialog()
+    qtbot.addWidget(dlg)
+    assert dlg.samples.count() == 8  # 5 built-in + 3 local (mask excluded)
+
+    local_paths = {}
+    for i in range(dlg.samples.count()):
+        item = dlg.samples.item(i)
+        assert not item.icon().isNull()
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, tuple):
+            local_paths[data[0].resolve()] = item
+
+    assert forged.resolve() in local_paths
+    assert mf_orig.resolve() in local_paths
+    assert portrait.resolve() in local_paths
+    assert (synth_dir / "medium_0000_M.png").resolve() not in local_paths
+
+    dlg.samples.itemActivated.emit(local_paths[forged.resolve()])
+    assert dlg.selected_path is not None and dlg.selected_path.resolve() == forged.resolve()
+    assert not (tmp_path / "data" / "demo_samples").exists()
+
+
+def test_sample_gallery_discovers_all_groups_dedups_and_filters(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    import cv2
+
+    from imageguard.ui.widgets.sample_gallery import (
+        SampleGalleryDialog,
+        _discover_local_sample_entries,
+    )
+
+    monkeypatch.chdir(tmp_path)
+
+    def _png(seed: int) -> bytes:
+        rng = np.random.default_rng(seed)
+        arr = rng.integers(0, 255, size=(48, 48, 3), dtype=np.uint8)
+        ok, buf = cv2.imencode(".png", arr)
+        assert ok
+        return buf.tobytes()
+
+    # Holdout splicing + erase + move + duplicate target
+    holdout = tmp_path / "data" / "modelforge_audit_holdout_fixed"
+    holdout.mkdir(parents=True)
+    (holdout / "splice_foreign_0003_F.png").write_bytes(_png(1))
+    (holdout / "splice_keep_0002_F.png").write_bytes(_png(2))
+    (holdout / "erase_0000_F.png").write_bytes(_png(3))
+    (holdout / "move_0001_F.png").write_bytes(_png(4))
+    orig_bytes = _png(5)
+    (holdout / "erase_0000_O.png").write_bytes(orig_bytes)
+
+    # Train split
+    train = tmp_path / "data" / "modelforge_audit_train_fixed"
+    train.mkdir(parents=True)
+    (train / "splice_foreign_0007_F.png").write_bytes(_png(6))
+    (train / "move_0009_F.png").write_bytes(_png(7))
+
+    # SDFVD real/fake numeric sorting (3 before 10)
+    sdfvd_fake = tmp_path / "data" / "deepfake_test_pack" / "fake"
+    sdfvd_real = tmp_path / "data" / "deepfake_test_pack" / "real"
+    sdfvd_fake.mkdir(parents=True)
+    sdfvd_real.mkdir(parents=True)
+    (sdfvd_fake / "sdfvd_fake_vs10.png").write_bytes(_png(10))
+    (sdfvd_fake / "sdfvd_fake_vs3.png").write_bytes(_png(11))
+    (sdfvd_real / "sdfvd_real_v10.png").write_bytes(_png(12))
+    (sdfvd_real / "sdfvd_real_v3.png").write_bytes(_png(13))
+
+    # Sources + legacy
+    legacy = tmp_path / "data" / "demo_output" / "sources" / "legacy"
+    legacy.mkdir(parents=True)
+    (legacy / "web_portrait_01.jpg").write_bytes(_png(14))
+    (legacy / "web_portrait_02.png").write_bytes(_png(15))
+
+    # Full-frame swap kept, duplicate mesh in same folder deduplicated, 256 crop excluded
+    demo_out = tmp_path / "data" / "demo_output"
+    swap_bytes = _png(16)
+    (demo_out / "plan_ablate_hyperswap_male.png").write_bytes(swap_bytes)
+    (demo_out / "plan_baseline_hyperswap_mesh.png").write_bytes(swap_bytes)
+    (demo_out / "plan_crop_hyperswap_male.png").write_bytes(_png(17))
+
+    # demo_samples: real webcam kept, synthetic duplicate skipped
+    demo_samples = tmp_path / "data" / "demo_samples"
+    demo_samples.mkdir(parents=True)
+    (demo_samples / "demo_faceswap_abc123.png").write_bytes(_png(18))
+    (demo_samples / "demo_live_orig_abc123.png").write_bytes(_png(19))
+    (demo_samples / "demo_copymove_dup123.png").write_bytes(_png(20))
+
+    # CoMoFoD static-object examples: _F -> copymove, _O -> original, _B mask excluded
+    como = tmp_path / "data" / "comofod_examples"
+    como.mkdir(parents=True)
+    (como / "028_F.png").write_bytes(_png(21))
+    (como / "028_O.png").write_bytes(_png(22))
+    (como / "028_B.png").write_bytes(_png(23))
+
+    entries = _discover_local_sample_entries()
+    names = [e.path.name for e in entries]
+    assert "028_F.png" in names
+    assert "028_O.png" in names
+    assert "028_B.png" not in names
+    assert "splice_foreign_0003_F.png" in names
+    assert "splice_foreign_0007_F.png" in names
+    assert "splice_keep_0002_F.png" in names
+    assert "move_0009_F.png" in names
+    assert "web_portrait_01.jpg" in names
+    assert "web_portrait_02.png" in names
+    assert "plan_ablate_hyperswap_male.png" in names
+    assert "demo_faceswap_abc123.png" in names
+    assert "demo_live_orig_abc123.png" in names
+    # Excluded / deduplicated (same-folder duplicate + intermediate crop + synth dup)
+    assert "plan_baseline_hyperswap_mesh.png" not in names
+    assert "plan_crop_hyperswap_male.png" not in names
+    assert "demo_copymove_dup123.png" not in names
+    # CoMoFoD 028_F appears before synthetic shapes
+    assert names.index("028_F.png") < names.index("splice_foreign_0003_F.png")
+    # Natural numeric order for SDFVD
+    assert names.index("sdfvd_fake_vs3.png") < names.index("sdfvd_fake_vs10.png")
+    assert names.index("sdfvd_real_v3.png") < names.index("sdfvd_real_v10.png")
+
+    dlg = SampleGalleryDialog()
+    qtbot.addWidget(dlg)
+    total = dlg.samples.count()
+    assert total == 5 + len(entries)
+    assert f"{total} / {total}" in dlg.lbl_count.text()
+
+    # Filter to splicing category
+    splice_idx = next(
+        i for i in range(dlg.cmb_category.count()) if dlg.cmb_category.itemData(i) == "splicing"
+    )
+    dlg.cmb_category.setCurrentIndex(splice_idx)
+    visible_splice = [
+        dlg.samples.item(i)
+        for i in range(total)
+        if not dlg.samples.item(i).isHidden()
+    ]
+    assert len(visible_splice) == 4  # 2 splice_foreign + 1 splice_keep + 1 erase
+    assert f"4 / {total}" in dlg.lbl_count.text()
+
+    # Search filter inside splicing
+    dlg.txt_search.setText("foreign")
+    visible_foreign = [
+        dlg.samples.item(i)
+        for i in range(total)
+        if not dlg.samples.item(i).isHidden()
+    ]
+    assert len(visible_foreign) == 2

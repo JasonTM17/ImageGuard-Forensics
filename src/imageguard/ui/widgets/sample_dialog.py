@@ -344,6 +344,9 @@ class SampleGeneratorDialog(QDialog):
         self.rad_clean = QRadioButton(
             "4. Ảnh sạch đối chứng (nhiễu đồng nhất tự nhiên)"
         )
+        self.rad_jpeg = QRadioButton(
+            "5. Mẫu ảnh JPEG (vùng nén khác nền — kiểm tra ELA/Noise/Splicing)"
+        )
         self.rad_faceswap = QRadioButton(strings.DEMO_FACESWAP_RADIO)
         self.rad_live_copymove = QRadioButton(strings.DEMO_LIVE_COPYMOVE_RADIO)
         self.rad_copymove.setChecked(True)
@@ -353,6 +356,7 @@ class SampleGeneratorDialog(QDialog):
             ("splicing", self.rad_splicing),
             ("deepfake", self.rad_deepfake),
             ("clean", self.rad_clean),
+            ("jpeg", self.rad_jpeg),
             ("faceswap", self.rad_faceswap),
             ("live_copymove", self.rad_live_copymove),
         )
