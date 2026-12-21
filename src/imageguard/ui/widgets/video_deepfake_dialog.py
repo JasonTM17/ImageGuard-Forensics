@@ -107,7 +107,7 @@ def _natural_video_key(path: Path) -> tuple[object, ...]:
 
 def _discover_paired_videos() -> list[tuple[str, Path, Path]]:
     """Dò các cặp (video gốc, video deepfake) có sẵn cục bộ (chỉ đọc)."""
-    from imageguard.core.paths import data_root
+    from imageguard.core.paths import data_root, model_root
 
     root = data_root()
     pairs: list[tuple[str, Path, Path]] = []
@@ -158,7 +158,8 @@ def _discover_paired_videos() -> list[tuple[str, Path, Path]]:
                 fake_p,
             )
 
-    # 2. Cặp đối chứng khép kín trong data/video_demo (<stem> <-> <stem>_deepfake).
+    # 2. Cặp đối chứng khép kín: video gốc có thể nằm ở thư mục khác video deepfake
+    #    (vd. clip_goc_4s.mp4 ở demo_backup, sdfvd_fake_vs10.mp4 ở external/).
     demo_dir = root / "video_demo"
     if demo_dir.is_dir():
         try:
@@ -172,7 +173,22 @@ def _discover_paired_videos() -> list[tuple[str, Path, Path]]:
             )
         except OSError:
             demo_files = []
-        by_stem = {p.stem.lower(): p for p in demo_files}
+        by_stem: dict[str, Path] = {}
+        search_dirs = [
+            demo_dir,
+            root / "external" / "deepfake_videos",
+            root / "live_benchmark_inputs",
+            model_root() / "demo_backup",
+        ]
+        for folder in search_dirs:
+            if not folder.is_dir():
+                continue
+            try:
+                for q in folder.iterdir():
+                    if q.is_file() and q.suffix.lower() in _VIDEO_SUFFIXES:
+                        by_stem.setdefault(q.stem.lower(), q)
+            except OSError:
+                continue
         for p in demo_files:
             stem_low = p.stem.lower()
             if not stem_low.endswith("_deepfake"):
