@@ -68,12 +68,13 @@ _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", "
 def _default_image_start_dir(current_path: Path | None = None) -> str:
     """Chọn thư mục mặc định chứa ảnh mẫu khi mở hộp thoại mở ảnh."""
     if current_path is not None and current_path.parent.is_dir():
-        return str(current_path.parent)
+        return str(current_path.parent.resolve())
     from imageguard.core.paths import data_root
 
     root = data_root()
     candidates = (
         root / "synth_eval",
+        root / "deepfake_test_pack" / "fake",
         root / "modelforge_audit_holdout_fixed",
         root / "demo_output" / "sources",
         root / "demo_samples",
@@ -84,7 +85,7 @@ def _default_image_start_dir(current_path: Path | None = None) -> str:
                 entry.is_file() and entry.suffix.lower() in _IMAGE_SUFFIXES
                 for entry in candidate.iterdir()
             ):
-                return str(candidate)
+                return str(candidate.resolve())
         except OSError:
             continue
     return ""
@@ -122,6 +123,7 @@ class _IntegrityProbeWorker(QRunnable):
 
 class AnalyzeScreen(QWidget):
     send_to_enhance = Signal(Path)
+    analysis_requested = Signal()
 
     def __init__(self, service: AnalysisService, parent=None) -> None:
         super().__init__(parent)
@@ -141,6 +143,9 @@ class AnalyzeScreen(QWidget):
         self._automatic_deepfake_checks: set[QCheckBox] = set()
         self._saved_defaults = AnalyzeDefaults()
         self._apply_defaults_when_idle = False
+        self._video_deepfake_dlg: QDialog | None = None
+        self._meeting_guard_dlg: QDialog | None = None
+        self._live_demo_dlg: LiveDemoStudioDialog | None = None
         self._build()
 
     def _build(self) -> None:
@@ -605,15 +610,54 @@ class AnalyzeScreen(QWidget):
         if self._worker is not None:
             self._show_busy_open()
             return
-        dlg = LiveDemoStudioDialog(self._svc, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_path is not None:
-            if dlg.send_to_enhance:
-                self.load_path(dlg.selected_path)
-                self.send_to_enhance.emit(dlg.selected_path)
+        def create_studio() -> LiveDemoStudioDialog:
+            dlg = LiveDemoStudioDialog(self._svc)
+            dlg.accepted.connect(self._receive_studio_image)
+            return dlg
+
+        self._show_tool_window("_live_demo_dlg", create_studio)
+
+    def _receive_studio_image(self) -> None:
+        dlg = self._live_demo_dlg
+        if dlg is None or dlg.selected_path is None or self._closed:
+            return
+        self.analysis_requested.emit()
+        if self._worker is not None:
+            self._show_busy_open()
+            return
+        self.load_path(dlg.selected_path)
+        if self._path is None:
+            return
+        if dlg.send_to_enhance:
+            self.send_to_enhance.emit(dlg.selected_path)
+        elif dlg.recommended_methods:
+            self._apply_method_preset(dlg.recommended_methods)
+
+    def _show_tool_window(self, attr: str, factory: Callable[[], QDialog]) -> None:
+        existing = getattr(self, attr, None)
+        if existing is not None and not getattr(existing, "_closed", False):
+            try:
+                if existing.isMinimized():
+                    existing.setWindowState(
+                        existing.windowState() & ~Qt.WindowState.WindowMinimized
+                    )
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
                 return
-            self.load_path(dlg.selected_path)
-            if dlg.recommended_methods:
-                self._apply_method_preset(dlg.recommended_methods)
+            except RuntimeError:
+                setattr(self, attr, None)
+        dlg = factory()
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+
+        def _clear_ref(*_args) -> None:
+            if getattr(self, attr, None) is dlg:
+                setattr(self, attr, None)
+
+        dlg.finished.connect(_clear_ref)
+        dlg.destroyed.connect(_clear_ref)
+        setattr(self, attr, dlg)
+        dlg.show()
 
     def _open_video_scan(self) -> None:
         if self._worker is not None:
@@ -621,8 +665,9 @@ class AnalyzeScreen(QWidget):
             return
         from imageguard.ui.widgets.video_deepfake_dialog import VideoDeepfakeDialog
 
-        dlg = VideoDeepfakeDialog(self._svc.cfg, self)
-        dlg.exec()
+        self._show_tool_window(
+            "_video_deepfake_dlg", lambda: VideoDeepfakeDialog(self._svc.cfg)
+        )
 
     def _open_meeting_guard(self) -> None:
         if self._worker is not None:
@@ -630,8 +675,9 @@ class AnalyzeScreen(QWidget):
             return
         from imageguard.ui.widgets.meeting_guard_dialog import MeetingGuardDialog
 
-        dlg = MeetingGuardDialog(self._svc.cfg, self)
-        dlg.exec()
+        self._show_tool_window(
+            "_meeting_guard_dlg", lambda: MeetingGuardDialog(self._svc.cfg)
+        )
 
     def set_saved_defaults(self, defaults: AnalyzeDefaults) -> None:
         self._saved_defaults = defaults
@@ -955,9 +1001,20 @@ class AnalyzeScreen(QWidget):
             self.btn_cancel.setEnabled(False)
             self.lbl_status.setText(strings.STATUS_ANALYZE_CANCELLING)
 
+    def close_tool_windows(self) -> None:
+        for attr in ("_video_deepfake_dlg", "_meeting_guard_dlg", "_live_demo_dlg"):
+            dlg = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if dlg is not None:
+                try:
+                    dlg.close()
+                except RuntimeError:
+                    pass
+
     def closeEvent(self, event) -> None:
         self._closed = True
         self._probe_gen += 1
+        self.close_tool_windows()
         if self._probe_cancel is not None:
             self._probe_cancel.set()
         cancel_fn = getattr(self._worker, "cancel", None)

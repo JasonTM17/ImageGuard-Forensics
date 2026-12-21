@@ -91,12 +91,13 @@ def test_auxiliary_text_stays_out_of_camera_status(qtbot, tmp_path, monkeypatch)
 
 
 def test_meeting_hints_follow_source_without_duplicate_labels(qtbot, services, monkeypatch):
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QLabel
 
     from imageguard.ui.widgets import meeting_guard_dialog as meeting
 
-    monkeypatch.setattr(meeting, "list_visible_windows", lambda: [])
-    monkeypatch.setattr(meeting, "friendly_camera_names", lambda: [])
+    monkeypatch.setattr(meeting, "list_visible_windows", list)
+    monkeypatch.setattr(meeting, "friendly_camera_names", list)
     dialog = meeting.MeetingGuardDialog(services[0].cfg)
     qtbot.addWidget(dialog)
     for source, hint in (
@@ -107,10 +108,39 @@ def test_meeting_hints_follow_source_without_duplicate_labels(qtbot, services, m
         dialog.cmb_source.setCurrentIndex(dialog.cmb_source.findData(source))
         labels = [label.text() for label in dialog.findChildren(QLabel)]
         assert labels.count(strings.MEETING_GUARD_IDLE) == 1
-        assert strings.MEETING_GUARD_LIMITS in labels
+        assert strings.MEETING_GUARD_LIMITS not in labels
         assert strings.MEETING_GUARD_CAMERA_HINT not in labels
         assert strings.MEETING_GUARD_WINDOW_HINT not in labels
         assert dialog.cmb_target.toolTip() == hint
+    flags = dialog.windowFlags()
+    assert bool(flags & Qt.WindowType.Window)
+    assert bool(flags & Qt.WindowType.WindowMaximizeButtonHint)
+    assert bool(flags & Qt.WindowType.WindowMinimizeButtonHint)
+    assert not bool(flags & Qt.WindowType.WindowStaysOnTopHint)
+    assert dialog.width() >= 1200
+
+
+def test_meeting_guard_opens_modeless_unowned_window(qtbot, services, monkeypatch):
+    from imageguard.ui.main_window import MainWindow
+    from imageguard.ui.widgets import meeting_guard_dialog as meeting
+
+    monkeypatch.setattr(meeting, "list_visible_windows", list)
+    monkeypatch.setattr(meeting, "friendly_camera_names", list)
+    window = MainWindow(*services)
+    qtbot.addWidget(window)
+    window.analyze._open_meeting_guard()
+    dlg = window.analyze._meeting_guard_dlg
+    assert dlg is not None
+    assert dlg.parent() is None
+    assert not dlg.isModal()
+    # Re-opening reuses the same instance instead of spawning duplicates.
+    window.analyze._open_meeting_guard()
+    assert window.analyze._meeting_guard_dlg is dlg
+    # MainWindow tabs remain enabled and switchable.
+    assert window.tabs.isEnabled()
+    window.tabs.setCurrentIndex(1)
+    assert window.tabs.currentIndex() == 1
+    dlg.close()
 
 
 def test_analyze_verdict_banner_still_uses_integrity_wording(qtbot, services):
