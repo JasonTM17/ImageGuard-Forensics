@@ -1692,7 +1692,20 @@ class LiveDemoStudioDialog(QDialog):
                 with contextlib.suppress(Exception):
                     self._live_comp.reset()
                 self._live_comp = None
+        with self._det_lock:
+            # A pose from the previous pipeline must not be reused while the
+            # detector is still running across the mode switch.
+            self._live_metric_pose = None
         self._reset_live_swap()
+        if (
+            mode == "v2"
+            and (self._live_running.is_set() or self._live_timer.isActive())
+            and not self._live_mesh_requested
+            and self.chk_live_swap.isChecked()
+            and self._requested_engine() == "neural"
+        ):
+            self._live_mesh_requested = True
+            self._kick_mesh_prewarm()
         self._sync_idle_model()
 
     def _on_swap_eyes_toggled(self, checked: bool) -> None:
@@ -2208,6 +2221,7 @@ class LiveDemoStudioDialog(QDialog):
                 "Lưu ý: index camera > 0 có thể là OBS Virtual Camera — hãy chọn "
                 "[0] Integrated Webcam để tránh tự quay vòng."
             )
+            return
         if not self._live_timer.isActive() and not self._live_opening:
             self.start_live_preview()
         if self._live_timer.isActive() or self._live_opening:
@@ -3873,6 +3887,7 @@ class LiveDemoStudioDialog(QDialog):
 
     def _det_worker(self, gen: int) -> None:
         """Run the selected detector off the Qt thread and publish frame-tagged results."""
+        from imageguard.evaluation.live_3d_frame import foreground_region_overlap
         from imageguard.evaluation.tracker_compositor import (
             correct_stale_pose_transform,
         )
@@ -3885,15 +3900,23 @@ class LiveDemoStudioDialog(QDialog):
         mesh_errors = 0
         foreground: FaceBox | None = None
         lost_face_frames = 0
+        foreground_mismatches = 0
         last_seq = -1
         yunet_stride = _live_yunet_stride()
-        use_metric_pose = metric_pose_enabled()
         detect_side = _live_detect_side()
         last_anchor_frame: np.ndarray | None = None
         last_anchor_det: tuple[FaceBox, float, np.ndarray] | None = None
         frames_since_yunet = 0
         onnx_pose_tracker = None
-        if use_metric_pose and os.environ.get("IMAGEGUARD_LIVE_ONNX_TRACKER", "1") != "0":
+        onnx_pose_attempted = False
+
+        def ensure_onnx_pose_tracker():
+            nonlocal onnx_pose_tracker, onnx_pose_attempted
+            if onnx_pose_tracker is not None or onnx_pose_attempted:
+                return onnx_pose_tracker
+            onnx_pose_attempted = True
+            if os.environ.get("IMAGEGUARD_LIVE_ONNX_TRACKER", "1") == "0":
+                return None
             try:
                 from imageguard.evaluation.face_3dmm import (
                     Onnx3DModels,
@@ -3914,6 +3937,10 @@ class LiveDemoStudioDialog(QDialog):
                     "Optional ONNX pose tracker unavailable", exc_info=True
                 )
                 onnx_pose_tracker = None
+            return onnx_pose_tracker
+
+        if metric_pose_enabled():
+            ensure_onnx_pose_tracker()
 
         def matched_mesh(image: np.ndarray, box: FaceBox):
             nonlocal mesh_failed, mesh_errors
@@ -4005,6 +4032,7 @@ class LiveDemoStudioDialog(QDialog):
                             (face for face in faces if can_seed_foreground(face[0], frame.shape)),
                             None,
                         )
+                        foreground_mismatches = 0
                     else:
                         det = min(
                             (face for face in faces if matches_foreground_box(foreground, face[0])),
@@ -4013,6 +4041,30 @@ class LiveDemoStudioDialog(QDialog):
                             ),
                             default=None,
                         )
+                        if det is None and faces:
+                            # Leaning toward the camera or moving in-seat can
+                            # leave a valid face outside the old box forever.
+                            foreground_mismatches += 1
+                            if foreground_mismatches >= _LIVE_FOREGROUND_LOST_FRAMES:
+                                replacement = max(
+                                    (
+                                        face
+                                        for face in faces
+                                        if can_seed_foreground(face[0], frame.shape)
+                                        and foreground_region_overlap(foreground, face[0])
+                                    ),
+                                    key=lambda face: int(face[0][2]) * int(face[0][3]),
+                                    default=None,
+                                )
+                                if replacement is not None:
+                                    det = replacement
+                                    foreground = replacement[0]
+                                    foreground_mismatches = 0
+                                    lost_face_frames = 0
+                                    last_anchor_frame = None
+                                    last_anchor_det = None
+                        else:
+                            foreground_mismatches = 0
                 _mesh_t0 = time.perf_counter()
                 mesh_requested = self._live_mesh_requested
                 mesh_status = "failed" if mesh_failed else "off"
@@ -4053,6 +4105,9 @@ class LiveDemoStudioDialog(QDialog):
                             lost_face_frames = 0
                 pose = None
                 pose_source = "yunet"
+                use_metric_pose = metric_pose_enabled()
+                if use_metric_pose:
+                    ensure_onnx_pose_tracker()
                 if use_metric_pose and mesh_result is not None and det is not None:
                     dense_observation = getattr(tracker, "observation_3d", None)
                     used_onnx_pose = False
@@ -4064,20 +4119,26 @@ class LiveDemoStudioDialog(QDialog):
                         except Exception:  # noqa: BLE001 - keep dense pose on ONNX failure
                             onnx_obs = None
                         if onnx_obs is not None:
-                            from imageguard.evaluation.face_3dmm import (
-                                combine_hybrid_observation,
-                                hybrid_anchor_points,
-                            )
+                            try:
+                                from imageguard.evaluation.face_3dmm import (
+                                    combine_hybrid_observation,
+                                    hybrid_anchor_points,
+                                )
 
-                            combined = combine_hybrid_observation(
-                                onnx_obs, dense_observation, mesh_result[1]
-                            )
-                            if combined is not None:
-                                dense_observation = combined
-                                anchors_2d = hybrid_anchor_points(onnx_obs)
-                                if anchors_2d is not None:
-                                    det = (det[0], det[1], anchors_2d)
-                                    used_onnx_pose = True
+                                combined = combine_hybrid_observation(
+                                    onnx_obs, dense_observation, mesh_result[1]
+                                )
+                                if combined is not None:
+                                    dense_observation = combined
+                                    anchors_2d = hybrid_anchor_points(onnx_obs)
+                                    if anchors_2d is not None:
+                                        det = (det[0], det[1], anchors_2d)
+                                        used_onnx_pose = True
+                            except Exception:  # keep dense pose
+                                logging.getLogger(__name__).debug(
+                                    "Hybrid pose combination failed", exc_info=True
+                                )
+                                used_onnx_pose = False
                     pose = matched_pose(dense_observation, mesh_result[1])
                     if pose is not None:
                         if not used_onnx_pose:
@@ -4110,13 +4171,29 @@ class LiveDemoStudioDialog(QDialog):
                     self._det_last_yunet_frame_ms = frame_total_ms
                 else:
                     self._det_last_track_frame_ms = frame_total_ms
-                self._publish_live_detection(
-                    gen, seq, frame, det, mesh_result[1] if mesh_result is not None else None,
-                    captured_at=captured_at, worker_stats=worker_stats,
-                    mesh_view=tracker.view_direction if mesh_result is not None else None,
-                    mesh_depth=tracker.depth if mesh_result is not None else None,
-                    **({"metric_pose": pose} if pose is not None else {}),
-                )
+                try:
+                    self._publish_live_detection(
+                        gen, seq, frame, det, mesh_result[1] if mesh_result is not None else None,
+                        captured_at=captured_at, worker_stats=worker_stats,
+                        mesh_view=tracker.view_direction if mesh_result is not None else None,
+                        mesh_depth=tracker.depth if mesh_result is not None else None,
+                        **({"metric_pose": pose} if pose is not None else {}),
+                    )
+                except Exception:  # one bad publish must not kill worker
+                    logging.getLogger(__name__).exception(
+                        "Live detection publish failed (seq=%s)", seq
+                    )
+        except Exception as exc:  # surface fatal detector errors
+            if self._live_running.is_set() and gen == self._live_open_gen:
+                logging.getLogger(__name__).exception("Live detector worker stopped")
+                self._det_active_seq = -1
+                self._det_active_started = 0.0
+                self._det_active_yunet = False
+                with contextlib.suppress(Exception):
+                    self._live_cam_failed.emit(
+                        gen,
+                        f"Bộ dò khuôn mặt gặp lỗi: {type(exc).__name__}: {exc}",
+                    )
         finally:
             if tracker is not None:
                 tracker.close()
@@ -4635,8 +4712,9 @@ class LiveDemoStudioDialog(QDialog):
                     early_sent = True
                     break
         if model_failure:
-            if self._live_swap_ready and self._vcam is not None:
+            if self._vcam is not None:
                 self._vcam.clear_pending()
+            self._live_vcam_early_sent.clear()
             if rendered[2]:
                 # An in-flight render can complete just after its model process exits.
                 preview = _LivePreview(None)

@@ -529,6 +529,11 @@ từng góc sẽ fallback an toàn theo góc kèm metadata `yaw_views_synthesize
 `yaw_synthesis_failures`, đồng thời không ghi cache kết quả dở dang. Thiếu tùy chọn này
 bank chỉ dùng embedding trung bình các ảnh nguồn.
 
+Khi chạy CLI, `--provider` mặc định là `auto` (ưu tiên GPU nếu có); pipeline v2 giữ
+khung 3D đầy đủ gần nhất trong 0,25 s tính từ lúc worker xử lý xong và không hạ xuống
+composite 5 điểm khi trễ. Đổi pipeline v1↔v2 trong Studio lúc Live đang chạy có hiệu
+lực ngay mà không cần khởi động lại.
+
 ## Giám sát họp trực tuyến (Meeting Guard)
 
 Mở tab **Phân tích** → **Giám sát họp trực tuyến (Deepfake)…** (`Ctrl+Shift+M`).

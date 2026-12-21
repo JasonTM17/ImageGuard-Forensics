@@ -87,6 +87,37 @@ def _virtual_output(camera, candidate, state, waiting):
     return candidate
 
 
+_V2_HOLD_SECONDS = 0.25
+_V1_HOLD_SECONDS = 0.35
+_MAX_SWAP_ERRORS = 5
+
+
+def _metric_hold_output(latest, captured_at, last_loss, hold_seconds=_V2_HOLD_SECONDS):
+    """Return the latest full 3D composite while fresh from its finish time.
+
+    ``latest`` is ``(finished_at, captured_at, output)``. Freshness is measured
+    from when the worker finished, not from the input frame timestamp, so a
+    normal 60-150ms queue+inference delay still shows the complete pasted frame
+    instead of degrading to a 2D five-point reprojection or a placeholder.
+    """
+    if latest is None:
+        return None
+    finished_at, captured, output = latest
+    if captured <= last_loss:
+        return None
+    age = captured_at - finished_at
+    if not 0.0 <= age <= hold_seconds:
+        return None
+    return output
+
+
+def _v1_texture_fresh(last_swap_at, captured_at, last_loss, hold_seconds=_V1_HOLD_SECONDS):
+    if last_swap_at <= 0.0 or last_swap_at <= last_loss:
+        return False
+    age = captured_at - last_swap_at
+    return 0.0 <= age <= hold_seconds
+
+
 class _LockedCompositor:
     """Serialize metric-frame updates and 30 FPS intermediate reprojection."""
 
@@ -119,6 +150,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--pipeline", choices=("v1", "v2"), default="v2" if metric_pose_enabled() else "v1")
     parser.add_argument(
+        "--provider",
+        choices=("auto", "cpu", "cuda", "tensorrt"),
+        default=None,
+        help="Execution provider cho swap (mặc định auto: ưu tiên GPU, fallback CPU)",
+    )
+    parser.add_argument(
         "--donor-view-synth",
         "--donor-view-synthesizer",
         dest="donor_view_synth",
@@ -143,6 +180,15 @@ def main(argv: list[str] | None = None) -> int:
     previous_synth = os.environ.get(synth_key)
     if args.donor_view_synth is not None:
         os.environ[synth_key] = args.donor_view_synth
+    prov_key = "IMAGEGUARD_SWAP_PROVIDER"
+    previous_provider = os.environ.get(prov_key)
+    provider_arg = getattr(args, "provider", None)
+    if provider_arg is not None:
+        os.environ[prov_key] = provider_arg
+    elif previous_provider is None:
+        # Match the desktop launcher: use GPU when available instead of
+        # silently falling back to the ~0.7s/frame CPU path.
+        os.environ[prov_key] = "auto"
     try:
         return _run(args)
     finally:
@@ -155,6 +201,11 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.pop(synth_key, None)
             else:
                 os.environ[synth_key] = previous_synth
+        if provider_arg is not None or previous_provider is None:
+            if previous_provider is None:
+                os.environ.pop(prov_key, None)
+            else:
+                os.environ[prov_key] = previous_provider
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -233,8 +284,9 @@ def _run(args: argparse.Namespace) -> int:
     stop = threading.Event()
     swap_ready = threading.Event()
     swap_stats = {"count": 0, "ms": 0.0}
-    latest: tuple[float, np.ndarray] | None = None
+    latest: tuple[float, float, np.ndarray] | None = None
     last_loss = 0.0
+    last_swap_at = 0.0
     model_process = None
     worker_failed = threading.Event()
 
@@ -272,8 +324,12 @@ def _run(args: argparse.Namespace) -> int:
                         timestamp_ms=round(captured * 1000),
                         foreground=foreground,
                     )
+                    finished_at = time.perf_counter()
                     with comp_lock:
-                        latest = (captured, output) if output is not None and captured > last_loss else None
+                        latest = (
+                            (finished_at, captured, output)
+                            if output is not None and captured > last_loss else None
+                        )
                     if output is not None:
                         swap_stats["count"] += 1
                         swap_stats["ms"] = (time.perf_counter() - started_at) * 1000.0
@@ -290,6 +346,8 @@ def _run(args: argparse.Namespace) -> int:
             stop.set()
 
     def swap_loop() -> None:
+        nonlocal last_swap_at
+        swap_errors = 0
         while not stop.is_set():
             try:
                 item = swap_q.get(timeout=0.5)
@@ -316,12 +374,20 @@ def _run(args: argparse.Namespace) -> int:
                             crop_mask=meta.get("crop_mask"),
                             crop_rim=meta.get("crop_rim"),
                         )
+                        last_swap_at = time.perf_counter()
+                    swap_errors = 0
                     swap_stats["count"] += 1
                     if not swap_ready.is_set():
                         swap_ready.set()
                         print("SWAP_READY", flush=True)
-            except Exception as exc:  # noqa: BLE001 - tiếp tục stream, báo lỗi gọn
+                else:
+                    swap_errors = 0
+            except Exception as exc:  # noqa: BLE001 - báo lỗi và dừng khi lỗi kéo dài
+                swap_errors += 1
                 print(f"SWAP_ERROR {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                if swap_errors >= _MAX_SWAP_ERRORS:
+                    worker_failed.set()
+                    break
 
     sender: VirtualCameraSender | None = None
     swap_thread: threading.Thread | None = None
@@ -365,35 +431,24 @@ def _run(args: argparse.Namespace) -> int:
             if metric:
                 with comp_lock:
                     last = latest
-                age = (captured_at - last[0]) if last is not None else -1.0
-                stale_limit = max(0.045, 1.25 / max(1, args.fps))
-                if last is not None and 0.0 <= age <= stale_limit:
-                    shown = last[1]
-                elif (
-                    last is not None
-                    and stale_limit < age <= 0.45
-                    and getattr(comp, "_patched", None) is not None
-                ):
-                    det = detect_primary_face_details(frame, 480)
-                    if det is None:
-                        shown = waiting
-                    else:
-                        with comp_lock:
-                            candidate, state = comp.composite(frame, det[2])
-                        shown = _virtual_output(frame, candidate, state, waiting)
-                elif last is not None and 0.0 <= age <= 0.18:
-                    shown = last[1]
-                else:
-                    shown = waiting
+                held = _metric_hold_output(last, captured_at, last_loss)
+                shown = held if held is not None else waiting
             elif swap_ready.is_set():
-                det = detect_primary_face_details(frame, 640)
                 with comp_lock:
-                    if det is None:
+                    fresh = _v1_texture_fresh(last_swap_at, captured_at, last_loss)
+                    if not fresh:
                         comp.reset()
-                        shown = waiting
-                    else:
-                        candidate, state = comp.composite(frame, det[2])
-                        shown = _virtual_output(frame, candidate, state, waiting)
+                if not fresh:
+                    shown = waiting
+                else:
+                    det = detect_primary_face_details(frame, 640)
+                    with comp_lock:
+                        if det is None:
+                            comp.reset()
+                            shown = waiting
+                        else:
+                            candidate, state = comp.composite(frame, det[2])
+                            shown = _virtual_output(frame, candidate, state, waiting)
             else:
                 shown = waiting
             sender.send(shown, pace=False)

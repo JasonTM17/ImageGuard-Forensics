@@ -4714,3 +4714,324 @@ def test_live_pipeline_selector_switches_v1_v2_and_telemetry(qtbot, services, mo
     finally:
         os.environ.pop("IMAGEGUARD_LIVE_3D_PIPELINE", None)
         dlg.close()
+
+
+def test_det_worker_follows_pipeline_switch_between_v1_and_v2(
+    qtbot, services, monkeypatch,
+) -> None:
+    """P1: đổi pipeline khi Live đang chạy phải có hiệu lực ngay ở detector."""
+    import os
+    from threading import Thread
+
+    from imageguard.evaluation.face_3dmm import FaceObservation3D
+    from imageguard.evaluation.face_mesh import mesh_anchors
+    from imageguard.forensics.ml import face_detect
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v1")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_ONNX_TRACKER", "0")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_YUNET_EVERY", "1")
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    dlg._live_model_shared = False
+    monkeypatch.setattr(dlg, "_retire_live_model", lambda: None)
+    monkeypatch.setattr(dlg, "_sync_idle_model", lambda: None)
+    yunet_pts = np.float32([[60, 50], [140, 50], [100, 80], [75, 105], [125, 105]])
+    yunet_box = (50, 30, 100, 90)
+    yunet_det = (yunet_box, 0.95, yunet_pts)
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[[33, 133, 362, 263]] = ((61, 50), (79, 50), (121, 50), (139, 50))
+    mesh[[1, 61, 291]] = ((101, 77), (78, 104), (122, 104))
+    mesh_anchor_pts = mesh_anchors(mesh).astype(np.float32)
+    frame = np.full((120, 200, 3), 90, np.uint8)
+    obs = FaceObservation3D.from_pose(
+        np.eye(3), np.array([0.0, 0.0, -55.0]),
+        anchors=np.tile(np.array([0.0, 0.0, -55.0]), (5, 1)),
+        landmarks_2d=mesh, source="mediapipe_face_mesh",
+    )
+
+    class FakeTracker:
+        depth = np.zeros(478, np.float32)
+        view_direction = (0.0, 0.0, 1.0)
+        observation_3d = obs
+
+        def detect(self, frame, *, foreground=None, timestamp_ms=None):
+            return ((yunet_box, 1.0, mesh_anchor_pts.copy()), mesh)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        face_detect, "detect_faces_details", lambda frame, _max_side: [yunet_det]
+    )
+    dlg._live_running.set()
+    dlg._live_mesh_requested = True
+    dlg._det_worker_stats = {}
+    dlg._mesh_prewarmed_video = FakeTracker()
+    with dlg._cam_frame_lock:
+        dlg._cam_latest_frame, dlg._cam_frame_seq = frame, 1
+        dlg._cam_frame_cond.notify_all()
+    worker = Thread(target=dlg._det_worker, args=(dlg._live_open_gen,), daemon=True)
+    worker.start()
+    try:
+        qtbot.waitUntil(
+            lambda: getattr(dlg, "_det_worker_stats", {}).get("seq") == 1, timeout=3000
+        )
+        assert dlg._live_metric_pose is None
+        assert dlg._det_worker_stats["pose_source"] == "yunet"
+
+        dlg.cmb_live_pipeline.setCurrentIndex(dlg.cmb_live_pipeline.findData("v2"))
+        assert os.environ["IMAGEGUARD_LIVE_3D_PIPELINE"] == "v2"
+        with dlg._cam_frame_lock:
+            dlg._cam_latest_frame, dlg._cam_frame_seq = frame, 2
+            dlg._cam_frame_cond.notify_all()
+        qtbot.waitUntil(
+            lambda: getattr(dlg, "_det_worker_stats", {}).get("seq") == 2, timeout=3000
+        )
+        assert dlg._live_metric_pose is not None
+        assert dlg._det_worker_stats["pose_source"] == "mesh_3d"
+
+        dlg.cmb_live_pipeline.setCurrentIndex(dlg.cmb_live_pipeline.findData("v1"))
+        with dlg._cam_frame_lock:
+            dlg._cam_latest_frame, dlg._cam_frame_seq = frame, 3
+            dlg._cam_frame_cond.notify_all()
+        qtbot.waitUntil(
+            lambda: getattr(dlg, "_det_worker_stats", {}).get("seq") == 3, timeout=3000
+        )
+        assert dlg._live_metric_pose is None
+        assert dlg._det_worker_stats["pose_source"] == "yunet"
+    finally:
+        dlg._live_running.clear()
+        with dlg._cam_frame_lock:
+            dlg._cam_frame_cond.notify_all()
+        worker.join(timeout=2.0)
+        os.environ.pop("IMAGEGUARD_LIVE_3D_PIPELINE", None)
+        dlg.close()
+
+
+def test_det_worker_reseeds_foreground_after_sustained_box_mismatch(
+    qtbot, services, monkeypatch,
+) -> None:
+    """P3: tiến gần camera làm hộp mặt lớn >1.75x không được khóa cứng mãi."""
+    from threading import Thread
+
+    from imageguard.forensics.ml import face_detect
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v1")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_YUNET_EVERY", "1")
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    frame = np.full((240, 320, 3), 90, np.uint8)
+    small_det = ((60, 50, 70, 80), 0.95, np.zeros((5, 2), np.float32))
+    big_det = ((20, 20, 180, 190), 0.95, np.zeros((5, 2), np.float32))
+    current = {"face": small_det}
+    mesh = np.zeros((478, 2), np.float32)
+    anchors = np.zeros((5, 2), np.float32)
+
+    class FakeTracker:
+        depth = np.zeros(478, np.float32)
+        view_direction = (0.0, 0.0, 1.0)
+
+        def detect(self, frame, *, foreground=None, timestamp_ms=None):
+            box = foreground if foreground is not None else small_det[0]
+            return ((box, 1.0, anchors.copy()), mesh)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        face_detect, "detect_faces_details", lambda frame, _max_side: [current["face"]]
+    )
+    dlg._live_running.set()
+    dlg._live_mesh_requested = True
+    dlg._det_worker_stats = {}
+    dlg._mesh_prewarmed_video = FakeTracker()
+    with dlg._cam_frame_lock:
+        dlg._cam_latest_frame, dlg._cam_frame_seq = frame, 1
+        dlg._cam_frame_cond.notify_all()
+    worker = Thread(target=dlg._det_worker, args=(dlg._live_open_gen,), daemon=True)
+    worker.start()
+    try:
+        qtbot.waitUntil(lambda: dlg._det_latest is not None and dlg._det_latest[0] == 1, timeout=3000)
+        assert dlg._det_latest[2][0] == small_det[0]
+        current["face"] = big_det
+        for seq in range(2, 14):
+            with dlg._cam_frame_lock:
+                dlg._cam_latest_frame, dlg._cam_frame_seq = frame, seq
+                dlg._cam_frame_cond.notify_all()
+            qtbot.waitUntil(
+                lambda s=seq: dlg._det_latest is not None and dlg._det_latest[0] == s,
+                timeout=3000,
+            )
+        det = dlg._det_latest[2]
+        assert det is not None and det[0] == big_det[0]
+    finally:
+        dlg._live_running.clear()
+        with dlg._cam_frame_lock:
+            dlg._cam_frame_cond.notify_all()
+        worker.join(timeout=2.0)
+        dlg.close()
+
+
+def test_meet_camera_rejects_ambiguous_high_index_when_names_unavailable(
+    qtbot, services, monkeypatch, tmp_path,
+) -> None:
+    """P6: index > 0 khi không đọc được tên camera phải fail-closed, không chỉ cảnh báo."""
+    from imageguard.ui.widgets import live_demo_dialog as live
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    monkeypatch.setattr(live, "save_preferred_camera", lambda *_a, **_k: None)
+    monkeypatch.setattr(live, "friendly_camera_names", lambda: ["Integrated Webcam"])
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    donor = tmp_path / "donor.png"
+    assert cv2.imwrite(str(donor), np.zeros((16, 16, 3), np.uint8))
+    dlg.cmb_donor.addItem("Donor", str(donor))
+    dlg.cmb_donor.setCurrentIndex(dlg.cmb_donor.count() - 1)
+    dlg.cmb_camera.addItem("Camera #2", 2)
+    dlg.cmb_camera.setCurrentIndex(dlg.cmb_camera.findData(2))
+    monkeypatch.setattr(
+        dlg, "start_live_preview", lambda: pytest.fail("không được mở camera có thể là OBS")
+    )
+    try:
+        dlg._start_meet_camera()
+        assert "index camera" in dlg.lbl_err.text()
+    finally:
+        dlg.close()
+
+
+def test_det_worker_survives_hybrid_combine_error(qtbot, services, monkeypatch) -> None:
+    """P7: lỗi combine hybrid chỉ rơi về pose dày, không giết thread detector."""
+    from threading import Thread
+
+    from imageguard.evaluation import face_3dmm
+    from imageguard.evaluation.face_mesh import mesh_anchors
+    from imageguard.forensics.ml import face_detect
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v2")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_ONNX_TRACKER", "1")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_YUNET_EVERY", "1")
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    frame = np.full((120, 200, 3), 90, np.uint8)
+    yunet_pts = np.float32([[60, 50], [140, 50], [100, 80], [75, 105], [125, 105]])
+    yunet_box = (50, 30, 100, 90)
+    yunet_det = (yunet_box, 0.95, yunet_pts)
+    mesh = np.zeros((478, 2), np.float32)
+    mesh[[33, 133, 362, 263]] = ((61, 50), (79, 50), (121, 50), (139, 50))
+    mesh[[1, 61, 291]] = ((101, 77), (78, 104), (122, 104))
+    mesh_anchor_pts = mesh_anchors(mesh).astype(np.float32)
+    dense_obs = face_3dmm.FaceObservation3D.from_pose(
+        np.eye(3), np.array([0.0, 0.0, -55.0]),
+        anchors=np.tile(np.array([0.0, 0.0, -55.0]), (5, 1)),
+        landmarks_2d=mesh, source="mediapipe_face_mesh",
+    )
+    onnx_obs = face_3dmm.FaceObservation3D(
+        rotation=np.eye(3), translation=np.array([0.0, 0.0, -55.0]),
+        anchors=np.tile(np.array([0.0, 0.0, -55.0]), (5, 1)),
+        source="insightface_68", landmarks_2d=mesh, detected_box=yunet_box,
+    )
+    captured = {"called": 0}
+
+    class FakeTracker:
+        depth = np.zeros(478, np.float32)
+        view_direction = (0.0, 0.0, 1.0)
+        observation_3d = dense_obs
+
+        def detect(self, frame, *, foreground=None, timestamp_ms=None):
+            return ((yunet_box, 1.0, mesh_anchor_pts.copy()), mesh)
+
+        def close(self):
+            pass
+
+    class FakeModels:
+        def __init__(self) -> None:
+            self.sessions = {"scrfd": object(), "1k3d68": object(), "2d106det": object()}
+
+        def close(self):
+            pass
+
+    class FakeModelsClass:
+        @staticmethod
+        def discover(*_a, **_k):
+            return FakeModels()
+
+    class FakeOnnxTracker:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def detect_observation(self, frame, *, foreground=None):
+            captured["called"] += 1
+            return onnx_obs
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(face_3dmm, "Onnx3DModels", FakeModelsClass)
+    monkeypatch.setattr(face_3dmm, "Unified3DTracker", FakeOnnxTracker)
+    def fail_combine(*_args, **_kwargs):
+        raise RuntimeError("synthetic hybrid error")
+
+    monkeypatch.setattr(face_3dmm, "combine_hybrid_observation", fail_combine)
+    monkeypatch.setattr(
+        face_detect, "detect_faces_details", lambda frame, _max_side: [yunet_det]
+    )
+    dlg._live_running.set()
+    dlg._live_mesh_requested = True
+    dlg._det_worker_stats = {}
+    dlg._mesh_prewarmed_video = FakeTracker()
+    with dlg._cam_frame_lock:
+        dlg._cam_latest_frame, dlg._cam_frame_seq = frame, 1
+        dlg._cam_frame_cond.notify_all()
+    worker = Thread(target=dlg._det_worker, args=(dlg._live_open_gen,), daemon=True)
+    worker.start()
+    try:
+        qtbot.waitUntil(
+            lambda: getattr(dlg, "_det_worker_stats", {}).get("seq") == 1, timeout=3000
+        )
+        assert worker.is_alive()
+        assert dlg._det_worker_stats["pose_source"] == "mesh_3d"
+        assert dlg._live_metric_pose is not None
+        with dlg._cam_frame_lock:
+            dlg._cam_latest_frame, dlg._cam_frame_seq = frame, 2
+            dlg._cam_frame_cond.notify_all()
+        qtbot.waitUntil(
+            lambda: getattr(dlg, "_det_worker_stats", {}).get("seq") == 2, timeout=3000
+        )
+        assert worker.is_alive()
+        assert captured["called"] >= 2
+    finally:
+        dlg._live_running.clear()
+        with dlg._cam_frame_lock:
+            dlg._cam_frame_cond.notify_all()
+        worker.join(timeout=2.0)
+        dlg.close()
+
+
+def test_live_model_failure_clears_pending_even_before_ready(
+    qtbot, services, monkeypatch,
+) -> None:
+    """P8: failure_now phải clear pending OBS dù _live_swap_ready đã False."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    raw = np.zeros((32, 40, 3), np.uint8)
+    pasted = np.full_like(raw, 255)
+    cleared, sent = [], []
+    dlg._vcam = SimpleNamespace(clear_pending=lambda: cleared.append(True), close=lambda **_: True)
+    monkeypatch.setattr(dlg, "_send_virtual_camera", lambda frame: sent.append(frame))
+    dlg._live_swap_ready = False
+    dlg._live_vcam_early_sent.append(pasted)
+    dlg._live_model_failure = "Tiến trình gắn mặt bị gián đoạn."
+    dlg._present_live_frame(raw, (pasted, "", True), 0.0)
+    assert cleared == [True]
+    assert dlg._live_vcam_early_sent == []
+    assert sent == [raw]

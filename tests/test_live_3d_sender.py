@@ -415,7 +415,7 @@ def test_cli_can_finish_model_disposal_before_interpreter_shutdown(monkeypatch):
     assert process._process is None and process._conn is None
 
 
-def test_sender_v2_reprojects_smoothly_when_worker_lags(monkeypatch, tmp_path):
+def test_sender_v2_holds_full_result_without_five_point_reprojection_when_worker_lags(monkeypatch, tmp_path):
     import threading
 
     import cv2
@@ -508,5 +508,258 @@ def test_sender_v2_reprojects_smoothly_when_worker_lags(monkeypatch, tmp_path):
     monkeypatch.setattr(live_3d_frame, "render_metric_frame", render)
 
     assert sender.main(["--pipeline", "v2", "--face", str(face), "--seconds", "5", "--fps", "30"]) == 0
-    assert reproj_calls[0] >= 1
-    assert any(img is reprojected for img in sent)
+    assert reproj_calls[0] == 0
+    assert not any(img is reprojected for img in sent)
+    assert any(img is first_v2 for img in sent)
+
+
+def test_metric_hold_output_is_measured_from_result_finish_time():
+    output = np.ones((4, 4, 3), np.uint8)
+    latest = (10.10, 10.00, output)  # worker took 100ms; finished at 10.10
+    assert sender._metric_hold_output(latest, 10.34, 0.0) is output
+    assert sender._metric_hold_output(latest, 10.36, 0.0) is None
+    # A result from before camera loss is never shown.
+    assert sender._metric_hold_output(latest, 10.15, 10.05) is None
+    # Clock going backwards or an empty sample fails closed.
+    assert sender._metric_hold_output(latest, 10.05, 0.0) is None
+    assert sender._metric_hold_output(None, 10.15, 0.0) is None
+
+
+def test_v1_texture_freshness_rejects_old_or_pre_loss_texture():
+    assert sender._v1_texture_fresh(10.0, 10.20, 0.0) is True
+    assert sender._v1_texture_fresh(10.0, 10.40, 0.0) is False
+    assert sender._v1_texture_fresh(10.0, 10.10, 10.05) is False
+    assert sender._v1_texture_fresh(0.0, 10.10, 0.0) is False
+
+
+def test_sender_provider_defaults_to_auto_and_restores_environment(monkeypatch):
+    import os
+
+    seen: list[str | None] = []
+
+    def fake_run(args):
+        seen.append(os.environ.get("IMAGEGUARD_SWAP_PROVIDER"))
+        assert args.provider == getattr(fake_run, "expected", None)
+        return 0
+
+    monkeypatch.setattr(sender, "_run", fake_run)
+    key = "IMAGEGUARD_SWAP_PROVIDER"
+    monkeypatch.delenv(key, raising=False)
+    assert sender.main([]) == 0
+    assert seen[-1] == "auto"
+    assert key not in os.environ
+
+    monkeypatch.setenv(key, "cpu")
+    assert sender.main([]) == 0
+    assert seen[-1] == "cpu"
+    assert os.environ[key] == "cpu"
+
+    fake_run.expected = "cuda"
+    assert sender.main(["--provider", "cuda"]) == 0
+    assert seen[-1] == "cuda"
+    assert os.environ[key] == "cpu"
+
+
+def test_cli_v1_exits_promptly_when_swap_worker_repeatedly_fails(monkeypatch, tmp_path):
+    import time
+
+    import cv2
+
+    frame = np.full((60, 80, 3), 180, np.uint8)
+    face = tmp_path / "synthetic_v1_fail.png"
+    with face.open("xb") as stream:
+        stream.write(cv2.imencode(".png", frame)[1].tobytes())
+    reads = {"count": 0}
+
+    def read():
+        reads["count"] += 1
+        if reads["count"] > 200:
+            raise KeyboardInterrupt
+        time.sleep(0.005)
+        return True, frame
+
+    class FailingSwapper:
+        def swap(self, _frame):
+            raise RuntimeError("synthetic swap failure")
+
+        def close(self):
+            pass
+
+    cap = SimpleNamespace(isOpened=lambda: True, read=read, release=lambda: None)
+    sink = SimpleNamespace(
+        device="virtual", backend="fake", send=lambda *_a, **_kw: None, close=lambda: None,
+    )
+    comp = SimpleNamespace(
+        update=lambda *_a, **_kw: None, composite=lambda *_a, **_kw: (frame, "none"),
+        reset=lambda: None,
+    )
+    monkeypatch.setattr(sender, "open_camera_capture", lambda _: cap)
+    monkeypatch.setattr(sender, "VirtualCameraSender", lambda *_: sink)
+    monkeypatch.setattr(sender, "neural_swap_error", lambda _: None)
+    monkeypatch.setattr(sender, "RealtimeFaceSwapper", lambda *_a, **_kw: FailingSwapper())
+    monkeypatch.setattr(sender, "FaceTrackerCompositor", lambda **_kw: comp)
+    monkeypatch.setattr(sender, "_placeholder", lambda *_: np.zeros_like(frame))
+    started = time.monotonic()
+    rc = sender.main([
+        "--pipeline", "v1", "--face", str(face), "--seconds", "20", "--fps", "200",
+    ])
+    assert rc == 1
+    assert time.monotonic() - started < 5.0
+    assert reads["count"] < 200
+
+
+def test_cli_v1_replaces_stale_texture_after_gate_rejections(monkeypatch, tmp_path):
+    import threading
+    import time as real_time
+    from types import SimpleNamespace as NS
+
+    import cv2
+
+    raw = np.full((60, 80, 3), 180, np.uint8)
+    generated = np.full_like(raw, 77)
+    waiting = np.zeros_like(raw)
+    face = tmp_path / "synthetic_v1_stale.png"
+    with face.open("xb") as stream:
+        stream.write(cv2.imencode(".png", raw)[1].tobytes())
+    clock = [100.0]
+    reads = [0]
+    sent: list[np.ndarray] = []
+    first_updated = threading.Event()
+    second_called = threading.Event()
+    swap_calls = [0]
+    reset_calls = [0]
+
+    def read():
+        reads[0] += 1
+        if reads[0] == 1:
+            return True, raw
+        if reads[0] == 2:
+            return True, raw
+        if reads[0] == 3:
+            assert first_updated.wait(2.0)
+            real_time.sleep(0.02)
+            clock[0] += 0.05
+            return True, raw
+        if reads[0] == 4:
+            assert second_called.wait(2.0)
+            real_time.sleep(0.02)
+            clock[0] += 0.50
+            return True, raw
+        raise KeyboardInterrupt
+
+    class FakeSwapper:
+        def swap(self, _frame):
+            call = swap_calls[0]
+            swap_calls[0] += 1
+            if call == 0:
+                return generated, {
+                    "swapped": True, "landmarks": np.ones((5, 2), np.float32),
+                }
+            second_called.set()
+            return None, {"swapped": False}
+
+        def close(self):
+            pass
+
+    class FakeComp:
+        def update(self, *_a, **_kw):
+            first_updated.set()
+
+        def composite(self, _frame, _pts):
+            return generated, "pasted"
+
+        def reset(self):
+            reset_calls[0] += 1
+
+    cap = SimpleNamespace(isOpened=lambda: True, read=read, release=lambda: None)
+    sink = SimpleNamespace(
+        device="virtual", backend="fake", send=lambda img, **kw: sent.append(img),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(
+        sender, "time",
+        NS(perf_counter=lambda: clock[0], sleep=lambda _seconds: None),
+    )
+    monkeypatch.setattr(sender, "open_camera_capture", lambda _: cap)
+    monkeypatch.setattr(sender, "VirtualCameraSender", lambda *_: sink)
+    monkeypatch.setattr(sender, "neural_swap_error", lambda _: None)
+    monkeypatch.setattr(sender, "RealtimeFaceSwapper", lambda *_a, **_kw: FakeSwapper())
+    monkeypatch.setattr(sender, "FaceTrackerCompositor", lambda **_kw: FakeComp())
+    monkeypatch.setattr(
+        sender, "detect_primary_face_details",
+        lambda *_a: ((10, 10, 40, 40), 0.9, np.ones((5, 2), np.float32)),
+    )
+    monkeypatch.setattr(sender, "_placeholder", lambda *_: waiting)
+    assert sender.main([
+        "--pipeline", "v1", "--face", str(face), "--seconds", "5", "--fps", "30",
+    ]) == 0
+    assert any(img is generated for img in sent)
+    assert sent[-1] is waiting
+    assert reset_calls[0] >= 1
+
+
+def test_frame_renderer_uses_dense_tracker_depth_for_hybrid_observation():
+    from imageguard.evaluation import live_3d_frame as live
+    from imageguard.evaluation.face_3dmm import FaceObservation3D
+
+    raw = np.full((120, 160, 3), 17, np.uint8)
+    mesh = np.zeros((478, 2), np.float32)
+    det = ((30, 20, 90, 90), 0.9, np.zeros((5, 2), np.float32))
+    dense_depth = np.linspace(-2.0, 2.0, 478, dtype=np.float32)
+    obs = FaceObservation3D(
+        rotation=np.eye(3),
+        translation=np.array([0.0, 0.0, -0.5]),  # InsightFace-scale translation
+        anchors=np.tile(np.array([0.0, 0.0, -0.5]), (5, 1)),
+        vertices=np.zeros((478, 3), np.float32),
+        source="hybrid_onnx_68_mediapipe_478",
+        landmarks_2d=mesh,
+    )
+    crop = np.zeros((32, 32, 3), np.uint8)
+    seen: list[dict] = []
+
+    def swap(frame, **kwargs):
+        return crop, {
+            "face_crop": crop, "crop_mask": np.ones(crop.shape[:2]), "crop_mat": np.eye(2, 3),
+            "swapped": True, "alignment_method": "3d_metric", "landmarks": det[2],
+        }
+
+    def composite(frame, points, **kwargs):
+        seen.append(kwargs)
+        return frame + 20, "pasted"
+
+    comp = SimpleNamespace(update=lambda *_a, **kw: seen.append(kw), composite=composite, reset=lambda: None)
+    process = SimpleNamespace(swap=swap)
+    tracker = SimpleNamespace(last_observation=obs, depth=dense_depth, detect=lambda *_a, **_k: (det, mesh))
+    output = live.render_metric_frame(raw, tracker, process, comp)
+    assert output is not None and np.all(output == 37)
+    assert seen[0]["mesh_depth"] is not None
+    np.testing.assert_array_equal(seen[0]["mesh_depth"], dense_depth)
+    assert seen[1]["mesh_depth"] is not None
+    np.testing.assert_array_equal(seen[1]["mesh_depth"], dense_depth)
+
+    # A hybrid observation without the dense tracker depth must not mix
+    # InsightFace translation with MediaPipe vertices.
+    seen.clear()
+    no_depth_tracker = SimpleNamespace(
+        last_observation=obs, detect=lambda *_a, **_k: (det, mesh),
+    )
+    assert live.render_metric_frame(raw, no_depth_tracker, process, comp) is not None
+    assert seen[0]["mesh_depth"] is None
+
+
+def test_foreground_reseeds_after_sustained_box_mismatch():
+    from imageguard.evaluation.live_3d_frame import (
+        LIVE_FOREGROUND_MISMATCH_FRAMES,
+        LiveForeground,
+    )
+
+    track = LiveForeground()
+    shape = (720, 1280, 3)
+    first = (310, 160, 300, 310)
+    second = (420, 120, 520, 540)  # leaned toward the camera (>1.75x)
+    assert track.accept(first, shape)
+    for _ in range(LIVE_FOREGROUND_MISMATCH_FRAMES - 1):
+        assert not track.accept(second, shape)
+    assert track.box == first
+    assert track.accept(second, shape)
+    assert track.box == second

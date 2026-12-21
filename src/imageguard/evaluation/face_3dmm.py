@@ -1564,6 +1564,7 @@ class Unified3DTracker:
         )
         self.last_observation: FaceObservation3D | None = None
         self.last_onnx_observation: FaceObservation3D | None = None
+        self._last_dense_observation: FaceObservation3D | None = None
         self.fallback_frames = 0
         self.onnx_frames = 0
         self._fallback_reason: str | None = None
@@ -1599,6 +1600,24 @@ class Unified3DTracker:
     @property
     def fallback_reason(self) -> str | None:
         return self._fallback_reason
+
+    @property
+    def depth(self) -> np.ndarray | None:
+        """Dense MediaPipe surface depth when the dense tracker is active.
+
+        Returning the dense tracker's own depth keeps ``render_metric_frame``
+        in one coordinate system even when a hybrid observation takes its
+        rotation/translation from the InsightFace ONNX pose.
+        """
+        tracker = self._tracker
+        depth = getattr(tracker, "depth", None) if tracker is not None else None
+        return depth if isinstance(depth, np.ndarray) else None
+
+    @property
+    def dense_observation(self) -> FaceObservation3D | None:
+        """Latest MediaPipe observation used by the hybrid dense surface."""
+        dense = self._last_dense_observation
+        return dense if isinstance(dense, FaceObservation3D) else None
 
     def model_status(self) -> dict[str, dict[str, Any]]:
         return self.models.status()
@@ -1727,10 +1746,14 @@ class Unified3DTracker:
         if dense_result is None:
             self.last_observation = None
             self.last_onnx_observation = None
+            self._last_dense_observation = None
             return None
         dense_obs = getattr(tracker, "observation_3d", None)
         if not isinstance(dense_obs, FaceObservation3D):
             dense_obs = self._observation_from_fallback_result(tracker, dense_result)
+        self._last_dense_observation = (
+            dense_obs if isinstance(dense_obs, FaceObservation3D) else None
+        )
         self._fallback_reason = None
         try:
             onnx_obs = self._run_insight_observation(frame, foreground=foreground)
