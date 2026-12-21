@@ -549,6 +549,33 @@ def default_demo_face_paths(
                 if cand.is_file():
                     source_path = cand
                     break
+    if source_path is None or target_path is None:
+        fallback_faces = [p for _lbl, p in list_demo_source_faces(base_dir)]
+        if source_path is None and fallback_faces:
+            source_path = fallback_faces[0]
+        if target_path is None:
+            src_resolved = None
+            if source_path is not None:
+                try:
+                    src_resolved = source_path.resolve()
+                except OSError:
+                    src_resolved = source_path
+            for cand in fallback_faces:
+                try:
+                    cand_resolved = cand.resolve()
+                except OSError:
+                    cand_resolved = cand
+                if src_resolved is None or cand_resolved != src_resolved:
+                    target_path = cand
+                    break
+            if target_path is None and fallback_faces:
+                target_path = fallback_faces[0]
+            if target_path is None and base_dir is None:
+                ev_target = (
+                    model_root() / "docs" / "evidence" / "case1_portrait_p11_target.png"
+                )
+                if ev_target.is_file():
+                    target_path = ev_target
     return target_path, source_path
 
 
@@ -929,7 +956,7 @@ def render_before_after_comparison_plate(
     )
     panel_w, panel_h = _compute_panel_size(orig_bgr, rich_mode=rich_mode)
     n_panels = 3 if rich_mode else 2
-    pad, header_h, disc_h = 22, 70, 30
+    pad, header_h, disc_h = 22, 64, 12
     bar_rows = len(metric_bars[:5]) if metric_bars else 0
     footer_lines = max(len(orig_lines), len(swapped_lines), 1)
     body_h = max(36 + footer_lines * 25 + 16, 56 + bar_rows * 32 + 12)
@@ -949,16 +976,10 @@ def render_before_after_comparison_plate(
     has_donor = donor_bgr is not None and donor_bgr.ndim == 3 and donor_bgr.size > 0
     title_max_w = canvas_w - pad * 2 - (154 if has_donor else 0)
     draw.text(
-        (pad, 14),
+        (pad, 20),
         _truncate_plate_text(draw, title, font_title, title_max_w),
         fill=(248, 250, 252),
         font=font_title,
-    )
-    draw.text(
-        (pad, 42),
-        "Hệ thống sàng lọc dấu hiệu pháp y kỹ thuật — không kết luận tuyệt đối",
-        fill=(148, 163, 184),
-        font=font_small,
     )
     _paste_donor_thumb(
         canvas,
@@ -1022,10 +1043,5 @@ def render_before_after_comparison_plate(
         draw.text((pad + 10, y_cur + 7), fit_line, fill=(15, 23, 42), font=font_small)
         y_cur += fit_h
 
-    disclaimer = (
-        "Lưu ý khoa học: Kết quả đối chứng trên kịch bản tự tạo phục vụ "
-        "đánh giá kỹ thuật — không thay thế giám định chuyên gia."
-    )
-    draw.text((pad, y_cur + 6), disclaimer, fill=(100, 116, 139), font=font_small)
     out_rgb = np.asarray(canvas, dtype=np.uint8)
     return cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR)

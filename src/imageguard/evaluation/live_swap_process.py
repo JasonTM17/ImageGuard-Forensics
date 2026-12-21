@@ -479,6 +479,8 @@ class _LiveModels:
             fit_args["captured_at"] = metric_pose.captured_at
         elif metric_pose is not None:
             fit_args["metric_pose"] = metric_pose
+            if isinstance(metric_pose, LiveMetricPose) and metric_pose.captured_at is not None:
+                fit_args["captured_at"] = metric_pose.captured_at
         result, meta = self._fast.swap(
             frame, crop_only=crop_only, mesh_landmarks=mesh, face_detection=detection,
             **fit_args,
@@ -998,6 +1000,10 @@ class LiveSwapProcess:
         extra: tuple[LiveMetricPose | _CropClock, ...] = ()
         if mesh_landmarks is not None:
             if metric_pose is not None:
+                if type(metric_pose) is LiveMetricPose and captured_at is not None:
+                    # Keep the timestamp with its pose across both the shared
+                    # frame path and a retry through the compact pipe.
+                    metric_pose = replace(metric_pose, captured_at=captured_at)
                 extra = (metric_pose,)
             elif crop_only and face_detection is not None and captured_at is not None:
                 extra = (_CropClock(captured_at),)
@@ -1208,9 +1214,12 @@ class LiveSwapProcess:
                 detection=detection,
             )
             if type(extra) is LiveMetricPose:
-                arena.write_fields(header, {
+                fields: dict[str, Any] = {
                     "rotation": extra.rotation, "translation": extra.translation, "anchors": extra.anchors,
-                })
+                }
+                if extra.captured_at is not None:
+                    fields["captured_at"] = extra.captured_at
+                arena.write_fields(header, fields)
                 header = replace(header, flags=header.flags | FLAG_FIELDS)
                 extra = None
             elif type(extra) is _CropClock:
@@ -1376,6 +1385,13 @@ class LiveSwapProcess:
                 process.close()
                 self._process = None
         self._close_arena()
+
+    def request_stop(self) -> None:
+        """Signal the IPC watchdog without reaping resources on the caller.
+
+        A CLI owner must still join its request worker and call close(wait=True).
+        """
+        self._closed.set()
 
     def close(self, *, wait: bool = False) -> None:
         """Keep Qt shutdown asynchronous. CLI callers can join before interpreter exit."""

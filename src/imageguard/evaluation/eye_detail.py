@@ -169,7 +169,8 @@ def prepare_donor_eye_detail(
     )
     crop, _ = _align_face(source_bgr, det[2], tpl, size)
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    hp = gray - cv2.GaussianBlur(gray, (0, 0), float(sigma))
+    eff_sigma = max(0.8, float(sigma) * (float(size) / 256.0)) if size < 256 else float(sigma)
+    hp = gray - cv2.GaussianBlur(gray, (0, 0), eff_sigma)
     # Soft-clamp prevents harsh double-rim halos when transferring sharp lashes.
     hp = 12.0 * np.tanh(hp / 12.0)
 

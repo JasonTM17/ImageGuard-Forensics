@@ -779,18 +779,25 @@ def _ordered_offsets(
             field = _smooth_motion_cells(field, bad, int(level))
         elif level:
             field = cv2.GaussianBlur(field, (0, 0), level)
+        # Smoothing can overflow even with finite input. OpenCV extrema
+        # can ignore NaNs, so reject a broken repair before testing bounds.
+        if level and not np.isfinite(field).all():
+            return np.zeros_like(offsets)
         dx, dy = cv2.split(field)
         a = cv2.subtract(dx[:, 1:], dx[:, :-1])
-        b = cv2.subtract(dx[1:], dx[:-1])
-        c = cv2.subtract(dy[:, 1:], dy[:, :-1])
         d = cv2.subtract(dy[1:], dy[:-1])
         a += 1.0
         d += 1.0
         # Certify all four corners at once when the global lower bound
         # on a*d - b*c clears the margin. Keep the exact test near it.
-        amin, dmin = float(a.min()), float(d.min())
+        amin, amax, _, _ = cv2.minMaxLoc(a)
+        dmin, dmax, _, _ = cv2.minMaxLoc(d)
         if amin > 0 and dmin > 0:
-            cross = cv2.norm(b, cv2.NORM_INF) * cv2.norm(c, cv2.NORM_INF)
+            # The two-input infinity norm bounds the same cross derivatives
+            # without allocating both planes on every well-behaved frame.
+            cross = cv2.norm(dx[1:], dx[:-1], cv2.NORM_INF) * cv2.norm(
+                dy[:, 1:], dy[:, :-1], cv2.NORM_INF,
+            )
             # Allow for float32 product rounding, including cancellation
             # on large shears. Only the exact test decides close cases.
             # The bound uses Python doubles. Never let it certify inf - inf
@@ -799,12 +806,14 @@ def _ordered_offsets(
             if (
                 diagonal < float(np.finfo(a.dtype).max)
                 and diagonal - cross > min_area + 0.001 + 1e-6 * cross
-                and (not local_motion or float(a.max()) * float(d.max()) + cross < max_area - 0.001)
+                and (not local_motion or amax * dmax + cross < max_area - 0.001)
             ):
                 return field
         # A rapid turn can skip several source pixels even without a fold.
         # For local motion, also bound expansion relative to the rigid cell area.
         # Recheck every seam after each pass before accepting the field.
+        b = cv2.subtract(dx[1:], dx[:-1])
+        c = cv2.subtract(dy[:, 1:], dy[:, :-1])
         bad = None
         for rows in (slice(None, -1), slice(1, None)):
             for cols in (slice(None, -1), slice(1, None)):
@@ -813,9 +822,13 @@ def _ordered_offsets(
                     continue
                 if bad is None:
                     bad = np.zeros(field.shape[:2], np.uint8)
-                bad[:-1, :-1] |= ~(det > min_area)
+                invalid = ~(det > min_area)
                 if local_motion:
-                    bad[:-1, :-1] |= det >= max_area
+                    invalid |= det >= max_area
+                # Keep the 0/1 repair weights and merge into the strided
+                # corner mask just once. The final row and column stay zero.
+                cells = bad[:-1, :-1]
+                cv2.bitwise_or(cells, invalid.astype(np.uint8), dst=cells)
         if bad is None:
             return field
     # Even a depth discontinuity must not turn a lip inside out. Bound
@@ -1463,14 +1476,14 @@ def _visible_oval_bounds(
     return left, top, right, bottom
 
 
-def _clip_to_face_oval(
-    alpha: np.ndarray, mesh: np.ndarray, left: int, top: int, eye_span: float
-) -> None:
-    """Clip swapped border to the current frame's 36-point face oval on head turns."""
+def _face_oval_weights(
+    shape: tuple[int, int], mesh: np.ndarray, left: int, top: int, eye_span: float,
+) -> np.ndarray | None:
+    """Build the current 36-point border independently of the motion warp."""
     oval = _usable_face_oval(mesh, eye_span)
     if oval is None:
-        return
-    h, w = alpha.shape[:2]
+        return None
+    h, w = shape
     local = oval - (float(left), float(top))
     pad = max(3, round(0.06 * eye_span))
     sigma = max(1.5, 0.025 * eye_span)
@@ -1500,7 +1513,37 @@ def _clip_to_face_oval(
         k = 2 * pad + 1
         dil = cv2.dilate(poly, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
         soft = cv2.GaussianBlur(dil, (0, 0), sigma).astype(np.float32)
-    alpha *= soft * (1.0 / 255.0)
+    soft *= 1.0 / 255.0
+    return soft
+
+
+def _sample_fitted_face(
+    face: np.ndarray, grid: np.ndarray, worker: LensWorker | None,
+) -> np.ndarray:
+    """Split only output rows. Both halves sample the full face, even at the seam."""
+    h, w = grid.shape[:2]
+    if (
+        worker is not None and h * w >= 65536 and h >= 2
+        and face.dtype == np.uint8 and face.shape[2:] == (3,)
+    ):
+        mid = h // 2
+        out = np.empty((h, w, 3), dtype=np.uint8)
+
+        def sample_rows(start: int, stop: int) -> None:
+            cv2.remap(
+                face, grid[start:stop], None, cv2.INTER_CUBIC,
+                dst=out[start:stop], borderMode=cv2.BORDER_REFLECT_101,
+            )
+
+        job = worker.submit_if_idle(functools.partial(sample_rows, 0, mid))
+        if job is not None:
+            try:
+                sample_rows(mid, h)
+            finally:
+                # The input grid may be reused as soon as this call exits.
+                job.result()
+            return out
+    return cv2.remap(face, grid, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
 
 
 @functools.lru_cache(maxsize=8)
@@ -2794,6 +2837,21 @@ class FaceTrackerCompositor:
                 lens_check = self._lens_worker.start(
                     frame_bgr[y0:y1, x0:x1], eyes, x0, y0, lens_reference, self.eyewear,
                 )
+        render_worker = None
+        oval_job = None
+        if (
+            self.coherent_3d_mode and self.eyewear.parallel_tracked and self.eyewear.keep_lenses
+            and exact_pose and not extrapolated_jump and p.is_clean_crop
+            and mesh_landmarks is not None and p.fit_offsets is not None and rw * rh >= 65536
+        ):
+            if self._lens_worker is None:
+                self._lens_worker = LensWorker()
+            render_worker = self._lens_worker
+            # The oval depends only on this pose. Keep its ticket local and
+            # snapshot the small mesh in case this render exits early.
+            oval_job = render_worker.submit_if_idle(functools.partial(
+                _face_oval_weights, (rh, rw), mesh_landmarks.copy(), x0, y0, eye,
+            ))
         motion_maps = None
         if direct:
             self._decision.update(frame_sync_direct=True, fit_3d=True)
@@ -2906,7 +2964,12 @@ class FaceTrackerCompositor:
             p.is_clean_crop and mesh_current and mesh_landmarks is not None
             and not extrapolated_jump
         ):
-            _clip_to_face_oval(eff_mask, mesh_landmarks, x0, y0, eye)
+            oval = (
+                oval_job.result() if oval_job is not None
+                else _face_oval_weights((rh, rw), mesh_landmarks, x0, y0, eye)
+            )
+            if oval is not None:
+                eff_mask *= oval
             if not self.full_face:
                 if p.mesh_view is not None and mesh_view is not None:
                     revealed = _preserve_revealed_cheeks(
@@ -3017,10 +3080,7 @@ class FaceTrackerCompositor:
                             adjusted, eff_mask[area], mesh_landmarks, p.generated_mesh,
                             x0 + left, y0 + top, eye, p.face_rgb.shape[:2],
                         )
-                    warped_roi = cv2.remap(
-                        p.face_rgb, adjusted, None, cv2.INTER_CUBIC,
-                        borderMode=cv2.BORDER_REFLECT_101,
-                    )
+                    warped_roi = _sample_fitted_face(p.face_rgb, adjusted, render_worker)
                 else:
                     warped_roi = cv2.remap(
                         p.face_rgb, mx, my, cv2.INTER_CUBIC,
@@ -3195,26 +3255,32 @@ class FaceTrackerCompositor:
                 )
             ):
                 self._decision["sh_relight"] = True
-            if self.coherent_3d_mode and mesh_current and not extrapolated_jump:
-                upscale_factor = float(math.hypot(float(mat_roi[0, 0]), float(mat_roi[1, 0])))
+            if render_scale < 1.0:
+                warped_roi, eff_mask, region = _expand_face_layer(
+                    warped_roi, eff_mask, x0, y0, render_scale, (h, w), render_shape,
+                )
+                camera_roi = frame_bgr[region]
+            if (self.coherent_3d_mode or p.is_clean_crop) and not extrapolated_jump:
+                upscale_factor = (
+                    float(math.hypot(float(mat_roi[0, 0]), float(mat_roi[1, 0])))
+                    / float(render_scale)
+                )
                 did_up, did_gr = _apply_live_upscale_and_micrograin(
                     warped_roi,
                     camera_roi,
                     eff_mask,
                     upscale_factor,
                     enable_deconv=os.environ.get("IMAGEGUARD_LIVE_UPSCALE_SHARPEN", "1") == "1",
-                    enable_grain=os.environ.get("IMAGEGUARD_LIVE_MICROGRAIN", "1") == "1",
+                    enable_grain=(
+                        self.coherent_3d_mode
+                        and os.environ.get("IMAGEGUARD_LIVE_MICROGRAIN", "1") == "1"
+                    ),
                     workspace=self._blend_workspace,
                 )
                 if did_up:
                     self._decision["upscale_sharpen"] = True
                 if did_gr:
                     self._decision["sensor_micrograin"] = True
-            if render_scale < 1.0:
-                warped_roi, eff_mask, region = _expand_face_layer(
-                    warped_roi, eff_mask, x0, y0, render_scale, (h, w), render_shape,
-                )
-                camera_roi = frame_bgr[region]
             if self.coherent_3d_mode:
                 from imageguard.evaluation.face_renderer_3d import (
                     BlendWorkspace,

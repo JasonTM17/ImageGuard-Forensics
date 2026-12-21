@@ -1845,7 +1845,7 @@ def enhance_face(
                 target_ref_bgr,
                 mat,
                 (512, 512),
-                flags=cv2.INTER_LINEAR,
+                flags=cv2.INTER_CUBIC,
                 borderMode=cv2.BORDER_REFLECT_101,
             )
         else:
@@ -2887,7 +2887,11 @@ def _run_gpen_256(session: Any, crop_bgr: np.ndarray) -> np.ndarray:
     """GPEN-BFR-256 crop enhancer (256×256, cùng họ màu BGR)."""
     target_hw = crop_bgr.shape[:2]
     size = 256
-    tile = cv2.resize(crop_bgr, (size, size), interpolation=cv2.INTER_LINEAR)
+    if target_hw == (size, size):
+        tile = crop_bgr
+    else:
+        interp = cv2.INTER_AREA if max(target_hw) > size else cv2.INTER_CUBIC
+        tile = cv2.resize(crop_bgr, (size, size), interpolation=interp)
     inputs = list(session.get_inputs())
     if not inputs:
         raise ValueError("GPEN ONNX không có input")
@@ -3365,10 +3369,21 @@ class NeuralFaceSwapper:
         target_lab_stats: np.ndarray | None = None,
         neck_taper: float = 0.0,
         boundary_detail: float = 0.0,
+        donor_eye_detail: np.ndarray | None = None,
+        sharpen_live: bool = False,
+        crop_out: dict[str, np.ndarray] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, bool, bool]:
+        if donor_eye_detail is not None and face_bgr.shape[:2] == donor_eye_detail.shape[:2]:
+            from imageguard.evaluation.eye_detail import apply_donor_eye_detail_crop
+
+            face_bgr = apply_donor_eye_detail_crop(
+                face_bgr,
+                donor_eye_detail,
+                strength=0.32 if face_bgr.shape[0] <= 128 else 0.48,
+            )
         mask_u8 = (maskf_crop > 0.25).astype(np.uint8) * 255
         has_mask = bool(np.any(mask_u8 > 0))
-        need_target_lab = bool(local_shading) or (
+        need_target_lab = bool(local_shading or sharpen_live) or (
             has_mask and _validated_target_stats(target_lab_stats) is None
         )
         aligned_lab = (
@@ -3422,6 +3437,15 @@ class NeuralFaceSwapper:
             face_bgr = _match_local_shading(
                 face_bgr, aligned, maskf_crop, strength=0.82, target_lab=aligned_lab
             )
+        if sharpen_live and aligned_lab is not None:
+            from imageguard.evaluation.realtime_swap import _sharpen_live_crop
+
+            if face_bgr.shape[0] <= 128:
+                face_bgr = _sharpen_live_crop(face_bgr, aligned_lab, maskf_crop, strength=0.42)
+            else:
+                face_bgr = _sharpen_live_crop(face_bgr, aligned_lab, maskf_crop)
+        if crop_out is not None:
+            crop_out["face_crop"] = face_bgr.copy()
         face_bgr = _restore_eyeglass_glare(face_bgr, aligned, lens_mask)
 
         inv = cv2.invertAffineTransform(mat)
@@ -3702,6 +3726,7 @@ class NeuralFaceSwapper:
                     -1,
                 )
                 maskf_crop = mask_u8.astype(np.float32) / 255.0
+        crop_out: dict[str, np.ndarray] = {}
         swapped, maskf, _enh, _gl = self._finish_swap_composite(
             target_bgr,
             aligned,
@@ -3719,6 +3744,9 @@ class NeuralFaceSwapper:
             enhance=False,
             micrograin=False,
             preserve_glasses=False,
+            donor_eye_detail=source.get("donor_eye_detail"),
+            sharpen_live=(os.getenv("IMAGEGUARD_LIVE_SHARPEN", "1") == "1"),
+            crop_out=crop_out,
         )
         return swapped, {
             "engine": self.model,
@@ -3730,6 +3758,9 @@ class NeuralFaceSwapper:
             "landmarks": pts_arr.tolist(),
             "landmark_held": False,
             "enhanced": False,
+            "face_crop": crop_out.get("face_crop"),
+            "crop_mat": mat,
+            "crop_mask": maskf_crop,
         }
 
 

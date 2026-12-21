@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
@@ -625,8 +626,19 @@ class LensWorker:
 
     def __init__(self) -> None:
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-lenses")
-        self._busy: Future[_LensResult] | Future[_RimLayers] | None = None
+        self._busy: Future[_LensResult] | Future[_RimLayers] | Future[np.ndarray | None] | None = None
         self._cancel: threading.Event | None = None
+
+    def submit_if_idle(
+        self, render: Callable[[], np.ndarray | None],
+    ) -> Future[np.ndarray | None] | None:
+        """Lend a free slot to the current render. Never queue behind a lens check."""
+        if self._busy is not None and not self._busy.done():
+            return None
+        self._cancel = None
+        job = self._pool.submit(render)
+        self._busy = job
+        return job
 
     def cancel_pending(self) -> None:
         """Ask a job the renderer already skipped to stop at its next stage."""

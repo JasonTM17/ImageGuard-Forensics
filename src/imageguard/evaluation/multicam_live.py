@@ -13,11 +13,18 @@ import numpy as np
 
 from imageguard.core.config import ThresholdSet
 from imageguard.evaluation.live_comparison import FaceComparison
-from imageguard.ingest.camera import has_camera_signal, open_camera_capture
+from imageguard.ingest.camera import (
+    _is_valid_bgr_frame,
+    has_camera_signal,
+    open_camera_capture,
+)
 
 MAX_GAP = 0.150  # host read completion, not exposure synchronization
 MAX_AGE = 1.0
 MIN_INTERVAL = 0.40
+_DARK_LIMIT = 3
+_DARK_GRACE_S = 0.150
+_FRAME_PERIOD = 1 / 30
 log = logging.getLogger(__name__)
 
 
@@ -79,6 +86,7 @@ class LivePair:
         self._render_note = "Đang chuẩn bị khuôn mặt nguồn…"
         self._epoch = 0
         self._source_epoch = 0
+        self._dark_runs: list[tuple[int, float] | None] = [None, None]
         self._scan: Scan | None = None
         self._status = "Đang chờ hai nguồn"
         self._threads: list[threading.Thread] = []
@@ -119,6 +127,7 @@ class LivePair:
         if self.single:
             right = left
         now = time.monotonic()
+        self._expire_dark_locked(now)
         if right.issue or now - right.when > MAX_AGE:
             return left, Feed(issue=right.issue or "Đang chờ hình mới")
         if self._rendered and now - self._rendered[1].when <= MAX_AGE:
@@ -131,18 +140,34 @@ class LivePair:
             issue = pair_issue(feeds, time.monotonic())
             return feeds, None if issue else self._scan, issue or self._status
 
-    def _publish(self, side: int, feed: Feed) -> None:
+    def _expire_dark_locked(self, now: float) -> None:
+        # A covered reader can block before delivering a third black frame.
+        for side, run in enumerate(self._dark_runs):
+            if run and (run[0] >= _DARK_LIMIT or now - run[1] >= _DARK_GRACE_S):
+                self._dark_runs[side] = None
+                self._source_epoch += 1
+                self._texture = None
+
+    def _publish(self, side: int, feed: Feed, *, dark: bool = False) -> None:
         with self._lock:
             if self.cancel.is_set():
                 return
             old = self._feeds[side]
+            if dark:
+                run = self._dark_runs[side]
+                self._dark_runs[side] = (run[0] + 1, run[1]) if run else (1, feed.when)
+            # Check the elapsed budget on the first good frame too, before
+            # ending a dark run. Each camera has its own exposure history.
+            self._expire_dark_locked(feed.when)
+            if not dark:
+                self._dark_runs[side] = None
             if feed.issue or (old.when and feed.when - old.when > MAX_AGE):
                 self._epoch += 1
                 self._rendered = None
                 self._scan = None
-                # A scheduling gap invalidates the pair, not the face model.
-                # Only a confirmed signal loss discards the generated texture.
-                if feed.issue:
+                # Every gap invalidates the visible pair and any pending scan.
+                # Only brief exposure dips can retain the private texture.
+                if feed.issue and not dark:
                     self._source_epoch += 1
                     self._texture = None
             self._feeds[side] = feed
@@ -163,7 +188,7 @@ class LivePair:
                 before_read = time.monotonic()
                 ok, frame = cap.read()
                 stamp = time.monotonic()
-                if not ok or frame is None or not frame.size:
+                if not ok or not _is_valid_bgr_frame(frame):
                     self._publish(side, Feed(issue="Mất tín hiệu · Kiểm tra kết nối"))
                     if self.cancel.wait(0.25):
                         break
@@ -175,10 +200,11 @@ class LivePair:
                     else "Ảnh đen · Kiểm tra nắp che và ánh sáng"
                 )
                 self._publish(
-                    side, Feed(seq, stamp, None if issue else frame.copy(), issue)
+                    side, Feed(seq, stamp, None if issue else frame.copy(), issue),
+                    dark=bool(issue),
                 )
                 # Count the driver's blocking read toward the frame period.
-                self.cancel.wait(max(0.0, 1 / 30 - (time.monotonic() - before_read)))
+                self.cancel.wait(max(0.0, _FRAME_PERIOD - (time.monotonic() - before_read)))
         except (cv2.error, OSError, RuntimeError, ValueError):
             log.warning("Camera %d stopped reading", index)
             self._publish(side, Feed(issue="Lỗi đọc · Dừng và dò lại thiết bị"))
@@ -197,10 +223,17 @@ class LivePair:
             return
         previous = 0
         initial_attempt = True
-        while not self.cancel.wait(0.04):
+        delay = 0.0
+        while not self.cancel.wait(delay):
+            delay = _FRAME_PERIOD
             with self._lock:
+                now = time.monotonic()
+                self._expire_dark_locked(now)
                 target = self._feeds[0 if self.single else 1]
-                if target.issue or target.seq == previous or target.frame is None:
+                if (
+                    target.issue or target.seq == previous or target.frame is None
+                    or self._feeds[0].issue or now - target.when > MAX_AGE
+                ):
                     continue
                 previous = target.seq
                 epoch = self._source_epoch
@@ -211,13 +244,20 @@ class LivePair:
             try:
                 texture = renderer.generate(target.frame)
                 note = "Chưa ghép được mặt · Hãy nhìn thẳng vào camera và kiểm tra ánh sáng"
+                # Charge inference to the frame period. A slow model can pick
+                # up the newest capture immediately, never replay a backlog.
+                delay = (
+                    max(0.0, _FRAME_PERIOD - (time.monotonic() - started))
+                    if texture is not None else 0.12
+                )
             except Exception:  # noqa: BLE001 - model errors must not publish raw frames
                 texture = None
                 note = "Lỗi mô hình ghép mặt"
-                self.cancel.wait(1)
+                delay = 1.0
             with self._lock:
                 if self.cancel.is_set():
                     return
+                self._expire_dark_locked(time.monotonic())
                 if epoch != self._source_epoch:
                     continue
                 self._texture = texture
@@ -226,11 +266,6 @@ class LivePair:
                     self._rendered = None
                     self._scan = None
                     self._render_note = note
-            # Give tracking and detection CPU time between expensive generations.
-            if texture is not None:
-                self.cancel.wait(min(8.0, time.monotonic() - started))
-            else:
-                self.cancel.wait(0.12)
 
     def _render(self) -> None:
         renderer = self.comparison

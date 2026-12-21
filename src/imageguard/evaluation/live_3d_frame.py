@@ -104,6 +104,7 @@ def render_metric_frame(
         return None
     crop, meta = process.swap(
         frame, crop_only=True, mesh_landmarks=mesh, face_detection=detection, metric_pose=pose,
+        captured_at=timestamp_ms / 1000.0 if timestamp_ms is not None else None,
     )
     if (crop is None or not meta.get("swapped") or meta.get("alignment_method") != "3d_metric"
             or any(meta.get(key) is None for key in ("face_crop", "crop_mask", "crop_mat"))):

@@ -169,22 +169,25 @@ def _sharpen_live_crop(
     face_bgr: np.ndarray,
     target_lab: np.ndarray,
     maskf: np.ndarray,
+    *,
+    strength: float = 1.0,
 ) -> np.ndarray:
-    """Khôi phục độ nét vi mô trên kênh độ sáng L (LAB) cho crop 256×256 realtime.
+    """Khôi phục độ nét vi mô trên kênh độ sáng L (LAB) cho crop realtime.
 
     Tránh hiện tượng mặt ghép bị nhòe/nhựa khi tắt GFPGAN:
     1) Unsharp luminance giới hạn biên độ (chống halo quanh gọng kính/lông mày).
     2) Giảm truyền hạt từ camera vào da phẳng, giữ nét ở cạnh rõ trên mặt sinh.
     """
     if (
-        face_bgr.ndim != 3
+        strength <= 0.0
+        or face_bgr.ndim != 3
         or target_lab.ndim != 3
         or face_bgr.shape[:2] != target_lab.shape[:2]
         or maskf.shape[:2] != face_bgr.shape[:2]
     ):
         return face_bgr
     lab_f = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    if not _sharpen_live_lab(lab_f, target_lab, maskf):
+    if not _sharpen_live_lab(lab_f, target_lab, maskf, strength=strength):
         return face_bgr
     return cv2.cvtColor(cv2.convertScaleAbs(lab_f), cv2.COLOR_LAB2BGR)
 
@@ -254,7 +257,13 @@ def _local_shading_lab_live(
     return f_lab
 
 
-def _sharpen_live_lab(lab_f: np.ndarray, target_lab: np.ndarray, maskf: np.ndarray) -> bool:
+def _sharpen_live_lab(
+    lab_f: np.ndarray,
+    target_lab: np.ndarray,
+    maskf: np.ndarray,
+    *,
+    strength: float = 1.0,
+) -> bool:
     """Restore lightness micro-structure and suppress speckle only on noisy flat skin."""
     l_f, a_f, b_f = cv2.split(lab_f)
     l_t = cv2.extractChannel(target_lab, 0)
@@ -319,6 +328,8 @@ def _sharpen_live_lab(lab_f: np.ndarray, target_lab: np.ndarray, maskf: np.ndarr
     tmp *= l_t
     np.add(delta, tmp, out=delta)
     delta *= m
+    if strength < 1.0:
+        delta *= float(strength)
 
     if max(float(delta.max()), -float(delta.min())) < 0.35:
         return False
@@ -326,7 +337,7 @@ def _sharpen_live_lab(lab_f: np.ndarray, target_lab: np.ndarray, maskf: np.ndarr
     np.clip(l_f, 0.0, 255.0, out=l_f)
 
     np.multiply(flat, m, out=m)
-    m *= 0.75
+    m *= 0.75 * float(strength) if strength < 1.0 else 0.75
     weight = m
 
     factor = tmp
@@ -348,13 +359,18 @@ def _sharpen_live_lab(lab_f: np.ndarray, target_lab: np.ndarray, maskf: np.ndarr
 
 
 def _shade_and_sharpen_live_crop(
-    face: np.ndarray, aligned: np.ndarray, target_lab: np.ndarray, mask: np.ndarray,
+    face: np.ndarray,
+    aligned: np.ndarray,
+    target_lab: np.ndarray,
+    mask: np.ndarray,
+    *,
+    strength: float = 1.0,
 ) -> np.ndarray:
     """Keep live lighting and texture in Lab until both adjustments are done."""
     lab = _local_shading_lab_live(face, aligned, mask, 0.60, target_lab=target_lab)
     if lab is None:
-        return _sharpen_live_crop(face, target_lab, mask)
-    _sharpen_live_lab(lab, target_lab, mask)
+        return _sharpen_live_crop(face, target_lab, mask, strength=strength)
+    _sharpen_live_lab(lab, target_lab, mask, strength=strength)
     return cv2.cvtColor(cv2.convertScaleAbs(lab), cv2.COLOR_LAB2BGR)
 
 
@@ -1076,23 +1092,27 @@ class RealtimeFaceSwapper:
         self._mask_closing = False
         self._generated_mesh: FaceMeshTracker | None = None
         self._generated_mesh_video: FaceMeshTracker | None = None
-        self._generated_mesh_ts_ms = 0
+        self._generated_clock: tuple[int, int | None, int] | None = None
         self._fit_pool: ThreadPoolExecutor | None = None
         self._generated_mesh_unavailable = False
         self._generated_fit_errors = 0
         self._donor_eye_detail: np.ndarray | None = None
         if (
             self._boost == 1
-            and model in {"hyperswap", "hififace", "ghost3", "ghost2", "reswapper", "facedancer"}
+            and model in {
+                "hyperswap", "inswapper", "hififace",
+                "ghost3", "ghost2", "reswapper", "facedancer",
+            }
             and os.environ.get("IMAGEGUARD_LIVE_DONOR_DETAIL", "1") == "1"
             and isinstance(source_bgr, np.ndarray)
             and source_bgr.ndim == 3
             and min(source_bgr.shape[:2]) >= 64
         ):
             try:
-                tpl_256 = _generator_template(model, 1)
+                detail_size = (128 if model == "inswapper" else 256) * self._boost
+                tpl_detail = _generator_template(model, self._boost)
                 self._donor_eye_detail = prepare_donor_eye_detail(
-                    source_bgr, tpl_256, size=256
+                    source_bgr, tpl_detail, size=detail_size
                 )
             except Exception:  # donor iris detail is optional
                 logging.getLogger(__name__).debug(
@@ -1146,8 +1166,30 @@ class RealtimeFaceSwapper:
             if getattr(self, "_mask_closing", False):
                 self._release_generated_fit(timeout=0.0)
 
+    def _generated_timestamp_ms(self, captured_at: float | None) -> int:
+        """Advance the video tracker by camera time, independent of inference jitter."""
+        wall = time.monotonic_ns() // 1_000_000
+        capture = (
+            round(captured_at * 1000)
+            if captured_at is not None and 0.0 < captured_at < 2**33 else None
+        )
+        previous = getattr(self, "_generated_clock", None)
+        if previous is None:
+            stamp = capture if capture is not None else wall
+        else:
+            last_wall, last_capture, last_stamp = previous
+            # Missing, repeated or rewound captures need a positive step.
+            # Never subtract two different clock domains.
+            step = wall - last_wall
+            if capture is not None and last_capture is not None and capture > last_capture:
+                step = capture - last_capture
+            stamp = last_stamp + max(1, step)
+        self._generated_clock = wall, capture, stamp
+        return stamp
+
     def _fit_current_crop(
-        self, face: np.ndarray, target_mesh: np.ndarray, matrix: np.ndarray
+        self, face: np.ndarray, target_mesh: np.ndarray, matrix: np.ndarray,
+        captured_at: float | None = None,
     ) -> tuple[np.ndarray | None, float | None, np.ndarray | None, np.ndarray | None]:
         if (
             getattr(self, "_generated_mesh_unavailable", False)
@@ -1174,11 +1216,7 @@ class RealtimeFaceSwapper:
                     except Exception:  # noqa: BLE001
                         video_tracker = None
                 if video_tracker is not None:
-                    ts = max(
-                        int(getattr(self, "_generated_mesh_ts_ms", 0)) + 1,
-                        time.monotonic_ns() // 1_000_000,
-                    )
-                    self._generated_mesh_ts_ms = ts
+                    ts = self._generated_timestamp_ms(captured_at)
                     try:
                         detected = video_tracker.detect(face, timestamp_ms=ts)
                     except Exception:  # noqa: BLE001
@@ -1232,6 +1270,9 @@ class RealtimeFaceSwapper:
         self._filter.reset()
         self._anchor_offset = None
         self._last_anchor_capture = None
+        if getattr(self, "_generated_clock", None) is not None:
+            wall, _, stamp = self._generated_clock
+            self._generated_clock = wall, None, stamp
         self._gaze_state = {}
         # An outstanding parser may finish after a new face has filled the cache.
         with self._ensure_mask_lock():
@@ -1554,7 +1595,9 @@ class RealtimeFaceSwapper:
                 stage_crops["generator_raw"] = face_bgr.copy()
             donor_eye_detail = getattr(self, "_donor_eye_detail", None)
             if donor_eye_detail is not None and face_bgr.shape[:2] == donor_eye_detail.shape[:2]:
-                face_bgr = apply_donor_eye_detail_crop(face_bgr, donor_eye_detail)
+                face_bgr = apply_donor_eye_detail_crop(
+                    face_bgr, donor_eye_detail, strength=0.32 if size <= 128 else 0.48
+                )
 
             # W6 (18/12/2026): MediaPipe trên crop sinh (~27 ms CPU) là bước đắt
             # nhất sau generator. Chạy nó trên luồng riêng SONG SONG với mask +
@@ -1581,7 +1624,11 @@ class RealtimeFaceSwapper:
                 ) -> None:
                     started = time.perf_counter()
                     try:
-                        fit_result["value"] = self._fit_current_crop(_face, _mesh, _matrix)
+                        fit_result["value"] = (
+                            self._fit_current_crop(_face, _mesh, _matrix, captured_at)
+                            if captured_at is not None
+                            else self._fit_current_crop(_face, _mesh, _matrix)
+                        )
                     except Exception:  # noqa: BLE001 - fit là tuỳ chọn, không làm hỏng swap
                         fit_result["value"] = (None, None, None, None)
                     finally:
@@ -1673,15 +1720,26 @@ class RealtimeFaceSwapper:
             )
             if instrumented:
                 stage_crops["after_skin_match"] = face_bgr.copy()
-            sharpen = is_hyper and os.getenv("IMAGEGUARD_LIVE_SHARPEN", "1") == "1"
+            sharpen = os.getenv("IMAGEGUARD_LIVE_SHARPEN", "1") == "1"
+            sharp_strength = 0.42 if size <= 128 else 1.0
             if sharpen and crop_only and (exact_mesh or metric_pose_enabled()):
-                face_bgr = _shade_and_sharpen_live_crop(face_bgr, aligned, aligned_lab, maskf)
+                if sharp_strength < 1.0:
+                    face_bgr = _shade_and_sharpen_live_crop(
+                        face_bgr, aligned, aligned_lab, maskf, strength=sharp_strength
+                    )
+                else:
+                    face_bgr = _shade_and_sharpen_live_crop(face_bgr, aligned, aligned_lab, maskf)
             else:
                 face_bgr = _match_local_shading(
                     face_bgr, aligned, maskf, strength=0.60, target_lab=aligned_lab
                 )
                 if sharpen:
-                    face_bgr = _sharpen_live_crop(face_bgr, aligned_lab, maskf)
+                    if sharp_strength < 1.0:
+                        face_bgr = _sharpen_live_crop(
+                            face_bgr, aligned_lab, maskf, strength=sharp_strength
+                        )
+                    else:
+                        face_bgr = _sharpen_live_crop(face_bgr, aligned_lab, maskf)
             if instrumented:
                 stage_crops["after_local_shading"] = face_bgr.copy()
             postprocess_ms = (time.perf_counter() - postprocess_t0) * 1000.0
@@ -2162,17 +2220,15 @@ class RealtimeFaceSwapper:
         )
         if use_laplacian:
             if min(rw, rh) >= 256:
-                # W5 (12/2026): pha Laplacian trên lưới 1/2 rồi nội suy lại — biên
-                # mask là thành phần tần số thấp nên chất lượng biên gần như không
-                # đổi, chi phí giảm ~4 lần (đo cProfile 64 ms → ~16 ms mỗi swap).
-                hw, hh = max(64, rw // 2), max(64, rh // 2)
-                roi_h = cv2.resize(roi_frame, (hw, hh), interpolation=cv2.INTER_AREA)
-                warp_h = cv2.resize(warped_roi, (hw, hh), interpolation=cv2.INTER_AREA)
-                mask_h = cv2.resize(mask_roi, (hw, hh), interpolation=cv2.INTER_AREA)
-                blend_h = laplacian_pyramid_blend(roi_h, warp_h, mask_h, levels=2)
-                blend_h = _taper_laplacian_below_face(roi_h, blend_h, mask_h, width=sigma)
-                blended_roi = cv2.resize(
-                    blend_h, (rw, rh), interpolation=cv2.INTER_LINEAR
+                # Full-resolution two-band blend avoids the half-resolution
+                # downscale/upscale blur that softened camera hair and glasses.
+                from imageguard.evaluation.face_renderer_3d import (
+                    fast_two_band_blend_roi,
+                )
+
+                blended_roi = fast_two_band_blend_roi(warped_roi, roi_frame, mask_roi)
+                blended_roi = _taper_laplacian_below_face(
+                    roi_frame, blended_roi, mask_roi, width=2.0 * sigma
                 )
             else:
                 blended_roi = laplacian_pyramid_blend(

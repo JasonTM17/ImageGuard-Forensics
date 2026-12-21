@@ -274,10 +274,23 @@ def sync_closed_lids(
             # Retain the narrow dark lash, without bright halos around it.
             local = cv2.GaussianBlur(luma, (0, 0), max(0.85, 0.10 * width))
             luma += small * np.clip(0.85 * (luma - local), -20.0, 0.0)
-        lid = np.clip(luma[..., None] + tone, 0, 255)
-        amount = np.clip((1.0 - r2) / 0.45, 0.0, 1.0) * strength
-        amount *= np.clip((alpha[area] - 0.35) / 0.30, 0.0, 1.0)
-        dst[:] = np.rint(dst + amount[..., None] * (lid - dst)).astype(np.uint8)
+        # Tone and lash detail use the full halo. Only the nonzero ellipse
+        # contributes colour to the eye.
+        x, y, w, h = cv2.boundingRect(cv2.compare(r2, 1.0, cv2.CMP_LT))
+        support = np.s_[y:y + h, x:x + w]
+        dst = dst[support]
+        gray = luma[support]
+        lid = cv2.merge((gray, gray, gray))
+        cv2.add(lid, tuple(map(float, tone)), dst=lid)
+        np.clip(lid, 0, 255, out=lid)
+        amount = np.clip((1.0 - r2[support]) / 0.45, 0.0, 1.0) * strength
+        amount *= np.clip((alpha[area][support] - 0.35) / 0.30, 0.0, 1.0)
+        # Keep the sum in float32 before rounding. Adding directly to a
+        # byte buffer changes half-level ties along the eyelid.
+        cv2.subtract(lid, dst, dst=lid, dtype=cv2.CV_32F)
+        cv2.multiply(lid, cv2.merge((amount, amount, amount)), dst=lid)
+        cv2.add(lid, dst, dst=lid, dtype=cv2.CV_32F)
+        dst[:] = np.rint(lid, out=lid)
         count += 1
     return count
 

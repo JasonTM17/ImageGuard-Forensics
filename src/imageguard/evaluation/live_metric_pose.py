@@ -24,11 +24,12 @@ def donor_neutralization_enabled() -> bool:
 
 @dataclass(frozen=True, slots=True)
 class LiveMetricPose:
-    """Only the rigid transform and 5 camera-space anchors cross the pipe."""
+    """Rigid transform and five camera anchors with an optional capture clock."""
 
     rotation: np.ndarray
     translation: np.ndarray
     anchors: np.ndarray
+    captured_at: float | None = None
 
     @classmethod
     def from_observation(cls, obs: FaceObservation3D | None) -> LiveMetricPose | None:
