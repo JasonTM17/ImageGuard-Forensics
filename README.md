@@ -24,6 +24,19 @@ mặt: ảnh tĩnh, file video, camera trực tiếp và màn hình cuộc họp
   lần quét gần nhất vượt ngưỡng; có bảng theo giây và evidence pack JSON/Markdown/PNG
   trong `data/meeting_guard/`.
 - **Nút:** *Giám sát họp trực tuyến (Deepfake)…* trên tab Phân tích (`Ctrl+Shift+M`).
+- **Làm việc khi đang giám sát trên Windows.** Giám sát và Camera (`Ctrl+Shift+D`)
+  mở độc lập. Bạn có thể chuyển tab trong ứng dụng và thu nhỏ mỗi cửa sổ xuống
+  thanh tác vụ. Để tiếp tục quét khi duyệt web, kéo tab Meet ra cửa sổ riêng
+  trước khi chọn nguồn, giữ tab Meet hiển thị trong cửa sổ đó và để cửa sổ mở
+  phía sau. Khi thu nhỏ cửa sổ nguồn hoặc đổi tab làm thay đổi tiêu đề Meet,
+  giám sát tạm chờ. Mở lại đúng cửa sổ và tab để tiếp tục. Nếu tiêu đề đổi hẳn,
+  dừng phiên, bấm **Làm mới** và chọn lại nguồn. Ứng dụng nhận diện theo
+  tiêu đề cửa sổ, không phân biệt được hai tab trùng tiêu đề.
+- **Camera và đối chứng.** Bấm `F8` để bật hoặc dừng xem camera. Khi chưa
+  bật ghép mặt, chế độ xem thường bỏ qua khởi tạo mô hình tư thế 3D. Nếu sau
+  10 giây chưa có khung đầu, kiểm tra quyền camera và các ứng dụng đang dùng
+  webcam. Bấm **Mở rộng đối chứng** để xem hai ảnh trên toàn chiều rộng,
+  sau đó bấm **Hiện lại camera** để trở về bố cục chia đôi.
 - **Một click để trình diễn:** `Chay_Demo_Meeting.bat` tự sinh video mô phỏng, mở video
   và mở GUI; sau đó bấm `Ctrl+Shift+M` → chọn nguồn → *Bắt đầu giám sát*.
 - **Đối chứng tái lập:** `python scripts\demo_meeting_guard.py` — ghép ảnh gốc/ảnh
