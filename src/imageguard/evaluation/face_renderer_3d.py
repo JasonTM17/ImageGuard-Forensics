@@ -189,6 +189,7 @@ def _relax_projection(
     edges: tuple[np.ndarray, np.ndarray, np.ndarray],
     movable: np.ndarray,
     front: np.ndarray,
+    projected_area: np.ndarray,
     min_area: np.ndarray,
     orientation: int,
     epsilon: float,
@@ -204,13 +205,15 @@ def _relax_projection(
     for axis in range(2):
         sums = np.bincount(src, weights=xy[dst, axis], minlength=len(vertices))
         mean[:, axis] = sums / degree
-    moving = movable & (np.abs(mean - xy).max(axis=1) > 1e-6)
+    dx, dy = np.abs(mean - xy).T
+    moving = movable & (np.maximum(dx, dy) > 1e-6)
     if not moving.any():
         return vertices
 
     # Simultaneous moves interact across shared edges. Recheck the whole
     # affected neighbourhood after every reduction, including withdrawals.
-    affected = moving[triangles].any(axis=1)
+    a, b, c = triangles.T
+    affected = moving[a] | moving[b] | moving[c]
     local = triangles[affected]
     valid = front[affected]
     floor = min_area[affected]
@@ -225,6 +228,9 @@ def _relax_projection(
         useful[local[opened]] = True
         damaged = valid & ~((area > epsilon) & (area >= floor))
         if not damaged.any() and not (moving & ~useful).any():
+            # Commit only the accepted neighbourhood. All other triangles
+            # still have their original vertices, even after withdrawals.
+            projected_area[affected] = area
             return proposal
         shrink = np.zeros(len(vertices), dtype=bool)
         shrink[local[damaged]] = True
@@ -325,10 +331,12 @@ class FaceRenderer3D:
         target: np.ndarray,
         triangles: np.ndarray,
         orientation: int,
+        *,
+        projected_area: np.ndarray | None = None,
     ) -> tuple[np.ndarray, dict[str, int]]:
-        """Repair local Jacobian folds and return effective vertices + metadata."""
+        """Repair local folds, updating the caller's oriented area scratch if supplied."""
         n_vertices = len(target)
-        area = orientation * _signed_area(target, triangles)
+        area = projected_area if projected_area is not None else orientation * _signed_area(target, triangles)
         front = area > self.det_epsilon
         initial_invalid = ~front
         metadata = {
@@ -343,7 +351,8 @@ class FaceRenderer3D:
 
         if self.max_repair_iterations > 0 and front.any():
             candidates = _repair_candidates(front, triangles, n_vertices)
-            repairable = initial_invalid & candidates[triangles].any(axis=1)
+            a, b, c = triangles.T
+            repairable = initial_invalid & (candidates[a] | candidates[b] | candidates[c])
             metadata["detected_fold_count"] = int(repairable.sum())
             if repairable.any():
                 edges = _vertex_edges(n_vertices, triangles)
@@ -353,12 +362,11 @@ class FaceRenderer3D:
                 working = target
                 for _ in range(self.max_repair_iterations):
                     proposal = _relax_projection(
-                        working, triangles, edges, candidates, front, min_area, orientation, self.det_epsilon,
+                        working, triangles, edges, candidates, front, area, min_area, orientation, self.det_epsilon,
                     )
                     if proposal is working:
                         break
                     working = proposal
-                    area = orientation * _signed_area(working, triangles)
                     min_area[~front] = area[~front] * 0.5
                     front = area > self.det_epsilon
                     if front.all():
@@ -455,8 +463,17 @@ class FaceRenderer3D:
         if uv_vertices is not None:
             uv_area = orientation * _signed_area(uv_vertices, tri)
             usable = np.isfinite(uv_area) & (uv_area > self.det_epsilon)
-        working, meta = self._guard_folds(target, tri if usable.all() else tri[usable], orientation)
-        area = orientation * _signed_area(working, tri)
+        area = orientation * _signed_area(target, tri)
+        if usable.all():
+            working, meta = self._guard_folds(target, tri, orientation, projected_area=area)
+        else:
+            active_area = area[usable]
+            working, meta = self._guard_folds(target, tri[usable], orientation, projected_area=active_area)
+            if working is not target:
+                area[usable] = active_area
+                # Rejected UVs cannot participate in repair, but can share a
+                # moved vertex. Count their facing direction after repair.
+                area[~usable] = orientation * _signed_area(working, tri[~usable])
         if uv_vertices is None:
             uv_vertices = working[:, :2]
             uv_area = area
@@ -487,14 +504,14 @@ class FaceRenderer3D:
         x2, y2 = xy[:, 2, 0], xy[:, 2, 1]
         e1x, e1y = x1 - x0, y1 - y0
         e2x, e2y = x2 - x0, y2 - y0
-        raw_area = e1x * e2y - e1y * e2x
+        raw_area = orientation * area[front_indices]
 
         # Pixel centers are integer coordinates, so the tight integer bounds
         # ceil(min)..floor(max) never clip an inside sample.
-        left = np.clip(np.ceil(xy[:, :, 0].min(axis=1)), 0, w).astype(np.int32)
-        right = np.clip(np.floor(xy[:, :, 0].max(axis=1)), -1, w - 1).astype(np.int32)
-        top = np.clip(np.ceil(xy[:, :, 1].min(axis=1)), 0, h).astype(np.int32)
-        bottom = np.clip(np.floor(xy[:, :, 1].max(axis=1)), -1, h - 1).astype(np.int32)
+        left = np.clip(np.ceil(np.minimum(np.minimum(x0, x1), x2)), 0, w).astype(np.int32)
+        right = np.clip(np.floor(np.maximum(np.maximum(x0, x1), x2)), -1, w - 1).astype(np.int32)
+        top = np.clip(np.ceil(np.minimum(np.minimum(y0, y1), y2)), 0, h).astype(np.int32)
+        bottom = np.clip(np.floor(np.maximum(np.maximum(y0, y1), y2)), -1, h - 1).astype(np.int32)
         box_w = np.maximum(right - left + 1, 0)
         box_h = np.maximum(bottom - top + 1, 0)
         counts = box_w * box_h

@@ -266,6 +266,51 @@ def test_collapsed_source_projection_all_faces_skipped():
     assert result.jacobian_fold_count == 0 and (result.owner == -1).all()
 
 
+@pytest.mark.parametrize("winding", [1, -1])
+@pytest.mark.parametrize("fold", [False, True])
+def test_projected_area_only_rechecks_moved_neighbourhood(monkeypatch, winding, fold):
+    from imageguard.evaluation import face_renderer_3d as fr
+
+    source, triangles = _grid_mesh()
+    target = source.copy()
+    if winding < 0:
+        triangles = triangles[:, ::-1]
+    if fold:
+        target[36, 0] += 8.5
+    signed_area = fr._signed_area
+    target_passes = []
+
+    def measure(vertices, faces):
+        if vertices.shape[1] == 3:
+            target_passes.append(len(faces))
+        return signed_area(vertices, faces)
+
+    monkeypatch.setattr(fr, "_signed_area", measure)
+    result = FaceRenderer3D(64, 64, winding=winding).render(target, triangles, source_vertices=source)
+    assert result is not None and result.pixel_count == 41 * 41
+    assert result.front_triangle_count == len(triangles) and result.jacobian_fold_count == 0
+    assert bool(result.repaired_fold_count) is fold
+    assert target_passes[0] == len(triangles)
+    assert all(n < len(triangles) for n in target_passes[1:])
+
+
+def test_projected_area_counts_rejected_uv_after_shared_vertex_moves():
+    source, triangles = _grid_mesh()
+    target = source.copy()
+    target[36, 0] += 8.5
+    # This extra triangle is reversed in UV. Its projected winding changes
+    # during repair of the real grid, but it can never own a pixel.
+    extra = np.array([[36, 45, 37]])
+    with_extra = np.vstack((triangles, extra))
+    renderer = FaceRenderer3D(64, 64, winding=1)
+    expected = renderer.render(target, triangles, source_vertices=source)
+    result = renderer.render(target, with_extra, source_vertices=source)
+    assert result is not None and expected is not None and result.repaired_fold_count
+    np.testing.assert_array_equal(result.owner, expected.owner)
+    np.testing.assert_array_equal(result.uv, expected.uv)
+    assert result.skipped_fold_count == 0 and result.backface_triangle_count == 1
+
+
 def test_implicit_projection_repairs_target_and_keeps_identity_uv():
     vertices, triangles = _grid_mesh()
     vertices[36, 0] += 8.5
