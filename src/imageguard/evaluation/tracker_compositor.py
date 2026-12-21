@@ -20,6 +20,7 @@ giữ phép căn chỉnh 5 mốc. Cả hai bước dùng OpenCV, không suy lu�
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import time
@@ -91,6 +92,7 @@ _PROFILE_CHEEKS = (
     (234, 93, 132, 58, 172, 147, 187, 206, 36, 101, 50, 123),
     (454, 323, 361, 288, 397, 376, 411, 426, 266, 330, 280, 352),
 )
+_CHEEK_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
 
 
 def live_motion_reference(aligned_bgr: np.ndarray) -> np.ndarray:
@@ -994,9 +996,10 @@ def _weighted_detail(
     *,
     weights: np.ndarray | None = None,
     detail: np.ndarray | None = None,
+    check_nonzero: bool = True,
 ) -> np.ndarray | None:
     """Build one signed luma correction, reusing the two full-size work buffers."""
-    if not cv2.countNonZero(weights_h):
+    if check_nonzero and not cv2.countNonZero(weights_h):
         return None
     weights = cv2.resize(weights_h, gray.shape[::-1], dst=weights, interpolation=cv2.INTER_LINEAR)
     detail = cv2.GaussianBlur(gray, (kernel, kernel), sigma, dst=detail)
@@ -1031,6 +1034,24 @@ def _apply_live_upscale_and_micrograin(
     rh, rw = warped_roi.shape[:2]
     half = (rw // 2, rh // 2)
     mask_h = cv2.resize(eff_mask, half, interpolation=cv2.INTER_AREA)
+    up_w_h = None
+    has_sharpen = False
+    if sharpen:
+        sigma = min(1.85, max(0.95, 0.58 * upscale))
+        gain = min(0.65, (upscale - 1.05) * 0.48)
+        up_w_h = (mask_h - 0.20) * (1.0 / 0.55)
+        np.clip(up_w_h, 0.0, 1.0, out=up_w_h)
+        up_w_h *= gain
+        has_sharpen = bool(cv2.countNonZero(up_w_h))
+    has_grain = grain
+    if grain and not has_sharpen:
+        # Without any sharpen weight, only an interior mask above 0.65 can
+        # produce grain weights; skip the gray/morphology work otherwise.
+        has_grain = bool(
+            cv2.countNonZero(cv2.compare(mask_h, float(np.float32(0.65)), cv2.CMP_GT))
+        )
+    if not (has_sharpen or has_grain):
+        return False, False
     # Lighting has finished. The two corrections must stay separate until
     # their sum is capped, but can share the temporary interpolation weights.
     planes = workspace.borrow(rh, rw) if workspace is not None else None
@@ -1042,19 +1063,14 @@ def _apply_live_upscale_and_micrograin(
     else:
         face_gray = cv2.cvtColor(warped_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
     total = None
-    if sharpen:
-        sigma = min(1.85, max(0.95, 0.58 * upscale))
-        gain = min(0.65, (upscale - 1.05) * 0.48)
-        up_w_h = (mask_h - 0.20) * (1.0 / 0.55)
-        np.clip(up_w_h, 0.0, 1.0, out=up_w_h)
-        up_w_h *= gain
+    if has_sharpen:
         total = _weighted_detail(
             face_gray, up_w_h.astype(np.float32, copy=False), 0, sigma, 10.0,
-            weights=weights, detail=sharpen_dst,
+            weights=weights, detail=sharpen_dst, check_nonzero=False,
         )
     did_deconv = total is not None
     did_grain = False
-    if grain:
+    if has_grain:
         if planes is not None:
             np.copyto(cam_gray, cv2.cvtColor(camera_roi, cv2.COLOR_BGR2GRAY))
         else:
@@ -1095,21 +1111,17 @@ def _apply_live_upscale_and_micrograin(
     return did_deconv, did_grain
 
 
-def _reconstruct_sh_normals_grid(
-    mesh_landmarks: np.ndarray,
-    mesh_depth: np.ndarray,
+def _sh_normals_from_points(
+    pts: np.ndarray,
+    depth: np.ndarray,
+    valid: np.ndarray,
     x0: int,
     y0: int,
     rw: int,
     rh: int,
-    grid: int = 24,
+    grid: int,
 ) -> np.ndarray | None:
-    """Reconstruct a smooth coarse (grid, grid, 3) normal field from 3D mesh depth."""
-    pts = np.asarray(mesh_landmarks[:468], dtype=np.float32)
-    depth = np.asarray(mesh_depth[:468], dtype=np.float32).reshape(-1)
-    if pts.shape != (468, 2) or depth.shape != (468,):
-        return None
-    valid = np.isfinite(pts).all(axis=1) & np.isfinite(depth)
+    """Build the normal grid from already validated 468-point arrays."""
     if int(np.count_nonzero(valid)) < 64:
         return None
     pts_v = pts[valid]
@@ -1131,6 +1143,24 @@ def _reconstruct_sh_normals_grid(
     normals = np.dstack((-dz_dx, -dz_dy, np.ones((grid, grid), dtype=np.float32)))
     norm = np.linalg.norm(normals, axis=-1, keepdims=True)
     return (normals / np.maximum(norm, np.float32(1e-6))).astype(np.float32, copy=False)
+
+
+def _reconstruct_sh_normals_grid(
+    mesh_landmarks: np.ndarray,
+    mesh_depth: np.ndarray,
+    x0: int,
+    y0: int,
+    rw: int,
+    rh: int,
+    grid: int = 24,
+) -> np.ndarray | None:
+    """Reconstruct a smooth coarse (grid, grid, 3) normal field from 3D mesh depth."""
+    pts = np.asarray(mesh_landmarks[:468], dtype=np.float32)
+    depth = np.asarray(mesh_depth[:468], dtype=np.float32).reshape(-1)
+    if pts.shape != (468, 2) or depth.shape != (468,):
+        return None
+    valid = np.isfinite(pts).all(axis=1) & np.isfinite(depth)
+    return _sh_normals_from_points(pts, depth, valid, x0, y0, rw, rh, grid)
 
 
 def _apply_3d_sh_relighting(
@@ -1191,10 +1221,28 @@ def _apply_3d_sh_relighting(
         return False
     comp._sh_step = int(getattr(comp, "_sh_step", 0)) + 1
     if comp._sh_ratio_small is None or comp._sh_step % 2 == 1:
-        normals = _reconstruct_sh_normals_grid(mesh_landmarks, mesh_depth, x0, y0, rw, rh, grid=grid)
+        cache = getattr(comp, "_sh_normals_cache", None)
+        geometry = (x0, y0, rw, rh, grid)
+        normals = None
+        if (
+            cache is not None
+            and cache[0] == geometry
+            and cache[1].shape == pts_check.shape
+            and cache[2].shape == depth_check.shape
+            and np.array_equal(cache[1], pts_check)
+            and np.array_equal(cache[2], depth_check)
+        ):
+            normals = cache[3]
         if normals is None:
-            comp._sh_ratio_small = None
-            return False
+            normals = _sh_normals_from_points(
+                pts_check, depth_check, depth_valid, x0, y0, rw, rh, grid,
+            )
+            if normals is None:
+                comp._sh_ratio_small = None
+                return False
+            comp._sh_normals_cache = (
+                geometry, pts_check.copy(), depth_check.copy(), normals,
+            )
         face_small = cv2.resize(warped_roi, (grid, grid), interpolation=cv2.INTER_AREA)
         donor_fit = relighter.update_donor(face_small, normals, skin_small)
         target_fit = relighter.update_target(cam_small, normals, skin_small)
@@ -1455,6 +1503,50 @@ def _clip_to_face_oval(
     alpha *= soft * (1.0 / 255.0)
 
 
+@functools.lru_cache(maxsize=8)
+def _forehead_transition(
+    brow_bytes: bytes,
+    left: int,
+    top: int,
+    width: int,
+    eye_span: float,
+) -> np.ndarray | None:
+    """Fit the brow line and return per-column transition ends for one brow pose."""
+    brows = np.frombuffer(brow_bytes, dtype=np.float32).reshape(-1, 2)
+    # Fit in camera coordinates. A cropped ROI must not change the brow line.
+    order = np.argsort(brows[:, 0])
+    xs, ys = brows[order, 0], brows[order, 1]
+    if not math.isfinite(eye_span) or eye_span <= 0 or xs[-1] - xs[0] < 0.5 * eye_span:
+        return None
+    # Sample the upper envelope (top of each brow arch), then fit a smooth
+    # curve across brow x-range.  Six x-bins tolerate roll/pitch corners.
+    edges = np.linspace(float(xs[0]), float(xs[-1]), 7)
+    env_x: list[float] = []
+    env_y: list[float] = []
+    for i in range(6):
+        sel = (xs >= edges[i]) & ((xs < edges[i + 1]) if i < 5 else True)
+        if np.any(sel):
+            k = int(np.argmin(ys[sel]))
+            env_x.append(float(xs[sel][k]))
+            env_y.append(float(ys[sel][k]))
+    if len(env_x) < 4:
+        return None
+    try:
+        coef = np.polyfit(
+            np.asarray(env_x, dtype=np.float32),
+            np.asarray(env_y, dtype=np.float32),
+            2 if len(env_x) >= 5 else 1,
+        )
+    except (np.linalg.LinAlgError, ValueError, TypeError):
+        return None
+    cols = np.arange(left, left + width, dtype=np.float32)
+    # End the transition above both brow arches. Do not extrapolate the
+    # quadratic into the temples or blur camera skin back over the brows.
+    line = np.polyval(coef, np.clip(cols, env_x[0], env_x[-1]))
+    overshoot = max(0.0, float(np.max(np.polyval(coef, xs) - ys)))
+    return (line - overshoot - max(2.0, 0.02 * eye_span) - top).astype(np.float32)
+
+
 def _keep_camera_forehead(
     alpha: np.ndarray, mesh: np.ndarray, left: int, top: int, eye_span: float,
 ) -> bool:
@@ -1473,44 +1565,20 @@ def _keep_camera_forehead(
     h, w = alpha.shape[:2]
     if h < 4 or w < 4:
         return False
-    # Fit in camera coordinates. A cropped ROI must not change the brow line.
-    order = np.argsort(brows[:, 0])
-    xs, ys = brows[order, 0], brows[order, 1]
-    if not math.isfinite(eye_span) or eye_span <= 0 or xs[-1] - xs[0] < 0.5 * eye_span:
+    end = _forehead_transition(brows.tobytes(), int(left), int(top), int(w), float(eye_span))
+    if end is None:
         return False
-    # Sample the upper envelope (top of each brow arch), then fit a smooth
-    # curve across brow x-range.  Six x-bins tolerate roll/pitch corners.
-    edges = np.linspace(float(xs[0]), float(xs[-1]), 7)
-    env_x: list[float] = []
-    env_y: list[float] = []
-    for i in range(6):
-        sel = (xs >= edges[i]) & ((xs < edges[i + 1]) if i < 5 else True)
-        if np.any(sel):
-            k = int(np.argmin(ys[sel]))
-            env_x.append(float(xs[sel][k]))
-            env_y.append(float(ys[sel][k]))
-    if len(env_x) < 4:
-        return False
-    try:
-        coef = np.polyfit(
-            np.asarray(env_x, dtype=np.float32),
-            np.asarray(env_y, dtype=np.float32),
-            2 if len(env_x) >= 5 else 1,
-        )
-    except (np.linalg.LinAlgError, ValueError, TypeError):
-        return False
-    cols = np.arange(left, left + w, dtype=np.float32)
-    # End the transition above both brow arches. Do not extrapolate the
-    # quadratic into the temples or blur camera skin back over the brows.
-    line = np.polyval(coef, np.clip(cols, env_x[0], env_x[-1]))
-    overshoot = max(0.0, float(np.max(np.polyval(coef, xs) - ys)))
-    end = (line - overshoot - max(2.0, 0.02 * eye_span) - top).astype(np.float32)
     bottom = min(h, max(0, int(np.ceil(end.max()))))
     if bottom:
-        rows = np.arange(bottom, dtype=np.float32)[:, None]
-        blend = (rows - end) / max(4.0, 0.10 * eye_span) + 1.0
+        feather = max(4.0, 0.10 * eye_span)
+        # Rows above every arch have zero weight. Keep one row of margin
+        # at the transition so float32 rounding cannot clip the feather.
+        start = min(bottom, max(0, math.floor(float(end.min()) - feather) - 1))
+        alpha[:start] = 0
+        rows = np.arange(start, bottom, dtype=np.float32)[:, None]
+        blend = (rows - end) / feather + 1.0
         np.clip(blend, 0.0, 1.0, out=blend)
-        alpha[:bottom] *= blend * blend * (3.0 - 2.0 * blend)
+        alpha[start:bottom] *= blend * blend * (3.0 - 2.0 * blend)
     return True
 
 
@@ -1598,7 +1666,6 @@ def _add_cheek_detail(
         return
     height, width = alpha.shape
     margin = 5  # Radius of the wider blur below.
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     for indices in CHEEK_CONTOURS:
         contour = np.take(mesh, indices, axis=0).astype(np.float32, copy=False)
         if not np.isfinite(contour).all():
@@ -1616,7 +1683,7 @@ def _add_cheek_detail(
         local = np.round(contour - (x0, y0)).astype(np.int32)
         cv2.fillPoly(region, [local], 255)
         skin = cv2.bitwise_and(region, cv2.compare(alpha[area], 0.75, cv2.CMP_GE))
-        core = cv2.erode(skin, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        core = cv2.erode(skin, _CHEEK_KERNEL, borderType=cv2.BORDER_CONSTANT, borderValue=0)
         cx, cy, cw, ch = cv2.boundingRect(core)
         if not cw:
             continue
@@ -1888,6 +1955,7 @@ class FaceTrackerCompositor:
         self._closeup_active = False
         self._sh_relighter: Any = None
         self._sh_ratio_small: np.ndarray | None = None
+        self._sh_normals_cache: tuple[Any, ...] | None = None
         self._sh_step = 0
         self._blink_detail = live_blink_detail_enabled()
         self._model_eyes = (
@@ -1949,6 +2017,7 @@ class FaceTrackerCompositor:
         if self._sh_relighter is not None:
             self._sh_relighter.reset()
         self._sh_ratio_small = None
+        self._sh_normals_cache = None
         self._sh_step = 0
         self._missed = 0
         self._last_pts = None
