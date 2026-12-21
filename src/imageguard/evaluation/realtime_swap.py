@@ -83,7 +83,6 @@ from imageguard.evaluation.neural_swap import (
     _hifi_session,
     _hyper_session,
     _inswapper_session,
-    _local_shading_lab,
     _match_local_shading,
     _match_pure_skin_lab,
     _resolve_pure_skin_region,
@@ -187,7 +186,72 @@ def _sharpen_live_crop(
     lab_f = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     if not _sharpen_live_lab(lab_f, target_lab, maskf):
         return face_bgr
-    return cv2.cvtColor(np.rint(lab_f).astype(np.uint8), cv2.COLOR_LAB2BGR)
+    return cv2.cvtColor(cv2.convertScaleAbs(lab_f), cv2.COLOR_LAB2BGR)
+
+
+def _local_shading_lab_live(
+    face_bgr: np.ndarray,
+    target_bgr: np.ndarray,
+    maskf: np.ndarray,
+    strength: float,
+    *,
+    target_lab: np.ndarray | None,
+) -> np.ndarray | None:
+    """Same low-frequency Lab shading as ``neural_swap._local_shading_lab``.
+
+    Uses OpenCV in-place multiplies/divides instead of NumPy channel
+    broadcasts on the 64x64 field and keeps every operand bit-identical.
+    """
+    if strength <= 0.0:
+        return None
+    size = int(face_bgr.shape[0])
+    m = np.clip(np.asarray(maskf, dtype=np.float32), 0.0, 1.0)
+    if m.ndim == 3:
+        m = m[:, :, 0]
+    m_bin = (m > 0.15).astype(np.float32)
+    if float(m_bin.sum()) < 64.0:
+        return None
+    sigma = max(12.0, size * 0.14)
+    f_lab = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    t_lab = (
+        np.asarray(target_lab, dtype=np.float32)
+        if target_lab is not None
+        else cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    )
+    h_in, w_in = face_bgr.shape[:2]
+    max_dim = max(h_in, w_in)
+    if max_dim > 64:
+        sc = 64.0 / float(max_dim)
+        sw = max(8, round(w_in * sc))
+        sh = max(8, round(h_in * sc))
+        sigma_s = max(2.0, sigma * sc)
+        m_s = cv2.resize(m_bin, (sw, sh), interpolation=cv2.INTER_AREA)
+        den_s = cv2.GaussianBlur(m_s, (0, 0), sigma_s) + 1e-4
+        f_s = cv2.resize(f_lab, (sw, sh), interpolation=cv2.INTER_AREA)
+        t_s = cv2.resize(t_lab, (sw, sh), interpolation=cv2.INTER_AREA)
+        m_s3 = cv2.merge((m_s, m_s, m_s))
+        delta_s = cv2.multiply(cv2.subtract(t_s, f_s), m_s3)
+        delta_s = cv2.GaussianBlur(delta_s, (0, 0), sigma_s)
+        den_s3 = cv2.merge((den_s, den_s, den_s))
+        cv2.divide(delta_s, den_s3, dst=delta_s)
+        cv2.multiply(
+            delta_s, (strength, 0.55 * strength, 0.55 * strength), dst=delta_s
+        )
+        delta = cv2.resize(delta_s, (w_in, h_in), interpolation=cv2.INTER_LINEAR)
+        cv2.multiply(delta, cv2.merge((m, m, m)), dst=delta)
+        cv2.add(f_lab, delta, dst=f_lab)
+        np.clip(f_lab, 0.0, 255.0, out=f_lab)
+    else:
+        den = cv2.GaussianBlur(m_bin, (0, 0), sigma) + 1e-4
+        for ch, gain in ((0, strength), (1, 0.55 * strength), (2, 0.55 * strength)):
+            f_low = cv2.GaussianBlur(f_lab[:, :, ch] * m_bin, (0, 0), sigma) / den
+            t_low = cv2.GaussianBlur(t_lab[:, :, ch] * m_bin, (0, 0), sigma) / den
+            f_lab[:, :, ch] = np.clip(
+                f_lab[:, :, ch] + gain * (t_low - f_low) * m,
+                0.0,
+                255.0,
+            )
+    return f_lab
 
 
 def _sharpen_live_lab(lab_f: np.ndarray, target_lab: np.ndarray, maskf: np.ndarray) -> bool:
@@ -196,35 +260,90 @@ def _sharpen_live_lab(lab_f: np.ndarray, target_lab: np.ndarray, maskf: np.ndarr
     l_t = cv2.extractChannel(target_lab, 0)
     blur_fine = cv2.GaussianBlur(l_f, (0, 0), 0.68)
     blur_f = cv2.GaussianBlur(l_f, (0, 0), 1.15)
-    detail_f = np.clip(l_f - blur_f, -24.0, 24.0)
-    speckle_f = l_f - blur_fine
-    coherent_mid = np.clip(blur_fine - blur_f, -18.0, 18.0)
+
+    detail_f = np.subtract(l_f, blur_f)
+    np.clip(detail_f, -24.0, 24.0, out=detail_f)
+    speckle = np.subtract(l_f, blur_fine)
+    np.abs(speckle, out=speckle)
+    speckle_energy = cv2.blur(speckle, (5, 5), dst=speckle)
+
+    # blur_fine is no longer needed: reuse its storage for coherent_mid.
+    np.subtract(blur_fine, blur_f, out=blur_fine)
+    np.clip(blur_fine, -18.0, 18.0, out=blur_fine)
+
     blur_t = cv2.GaussianBlur(l_t, (0, 0), 0.82)
-    hf_t = np.clip(l_t - blur_t, -7.0, 7.0)
+    np.subtract(l_t, blur_t, out=l_t)
+    np.clip(l_t, -7.0, 7.0, out=l_t)
+    tmp = blur_t  # free buffer: blur_t is dead once hf_t is in l_t
+
     m = np.clip(maskf, 0.0, 1.0)
-    span = cv2.morphologyEx(blur_f, cv2.MORPH_GRADIENT, None)
-    edge = np.clip((span - 1.5) / 5.5, 0.0, 1.0)
-    speckle_energy = cv2.blur(np.abs(speckle_f), (5, 5))
-    flat = np.clip((6.5 - span) * 0.25, 0.0, 1.0)
-    flat *= np.clip((speckle_energy - 0.55) * 0.85, 0.0, 1.0)
-    gain_edge = 1.10 * edge
-    gain_mid = 0.52 * (1.0 - flat) * (1.0 - 0.5 * edge)
-    delta = (
-        gain_edge * detail_f
-        + gain_mid * coherent_mid
-        - 0.68 * flat * detail_f
-        + (0.30 * edge + 0.04 * (1.0 - 0.5 * flat)) * hf_t
-    ) * m
-    if float(np.max(np.abs(delta))) < 0.35:
+    span = cv2.morphologyEx(blur_f, cv2.MORPH_GRADIENT, None, dst=blur_f)
+
+    flat = np.subtract(6.5, span)
+    flat *= 0.25
+    np.clip(flat, 0.0, 1.0, out=flat)
+    speckle_energy -= 0.55
+    speckle_energy *= 0.85
+    np.clip(speckle_energy, 0.0, 1.0, out=speckle_energy)
+    flat *= speckle_energy
+
+    # span is no longer needed after flat: reuse its storage for edge.
+    span -= 1.5
+    span /= 5.5
+    np.clip(span, 0.0, 1.0, out=span)
+    edge = span
+
+    # Keep the original operation order so the float32 result stays bit-exact.
+    np.multiply(edge, 1.10, out=speckle_energy)
+    gain_edge = speckle_energy
+    delta = np.multiply(gain_edge, detail_f)
+
+    np.subtract(1.0, flat, out=tmp)
+    tmp *= 0.52
+    np.multiply(edge, 0.5, out=gain_edge)
+    np.subtract(1.0, gain_edge, out=gain_edge)
+    np.multiply(tmp, gain_edge, out=tmp)
+    gain_edge[:] = tmp
+    gain_edge *= blur_fine
+    np.add(delta, gain_edge, out=delta)
+
+    np.multiply(flat, 0.68, out=gain_edge)
+    gain_edge *= detail_f
+    np.subtract(delta, gain_edge, out=delta)
+
+    np.multiply(edge, 0.30, out=tmp)
+    np.multiply(flat, 0.5, out=gain_edge)
+    np.subtract(1.0, gain_edge, out=gain_edge)
+    gain_edge *= 0.04
+    np.add(tmp, gain_edge, out=tmp)
+    tmp *= l_t
+    np.add(delta, tmp, out=delta)
+    delta *= m
+
+    if max(float(delta.max()), -float(delta.min())) < 0.35:
         return False
-    lightness = np.clip(l_f + delta, 0.0, 255.0)
-    weight = flat * m * 0.75
+    np.add(l_f, delta, out=l_f)
+    np.clip(l_f, 0.0, 255.0, out=l_f)
+
+    np.multiply(flat, m, out=m)
+    m *= 0.75
+    weight = m
+
+    factor = tmp
     for chroma in (a_f, b_f):
         # Protect colour boundaries even when they have little luma contrast.
         # The exact 1:2:1 kernel preserves constant colour planes.
-        residual = cv2.GaussianBlur(chroma, (3, 3), 0) - chroma
-        chroma += residual * weight * np.clip((12.0 - np.abs(residual)) * 0.2, 0, 1)
-    lab_f[:] = cv2.merge((lightness, a_f, b_f))
+        residual = cv2.GaussianBlur(chroma, (3, 3), 0)
+        residual -= chroma
+        np.abs(residual, out=factor)
+        np.subtract(12.0, factor, out=factor)
+        factor *= 0.2
+        np.clip(factor, 0.0, 1.0, out=factor)
+        residual *= weight
+        residual *= factor
+        chroma += residual
+
+    lab_f[:] = cv2.merge((l_f, a_f, b_f))
     return True
 
 
@@ -232,12 +351,11 @@ def _shade_and_sharpen_live_crop(
     face: np.ndarray, aligned: np.ndarray, target_lab: np.ndarray, mask: np.ndarray,
 ) -> np.ndarray:
     """Keep live lighting and texture in Lab until both adjustments are done."""
-    lab = _local_shading_lab(face, aligned, mask, 0.60, target_lab=target_lab)
+    lab = _local_shading_lab_live(face, aligned, mask, 0.60, target_lab=target_lab)
     if lab is None:
         return _sharpen_live_crop(face, target_lab, mask)
     _sharpen_live_lab(lab, target_lab, mask)
-    np.rint(lab, out=lab)
-    return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+    return cv2.cvtColor(cv2.convertScaleAbs(lab), cv2.COLOR_LAB2BGR)
 
 
 def _translate_mask(mask: np.ndarray, dx: float, dy: float) -> np.ndarray:
@@ -512,18 +630,23 @@ def lab_color_stats(
 
     Mask rỗng → lấy toàn crop (đã tài liệu hoá: crop mặt gần như luôn có da).
     """
-    m = np.asarray(maskf, dtype=np.float32)
+    m = np.asarray(maskf)
     if m.ndim == 3:
         m = m[:, :, 0]
-    sel = m > 0.5
-    if not np.any(sel):
-        sel = np.ones(m.shape, dtype=bool)
+    if m.dtype == np.bool_:
+        sel_u8 = m.astype(np.uint8)
+    elif m.dtype == np.float32:
+        sel_u8 = cv2.compare(m, 0.5, cv2.CMP_GT)
+    else:
+        sel_u8 = (np.asarray(m, dtype=np.float32) > 0.5).astype(np.uint8)
+    if not np.any(sel_u8):
+        sel_u8 = np.ones(m.shape[:2], dtype=np.uint8)
     lab = (
         np.asarray(lab_img, dtype=np.float32)
         if lab_img is not None
         else cv2.cvtColor(face_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     )
-    means, deviations = cv2.meanStdDev(lab, mask=sel.astype(np.uint8))
+    means, deviations = cv2.meanStdDev(lab, mask=sel_u8)
     return np.hstack((means, deviations)).astype(np.float32)
 
 
@@ -1516,7 +1639,11 @@ class RealtimeFaceSwapper:
             # ngữ nghĩa (mask_every); bỏ qua khi dùng per-frame model_mask để không tạo bóng mờ khi quay.
             if not use_direct_model_mask:
                 maskf = self._temporal.smooth_mask(maskf)
-            mask_u8 = (maskf > 0.2).astype(np.uint8) * 255
+            mask_arr = np.asarray(maskf)
+            if mask_arr.dtype in (np.float32, np.float64) and mask_arr.ndim == 2:
+                mask_u8 = cv2.compare(mask_arr, 0.2, cv2.CMP_GT)
+            else:
+                mask_u8 = (mask_arr > 0.2).astype(np.uint8) * 255
             synced_skin: np.ndarray | None = pure_skin
             if pure_skin is not None and np.asarray(pure_skin).shape[:2] == aligned.shape[:2]:
                 masked_skin = np.asarray(pure_skin, dtype=bool) & (maskf > 0.2)
