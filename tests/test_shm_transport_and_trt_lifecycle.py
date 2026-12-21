@@ -1164,6 +1164,50 @@ def test_tensorrt_provider_entry_enables_fp16_timing_cache_and_builder_opt(
     assert options["trt_builder_optimization_level"] == 3
 
 
+@pytest.mark.parametrize("choice", ["tensorrt", "trt"])
+@pytest.mark.parametrize("binding", ["0", "1"])
+def test_explicit_trt_keeps_session_on_runtime_failure(monkeypatch, choice, binding):
+    from imageguard.evaluation import neural_swap as ns
+
+    attempts = []
+
+    class Session:
+        def __init__(self, path, sess_options, providers):
+            self.retry = True
+
+        def get_providers(self):
+            return ["TensorrtExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        def disable_fallback(self):
+            self.retry = False
+
+        def io_binding(self):
+            attempts.append("bind")
+            raise RuntimeError("synthetic binding failure")
+
+        def run_with_iobinding(self, binding):
+            pytest.fail("no binding was created")
+
+        def run(self, names, feed):
+            attempts.append("trt")
+            if self.retry:
+                attempts.append("replacement")
+                return [feed["target"]]
+            raise RuntimeError("synthetic provider failure")
+
+    monkeypatch.setenv(ns.SWAP_PROVIDER_ENV, choice)
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", binding)
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.SimpleNamespace(InferenceSession=Session))
+    monkeypatch.setattr(ns, "_ort_options", lambda *_: None)
+    monkeypatch.setattr(ns, "_session_providers", lambda *_: [
+        ("TensorrtExecutionProvider", {}), "CUDAExecutionProvider", "CPUExecutionProvider",
+    ])
+    session = ns._make_session("synthetic.onnx")
+    with pytest.raises(RuntimeError, match="synthetic provider failure"):
+        ns._session_run(session, {"target": np.ones(1, np.float32)})
+    assert attempts == (["bind", "trt"] if binding == "1" else ["trt"])
+
+
 def test_swap_cache_partitions_engine_and_timing_by_model_device_and_versions(monkeypatch, tmp_path):
     from imageguard.evaluation import neural_swap as ns
     from imageguard.forensics.ml import ort_runtime as runtime
@@ -1177,6 +1221,9 @@ def test_swap_cache_partitions_engine_and_timing_by_model_device_and_versions(mo
     class Session:
         def __init__(self, path, sess_options, providers):
             entries.append(providers[0][1])
+
+        def disable_fallback(self):
+            pass
 
         def get_providers(self):
             return ["TensorrtExecutionProvider"]

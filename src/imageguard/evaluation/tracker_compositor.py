@@ -991,12 +991,15 @@ def _weighted_detail(
     kernel: int,
     sigma: float,
     limit: float,
+    *,
+    weights: np.ndarray | None = None,
+    detail: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Build one signed luma correction, reusing the two full-size work buffers."""
     if not cv2.countNonZero(weights_h):
         return None
-    weights = cv2.resize(weights_h, gray.shape[::-1], interpolation=cv2.INTER_LINEAR)
-    detail = cv2.GaussianBlur(gray, (kernel, kernel), sigma)
+    weights = cv2.resize(weights_h, gray.shape[::-1], dst=weights, interpolation=cv2.INTER_LINEAR)
+    detail = cv2.GaussianBlur(gray, (kernel, kernel), sigma, dst=detail)
     np.subtract(gray, detail, out=detail)
     detail *= weights
     np.clip(detail, -limit, limit, out=detail)
@@ -1012,6 +1015,7 @@ def _apply_live_upscale_and_micrograin(
     *,
     enable_deconv: bool = True,
     enable_grain: bool = True,
+    workspace: BlendWorkspace | None = None,
 ) -> tuple[bool, bool]:
     """Restore full-face 256->720p/1080p upscale sharpness and sensor micrograin in one pass."""
     if (
@@ -1027,7 +1031,16 @@ def _apply_live_upscale_and_micrograin(
     rh, rw = warped_roi.shape[:2]
     half = (rw // 2, rh // 2)
     mask_h = cv2.resize(eff_mask, half, interpolation=cv2.INTER_AREA)
-    face_gray = cv2.cvtColor(warped_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    # Lighting has finished. The two corrections must stay separate until
+    # their sum is capped, but can share the temporary interpolation weights.
+    planes = workspace.borrow(rh, rw) if workspace is not None else None
+    weights = sharpen_dst = grain_dst = None
+    if planes is not None:
+        face_gray, cam_gray, weights = planes[0].reshape(3, rh, rw)
+        sharpen_dst, grain_dst, _ = planes[1].reshape(3, rh, rw)
+        np.copyto(face_gray, cv2.cvtColor(warped_roi, cv2.COLOR_BGR2GRAY))
+    else:
+        face_gray = cv2.cvtColor(warped_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
     total = None
     if sharpen:
         sigma = min(1.85, max(0.95, 0.58 * upscale))
@@ -1035,11 +1048,17 @@ def _apply_live_upscale_and_micrograin(
         up_w_h = (mask_h - 0.20) * (1.0 / 0.55)
         np.clip(up_w_h, 0.0, 1.0, out=up_w_h)
         up_w_h *= gain
-        total = _weighted_detail(face_gray, up_w_h.astype(np.float32, copy=False), 0, sigma, 10.0)
+        total = _weighted_detail(
+            face_gray, up_w_h.astype(np.float32, copy=False), 0, sigma, 10.0,
+            weights=weights, detail=sharpen_dst,
+        )
     did_deconv = total is not None
     did_grain = False
     if grain:
-        cam_gray = cv2.cvtColor(camera_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if planes is not None:
+            np.copyto(cam_gray, cv2.cvtColor(camera_roi, cv2.COLOR_BGR2GRAY))
+        else:
+            cam_gray = cv2.cvtColor(camera_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
         face_h = cv2.resize(face_gray, half, interpolation=cv2.INTER_AREA)
         cam_h = cv2.resize(cam_gray, half, interpolation=cv2.INTER_AREA)
         edge_h = cv2.morphologyEx(cam_h, cv2.MORPH_GRADIENT, None)
@@ -1050,7 +1069,10 @@ def _apply_live_upscale_and_micrograin(
         np.clip(int_h, 0.0, 1.0, out=int_h)
         int_h *= flat_h
         int_h *= 0.30
-        g_term = _weighted_detail(cam_gray, int_h.astype(np.float32, copy=False), 3, 0.75, 4.0)
+        g_term = _weighted_detail(
+            cam_gray, int_h.astype(np.float32, copy=False), 3, 0.75, 4.0,
+            weights=weights, detail=grain_dst,
+        )
         if g_term is not None:
             did_grain = True
             if total is None:
@@ -1058,13 +1080,18 @@ def _apply_live_upscale_and_micrograin(
             else:
                 # Only two active effects can cancel each other or exceed the combined cap.
                 total += g_term
-                if float(np.max(np.abs(total))) < 0.5:
+                if float(np.max(np.abs(total, out=weights))) < 0.5:
                     return False, False
                 np.clip(total, -12.0, 12.0, out=total)
     if total is None:
         return False, False
     np.rint(total, out=total)
-    _add_luma_delta(warped_roi, total.astype(np.int16))
+    if planes is not None and warped_roi.dtype == np.uint8 and warped_roi.flags.c_contiguous:
+        # Rounded deltas are exact in float32. Saturate on the final byte add.
+        channels = cv2.merge((total, total, total), dst=planes[2])
+        cv2.add(warped_roi, channels, dst=warped_roi, dtype=cv2.CV_8U)
+    else:
+        _add_luma_delta(warped_roi, total.astype(np.int16))
     return did_deconv, did_grain
 
 
@@ -1875,6 +1902,9 @@ class FaceTrackerCompositor:
         self._last_pts: np.ndarray | None = None
         self._last_pts_ts: float | None = None
         self._confirmed_pose: tuple[np.ndarray, float] | None = None
+        # A lost track breaks velocity continuity even while the jump guard
+        # still needs the last confirmed pose to reject an unrelated face.
+        self._velocity_anchor: tuple[np.ndarray, float] | None = None
         self._jump_pending = False
         self._last_filter_ts: float | None = None
         # W5 (12/2026): số khung liên tiếp được ngoại suy mốc theo vận tốc thay vì
@@ -1924,6 +1954,7 @@ class FaceTrackerCompositor:
         self._last_pts = None
         self._last_pts_ts = None
         self._confirmed_pose = None
+        self._velocity_anchor = None
         self._jump_pending = False
         self._last_filter_ts = None
         self._grace_left = 0
@@ -1937,7 +1968,19 @@ class FaceTrackerCompositor:
 
     def _update_velocity(self, cur: np.ndarray, now: float) -> None:
         """EMA vận tốc mốc (px/s) từ các khung dán thành công liền trước."""
-        if self._last_pts is not None and self._last_pts_ts is not None:
+        if self.coherent_3d_mode:
+            # A prediction advances _last_pts but isn't a measurement. A
+            # shorter interval on recovery can turn its error into a reversal.
+            previous = self._velocity_anchor
+            if previous is None or self._jump_pending or not 1.0 / 240.0 < now - previous[1] < 0.5:
+                self._vel = None
+            else:
+                inst = (cur - previous[0]) / (now - previous[1])
+                if self._vel is None or self._last_pts_ts != previous[1]:
+                    self._vel = inst
+                else:
+                    self._vel = 0.5 * (inst + self._vel)
+        elif self._last_pts is not None and self._last_pts_ts is not None:
             dt = now - self._last_pts_ts
             if 1.0 / 240.0 < dt < 0.5:
                 inst = (cur - self._last_pts) / dt
@@ -1949,6 +1992,10 @@ class FaceTrackerCompositor:
         dt = 1.0 / 24.0
         if self._last_pts_ts is not None:
             dt = min(0.25, max(1.0 / 120.0, now - self._last_pts_ts))
+        if self.coherent_3d_mode and (
+            self._velocity_anchor is None or now - self._velocity_anchor[1] >= 0.5
+        ):
+            self._vel = None
         vel = (
             self._vel
             if self._vel is not None
@@ -1996,6 +2043,7 @@ class FaceTrackerCompositor:
         ):
             self._last_pts = pts.copy()
             self._last_pts_ts = time.perf_counter()
+            self._velocity_anchor = None
             self._missed = 0
             self._grace_left = self._hold_grace
             self._vel = None
@@ -2511,9 +2559,14 @@ class FaceTrackerCompositor:
         elif self._last_pts is not None and self._missed < self._max_missed:
             self._missed += 1
             cur = self._last_pts
+            if self.coherent_3d_mode:
+                # Consume this interval without moving. Catching up several
+                # held frames at once causes a jump on the first prediction.
+                self._last_pts_ts = now
         elif self._grace_left > 0 and self._last_pts is not None:
             cur = self._extrapolate(now)
         else:
+            self._velocity_anchor = None
             self._decision["reason"] = "lost_track"
             self._decision["missed"] = self._missed
             return frame_bgr, "none"
@@ -3082,6 +3135,7 @@ class FaceTrackerCompositor:
                     upscale_factor,
                     enable_deconv=os.environ.get("IMAGEGUARD_LIVE_UPSCALE_SHARPEN", "1") == "1",
                     enable_grain=os.environ.get("IMAGEGUARD_LIVE_MICROGRAIN", "1") == "1",
+                    workspace=self._blend_workspace,
                 )
                 if did_up:
                     self._decision["upscale_sharpen"] = True
@@ -3112,10 +3166,11 @@ class FaceTrackerCompositor:
                     dst=out[region],
                 )
         if recv is not None and not extrapolated_jump:
-            self._jump_pending = False
             self._update_velocity(recv, now)
+            self._jump_pending = False
             self._last_pts = recv.copy()
             self._confirmed_pose = self._last_pts, now
+            self._velocity_anchor = self._confirmed_pose
             self._grace_left = self._hold_grace
             if exact_pose and self._lm_filter is not None:
                 # A future fallback starts from the last accepted exact pose.

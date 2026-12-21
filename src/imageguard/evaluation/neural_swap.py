@@ -929,9 +929,10 @@ def _make_session(path: Any, *, cuda_graph: bool = False, model_bytes: bytes | N
                 f"Provider yêu cầu {req_name!r} không đăng ký được; "
                 f"thực tế {session.get_providers()!r} — không tự hạ xuống CPU"
             )
-    if choice == "cuda":
-        # ORT's Python run() can recreate a CPU session after an EP failure
-        # even if the CUDA provider was registered successfully at startup.
+    if choice in {"cuda", "tensorrt", "trt"}:
+        # Keep the registered partition for unsupported operators. After an
+        # EP failure, run() must not rebuild the session on another provider
+        # and silently retry the frame, including after an IOBinding failure.
         session.disable_fallback()
     return session
 

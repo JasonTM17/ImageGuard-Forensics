@@ -499,6 +499,11 @@ gửi đến camera ảo vẫn theo cấu hình phát.
 Khi chọn TensorRT, Studio hiển thị thời gian chờ tối ưu mô hình. Cache được
 tách theo nội dung mô hình, kiến trúc GPU, phiên bản ONNX Runtime và TensorRT.
 Lần đầu sau khi thay một trong các thành phần này có thể cần biên dịch lại.
+Nếu đã chọn bắt buộc CUDA hoặc TensorRT và bộ xử lý đó gặp lỗi khi chạy,
+ONNX Runtime sẽ báo lỗi cho Studio thay vì tự tạo lại phiên bằng bộ xử lý
+khác rồi chạy lại khung hình. Một số phép tính trong mô hình vẫn có thể
+được giao cho CUDA hoặc CPU ngay khi khởi tạo phiên TensorRT. Chế độ
+Tự động giữ nguyên cách chọn bộ xử lý.
 
 Trong v2, khi thời gian xử lý trung bình có trọng số của mô hình ở mức
 22 ms trở xuống, Studio có thể ghép trực tiếp ảnh vừa tạo với đúng khung

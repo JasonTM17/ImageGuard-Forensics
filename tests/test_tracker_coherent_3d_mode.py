@@ -512,6 +512,136 @@ def test_studio_remembers_clear_glass_choice_without_changing_camera(qtbot, tmp_
             dlg.close()
 
 
+@pytest.mark.parametrize("missing_at", [0.05, 0.10, 0.15])
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("recovered,expected", [(12, 12), (36, 48), (0, -6)])
+def test_velocity_after_a_prediction_uses_only_measured_motion(
+    monkeypatch, direction, recovered, expected, missing_at,
+):
+    """A missed frame cannot make the stopped head bounce back on the next miss."""
+    clock = [10.0]
+    monkeypatch.setattr(tc.time, "perf_counter", lambda: clock[0])
+    tracker = tc.FaceTrackerCompositor(coherent_3d_mode=True, fade_seconds=0, max_jump=1.15, hold_grace=2)
+    mesh = _mesh()
+    points = mesh_anchors(mesh)
+    camera = np.full((256, 256, 3), 60, np.uint8)
+    crop = np.full_like(camera, 160)
+    tracker.update(
+        camera, points, face_crop=crop, crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones(camera.shape[:2], np.float32), mesh_landmarks=mesh, generated_mesh=mesh,
+    )
+
+    def render(dt, shift):
+        clock[0] += dt
+        moved = mesh + np.float32((direction * shift, 0)) if shift is not None else None
+        _, state = tracker.composite(
+            camera, mesh_anchors(moved) if moved is not None else None,
+            mesh_landmarks=moved, mesh_current=moved is not None,
+        )
+        return state
+
+    assert render(0.0, 0) == render(0.1, 12) == render(missing_at, None) == "pasted"
+    predicted = 12 + missing_at * 120
+    np.testing.assert_allclose(tracker._last_pts, points + (direction * predicted, 0), atol=1e-4)
+    assert render(0.2 - missing_at, recovered) == render(0.1, None) == "pasted"
+    np.testing.assert_allclose(tracker._last_pts, points + (direction * expected, 0), atol=1e-4)
+    assert render(0.1, None) == "pasted"
+    assert render(0.1, None) == "none"
+
+
+@pytest.mark.parametrize("gap,expected", [(0.1, 27), (0.55, 18)])
+def test_velocity_does_not_catch_up_held_frames_in_one_step(monkeypatch, gap, expected):
+    clock = [10.0]
+    monkeypatch.setattr(tc.time, "perf_counter", lambda: clock[0])
+    tracker = tc.FaceTrackerCompositor(
+        coherent_3d_mode=True, fade_seconds=0, max_jump=1.15, max_missed_frames=2, hold_grace=6,
+        smooth=True,
+    )
+    mesh = _mesh()
+    points = mesh_anchors(mesh)
+    camera = np.full((256, 448, 3), 60, np.uint8)
+    tracker.update(
+        camera, points, face_crop=camera[:, :256], crop_mat=np.eye(2, 3, dtype=np.float32),
+        crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=mesh, generated_mesh=mesh,
+    )
+
+    def render(dt, shift):
+        clock[0] += dt
+        moved = mesh + np.float32((shift, 0)) if shift is not None else None
+        _, state = tracker.composite(
+            camera, mesh_anchors(moved) if moved is not None else None,
+            mesh_landmarks=moved, mesh_current=moved is not None,
+        )
+        assert state == "pasted"
+        return tracker._last_pts.copy()
+
+    render(0, 0)
+    render(0.1, 9)
+    stopped = render(0.1, 18)
+    np.testing.assert_array_equal(render(0.1, None), stopped)
+    np.testing.assert_array_equal(render(0.1, None), stopped)
+    np.testing.assert_allclose(render(gap, None), points + (expected, 0), atol=1e-4)
+    np.testing.assert_array_equal(render(0.05, 18), stopped)
+    for _ in range(3):
+        np.testing.assert_allclose(render(0.1, None), stopped, atol=1e-4)
+
+
+@pytest.mark.parametrize("missed,grace", [(0, 2), (2, 6)])
+@pytest.mark.parametrize("reseed", [False, True])
+def test_velocity_does_not_cross_lost_track(monkeypatch, missed, grace, reseed):
+    clock = [10.0]
+    monkeypatch.setattr(tc.time, "perf_counter", lambda: clock[0])
+    tracker = tc.FaceTrackerCompositor(
+        coherent_3d_mode=True, fade_seconds=0, max_jump=1.15, max_missed_frames=missed, hold_grace=grace,
+    )
+    points = mesh_anchors(_mesh())
+    camera = np.full((256, 448, 3), 60, np.uint8)
+    tracker.update(camera, points)
+    assert tracker.composite(camera, points)[1] == "pasted"
+    clock[0] += 0.05
+    assert tracker.composite(camera, points + (9, 0))[1] == "pasted"
+    for _ in range(missed + grace):
+        clock[0] += 1 / 30
+        assert tracker.composite(camera, None)[1] == "pasted"
+    clock[0] += 1 / 30
+    assert tracker.composite(camera, None)[1] == "none"
+    stopped = points + (36, 0)
+    if reseed:
+        clock[0] += 0.02
+        tracker.update(camera, stopped)
+    clock[0] += 0.03
+    assert tracker.composite(camera, stopped)[1] == "pasted"
+    for _ in range(missed + 1):
+        clock[0] += 0.1
+        assert tracker.composite(camera, None)[1] == "pasted"
+        np.testing.assert_allclose(tracker._last_pts, stopped, atol=1e-4)
+
+
+@pytest.mark.parametrize("interruption", ["long_gap", "jump"])
+def test_velocity_must_restart_after_tracking_break(monkeypatch, interruption):
+    clock = [10.0]
+    monkeypatch.setattr(tc.time, "perf_counter", lambda: clock[0])
+    tracker = tc.FaceTrackerCompositor(coherent_3d_mode=True, fade_seconds=0, max_jump=1.15, hold_grace=2)
+    points = mesh_anchors(_mesh())
+    camera = np.full((256, 448, 3), 60, np.uint8)
+    tracker.update(camera, points)
+    assert tracker.composite(camera, points)[1] == "pasted"
+    clock[0] += 0.1
+    last = points + np.float32((12, 0))
+    assert tracker.composite(camera, last)[1] == "pasted"
+    if interruption == "jump":
+        clock[0] += 0.1
+        assert tracker.composite(camera, last + (150, 0))[1] == "held"
+        assert tracker.composite(camera, None)[1] == "held"
+    else:
+        clock[0] += 0.6
+    clock[0] += 0.1
+    assert tracker.composite(camera, last)[1] == "pasted"
+    clock[0] += 0.1
+    assert tracker.composite(camera, None)[1] == "pasted"
+    np.testing.assert_allclose(tracker._last_pts, last, atol=1e-4)
+
+
 @pytest.mark.parametrize("coherent", [False, True])
 def test_large_jump_with_fresh_mesh_does_not_paste_at_predicted_position_in_v2(coherent) -> None:
     source = _mesh()
@@ -1049,6 +1179,71 @@ def test_v2_inactive_upscale_and_micrograin_skip_image_work(
         face, camera, mask, scale, enable_deconv=sharpen, enable_grain=grain,
     ) == (False, False)
     assert np.all(face == 131)
+
+
+@pytest.mark.parametrize("shape", [(105, 94), (112, 127), (106, 98)])
+@pytest.mark.parametrize("sharpen,grain", [(True, False), (False, True), (True, True)])
+def test_detail_workspace_keeps_effects_separate(monkeypatch, shape, sharpen, grain):
+    from imageguard.evaluation.face_renderer_3d import BlendWorkspace
+
+    h, w = shape
+    rng = np.random.default_rng(123)
+    workspace = BlendWorkspace()
+    storage = workspace.borrow(h, w)
+    storage.fill(np.nan)
+    # Padded camera input and smooth skin with fine noise activate the
+    # grain path. Strong edges also exercise the deconvolution cap.
+    camera = rng.integers(119, 132, (h, w + 11, 3), dtype=np.uint8)[:, :w]
+    face = rng.integers(118, 128, (h, w, 3), dtype=np.uint8)
+    face[:, :10] = 255
+    face[:, 10:20] = 0
+    mask = np.ones((h, w + 9), np.float32)[:, 2:w + 2]
+    mask[:12] = 0
+    mask[12:20] = 0.72
+    camera.setflags(write=False)
+    mask.setflags(write=False)
+    kwargs = {"enable_deconv": sharpen, "enable_grain": grain}
+    expected = face.copy()
+    flags = tc._apply_live_upscale_and_micrograin(expected, camera, mask, 2.3, **kwargs)
+    assert flags == (sharpen, grain)
+
+    borrowed = []
+    blur = tc.cv2.GaussianBlur
+
+    def observe(*args, **kw):
+        result = blur(*args, **kw)
+        borrowed.append(result)
+        return result
+
+    monkeypatch.setattr(tc.cv2, "GaussianBlur", observe)
+    actual = tc._apply_live_upscale_and_micrograin(
+        face, camera, mask, 2.3, workspace=workspace, **kwargs,
+    )
+    assert len(borrowed) == int(sharpen) + int(grain)
+    assert all(np.shares_memory(storage, buf) for buf in borrowed)
+    if sharpen and grain:
+        assert not np.shares_memory(*borrowed)
+    storage.fill(np.nan)
+    assert actual == flags
+    np.testing.assert_array_equal(face, expected)
+
+
+def test_detail_workspace_fallback_over_cap_and_strided_output():
+    from imageguard.evaluation.face_renderer_3d import BlendWorkspace
+
+    rng = np.random.default_rng(82)
+    workspace = BlendWorkspace()
+    for h, w in ((67, 89), (730, 720), (93, 97)):
+        camera = rng.integers(95, 113, (h, w, 3), dtype=np.uint8)
+        mask = rng.random((h, w), dtype=np.float32)
+        src = rng.integers(0, 256, (h, w * 2, 3), dtype=np.uint8)
+        dst = src.copy()
+        flags = tc._apply_live_upscale_and_micrograin(src[:, ::2], camera, mask, 1.9)
+        result = tc._apply_live_upscale_and_micrograin(
+            dst[:, ::2], camera, mask, 1.9, workspace=workspace,
+        )
+        assert flags == result
+        np.testing.assert_array_equal(dst, src)
 
 
 def test_v2_upscale_and_micrograin_skip_blur_outside_face(monkeypatch) -> None:
