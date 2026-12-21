@@ -30,6 +30,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Self
@@ -1555,6 +1556,7 @@ class Unified3DTracker:
         self._still = bool(still)
         self._tracker: Any | None = None
         self._tracker_failed = False
+        self._hybrid_executor: ThreadPoolExecutor | None = None
         self._hybrid_dense = bool(hybrid_dense)
         self._hybrid_active = bool(
             self._hybrid_dense and self._insightface and self._allow_mediapipe_fallback
@@ -1724,23 +1726,64 @@ class Unified3DTracker:
 
     observe = detect_observation
 
+    def _get_hybrid_executor(self) -> ThreadPoolExecutor:
+        executor = self._hybrid_executor
+        if executor is None:
+            executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="hybrid-dense"
+            )
+            self._hybrid_executor = executor
+        return executor
+
+    @staticmethod
+    def _hybrid_dense_attempt(
+        tracker: Any, frame: np.ndarray, foreground: tuple[int, int, int, int] | None,
+        clock: dict[str, int],
+    ) -> tuple[Any, BaseException | None, bool]:
+        try:
+            result = tracker.detect(frame, foreground=foreground, **clock)
+        except TypeError:
+            try:
+                return tracker.detect(frame, foreground=foreground), None, True
+            except BaseException as exc:  # noqa: BLE001 - retry errors keep sequential propagation
+                return None, exc, True
+        except Exception as exc:  # noqa: BLE001 - first-call failure degrades to dense observation
+            return None, exc, False
+        return result, None, False
+
     def _detect_hybrid(
         self, frame: np.ndarray, *, foreground: tuple[int, int, int, int] | None = None,
         timestamp_ms: int | None = None,
     ) -> tuple[Any, np.ndarray] | None:
-        """Use ONNX InsightFace pose/anchors with a dense MediaPipe surface mesh."""
+        """Use ONNX InsightFace pose/anchors with a dense MediaPipe surface mesh.
+
+        Dense MediaPipe runs on the tracker's single-worker executor while
+        InsightFace ONNX runs on the calling thread (which owns any CUDA graph
+        sessions). State is published only after both branches finish.
+        """
         tracker = self._get_mediapipe_tracker()
         if tracker is None:
             self.last_observation = None
             self.last_onnx_observation = None
             return None
+        clock = {} if timestamp_ms is None else {"timestamp_ms": timestamp_ms}
+        future = self._get_hybrid_executor().submit(
+            self._hybrid_dense_attempt, tracker, frame, foreground, clock
+        )
+        onnx_obs: FaceObservation3D | None = None
+        insight_error: Exception | None = None
         try:
-            clock = {} if timestamp_ms is None else {"timestamp_ms": timestamp_ms}
-            dense_result = tracker.detect(frame, foreground=foreground, **clock)
-        except TypeError:
-            dense_result = tracker.detect(frame, foreground=foreground)
-        except Exception:  # noqa: BLE001
-            _LOG.debug("Hybrid dense tracker detect failed", exc_info=True)
+            onnx_obs = self._run_insight_observation(frame, foreground=foreground)
+        except Exception as exc:  # noqa: BLE001 - keep dense surface if ONNX fails
+            insight_error = exc
+        dense_result, dense_error, dense_retried = future.result()
+        if dense_error is not None:
+            if dense_retried or not isinstance(dense_error, Exception):
+                raise dense_error
+            _LOG.debug(
+                "Hybrid dense tracker detect failed",
+                exc_info=(type(dense_error), dense_error, dense_error.__traceback__),
+            )
             self.last_observation = None
             return None
         if dense_result is None:
@@ -1755,10 +1798,11 @@ class Unified3DTracker:
             dense_obs if isinstance(dense_obs, FaceObservation3D) else None
         )
         self._fallback_reason = None
-        try:
-            onnx_obs = self._run_insight_observation(frame, foreground=foreground)
-        except Exception:  # noqa: BLE001 - keep dense surface if ONNX fails
-            _LOG.debug("Hybrid ONNX pose failed; using dense observation", exc_info=True)
+        if insight_error is not None:
+            _LOG.debug(
+                "Hybrid ONNX pose failed; using dense observation",
+                exc_info=(type(insight_error), insight_error, insight_error.__traceback__),
+            )
             onnx_obs = None
             self._fallback_reason = "onnx_infer_failed"
         if not isinstance(onnx_obs, FaceObservation3D):
@@ -1909,6 +1953,13 @@ class Unified3DTracker:
         return detection, pts
 
     def close(self) -> None:
+        executor = self._hybrid_executor
+        self._hybrid_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=True)
+            except Exception:  # noqa: BLE001
+                _LOG.debug("Hybrid dense executor shutdown failed", exc_info=True)
         tracker = self._tracker
         self._tracker = None
         if tracker is not None:
