@@ -39,6 +39,8 @@ htmlcov/
 *.spec
 !ImageGuard.spec
 nul
+# Microsoft Office temporary lock files
+~$*
 # Local verification artifacts
 .tmp_gates/
 /docs/advisory/
