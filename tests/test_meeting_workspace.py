@@ -76,6 +76,20 @@ def test_reopen_maximized_guard_and_close_from_main(workspace):
             guard.close()
 
 
+@pytest.mark.parametrize("enhance", [False, True])
+def test_studio_handoff_from_another_tab(workspace, valid_png, enhance):
+    screen = workspace.analyze
+    screen._open_live_demo()
+    dlg = screen._live_demo_dlg
+    workspace.tabs.setCurrentWidget(workspace.settings)
+    dlg.selected_path = valid_png
+    dlg.send_to_enhance = enhance
+    dlg.accept()
+    assert screen._live_demo_dlg is None
+    assert screen._path == valid_png
+    assert workspace.tabs.currentWidget() is (workspace.enhance if enhance else screen)
+
+
 def test_comparison_reflows_and_refits(workspace, qtbot):
     dlg = live.LiveDemoStudioDialog(workspace.analyze._svc)
     qtbot.addWidget(dlg)
@@ -139,6 +153,14 @@ def test_guard_waits_for_selected_meet_tab(workspace, monkeypatch):
         dlg.showMinimized()
         assert dlg._grab_source_frame() is frame
         assert dlg._running
+
+        def switched_during_capture(_wid):
+            state[0] = "Mail - Google Chrome"
+            return frame
+
+        monkeypatch.setattr(meeting, "grab_window_bgr", switched_during_capture)
+        assert dlg._grab_source_frame() is None
+        assert dlg.lbl_preview.pixmap().isNull()
     finally:
         dlg.close()
 
@@ -183,4 +205,41 @@ def test_plain_camera_never_initializes_3d(workspace, qtbot, monkeypatch):
     finally:
         dlg.stop_live_preview()
         qtbot.waitUntil(release.is_set)
+        dlg.close()
+
+
+def test_camera_timeout_discards_late_first_frame(workspace, qtbot, monkeypatch):
+    from threading import Event
+
+    reading, resume, released = Event(), Event(), Event()
+
+    class SlowCamera:
+        def isOpened(self):
+            return True
+
+        def read(self):
+            reading.set()
+            resume.wait(5)
+            return True, np.full((180, 320, 3), 80, np.uint8)
+
+        def release(self):
+            released.set()
+
+    monkeypatch.setattr(live, "_open_capture", lambda _: SlowCamera())
+    dlg = live.LiveDemoStudioDialog(workspace.analyze._svc)
+    qtbot.addWidget(dlg)
+    dlg.show()
+    dlg.btn_live.click()
+    try:
+        qtbot.waitUntil(reading.is_set)
+        assert dlg._first_frame_timer.isActive()
+        dlg._first_frame_timer.timeout.emit()
+        assert not dlg._live_running.is_set()
+        assert not dlg.btn_live.isEnabled()
+        assert "10 giây" in dlg.lbl_err.text()
+        resume.set()
+        qtbot.waitUntil(lambda: released.is_set() and dlg.btn_live.isEnabled())
+        assert dlg._cam_latest_frame is None and dlg.lbl_live.pixmap().isNull()
+    finally:
+        resume.set()
         dlg.close()
