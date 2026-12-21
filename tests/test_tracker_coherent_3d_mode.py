@@ -52,10 +52,66 @@ def test_ordered_offsets_overflow_cannot_certify_corners():
     assert np.isfinite(fixed).all()
 
 
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_ordered_offsets_reject_nonfinite_repair(monkeypatch, local, dtype):
+    field = np.zeros((16, 16, 2), dtype=dtype)
+    field[3, 4, 0] = 2
+    calls = []
+
+    def overflow(grid, *_):
+        calls.append(1)
+        broken = np.zeros_like(grid)
+        broken[4, 7, 0] = np.nan
+        return broken
+
+    if local:
+        monkeypatch.setattr(tc, "_smooth_motion_cells", overflow)
+    else:
+        monkeypatch.setattr(tc.cv2, "GaussianBlur", overflow)
+    result = tc._ordered_offsets(field, local_motion=local)
+    np.testing.assert_array_equal(result, np.zeros_like(field))
+    assert calls == [1]
+
+
 def test_ordered_offsets_keep_large_ordered_shear_without_blur():
     field = np.zeros((17, 13, 2), np.float32)
     field[:, :, 0] = np.arange(17, dtype=np.float32)[:, None]
     assert tc._ordered_offsets(field) is field
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_ordered_offsets_skip_cross_planes_for_safe_shear(monkeypatch, local):
+    y, x = np.indices((31, 39), dtype=np.float32)
+    field = np.stack((0.3 * y, -0.4 * x), axis=-1)[:, 1:-1]
+    before = field.copy()
+    subtract = tc.cv2.subtract
+    planes = []
+
+    def record(left, right, **kwargs):
+        planes.append(left.shape)
+        return subtract(left, right, **kwargs)
+
+    monkeypatch.setattr(tc.cv2, "subtract", record)
+    assert tc._ordered_offsets(field, local_motion=local, tracked=local) is field
+    np.testing.assert_array_equal(field, before)
+    assert sorted(planes) == [(30, 37), (31, 36)]
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_ordered_offsets_cross_shear_repairs_last_corner_only(sign):
+    field = np.zeros((63, 81, 2), np.float32)
+    # Diagonal derivatives are unchanged. The two cross terms alone cause
+    # a reversal in the final cell, or excessive expansion in tracked mode.
+    field[-1, :, 0] = 1.25
+    field[:, -1, 1] = sign * 1.25
+    before = field.copy()
+    result = tc._ordered_offsets(field, local_motion=True, tracked=True)
+    assert result is not field
+    np.testing.assert_array_equal(field, before)
+    np.testing.assert_array_equal(result[:20, :20], before[:20, :20])
+    y, x = np.indices(field.shape[:2], dtype=np.float32)
+    _assert_ordered_grid(result + np.stack((x, y), axis=-1))
 
 
 @pytest.mark.parametrize("fold", [False, True])
@@ -672,6 +728,101 @@ def test_large_jump_with_fresh_mesh_does_not_paste_at_predicted_position_in_v2(c
     assert render(12)[1] == "pasted"
     assert not comp.last_decision["extrapolated"]
     np.testing.assert_allclose(comp._last_pts, before + np.float32((12, 0)))
+
+
+def _mesh_with_oval():
+    # Populate every contour point before translating the mesh. Otherwise
+    # the unused (0, 0) entries become coincident vertices inside the frame.
+    mesh = _mesh()
+    angles = np.linspace(0, 2 * np.pi, len(tc.FACE_OVAL_CONTOUR), endpoint=False)
+    mesh[list(tc.FACE_OVAL_CONTOUR)] = np.column_stack(
+        (128 + 88 * np.sin(angles), 128 - 105 * np.cos(angles))
+    )
+    return mesh
+
+
+def test_idle_worker_overlaps_current_oval_and_matches_serial_pixels(monkeypatch):
+    import threading
+
+    mesh = _mesh_with_oval()
+    target = mesh * 2
+    rng = np.random.default_rng(41)
+    camera = rng.integers(0, 256, (512, 512, 3), dtype=np.uint8)
+    face = rng.integers(0, 256, (256, 256, 3), dtype=np.uint8)
+    monkeypatch.delenv("IMAGEGUARD_LIVE_RECHECK_LENSES", raising=False)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_KEEP_LENSES", "1")
+    calls = []
+    dilate = tc.cv2.dilate
+    owner = threading.get_ident()
+
+    def observe(image, kernel, *args, **kwargs):
+        if image.ndim == 2 and min(image.shape) > 160:
+            calls.append(threading.get_ident())
+        return dilate(image, kernel, *args, **kwargs)
+
+    monkeypatch.setattr(tc.cv2, "dilate", observe)
+
+    def render(parallel):
+        comp = tc.FaceTrackerCompositor(
+            coherent_3d_mode=True, fade_seconds=0, parallel_lenses=parallel,
+        )
+        try:
+            comp.update(
+                camera, mesh_anchors(target), face_crop=face,
+                crop_mat=np.float32([[0.5, 0, 0], [0, 0.5, 0]]),
+                crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=target,
+                generated_mesh=mesh, crop_fit_offsets=np.zeros((256, 256, 2), np.float32),
+            )
+            out, state = comp.composite(
+                camera, mesh_anchors(target), mesh_landmarks=target, mesh_current=True,
+            )
+            assert state == "pasted"
+            return out
+        finally:
+            comp.reset()
+
+    expected = render(False)
+    assert calls and set(calls) == {owner}
+    calls.clear()
+    np.testing.assert_array_equal(render(True), expected)
+    assert any(tid != owner for tid in calls)
+
+
+def test_idle_worker_cubic_odd_height_reflection_and_busy_fallback(monkeypatch):
+    import threading
+
+    rng = np.random.default_rng(731)
+    face = rng.integers(0, 256, (256, 256, 3), dtype=np.uint8)
+    grid = rng.uniform(-5, 261, (327, 285, 2)).astype(np.float32)
+    reference = tc.cv2.remap(
+        face, grid, None, tc.cv2.INTER_CUBIC, borderMode=tc.cv2.BORDER_REFLECT_101,
+    )
+    native = tc.cv2.remap
+    calls = []
+
+    def observe(src, coords, *args, **kwargs):
+        calls.append((len(coords), threading.get_ident()))
+        return native(src, coords, *args, **kwargs)
+
+    monkeypatch.setattr(tc.cv2, "remap", observe)
+    worker = tc.LensWorker()
+    release = threading.Event()
+    try:
+        np.testing.assert_array_equal(tc._sample_fitted_face(face, grid, worker), reference)
+        assert sorted(h for h, _ in calls) == [163, 164]
+        assert len({tid for _, tid in calls}) == 2
+        calls.clear()
+
+        def pending():
+            release.wait(3)
+
+        job = worker.submit_if_idle(pending)
+        assert job is not None
+        np.testing.assert_array_equal(tc._sample_fitted_face(face, grid, worker), reference)
+        assert not job.done() and calls == [(327, threading.get_ident())]
+    finally:
+        release.set()
+        worker.close()
 
 
 def test_coherent_3d_mode_skips_frankenstein_cutout_helpers_and_uses_fast_blend(
@@ -1308,3 +1459,91 @@ def test_v2_upscale_sharpen_boosts_2x_warped_closeup_sharpness(monkeypatch) -> N
     assert dec_off.get("upscale_sharpen") is None
     assert dec_on.get("upscale_sharpen") is True
     assert lap_on > lap_off * 1.45
+
+
+def test_closeup_upscale_sharpen_runs_at_native_resolution(monkeypatch) -> None:
+    """Close-up render_scale=0.75 must expand to native 1.0x before upscale_sharpen."""
+    import cv2
+
+    scale = 2.2
+    source = _mesh_with_oval()
+    depth = np.linspace(-20.0, 20.0, len(source), dtype=np.float32)
+    crop = np.full((256, 256, 3), 120, dtype=np.uint8)
+    for y in range(48, 220, 6):
+        cv2.line(crop, (50, y), (206, y), (175, 175, 175), 1)
+    camera = np.full((720, 1280, 3), 100, dtype=np.uint8)
+    offset = np.float32([640.0 - 128.0 * scale, 360.0 - 128.0 * scale])
+    mesh = source * scale + offset
+    mat_frame_to_crop = np.float32(
+        [[1.0 / scale, 0.0, -(640.0 - 128.0 * scale) / scale],
+         [0.0, 1.0 / scale, -(360.0 - 128.0 * scale) / scale]]
+    )
+    anchors = mesh_anchors(mesh)
+    seen_upscales: list[float] = []
+    orig_apply = tc._apply_live_upscale_and_micrograin
+
+    def spy_apply(warped_roi, camera_roi, eff_mask, upscale, **kw):
+        seen_upscales.append(float(upscale))
+        return orig_apply(warped_roi, camera_roi, eff_mask, upscale, **kw)
+
+    monkeypatch.setattr(tc, "_apply_live_upscale_and_micrograin", spy_apply)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CLOSEUP_RENDER", "1")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SH_RELIGHT", "0")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_MICROGRAIN", "0")
+
+    def _run(enabled: str):
+        monkeypatch.setenv("IMAGEGUARD_LIVE_UPSCALE_SHARPEN", enabled)
+        comp = tc.FaceTrackerCompositor(fade_seconds=0.0, coherent_3d_mode=True, live_relight=True)
+        comp.update(
+            camera, anchors, face_crop=crop, crop_mat=mat_frame_to_crop,
+            crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=mesh,
+            mesh_view=(0.0, 0.0, 1.0), mesh_depth=depth, generated_mesh=source,
+        )
+        out, state = comp.composite(
+            camera, anchors, mesh_landmarks=mesh, mesh_current=True,
+            mesh_view=(0.0, 0.0, 1.0), mesh_depth=depth,
+        )
+        assert state == "pasted"
+        roi = out[260:460, 540:740]
+        return float(cv2.Laplacian(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()), dict(comp.last_decision)
+
+    lap_off, dec_off = _run("0")
+    seen_upscales.clear()
+    lap_on, dec_on = _run("1")
+    assert dec_on["render_scale"] == 0.75
+    assert seen_upscales and seen_upscales[0] == pytest.approx(scale, rel=0.05)
+    assert dec_off.get("upscale_sharpen") is None
+    assert dec_on.get("upscale_sharpen") is True
+    assert lap_off > 0, "The sampled region must contain the projected line pattern"
+    assert lap_on > lap_off * 1.25
+
+
+@pytest.mark.parametrize(("coherent", "mesh_current"), [(True, False), (False, True)])
+def test_upscale_sharpen_stays_active_without_fresh_3d_mesh(monkeypatch, coherent, mesh_current) -> None:
+    import cv2
+
+    mesh = (_mesh() * 2.0).astype(np.float32)
+    depth = np.linspace(-20.0, 20.0, len(mesh), dtype=np.float32)
+    crop = np.full((256, 256, 3), 120, dtype=np.uint8)
+    for y in range(48, 220, 8):
+        cv2.line(crop, (50, y), (206, y), (165, 165, 165), 1)
+    camera = np.full((512, 512, 3), 110, dtype=np.uint8)
+    mat_frame_to_crop = np.array([[0.5, 0.0, 0.0], [0.0, 0.5, 0.0]], dtype=np.float32)
+    anchors = mesh_anchors(mesh)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_UPSCALE_SHARPEN", "1")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SH_RELIGHT", "0")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_MICROGRAIN", "1")
+    comp = tc.FaceTrackerCompositor(fade_seconds=0.0, coherent_3d_mode=coherent, live_relight=True)
+    comp.update(
+        camera, anchors, face_crop=crop, crop_mat=mat_frame_to_crop,
+        crop_mask=np.ones((256, 256), np.float32), mesh_landmarks=mesh,
+        mesh_view=(0.0, 0.0, 1.0), mesh_depth=depth, generated_mesh=_mesh(),
+    )
+    _, state = comp.composite(
+        camera, anchors, mesh_landmarks=mesh if mesh_current else None,
+        mesh_current=mesh_current, mesh_view=(0.0, 0.0, 1.0), mesh_depth=depth,
+    )
+    assert state == "pasted"
+    assert comp.last_decision.get("upscale_sharpen") is True
+    if not coherent:
+        assert comp.last_decision.get("sensor_micrograin") is None

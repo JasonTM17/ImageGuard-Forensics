@@ -34,10 +34,64 @@ def _setup_neural(dlg) -> None:
     dlg._live_effective_engine = "neural"
 
 
+def test_yunet_graph_refreshes_only_seeded_target_and_defers_on_same_frame(monkeypatch):
+    from threading import Event, Lock
+
+    from imageguard.evaluation import insight_tracker, live_yunet
+    from imageguard.forensics.ml import face_detect
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_3D_PIPELINE", "v2")
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_YUNET_CUDA", "1")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_YUNET_EVERY", "1")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_DETECT_SIDE", "640")
+    det = ((480, 160, 320, 320), 0.94, np.ones((5, 2)))
+    frames = [np.full((720, 1280, 3), value, np.uint8) for value in (1, 2, 3)]
+    calls, results = [], []
+
+    def refresh(frame, foreground):
+        calls.append(("refresh", int(frame[0, 0, 0]), foreground))
+        return det if frame is frames[1] else None
+
+    def detect(frame, side):
+        calls.append(("cpu", int(frame[0, 0, 0]), side))
+        return [det]
+
+    def publish(gen, seq, frame, face, mesh, **kwargs):
+        results.append((seq, face is det, kwargs["worker_stats"].get("yunet_cuda", False)))
+        if seq == len(frames):
+            dlg._live_running.clear()
+        else:
+            dlg._cam_latest_frame = frames[seq]
+            dlg._cam_frame_seq += 1
+
+    graph = SimpleNamespace(refresh=refresh, close=lambda: calls.append("close"))
+    pose = SimpleNamespace(ready=True, graph_count=3, ensure=lambda: None, close=lambda: None)
+    monkeypatch.setattr(live_yunet.StudioYuNet, "open", lambda: graph)
+    monkeypatch.setattr(insight_tracker, "StudioPoseTracker", lambda: pose)
+    monkeypatch.setattr(face_detect, "detect_faces_details", detect)
+    dlg = SimpleNamespace(
+        _live_running=Event(), _live_open_gen=1, _live_swap_gen=2, _cam_frame_lock=Lock(),
+        _cam_latest_frame=frames[0], _cam_frame_seq=1, _cam_lost_through=-1,
+        _cam_latest_at=12.25, _det_lock=Lock(), _mesh_prewarm_lock=Lock(),
+        _mesh_prewarmed_video=None, _mesh_prewarm_failed=False, _live_mesh_requested=True,
+        _publish_live_detection=publish,
+    )
+    dlg._live_running.set()
+    live.LiveDemoStudioDialog._det_worker(dlg, 1)
+    assert results == [(1, True, False), (2, True, True), (3, True, False)]
+    assert calls == [
+        ("cpu", 1, 640), ("refresh", 2, det[0]), ("refresh", 3, det[0]), ("cpu", 3, 640), "close",
+    ]
+
+
 @pytest.mark.parametrize("case", [
     "matched", "onnx_error", "dense_error", "wrong_box", "switch", "stop",
     "provider", "provider_back", "disabled", "partial", "thread_error", "switch_before_mesh",
     "switch_in_combine", "serial_switch_in_combine", "switch_at_publish", "default",
+    "deadline_late", "deadline_early", "deadline_expired", "deadline_future",
+    "deadline_missing", "deadline_partial",
 ])
 def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -53,6 +107,15 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
     monkeypatch.setenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "0" if disabled else "1")
     if case == "default":
         monkeypatch.delenv("IMAGEGUARD_LIVE_PARALLEL_MESH")
+    if case.startswith("deadline_"):
+        monkeypatch.setenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "deadline")
+        # Only the worker sees this clock. The two Event waits use real time.
+        age = {
+            "deadline_late": 0.095, "deadline_early": 0.085,
+            "deadline_expired": 0.181, "deadline_future": -0.01,
+            "deadline_missing": 0.100, "deadline_partial": 0.100,
+        }[case]
+        monkeypatch.setattr(live, "time", SimpleNamespace(perf_counter=lambda: 12.25 + age))
     frame = np.full((120, 200, 3), 90, np.uint8)
     box = (50, 30, 100, 90)
     det = (box, 0.95, np.full((5, 2), 50, np.float32))
@@ -65,7 +128,7 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
         depth = np.ones(478, np.float32)
         view_direction = (0.0, 0.0, 1.0)
 
-        def detect(self, image, *, foreground, timestamp_ms):
+        def detect(self, image, *, foreground, timestamp_ms=None):
             calls.append((image is frame, foreground, timestamp_ms, get_ident()))
             entered.set()
             if not release.wait(6):
@@ -80,7 +143,7 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
 
     class Sparse:
         ready = True
-        graph_count = 2 if case == "partial" else 3
+        graph_count = 2 if case in {"partial", "deadline_partial"} else 3
 
         def ensure(self):
             owners.append(get_ident())
@@ -118,7 +181,7 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
     dlg = SimpleNamespace(
         _closed=False, _det_latest=None, _live_det_wakeup_pending=True, _live_metric_pose=None,
         _live_running=Event(), _live_open_gen=2, _live_swap_gen=2, _cam_frame_lock=Lock(),
-        _cam_frame_cond=Condition(), _cam_latest_frame=frame, _cam_frame_seq=8,
+        _cam_frame_cond=Condition(), _cam_latest_frame=frame, _cam_frame_seq=8, _cam_lost_through=-1,
         _cam_latest_at=12.25, _det_lock=Lock(), _mesh_prewarm_lock=Lock(),
         _mesh_prewarmed_video=tracker, _live_mesh_requested=True,
         _publish_live_detection=publish, _live_cam_failed=SimpleNamespace(emit=lambda *_: failures.append("fatal")),
@@ -132,7 +195,11 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
             raise RuntimeError("cannot start a thread")
 
         monkeypatch.setattr(ThreadPoolExecutor, "_adjust_thread_count", fail_launch)
-    serial = disabled or case in {"partial", "thread_error", "default"}
+    serial = disabled or case in {"partial", "thread_error", "default"} or (
+        case.startswith("deadline_") and case != "deadline_late"
+    )
+    if case == "deadline_missing":
+        dlg._cam_latest_at = 0.0
     dlg._live_running.set()
     worker = Thread(target=LiveDemoStudioDialog._det_worker, args=(dlg, 2), daemon=True)
     worker.start()
@@ -162,7 +229,8 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
         worker.join(3)
         assert not worker.is_alive() and closed.is_set() and not failures
         assert owners and set(owners) == {worker.ident}
-        assert len(calls) == 1 and calls[0][:3] == (True, box, 12250)
+        expected_stamp = None if case == "deadline_missing" else 12250
+        assert len(calls) == 1 and calls[0][:3] == (True, box, expected_stamp)
         assert (calls[0][3] == worker.ident) == serial
         if case == "switch":
             assert dlg._det_active_seq == 45 and dlg._det_last_yunet_frame_ms == 18.0
@@ -171,7 +239,8 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
             return
         assert len(reports) == 1
         args, info = reports[0]
-        assert args[:2] == (2, 8) and args[2] is frame and info["captured_at"] == 12.25
+        assert args[:2] == (2, 8) and args[2] is frame
+        assert info["captured_at"] == (0.0 if case == "deadline_missing" else 12.25)
         missing = case in {"wrong_box", "dense_error"}
         assert args[4] is (None if missing else mesh)
         assert combines == ([] if missing or case in {"provider", "provider_back", "onnx_error"} else [True])
@@ -238,6 +307,7 @@ def delayed_detector(qtbot, services, tmp_path, monkeypatch):
     prepares = []
 
     def swap(frame, **kw):
+        assert kw.get("captured_at") == dlg._live_mesh_captured_at
         calls.append((frame, kw["mesh_landmarks"], kw["metric_pose"]))
         return frame, {}
 
@@ -265,6 +335,255 @@ def delayed_detector(qtbot, services, tmp_path, monkeypatch):
         dlg.close()
 
 
+def test_capture_rates_ignore_rapid_ticks_repeats_and_late_frames():
+    from imageguard.ui.widgets.live_demo_dialog import _LiveFrameRates
+
+    rates = _LiveFrameRates()
+    rates.sample(100.0, 20)
+    for i in range(1, 26):
+        if i in (5, 10, 15, 20, 25):
+            rates.pasted(19 + i)
+            rates.pasted(19 + i)
+            rates.pasted(18 + i)
+        rates.sample(100 + i / 25 - 0.001, 20 + i)
+        rates.sample(100 + i / 25, 20 + i)
+    assert rates.capture_fps == 25 and rates.paste_fps == 5
+    rates.sample(102.0, 69)
+    assert rates.capture_fps == 24 and rates.paste_fps == 0
+    rates.sample(102.1, 1)
+    assert rates.capture_fps == rates.paste_fps == 0
+
+
+def test_capture_rates_fast_camera_cannot_slow_down_hand_checks(delayed_detector, monkeypatch):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    dlg, _, _, _ = delayed_detector
+    monkeypatch.delenv("IMAGEGUARD_LIVE_HANDS_EVERY", raising=False)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_HANDS_MAX_AGE_MS", "250")
+    dlg._live_render_job = object()
+    dlg._live_rates.sample(99.0, 12)
+    dlg._cam_frame_seq = 42
+    dlg._live_render_input_seq = 42
+    dlg._on_live_tick()
+    assert dlg._live_rates.capture_fps == 30
+    dlg._live_hand_frame = 2
+    dlg._live_hand_idle_frames = 20
+    frame = dlg._cam_latest_frame
+    calls = []
+    dlg._live_hands = SimpleNamespace(submit=calls.append, close=lambda: None)
+    monkeypatch.setattr(dlg._live_render_pool, "start", lambda _: None)
+    live.LiveDemoStudioDialog._submit_live_render(
+        dlg, object(), frame, object(), None, False, 42, 100.0, waiting_message="",
+    )
+    assert len(calls) == 1 and calls[0] is frame
+
+
+def test_delayed_pose_keeps_preview_height_and_reports_two_rates(delayed_detector):
+    from PySide6.QtCore import QRect
+
+    dlg, _, _, _ = delayed_detector
+    assert dlg.lbl_warning.sizePolicy().retainSizeWhenHidden()
+    frame = dlg._cam_latest_frame
+    dlg._live_tick_count = 1  # Studio samples telemetry on the first and every fifth tick.
+    dlg._present_live_frame(frame, (frame, "", False), 100.0)
+    assert "Thu " in dlg.lbl_telemetry.text() and "Ghép mới " in dlg.lbl_telemetry.text()
+    layout = dlg.lbl_live.parentWidget().layout()
+    heights = []
+    for message in ("", "Đang cập nhật khuôn mặt theo khung hình mới…", ""):
+        dlg.lbl_warning.setText(message)
+        dlg.lbl_warning.setVisible(bool(message))
+        layout.invalidate()
+        layout.setGeometry(QRect(0, 0, 1325, 800))
+        heights.append(dlg.lbl_live.height())
+    assert min(heights) > 0 and len(set(heights)) == 1
+
+
+def test_tracking_notice_ignores_short_holds_even_at_low_fps(delayed_detector, monkeypatch):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    dlg, _, _, _ = delayed_detector
+    frame = dlg._cam_latest_frame
+    dlg._live_telemetry_vals = (100.0, 2.0, 100.0, "")
+    dlg._live_tick_count = 2
+    lag = "Đang cập nhật khuôn mặt theo khung hình mới…"
+    turn = "Tạm dừng ghép. Hãy quay mặt về phía camera."
+    sent = []
+    monkeypatch.setattr(dlg, "_send_virtual_camera", lambda _: sent.append(dlg._live_swap_ready))
+
+    def present(t, msg):
+        monkeypatch.setattr(live.time, "perf_counter", lambda: t)
+        dlg._present_live_frame(frame, (frame, msg, not msg), t)
+        return "" if dlg.lbl_warning.isHidden() else dlg.lbl_warning.text()
+
+    for i in range(48):
+        msg = ("", lag, turn, lag)[i % 4]
+        assert not present(100 + i * 0.1, msg)
+    assert sent == [True, False, False, False] * 12
+    assert present(105.5, lag) == lag
+    assert "#f1f5f9" in dlg.lbl_warning.styleSheet()
+    assert present(105.6, "") == lag
+    assert present(105.7, lag) == lag
+    assert not present(106.4, "")
+    assert not present(107.0, turn)
+    assert present(107.8, turn) == turn
+    assert "#fef3c7" in dlg.lbl_warning.styleSheet()
+    assert present(107.85, lag) == turn
+    assert present(107.9, "Mất mô hình") == "Mất mô hình"
+    assert not present(108.0, lag)
+    dlg._live_model_failure = "Lỗi CUDA"
+    assert present(108.1, lag) == "Lỗi CUDA"
+    assert "#fee2e2" in dlg.lbl_warning.styleSheet()
+
+
+def test_tracking_notice_resets_with_session_and_keeps_light_alert(delayed_detector, monkeypatch):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    dlg, _, _, _ = delayed_detector
+    frame = dlg._cam_latest_frame
+    dlg._live_tick_count = 2
+    dlg._live_telemetry_vals = (15.0, 0.0, 100.0, "Thiếu sáng")
+    waiting = frame, "Đang cập nhật khuôn mặt theo khung hình mới…", False
+    dlg._present_live_frame(frame, waiting, 100.0)
+    assert dlg.lbl_warning.text() == "Thiếu sáng"
+    dlg._reset_live_swap()
+    monkeypatch.setattr(live.time, "perf_counter", lambda: 102.0)
+    dlg._present_live_frame(frame, waiting, 102.0)
+    assert dlg.lbl_warning.text() == "Thiếu sáng"
+
+
+@pytest.mark.parametrize("hint", [
+    "Tạm dừng ghép. Hãy để camera thấy rõ khuôn mặt.",
+    "Tạm dừng ghép khi quay nghiêng quá xa.",
+    "Hãy nhìn thẳng hơn và giữ mặt đủ sáng để gắn mặt ổn định.",
+])
+def test_face_hints_require_sustained_loss_but_output_stops_immediately(
+    delayed_detector, monkeypatch, hint,
+):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    dlg, _, _, _ = delayed_detector
+    frame = dlg._cam_latest_frame
+    dlg._live_tick_count = 2
+    sent = []
+    monkeypatch.setattr(dlg, "_send_virtual_camera", lambda _: sent.append(dlg._live_swap_ready))
+
+    def show(now, message):
+        monkeypatch.setattr(live.time, "perf_counter", lambda: now)
+        dlg._present_live_frame(frame, (frame, message, not message), now)
+        return dlg.lbl_warning.text()
+
+    for i in range(10):
+        assert show(100.0 + i * 0.2, hint) == ""
+        assert show(100.1 + i * 0.2, "") == ""
+    assert sent == [False, True] * 10
+    assert show(102.0, hint) == ""
+    assert show(102.8, hint) == hint
+    assert "#fef3c7" in dlg.lbl_warning.styleSheet()
+    dlg._live_model_failure = "Lỗi CUDA"
+    assert show(102.9, hint) == "Lỗi CUDA"
+    assert "#fee2e2" in dlg.lbl_warning.styleSheet()
+
+
+def test_missing_target_skips_idle_job_then_dispatches_same_capture(delayed_detector):
+    dlg, publish, calls, _ = delayed_detector
+    frame = dlg._cam_latest_frame
+    dlg._det_latest = (11, frame.copy(), None)
+    dlg._on_live_tick()
+    assert not dlg._live_preparing_model
+    assert dlg._live_neural_thread is None
+    assert dlg._live_render_input_seq == 12
+    publish(12)
+    assert len(calls) == 1 and calls[0][0] is frame
+
+
+def test_no_detection_at_start_does_not_leave_model_preparing(delayed_detector, qtbot):
+    dlg, _, calls, _ = delayed_detector
+    dlg._on_live_tick()
+    qtbot.waitUntil(lambda: not dlg._live_neural_busy)
+    assert not calls and not dlg._live_preparing_model
+
+
+def test_worker_reuse_idle_then_stop_without_leaving_pending_work(delayed_detector, monkeypatch):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    dlg, publish, calls, _ = delayed_detector
+    monkeypatch.setattr(live, "_LIVE_WORKER_IDLE_S", 5.0)
+    publish(11)
+    first = dlg._live_neural_thread
+    assert first is not None and not dlg._live_neural_busy
+    publish(12)
+    assert len(calls) == 2 and dlg._live_neural_thread is first
+    assert not dlg._live_neural_busy and dlg._live_neural_pending is None
+    dlg.stop_live_preview()
+    first.join(timeout=1.0)
+    assert not first.is_alive() and dlg._live_neural_pending is None
+
+
+def test_worker_reuse_restarts_after_idle_timeout(delayed_detector, monkeypatch):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    dlg, publish, calls, _ = delayed_detector
+    monkeypatch.setattr(live, "_LIVE_WORKER_IDLE_S", 0.0)
+    publish(11)
+    first = dlg._live_neural_thread
+    if first is not None:
+        first.join(timeout=1.0)
+        assert not first.is_alive()
+    publish(12)
+    assert len(calls) == 2 and not dlg._live_neural_busy
+
+
+def test_worker_reuse_fences_generation_and_model_failure(delayed_detector, monkeypatch, qtbot):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    dlg, publish, calls, _ = delayed_detector
+    monkeypatch.setattr(live, "_LIVE_WORKER_IDLE_S", 5.0)
+    publish(11)
+    worker = dlg._live_neural_thread
+    dlg._reset_live_swap()
+    worker.join(timeout=1.0)
+    assert not worker.is_alive() and dlg._live_neural_result is None
+    _setup_neural(dlg)
+
+    def failed(*args, **kwargs):
+        raise live.LiveModelProcessError("CUDA unavailable")
+
+    monkeypatch.setattr(dlg, "_get_realtime_swapper", failed)
+    publish(12)
+    qtbot.waitUntil(lambda: dlg._live_neural_thread is None)
+    assert len(calls) == 1 and dlg._live_model_failure
+    assert dlg._live_neural_result is None and not dlg._live_swap_fresh
+    dlg._schedule_live_neural_swap(Path(dlg.cmb_donor.currentData()))
+    assert dlg._live_neural_pending is None and dlg._live_neural_thread is None
+
+
+def test_fresh_observation_dispatches_before_pending_camera_tick(delayed_detector, monkeypatch):
+    dlg, publish, calls, _ = delayed_detector
+    dlg._live_render_input_seq = 11
+    # The camera reader advanced first. Its Qt tick is waiting behind a render.
+    monkeypatch.setattr(dlg, "_on_live_tick", lambda **kw: None)
+    frame, mesh, pose = publish(11, age=0.15)
+    assert len(calls) == 1
+    assert all(a is b for a, b in zip(calls[0], (frame, mesh, pose), strict=True))
+    assert dlg._sync_target_seq == 11 and dlg._live_render_input_seq == 12
+
+
+def test_capture_rates_wrapping_fit_details_do_not_resize_camera(delayed_detector):
+    from PySide6.QtCore import QRect
+
+    dlg, _, _, _ = delayed_detector
+    panel = dlg.lbl_live.parentWidget().layout()
+    short = "Thiết bị [1] · 1280×720 · Thu 25.0 FPS · Ghép mới 10.0 FPS · 3D v2"
+    full = short + " · Luma 102.4/255 · Độ nét Laplacian 103 · Swap EP CUDA · 3DMM Fit · gap=3 khung"
+    heights = []
+    for text in (short, full, short):
+        dlg.lbl_telemetry.setText(text)
+        panel.invalidate()
+        panel.setGeometry(QRect(0, 0, 720, 800))
+        heights.append(dlg.lbl_live.height())
+    assert min(heights) > 0 and len(set(heights)) == 1
+
+
 @pytest.mark.parametrize("busy,seq", [(False, 12), (True, 12), (True, 11)])
 def test_late_mesh_dispatch_without_another_capture(delayed_detector, qtbot, busy, seq):
     dlg, publish, calls, prepares = delayed_detector
@@ -286,12 +605,16 @@ def test_late_mesh_dispatch_without_another_capture(delayed_detector, qtbot, bus
     assert len(calls) == len(prepares) == 1
 
 
+@pytest.mark.parametrize("camera_advanced", [False, True])
 @pytest.mark.parametrize("case", ["expired", "future", "lag", "lost", "minimized", "hand", "stopped"])
-def test_late_mesh_dispatch_respects_guards(delayed_detector, qtbot, monkeypatch, case):
+def test_late_mesh_dispatch_respects_guards(delayed_detector, qtbot, monkeypatch, case, camera_advanced):
     dlg, publish, calls, prepares = delayed_detector
     dlg._live_render_job = object()
     dlg._on_live_tick()
     qtbot.waitUntil(lambda: not dlg._live_neural_busy)
+    if camera_advanced:
+        dlg._live_render_input_seq = 11
+        monkeypatch.setattr(dlg, "_on_live_tick", lambda **kw: None)
     if case == "minimized":
         monkeypatch.setattr(dlg, "isMinimized", lambda: True)
     elif case == "hand":
@@ -784,6 +1107,13 @@ def test_texture_clock_uses_source_capture_even_after_rejection_or_future_reply(
     assert replaced[2] and info["texture_age_ms"] == 20.0
 
 
+def test_delayed_pose_does_not_blame_frontal_user_for_expired_input(crop_gap):
+    _, clock, render = crop_gap
+    output, decision = render(10, source_captured_at=clock[0] - 1.01)
+    assert not output[2] and decision["reason"] == "stale_profile"
+    assert "quay mặt" not in output[1] and "cập nhật" in output[1]
+
+
 def test_texture_clock_rejects_expired_capture_despite_recent_completion(crop_gap):
     dlg, clock, render = crop_gap
     output, decision = render(10, hand=True, source_captured_at=clock[0] - 1.01)
@@ -824,7 +1154,9 @@ def test_texture_clock_expires_in_queue_before_virtual_camera(crop_gap, monkeypa
     dlg._live_render_job = (object(), dlg._live_swap_gen, raw, clock[0])
     monkeypatch.setattr(dlg, "_live_preview_throttled", lambda: True)
     monkeypatch.setattr(dlg.chk_virtual_cam, "isChecked", lambda: True)
-    dlg._vcam = SimpleNamespace(submit=lambda frame, *, waiting: sent.append((frame, waiting)))
+    dlg._vcam = SimpleNamespace(
+        submit=lambda frame, *, waiting: sent.append((frame, waiting)), clear_pending=lambda: None,
+    )
     try:
         clock[0] += 0.21
         result = _LiveRenderResult(raw, output, decision, 100.0, 210.0, frame_seq=10)
@@ -1356,6 +1688,411 @@ def test_poll_virtual_camera_preserves_frozen_ready_false_frame(qtbot, services,
         dlg._poll_virtual_camera()
         assert dlg._last_vcam_frame is None
         assert "đang chờ" in dlg.lbl_virtual_cam.text() or "chưa thấy mặt" in dlg.lbl_virtual_cam.text()
+    finally:
+        dlg.close()
+
+
+@pytest.mark.parametrize("sent_newer", [False, True])
+def test_camera_signal_obs_sequence_on_late_mesh(qtbot, services, monkeypatch, sent_newer):
+    """Recover between successful pastes, never behind an image already sent."""
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    monkeypatch.setattr(live, "time", SimpleNamespace(perf_counter=lambda: 100.0))
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    sent = []
+    try:
+        _setup_neural(dlg)
+        dlg.chk_virtual_cam.setChecked(True)
+        dlg._vcam = SimpleNamespace(
+            poll=lambda: None, clear_pending=lambda: None, close=lambda **kw: True,
+            submit=lambda image, *, waiting: sent.append((int(image[0, 0, 0]), waiting)),
+        )
+        dlg._live_running.set()
+        dlg._live_timer.start(60_000)
+        monkeypatch.setattr(dlg, "_maybe_kick_next_live_tick", lambda: None)
+        monkeypatch.setattr(dlg, "_live_preview_throttled", lambda: True)
+        monkeypatch.setattr(dlg, "_prepare_live_compositor", lambda *_: (object(), ""))
+        gen = dlg._live_swap_gen
+        raw = np.full((72, 128, 3), 200, np.uint8)
+
+        def complete(seq, pasted):
+            dlg._live_render_job = (object(), gen, raw, 100.0)
+            out = np.full_like(raw, seq) if pasted else raw
+            result = _LiveRenderResult(
+                raw, (out, "", pasted), {"texture_origin": 99.94}, 100.0, 1.0, frame_seq=seq,
+            )
+            dlg._on_live_render_done("live-render", result, "")
+
+        dlg._live_comp_texture = (gen, 7, 99.94)
+        complete(7, True)
+        dlg._live_processed_seq = 10
+        complete(10, sent_newer)
+        dlg._cam_latest_frame, dlg._cam_frame_seq, dlg._cam_latest_at = raw, 10, 99.99
+        observed = raw.copy()
+        dlg._live_neural_result = observed
+        dlg._live_metric_pose = object()
+        dlg._det_latest = (8, observed, ((5, 5, 15, 15), 1.0, np.zeros((5, 2), np.float32)))
+        dlg._live_mesh_latest = (8, observed, np.zeros((478, 2), np.float32))
+        dlg._live_mesh_captured_at = 99.92
+        monkeypatch.setattr(dlg, "_submit_live_render", lambda *a, **kw: complete(a[5], True))
+        dlg._on_live_tick()
+        assert sent == ([(7, False), (10, False)] if sent_newer else [(7, False), (7, False), (8, False)])
+        assert dlg._live_processed_seq == 10
+    finally:
+        dlg.close()
+
+
+def test_camera_signal_reseeds_only_after_sustained_blackout(qtbot, services, monkeypatch):
+    import queue
+
+    from imageguard.evaluation import tracker_compositor
+    from imageguard.forensics.ml import face_detect
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    inbox = queue.Queue()
+    observed = []
+    flow = []
+    black = np.zeros((120, 200, 3), np.uint8)
+    left = np.full_like(black, 70)
+    right = np.full_like(black, 140)
+    points = np.float32([[20, 20], [40, 20], [30, 30], [22, 36], [38, 36]])
+    front = ((10, 20, 40, 40), 0.95, points)
+    other = ((120, 20, 40, 40), 0.95, points + [110, 0])
+
+    def read():
+        image = inbox.get(timeout=15)
+        return image is not None, image
+
+    def detect(image, side):
+        observed.append(int(image[0, 0, 0]))
+        return [front if image is left else other]
+
+    source = SimpleNamespace(read=read, isOpened=lambda: True, release=lambda: None)
+    monkeypatch.setattr(live, "_open_capture", lambda _: source)
+    monkeypatch.setattr(live, "_live_yunet_stride", lambda: 3)
+    monkeypatch.setattr(live, "metric_pose_enabled", lambda: False)
+    monkeypatch.setattr(live, "live_process_priority", lambda: live.contextlib.nullcontext())
+    monkeypatch.setattr(face_detect, "detect_faces_details", detect)
+    monkeypatch.setattr(tracker_compositor, "correct_stale_pose_transform", lambda *_: flow.append(True))
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    dlg.chk_live_swap.setChecked(False)
+    monkeypatch.setattr(dlg, "_submit_live_render", lambda *_a, **_kw: None)
+
+    def push(seq, image, expected):
+        inbox.put(image)
+        qtbot.waitUntil(lambda: dlg._det_latest is not None and dlg._det_latest[0] == seq)
+        assert dlg._det_latest[2] is expected
+
+    def blackout(count):
+        gen = dlg._live_swap_gen
+        for _ in range(count):
+            inbox.put(black)
+        qtbot.waitUntil(lambda: dlg._live_swap_gen > gen)
+
+    try:
+        dlg.start_live_preview()
+        push(1, left, front)
+        blackout(live._LIVE_FOREGROUND_LOST_FRAMES - 1)
+        push(2, right, None)
+        blackout(live._LIVE_FOREGROUND_LOST_FRAMES)
+        push(3, right, other)
+        assert observed == [70, 140, 140] and not flow
+    finally:
+        dlg.stop_live_preview()
+        inbox.put(None)
+        qtbot.waitUntil(lambda: dlg._cam_reader_thread is None)
+        dlg.close()
+
+
+def test_camera_signal_black_warmup_loss_and_recovery(qtbot, services, monkeypatch):
+    import queue
+
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    inbox = queue.Queue()
+    sent = []
+    frames = []
+    black = np.zeros((72, 128, 3), np.uint8)
+    black[0, 0] = 255
+    good = np.full_like(black, 90)
+    reads = []
+
+    class Camera:
+        def isOpened(self):
+            return True
+
+        def read(self):
+            reads.append(1)
+            item = inbox.get(timeout=10)
+            return item is not None, item
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(live, "_open_capture", lambda _: Camera())
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    monkeypatch.setattr(LiveDemoStudioDialog, "_det_worker", lambda *_: None)
+    monkeypatch.setattr(live, "live_process_priority", lambda: live.contextlib.nullcontext())
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    monkeypatch.setattr(dlg, "_check_physical_camera", lambda: True)
+    monkeypatch.setattr(dlg, "_requested_engine", lambda: "poisson")
+    monkeypatch.setattr(dlg, "_prepare_live_compositor", lambda *_: (None, ""))
+    monkeypatch.setattr(dlg, "_submit_live_render", lambda _, frame, *a, **kw: frames.append(frame))
+    dlg.chk_live_swap.setChecked(True)
+    dlg.chk_virtual_cam.setChecked(True)
+    dlg._vcam = SimpleNamespace(
+        poll=lambda: None, clear_pending=lambda: None, close=lambda **kw: True,
+        submit=lambda image, *, waiting: sent.append((image, waiting)),
+    )
+
+    def feed(*images):
+        target = len(reads) + len(images)
+        for image in images:
+            inbox.put(image)
+        qtbot.waitUntil(lambda: len(reads) >= target)
+
+    try:
+        dlg.start_live_preview()
+        qtbot.waitUntil(lambda: dlg._live_timer.isActive() and bool(reads))
+        feed(black, black, black)
+        assert dlg._cam_frame_seq == 0 and not frames and not sent
+        feed(*([black] * 12))
+        qtbot.waitUntil(lambda: "Camera trả ảnh đen" in dlg.lbl_telemetry.text())
+        assert dlg._live_running.is_set() and dlg._cam_latest_frame is None
+        assert len(sent) == 1 and sent[0][1] and sent[0][0] is not black
+        feed(good)
+        qtbot.waitUntil(lambda: len(frames) == 1)
+        assert frames[0] is good and "ảnh đen" not in dlg.lbl_telemetry.text()
+        old_gen = dlg._live_swap_gen
+        dlg._last_pasted_frame = good
+        dlg._last_vcam_frame = good
+        dlg.btn_vcam_check.setEnabled(True)
+        feed(black, good)
+        qtbot.waitUntil(lambda: len(frames) == 2)
+        assert dlg._live_swap_gen == old_gen and dlg._cam_frame_seq == 2
+        assert len(sent) == 1
+        dlg._live_model_failure = "GPU unavailable"
+        feed(*([black] * 12))
+        qtbot.waitUntil(lambda: len(sent) == 2)
+        assert sent[-1][1] and dlg._live_fps == 0
+        assert dlg._live_model_failure == "GPU unavailable"
+        assert dlg._live_swap_gen > old_gen and dlg._last_pasted_frame is None
+        assert dlg._last_vcam_frame is None and not dlg.btn_vcam_check.isEnabled()
+        assert dlg._last_raw_frame is None and dlg._cam_latest_frame is None
+        dlg._publish_live_detection(dlg._live_open_gen, 2, good, None, None)
+        assert dlg._det_latest is None
+        feed(good)
+        qtbot.waitUntil(lambda: len(frames) == 3)
+        assert dlg._cam_frame_seq == 3 and all(image is good for image in frames)
+        dlg._on_live_cam_black(dlg._live_open_gen - 1, 128, 72)
+        assert len(sent) == 2 and "ảnh đen" not in dlg.lbl_telemetry.text()
+    finally:
+        dlg.stop_live_preview()
+        inbox.put(None)
+        qtbot.waitUntil(lambda: dlg._cam_reader_thread is None)
+        dlg.close()
+
+
+def test_vcam_check_stable_while_holding_valid_paste(qtbot, services, monkeypatch):
+    from imageguard.ui.widgets import live_demo_dialog as live
+
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    frame = np.full((72, 128, 3), 120, np.uint8)
+    published = PublishedVirtualFrame(frame, False, "OBS Virtual Camera", "obs")
+    submitted = []
+    camera = SimpleNamespace(
+        poll=lambda: published, clear_pending=lambda: None, close=lambda **kw: True,
+        submit=lambda image, *, waiting: submitted.append((image, waiting)),
+    )
+    dlg._vcam = camera
+    dlg.chk_virtual_cam.setChecked(True)
+    checks = []
+    monkeypatch.setattr(live, "_physical_camera_count", lambda: 2)
+    monkeypatch.setattr(dlg._vcam_pool, "start", checks.append)
+    try:
+        # A held paste was actually published. Readiness of the next render
+        # must not change whether we can check the confirmed OBS output.
+        for ready in [True, False] * 30:
+            dlg._live_swap_ready = ready
+            dlg._poll_virtual_camera()
+            assert dlg._last_vcam_frame is frame
+            assert dlg.btn_vcam_check.isEnabled()
+        dlg.btn_vcam_check.click()
+        assert len(checks) == 1
+        for ready in (True, False, True):
+            dlg._live_swap_ready = ready
+            dlg._poll_virtual_camera()
+            assert not dlg.btn_vcam_check.isEnabled()
+        dlg._on_vcam_check_failed("test")
+        assert dlg.btn_vcam_check.isEnabled()
+        # The previous send completes after tracking loss. The new board is
+        # queued, so that delayed success must not make the old paste usable.
+        dlg.chk_live_swap.setChecked(True)
+        dlg._live_swap_ready = False
+        dlg._send_virtual_camera(frame)
+        assert submitted[-1][1] and submitted[-1][0] is not frame
+        dlg._poll_virtual_camera()
+        assert dlg._last_vcam_frame is None
+        assert not dlg.btn_vcam_check.isEnabled()
+        published = PublishedVirtualFrame(frame, True, "OBS Virtual Camera", "obs")
+        dlg._poll_virtual_camera()
+        assert dlg._last_vcam_frame is None
+        assert not dlg.btn_vcam_check.isEnabled()
+        dlg.btn_vcam_check.click()
+        assert len(checks) == 1
+        dlg._live_swap_ready = True
+        dlg._send_virtual_camera(frame)
+        assert not submitted[-1][1]
+        assert not dlg.btn_vcam_check.isEnabled()
+        published = PublishedVirtualFrame(frame, False, "OBS Virtual Camera", "obs")
+        dlg._poll_virtual_camera()
+        assert dlg.btn_vcam_check.isEnabled()
+        dlg.chk_virtual_cam.setChecked(False)
+        assert not dlg.btn_vcam_check.isEnabled()
+        assert dlg._last_vcam_frame is None
+    finally:
+        dlg.close()
+
+
+def test_vcam_check_stable_late_paste_after_wait_and_recovery(qtbot, services, monkeypatch):
+    from queue import Queue
+
+    from imageguard.evaluation import virtual_camera as vc
+
+    sends, releases = Queue(), Queue()
+
+    class Sender:
+        device, backend = "OBS Virtual Camera", "obs"
+
+        def __init__(self, w, h, fps):
+            self.width, self.height = w, h
+
+        def send(self, image, *, pace):
+            sends.put(image)
+            releases.get(timeout=5)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vc, "VirtualCameraSender", Sender)
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    dlg.chk_live_swap.setChecked(True)
+    dlg.chk_virtual_cam.setChecked(True)
+    old = np.full((72, 128, 3), 120, np.uint8)
+    fresh = np.full_like(old, 170)
+    try:
+        dlg._live_swap_ready = True
+        dlg._send_virtual_camera(old)
+        assert sends.get(timeout=5) is old
+        dlg._live_swap_ready = False
+        dlg._send_virtual_camera(old)
+        dlg._live_swap_ready = True
+        dlg._send_virtual_camera(fresh)
+        releases.put(None)
+        assert sends.get(timeout=5) is fresh
+        dlg._poll_virtual_camera()
+        assert dlg._last_vcam_frame is None
+        assert not dlg.btn_vcam_check.isEnabled()
+        releases.put(None)
+
+        def received():
+            dlg._poll_virtual_camera()
+            return dlg.btn_vcam_check.isEnabled()
+
+        qtbot.waitUntil(received)
+        assert dlg._last_vcam_frame is fresh
+    finally:
+        releases.put(None)
+        dlg.close()
+
+
+def test_vcam_check_stable_status_height(qtbot, services, monkeypatch):
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    published = PublishedVirtualFrame(frame, False, "OBS Virtual Camera", "obs")
+    dlg._vcam = SimpleNamespace(
+        poll=lambda: published, clear_pending=lambda: None, close=lambda **kw: True,
+    )
+    try:
+        heights = []
+        for ready in (True, False):
+            dlg._live_swap_ready = ready
+            dlg._poll_virtual_camera()
+            label = dlg.lbl_virtual_cam
+            heights.append([label.heightForWidth(w) for w in range(360, 980, 20)])
+        assert heights[0] == heights[1]
+        assert "giữ khung ghép gần nhất" in label.text()
+        assert label.toolTip() == label.text()
+    finally:
+        dlg.close()
+
+
+def test_provider_style_only_changes_with_state(qtbot, services, monkeypatch):
+    from imageguard.ui.widgets.live_demo_dialog import _LivePreview
+
+    monkeypatch.setattr(LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _self: None)
+    dlg = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(dlg)
+    try:
+        _setup_neural(dlg)
+        dlg._live_rt_engine_info = {"effective": "hyperswap"}
+        snap = {"state": "ready", "provider_choice": "cuda"}
+        monkeypatch.setattr(dlg._live_model_process, "warm_status", lambda: snap)
+        pill = dlg.lbl_rt_ep
+        original = pill.setStyleSheet
+        writes = []
+
+        def apply(style):
+            writes.append(style)
+            original(style)
+
+        monkeypatch.setattr(pill, "setStyleSheet", apply)
+        raw = np.zeros((64, 80, 3), np.uint8)
+
+        def present(provider, ms):
+            dlg._live_neural_meta = {
+                "providers": {"hyperswap": [provider]}, "generator_ms": ms,
+            }
+            dlg._present_live_frame_impl(raw, (raw, "", False), time.perf_counter(), _LivePreview(None))
+
+        present("CUDAExecutionProvider", 31)
+        assert "#dcfce7" in pill.styleSheet()
+        writes.clear()
+        present("CUDAExecutionProvider", 31)
+        present("CUDAExecutionProvider", 34)
+        assert "CUDA · 34 ms" in pill.text()
+        assert not writes
+
+        present("CPUExecutionProvider", 350)
+        assert "#fee2e2" in pill.styleSheet() and "CPU" in pill.text()
+        dlg._live_model_failure = "provider failed"
+        present("CUDAExecutionProvider", 34)
+        assert "LỖI PROVIDER" in pill.text() and len(writes) == 1
+        dlg._live_model_failure = ""
+        snap.update(state="warming", stage="trt_compile", elapsed_ms=1000)
+        present("CUDAExecutionProvider", 35)
+        snap["elapsed_ms"] = 2000
+        present("CUDAExecutionProvider", 35)
+        assert "TensorRT · 2 s" in pill.text() and "#fef3c7" in pill.styleSheet()
+        assert len(writes) == 2
+        snap.update(state="ready", stage="")
+        present("CUDAExecutionProvider", 36)
+        assert len(writes) == 3 and "#dcfce7" in pill.styleSheet()
+        # Another UI action can replace the stylesheet between two frames.
+        original("")
+        present("CUDAExecutionProvider", 36)
+        assert len(writes) == 4 and "#dcfce7" in pill.styleSheet()
     finally:
         dlg.close()
 

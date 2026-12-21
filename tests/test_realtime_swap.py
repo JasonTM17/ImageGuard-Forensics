@@ -2093,3 +2093,88 @@ def test_swap_reapplies_glasses_rim_after_gfpgan(monkeypatch) -> None:
     assert out is not None and meta["restored"] is True and meta["glasses_rim"] is True
     # Vùng mắt/kính quanh (160, 102) có pixel được kéo về frame gốc tối (20) thay vì trắng 210
     assert float(out[95:115, 130:190].min()) < 100.0
+
+
+def test_full_frame_composite_preserves_sharpness_at_large_roi() -> None:
+    """ROI >= 256 px with use_laplacian=True must not blur via half-res downscale."""
+    rng = np.random.default_rng(321)
+    frame = np.full((480, 640, 3), 80, np.uint8)
+    # Fine alternating stripes outside the face mask (hair/glasses background).
+    frame[:, ::2] = (140, 140, 140)
+    face = np.full((256, 256, 3), 120, np.uint8)
+    face[:, ::2] = (195, 175, 160)
+    mask = np.zeros((256, 256), np.float32)
+    cv2.circle(mask, (128, 128), 90, 1.0, -1)
+    mat = np.float32([[1.0 / 1.4, 0.0, 128.0 - 320.0 / 1.4], [0.0, 1.0 / 1.4, 128.0 - 240.0 / 1.4]])
+    out, _ = mod.RealtimeFaceSwapper._composite(
+        frame, face, mat, (190, 110, 260, 260), mask, use_laplacian=True, crop_only=False
+    )
+    assert out is not None
+    # Outside the face mask, native camera pixels must stay untouched (bit-exact).
+    np.testing.assert_array_equal(out[:80, :], frame[:80, :])
+    np.testing.assert_array_equal(out[:, :100], frame[:, :100])
+    # Inside the mask core, fine stripes must remain sharp (no half-res blur).
+    out_var = float(cv2.Laplacian(cv2.cvtColor(out[210:270, 290:350], cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    inv = cv2.invertAffineTransform(mat)
+    pure_warp = cv2.warpAffine(face, inv, (640, 480), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
+    pure_var = float(cv2.Laplacian(cv2.cvtColor(pure_warp[210:270, 290:350], cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    assert out_var >= pure_var * 0.85 and out_var > 100.0
+    assert rng is not None
+
+
+@pytest.mark.parametrize("model_name,size", [("inswapper", 128), ("facedancer", 256)])
+def test_non_hyperswap_models_receive_live_crop_sharpening(monkeypatch, model_name, size) -> None:
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_inswapper_session", lambda: None)
+    monkeypatch.setattr(mod, "_facedancer_session", lambda: None)
+    monkeypatch.setattr(mod, "_run_inswapper", lambda _s, _e, tile: np.full_like(tile, 125))
+    monkeypatch.setattr(mod, "_run_facedancer", lambda _s, _e, tile: np.full_like(tile, 125))
+    calls: list[tuple[tuple[int, ...], float]] = []
+    orig_sharpen = mod._sharpen_live_crop
+
+    def spy_sharpen(face_bgr, target_lab, maskf, **kw):
+        calls.append((tuple(face_bgr.shape), float(kw.get("strength", 1.0))))
+        return orig_sharpen(face_bgr, target_lab, maskf, **kw)
+
+    monkeypatch.setattr(mod, "_sharpen_live_crop", spy_sharpen)
+    frame = np.full((240, 320, 3), 100, np.uint8)
+    sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
+    sw._model = model_name
+    sw._prefer_model_mask = False
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SHARPEN", "1")
+    out, meta = sw.swap(frame, crop_only=True)
+    assert out is not None and meta["swapped"] and len(calls) == 1
+    assert calls[0][0] == (size, size, 3)
+    assert calls[0][1] == pytest.approx(0.42 if size <= 128 else 1.0)
+
+    calls.clear()
+    sw.reset()
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SHARPEN", "0")
+    out2, meta2 = sw.swap(frame, crop_only=True)
+    assert out2 is not None and meta2["swapped"] and not calls
+
+
+def test_realtime_swapper_precomputes_inswapper_128_donor_eye_detail(monkeypatch) -> None:
+    seen: list[tuple[tuple[int, ...], int]] = []
+
+    class _FakeBase:
+        def __init__(self, **_kw):
+            pass
+
+        def source_identity(self, _src):
+            return np.zeros((1, 512), dtype=np.float32), None
+
+        def prepare_source(self, _src):
+            return {"embedding": np.zeros((1, 512), dtype=np.float32)}
+
+    def _spy_prepare(_src, tpl=None, size=256, **_kw):
+        seen.append((tuple(np.asarray(tpl).shape), int(size)))
+        return np.zeros((size, size), dtype=np.float32)
+
+    monkeypatch.setattr(mod, "neural_swap_error", lambda _m: None)
+    monkeypatch.setattr(mod, "NeuralFaceSwapper", _FakeBase)
+    monkeypatch.setattr(mod, "prepare_donor_eye_detail", _spy_prepare)
+    src = np.full((128, 128, 3), 120, dtype=np.uint8)
+    sw = mod.RealtimeFaceSwapper(src, model="inswapper", neutralize_donor=False)
+    assert seen == [((5, 2), 128)]
+    assert sw._donor_eye_detail is not None and sw._donor_eye_detail.shape == (128, 128)

@@ -225,3 +225,21 @@ def test_classical_mask_never_pastes_source_background(monkeypatch) -> None:
         float(np.abs(swapped[outside].astype(int) - target[outside].astype(int)).mean())
         < 1.0
     )
+
+
+def test_default_demo_face_paths_falls_back_to_demo_sources(tmp_path: Path) -> None:
+    empty_target, empty_source = default_demo_face_paths(tmp_path)
+    assert empty_target is None
+    assert empty_source is None
+
+    sources_dir = tmp_path / "demo_output" / "sources"
+    sources_dir.mkdir(parents=True)
+    p1 = sources_dir / "web_portrait_vn_01.png"
+    p2 = sources_dir / "web_portrait_vn_02.png"
+    p1.write_bytes(b"png1")
+    p2.write_bytes(b"png2")
+
+    target, source = default_demo_face_paths(tmp_path)
+    assert target is not None and target.is_file()
+    assert source is not None and source.is_file()
+    assert target.resolve() != source.resolve()

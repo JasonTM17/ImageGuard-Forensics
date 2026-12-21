@@ -518,6 +518,51 @@ def test_live_priority_uses_pointer_width_and_preserves_external_choice(
     assert api.GetPriorityClass.return_value == (external if external is not None else initial)
 
 
+@pytest.mark.parametrize("mode", ["shared", "pipe", "edge", "retry"])
+def test_generated_clock_with_3d_pose_reaches_model(monkeypatch, mode):
+    from imageguard.evaluation.live_metric_pose import LiveMetricPose
+
+    shared = mode in ("shared", "retry")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SHM", "1" if shared else "0")
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    _, detection, mesh = _live_fixture()
+    pose = LiveMetricPose(np.eye(3), np.array([0.0, 0.0, -50.0]), np.ones((5, 3)))
+    transform = np.eye(2, 3)
+    if mode != "edge":
+        transform[:, 2] = -32
+    monkeypatch.setattr(LiveMetricPose, "crop", lambda *_: (transform, 0.0))
+    if mode == "retry":
+        def refuse(*_args):
+            raise OSError("mapping unavailable")
+
+        monkeypatch.setattr(lsp.LiveSharedArena, "attach", refuse)
+    if mode == "edge":
+        def full_frame(self, image, crop_only, mesh, det, packet):
+            assert image.shape == frame.shape
+            self.calls.append({"metric_pose": packet})
+            return None, {}
+
+        monkeypatch.setattr(_FakeModels, "swap_realtime", full_frame)
+    models = lsp._LiveModels()
+    models._fast = types.SimpleNamespace(swap=lambda image, **kw: (None, kw))
+    with _running_fake_serve(monkeypatch) as client:
+        for stamp in (24.625, None, 24.751):
+            client.swap(
+                frame, crop_only=True, mesh_landmarks=mesh, face_detection=detection,
+                metric_pose=pose, captured_at=stamp,
+            )
+            assert (client._arena is not None) is (mode == "shared")
+            if mode == "retry":
+                assert client._shm_failed
+            call, = _FakeModels.instances[-1].calls
+            _FakeModels.instances[-1].calls.clear()
+            packet = call["metric_pose"]
+            _, kwargs = models.swap_realtime(frame, True, mesh, detection, packet)
+            assert kwargs.get("captured_at") == stamp
+            np.testing.assert_array_equal(kwargs["metric_pose"].anchors, pose.anchors)
+            assert pose.captured_at is None
+
+
 @pytest.mark.parametrize("shared", [True, False])
 def test_capture_clock_survives_v1_transport_and_model_dispatch(monkeypatch, shared):
     monkeypatch.setenv("IMAGEGUARD_LIVE_SHM", "1" if shared else "0")

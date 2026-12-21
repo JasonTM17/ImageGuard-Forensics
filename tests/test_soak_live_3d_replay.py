@@ -561,6 +561,28 @@ def test_run_replay_injected_success_schema_stats_and_cleanup(tmp_path):
     assert any("SOAK done status=ok exit=0" in line for line in logs)
 
 
+@pytest.mark.parametrize("processing_s", [0.001, 0.29])
+def test_replay_source_clock_preserves_clip_cadence_across_rewinds(tmp_path, processing_s):
+    bundle = FakePipeline([1, 2], ["ok", ValueError("drop")], advance=processing_s)
+    config = soak.ReplayConfig(
+        clip=tmp_path / "clip.mkv",
+        donor=tmp_path / "source.png",
+        seconds=5,
+        max_frames=6,
+        fps=10.0,
+    )
+    components = bundle.factory(config)
+    components.clip_info = {"source_fps": 29.97}
+    metrics = soak._replay_loop(
+        config, components, bundle.render, bundle.clock.now, bundle.clock.sleep, lambda _: None
+    )
+    stamps = [call[1] for call in bundle.render.calls]
+    assert stamps[0] > 0
+    assert [t - stamps[0] for t in stamps] == [0, 33, 67, 100, 133, 167]
+    assert metrics["rewinds"] == 2 and metrics["errors"] == 1
+    assert metrics["frame_ms"] == pytest.approx([processing_s * 1000] * 6)
+
+
 def test_run_replay_accounts_for_frame_errors_and_continues(tmp_path):
     frames = [np.zeros((2, 2, 3), np.uint8) for _ in range(3)]
     bundle = FakePipeline(frames, ["ok", RuntimeError("boom"), "ok"], advance=0.05)

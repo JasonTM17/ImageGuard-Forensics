@@ -376,6 +376,51 @@ def test_prepared_gate_count_keeps_float32_threshold_and_strides(dtype, full):
     assert actual == expected
 
 
+@pytest.mark.parametrize("async_fit", ["0", "1"])
+def test_generated_clock_tracks_capture_intervals_despite_worker_jitter(monkeypatch, async_fit):
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import realtime_swap as rt
+    from tests.test_realtime_swap import _build_synth_swapper, _stub_no_semantics
+
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_FIT_ASYNC", async_fit)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_FAST_CROP_MESH", "1")
+    monkeypatch.setattr(rt, "_hyper_session", lambda: None)
+    monkeypatch.setattr(rt, "_run_hyperswap", lambda _s, _e, aligned: (
+        aligned.copy(), np.ones(aligned.shape[:2], np.float32),
+    ))
+    obs, mesh, det = _sample()
+    sw = _build_synth_swapper(det[2], det[0])
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    times = []
+    wall = [70000]
+    monkeypatch.setattr(rt, "time", SimpleNamespace(
+        perf_counter=rt.time.perf_counter, monotonic_ns=lambda: wall[0] * 1_000_000,
+    ))
+
+    def detect(img, *, timestamp_ms):
+        times.append(timestamp_ms)
+        return None, mesh
+
+    sw._generated_mesh_video = SimpleNamespace(detect=detect, close=lambda: None)
+    monkeypatch.setattr(rt, "_fit_crop_offsets", lambda *_: None)
+    try:
+        for stamp, elapsed in [
+            (3.0, 40), (3.1, 176), (3.2, 24), (3.267, 98),
+            (None, 63), (float("nan"), 42), (2.0, 60), (2.08, 11), (2.01, 23),
+        ]:
+            wall[0] += elapsed
+            crop, _ = sw.swap(
+                frame, crop_only=True, face_detection=det, mesh_landmarks=mesh,
+                metric_pose=matched_pose(obs, mesh), captured_at=stamp,
+            )
+            assert crop is not None
+        np.testing.assert_array_equal(np.diff(times), [100, 100, 67, 63, 42, 60, 80, 23])
+    finally:
+        sw.close()
+
+
 def test_prepared_gate_uses_only_pending_metric_fit(monkeypatch):
     import threading
 

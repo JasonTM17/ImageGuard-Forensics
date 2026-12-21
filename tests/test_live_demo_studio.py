@@ -356,6 +356,7 @@ def test_camera_dialog_live_preview_lifecycle(
     qtbot.addWidget(dlg)
     dlg.start_live_preview()
     assert dlg._live_timer.isActive()
+    qtbot.waitUntil(lambda: dlg._live_frame_seq > 0)
     dlg._on_live_tick()
     assert (
         dlg.lbl_preview.pixmap() is not None and not dlg.lbl_preview.pixmap().isNull()
@@ -364,6 +365,7 @@ def test_camera_dialog_live_preview_lifecycle(
 
     dlg.rad_usb.setChecked(True)
     assert not dlg._live_timer.isActive()
+    qtbot.waitUntil(lambda: dlg._live_reader_thread is None)
     assert cap_holder and cap_holder[0].released
 
 

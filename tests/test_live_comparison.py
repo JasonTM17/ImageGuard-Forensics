@@ -120,6 +120,56 @@ def test_missing_target_does_not_show_or_scan_raw(ts, tmp_path, rig, monkeypatch
     assert not session.running()
 
 
+def test_comparison_avoids_frame_copies_and_rejects_missing_swap_output(tmp_path, monkeypatch):
+    from imageguard.forensics.ml import face_detect
+
+    renderer = FaceComparison(tmp_path / "donor.png", single=True, goal="identity")
+    target = np.random.default_rng(301).integers(0, 256, (48, 64, 3), dtype=np.uint8)
+    original = target.copy()
+    landmarks = np.array(
+        [[10, 16], [30, 16], [20, 24], [14, 30], [26, 30]], dtype=np.float32,
+    )
+    swapped = np.full_like(target, 173)
+
+    class Swapper:
+        def swap_realtime(self, frame, source, **kwargs):
+            assert frame is target
+            return swapped, {"mask_area_frac": 0.42, "landmarks": landmarks}
+
+    renderer.swapper = Swapper()
+    renderer.source = {"embedding": np.zeros(3, np.float32)}
+    output, points = renderer.generate(target)
+    assert output is swapped
+    np.testing.assert_array_equal(points, landmarks)
+    np.testing.assert_array_equal(target, original)
+
+    class MissingOutput:
+        def swap_realtime(self, frame, source, **kwargs):
+            return None, {"mask_area_frac": 0.42, "landmarks": landmarks}
+
+    renderer.swapper = MissingOutput()
+    assert renderer.generate(target) is None
+
+    class Tracker:
+        def update(self, image, marks):
+            assert image is swapped and marks is landmarks
+
+        def composite(self, frame, marks):
+            assert frame is target
+            assert marks is landmarks
+            return swapped.copy(), "pasted"
+
+    renderer.tracker = Tracker()
+    monkeypatch.setattr(
+        face_detect, "detect_primary_face_details",
+        lambda image, detect_max_side=640: ((8, 10, 24, 24), 0.98, landmarks),
+    )
+    rendered = renderer.render(target, (swapped, landmarks))
+    assert rendered is not None and rendered is not target
+    np.testing.assert_array_equal(rendered, swapped)
+    np.testing.assert_array_equal(target, original)
+
+
 def test_delayed_capture_drops_only_the_pair_until_signal_is_lost(ts, tmp_path):
     renderer = FaceComparison(tmp_path / "donor.png", single=True, goal="identity")
     session = mc.LivePair((1, 1), ts, comparison=renderer)
@@ -133,3 +183,44 @@ def test_delayed_capture_drops_only_the_pair_until_signal_is_lost(ts, tmp_path):
     assert session._rendered is None and session._texture is texture
     session._publish(0, mc.Feed(issue="Mất tín hiệu"))
     assert session._texture is None
+
+
+def test_comparison_forwards_clean_crop_to_coherent_compositor(tmp_path, monkeypatch):
+    from imageguard.evaluation.tracker_compositor import FaceTrackerCompositor
+    from imageguard.forensics.ml import face_detect
+
+    renderer = FaceComparison(tmp_path / "donor.png", single=True, goal="identity")
+    target = np.full((240, 320, 3), 80, dtype=np.uint8)
+    landmarks = np.array(
+        [[130, 100], [190, 100], [160, 130], [138, 165], [182, 165]], dtype=np.float32
+    )
+    face_crop = np.full((128, 128, 3), 150, dtype=np.uint8)
+    crop_mat = np.float32([[0.5, 0.0, -16.0], [0.0, 0.5, -1.0]])
+    crop_mask = np.ones((128, 128), dtype=np.float32)
+    swapped = np.full_like(target, 140)
+
+    class Swapper:
+        def swap_realtime(self, frame, source, **kwargs):
+            return swapped, {
+                "mask_area_frac": 0.25,
+                "landmarks": landmarks,
+                "face_crop": face_crop,
+                "crop_mat": crop_mat,
+                "crop_mask": crop_mask,
+            }
+
+    renderer.swapper = Swapper()
+    renderer.source = {"embedding": np.zeros((1, 512), np.float32)}
+    monkeypatch.setattr(
+        face_detect, "detect_primary_face_details",
+        lambda image, detect_max_side=640: ((100, 60, 120, 130), 0.99, landmarks),
+    )
+    tex = renderer.generate(target)
+    assert isinstance(tex, tuple) and len(tex) == 2
+    assert tex[0] is swapped
+    rendered = renderer.render(target, tex)
+    assert rendered is not None
+    assert isinstance(renderer.tracker, FaceTrackerCompositor)
+    assert renderer.tracker.coherent_3d_mode is True
+    assert renderer.tracker._patched is not None
+    assert renderer.tracker._patched.is_clean_crop is True

@@ -908,3 +908,47 @@ def test_auto_provider_hyper_session_graph_matches_resolved_provider(
     assert calls == ([True] if expect_graph else [False])
     assert isinstance(session, neural_swap._LiveHyperGraph) is expect_graph
     assert neural_swap.live_graph_active() is expect_graph
+
+
+def test_swap_realtime_returns_clean_crop_and_sharpens(monkeypatch) -> None:
+    import types
+
+    import cv2
+
+    frame = np.full((240, 320, 3), 90, np.uint8)
+    pts = np.array(
+        [[130.0, 100.0], [190.0, 100.0], [160.0, 130.0], [138.0, 165.0], [182.0, 165.0]],
+        dtype=np.float32,
+    )
+    soft_crop = np.full((128, 128, 3), 120, np.uint8)
+    cv2.line(soft_crop, (30, 50), (98, 50), (60, 60, 60), 2)
+    soft_crop = cv2.GaussianBlur(soft_crop, (5, 5), 1.3)
+    mask_crop = np.ones((128, 128), np.float32)
+    mat = np.float32([[1.0, 0.0, -96.0], [0.0, 1.0, -66.0]])
+
+    swapper = NeuralFaceSwapper.__new__(NeuralFaceSwapper)
+    swapper.model = "inswapper"
+    swapper.video_color = types.SimpleNamespace(use_lut=lambda _m, _b: True)
+    monkeypatch.setattr(
+        neural_swap, "detect_primary_face_details",
+        lambda _img: ((100, 60, 120, 130), 0.99, pts),
+    )
+    monkeypatch.setattr(
+        swapper, "_run_generator",
+        lambda _t, _p, _e, _b: (soft_crop.copy(), soft_crop.copy(), mat.copy(), mask_crop.copy(), 128),
+    )
+    monkeypatch.setattr(neural_swap, "_match_pure_skin_lab", lambda face, *_a, **_k: face)
+    monkeypatch.setattr(neural_swap, "_match_local_shading", lambda face, *_a, **_k: face)
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SHARPEN", "0")
+    _, meta_off = swapper.swap_realtime(frame, {"embedding": np.zeros((1, 512), np.float32)}, quality="fast")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_SHARPEN", "1")
+    _, meta_on = swapper.swap_realtime(frame, {"embedding": np.zeros((1, 512), np.float32)}, quality="fast")
+
+    for meta in (meta_off, meta_on):
+        assert meta["face_crop"] is not None and meta["face_crop"].shape == (128, 128, 3)
+        assert meta["crop_mat"].shape == (2, 3)
+        assert meta["crop_mask"].shape == (128, 128)
+    lap_off = float(cv2.Laplacian(cv2.cvtColor(meta_off["face_crop"], cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    lap_on = float(cv2.Laplacian(cv2.cvtColor(meta_on["face_crop"], cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    assert lap_on > lap_off * 1.25

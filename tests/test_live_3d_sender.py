@@ -19,7 +19,8 @@ def test_virtual_output_rejects_unswapped_pixels(state):
     assert sender._virtual_output(camera, camera.view(), "pasted", waiting) is waiting
 
 
-def test_frame_renderer_transfers_current_geometry_and_clears_on_loss(monkeypatch):
+@pytest.mark.parametrize("timestamp_ms", [None, 3207])
+def test_frame_renderer_transfers_current_geometry_and_clears_on_loss(monkeypatch, timestamp_ms):
     from imageguard.evaluation import live_3d_frame as live
     from imageguard.evaluation.face_3dmm import FaceObservation3D
 
@@ -38,6 +39,7 @@ def test_frame_renderer_transfers_current_geometry_and_clears_on_loss(monkeypatc
     def swap(frame, **kwargs):
         assert frame is raw and kwargs["mesh_landmarks"] is mesh
         assert kwargs["face_detection"] is det and kwargs["metric_pose"] is not None
+        assert kwargs.get("captured_at") == (None if timestamp_ms is None else 3.207)
         return crop, {
             "face_crop": crop, "crop_mask": np.ones(crop.shape[:2]), "crop_mat": np.eye(2, 3),
             "swapped": True, "alignment_method": "3d_metric", "landmarks": det[2],
@@ -53,7 +55,7 @@ def test_frame_renderer_transfers_current_geometry_and_clears_on_loss(monkeypatc
         reset=lambda: calls.append(None),
     )
     process = SimpleNamespace(swap=swap)
-    output = live.render_metric_frame(raw, tracker, process, comp)
+    output = live.render_metric_frame(raw, tracker, process, comp, timestamp_ms=timestamp_ms)
     assert np.all(output == 37)
     assert calls[0]["mesh_landmarks"] is mesh
     tracker.detect = lambda _, **kw: None

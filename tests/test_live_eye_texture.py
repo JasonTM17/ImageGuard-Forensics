@@ -157,6 +157,46 @@ def test_studio_lid_respects_roll_roi_and_occlusion(roll):
     assert face[74, 80, 1] + 35 < face[78, 80, 1]
 
 
+def test_lid_blend_bounds_preserve_tone_and_rounding(monkeypatch):
+    """A large closed eye needs the outer skin ring, but only blends the inner lid."""
+    rng = np.random.default_rng(301)
+    face = rng.integers(30, 205, (162, 194, 3), dtype=np.uint8)
+    camera = rng.integers(0, 256, face.shape, dtype=np.uint8)
+    alpha = np.ones(face.shape[:2], np.float32)
+    alpha[70:74] = 0.0  # glasses rim
+    alpha[74:82, 99:111] = 0.5
+    mesh = np.zeros((478, 2), np.float32)
+    indices = list(EYE_CONTOURS[0])
+    mesh[indices, 0] = 97 - 30 * np.cos(np.arange(16) * np.pi / 8)
+    mesh[indices, 1] = 80
+
+    # Full-resolution reference, including the part outside the blend.
+    y, x = np.indices(alpha.shape, dtype=np.float32)
+    r2 = ((x - 97) / 42) ** 2 + ((y - 80) / 24) ** 2
+    ring = (r2 >= 0.90) & (r2 <= 1.40) & (alpha > 0.65)
+    gray = cv2.cvtColor(camera, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    tone = np.median(face[ring].astype(np.float32) - gray[ring, None], axis=0)
+    lid = np.clip(gray[..., None] + tone, 0, 255)
+    weight = np.clip((1.0 - r2) / 0.45, 0, 1) * np.clip((alpha - 0.35) / 0.30, 0, 1)
+    expected = np.rint(face + weight[..., None] * (lid - face)).astype(np.uint8)
+
+    rounded = []
+    rounding = np.rint
+
+    def measure(values, *args, **kwargs):
+        if values.ndim == 3:
+            rounded.append(values.shape[:2])
+        return rounding(values, *args, **kwargs)
+
+    monkeypatch.setattr(np, "rint", measure)
+    area = np.s_[22:142, 38:155]
+    assert sync_closed_lids(
+        face[area], camera[area], alpha[area], mesh, None, 38, 22, 150, clear_lenses=True,
+    ) == 1
+    np.testing.assert_array_equal(face, expected)
+    assert rounded and all(h <= 47 and w <= 83 for h, w in rounded)
+
+
 @pytest.mark.parametrize("side", [0, 1])
 def test_small_lid_covers_lower_iris_without_painting_over_the_rim(side):
     camera, mesh, _ = _scene()
