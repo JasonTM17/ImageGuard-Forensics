@@ -19,6 +19,7 @@ import queue
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -34,7 +35,7 @@ from imageguard.evaluation.virtual_camera import (
     VirtualCameraSender,
 )
 from imageguard.forensics.ml.face_detect import detect_primary_face_details
-from imageguard.ingest.camera import open_camera_capture
+from imageguard.ingest.camera import _is_valid_bgr_frame, open_camera_capture
 
 _DEFAULT_FACE = data_root() / "deepfake-coc-pilot" / "case-04.png"
 _DONOR_BANK_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp"})
@@ -118,6 +119,7 @@ def _virtual_output(camera, candidate, state, waiting):
 
 _V2_HOLD_SECONDS = 0.25
 _V1_HOLD_SECONDS = 0.35
+_V1_SHUTDOWN_SECONDS = 2.5
 _MAX_SWAP_ERRORS = 5
 
 
@@ -128,6 +130,7 @@ def _metric_hold_output(latest, captured_at, last_loss, hold_seconds=_V2_HOLD_SE
     from when the worker finished, not from the input frame timestamp, so a
     normal 60-150ms queue+inference delay still shows the complete pasted frame
     instead of degrading to a 2D five-point reprojection or a placeholder.
+    For v1 the original texture completion time caps all its reprojections.
     """
     if latest is None:
         return None
@@ -147,27 +150,37 @@ def _v1_texture_fresh(last_swap_at, captured_at, last_loss, hold_seconds=_V1_HOL
     return 0.0 <= age <= hold_seconds
 
 
-class _LockedCompositor:
-    """Serialize metric-frame updates and 30 FPS intermediate reprojection."""
+@dataclass(frozen=True, eq=False)
+class _V1Texture:
+    """A generated crop with its source capture and completion clocks."""
 
-    def __init__(self, target, lock: threading.Lock) -> None:
-        self._target = target
-        self._lock = lock
+    captured: float
+    finished: float
+    image: np.ndarray
+    meta: dict
 
-    def update(self, *args, **kwargs):
-        with self._lock:
-            return self._target.update(*args, **kwargs)
+    def install(self, comp: FaceTrackerCompositor) -> None:
+        comp.update(
+            self.image,
+            np.asarray(self.meta.get("landmarks"), dtype=np.float32),
+            self.meta.get("maskf"),
+            face_crop=self.meta.get("face_crop"),
+            crop_mat=self.meta.get("crop_mat"),
+            crop_mask=self.meta.get("crop_mask"),
+            crop_rim=self.meta.get("crop_rim"),
+        )
 
-    def composite(self, *args, **kwargs):
-        with self._lock:
-            return self._target.composite(*args, **kwargs)
 
-    def reset(self):
-        with self._lock:
-            return self._target.reset()
-
-    def __getattr__(self, name: str):
-        return getattr(self._target, name)
+def _put_latest(pending: queue.Queue, item) -> None:
+    """One producer, one worker, at most one queued capture or stop marker."""
+    try:
+        pending.put_nowait(item)
+    except queue.Full:
+        try:
+            pending.get_nowait()
+        except queue.Empty:
+            pass  # The worker took the previous item in the meantime.
+        pending.put_nowait(item)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -269,9 +282,9 @@ def _run(args: argparse.Namespace) -> int:
         print(f"Không mở được camera {args.camera}", file=sys.stderr)
         return 2
     ok, frame0 = cap.read()
-    if not ok or frame0 is None:
+    if not ok or not _is_valid_bgr_frame(frame0):
         cap.release()
-        print("Camera không trả khung.", file=sys.stderr)
+        print("Camera không trả khung BGR hợp lệ.", file=sys.stderr)
         return 2
     h, w = frame0.shape[:2]
     print(f"CAMERA {args.camera} {w}x{h}", flush=True)
@@ -308,16 +321,26 @@ def _run(args: argparse.Namespace) -> int:
         fade_seconds=0.0 if metric else 0.18, live_relight=metric, coherent_3d_mode=metric,
         model_eyes=metric,
     )
-    comp_lock = threading.Lock()
+    # Only the render worker touches the compositor. The camera thread never
+    # waits on detection, model IPC, or a compositor lock to publish a frame.
+    state_lock = threading.Lock()
     swap_q: queue.Queue[tuple[float, np.ndarray] | None] = queue.Queue(maxsize=1)
+    render_q: queue.Queue[tuple[float, np.ndarray] | None] = queue.Queue(maxsize=1)
     stop = threading.Event()
     swap_ready = threading.Event()
     swap_stats = {"count": 0, "ms": 0.0}
     latest: tuple[float, float, np.ndarray] | None = None
     last_loss = 0.0
-    last_swap_at = 0.0
+    texture: _V1Texture | None = None
     model_process = None
     worker_failed = threading.Event()
+
+    def cleanup(name, callback, **kwargs) -> None:
+        try:
+            callback(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - keep releasing independent resources
+            worker_failed.set()
+            print(f"CLEANUP_ERROR {name} {type(exc).__name__}", file=sys.stderr, flush=True)
 
     def metric_loop() -> None:
         nonlocal latest
@@ -329,6 +352,8 @@ def _run(args: argparse.Namespace) -> int:
             )
 
             model_process.prepare_realtime(face_path, args.model, False, 1)
+            if stop.is_set():
+                return
             foreground = LiveForeground()
             # Discover local ONNX weights through a graph-preferred session
             # factory: when the InsightFace stack exists, combine its pose with
@@ -342,25 +367,24 @@ def _run(args: argparse.Namespace) -> int:
                 session_factory=tracker_session_factory,
             ) as tracker:
                 while not stop.is_set():
-                    try:
-                        item = swap_q.get(timeout=0.25)
-                    except queue.Empty:
-                        continue
-                    if item is None:
+                    item = swap_q.get()
+                    if item is None or stop.is_set():
                         break
                     started_at = time.perf_counter()
                     captured, image = item
+                    with state_lock:
+                        if captured <= last_loss:
+                            continue
                     output = render_metric_frame(
-                        image, tracker, model_process, _LockedCompositor(comp, comp_lock),
+                        image, tracker, model_process, comp,
                         timestamp_ms=round(captured * 1000),
                         foreground=foreground,
                     )
                     finished_at = time.perf_counter()
-                    with comp_lock:
-                        latest = (
-                            (finished_at, captured, output)
-                            if output is not None and captured > last_loss else None
-                        )
+                    with state_lock:
+                        if captured <= last_loss or stop.is_set():
+                            continue
+                        latest = (finished_at, captured, output) if output is not None else None
                     if output is not None:
                         swap_stats["count"] += 1
                         swap_stats["ms"] = (time.perf_counter() - started_at) * 1000.0
@@ -372,40 +396,29 @@ def _run(args: argparse.Namespace) -> int:
                 print(f"SWAP_ERROR {type(exc).__name__}", file=sys.stderr, flush=True)
                 worker_failed.set()
         finally:
-            with comp_lock:
-                comp.reset()
             stop.set()
+            cleanup("compositor", comp.reset)
 
     def swap_loop() -> None:
-        nonlocal last_swap_at
+        nonlocal texture
         swap_errors = 0
         while not stop.is_set():
-            try:
-                item = swap_q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if item is None:
+            item = swap_q.get()
+            if item is None or stop.is_set():
                 break
             try:
                 t0 = time.perf_counter()
                 captured, image = item
+                with state_lock:
+                    if captured <= last_loss:
+                        continue
                 swapped, meta = swapper.swap(image)
                 swap_stats["ms"] = (time.perf_counter() - t0) * 1000.0
                 if swapped is not None and meta.get("swapped"):
-                    landmarks = np.asarray(meta.get("landmarks"), dtype=np.float32)
-                    with comp_lock:
-                        if captured <= last_loss:
+                    with state_lock:
+                        if captured <= last_loss or stop.is_set():
                             continue
-                        comp.update(
-                            swapped,
-                            landmarks,
-                            meta.get("maskf"),
-                            face_crop=meta.get("face_crop"),
-                            crop_mat=meta.get("crop_mat"),
-                            crop_mask=meta.get("crop_mask"),
-                            crop_rim=meta.get("crop_rim"),
-                        )
-                        last_swap_at = time.perf_counter()
+                        texture = _V1Texture(captured, time.perf_counter(), swapped, meta)
                     swap_errors = 0
                     swap_stats["count"] += 1
                     if not swap_ready.is_set():
@@ -415,13 +428,80 @@ def _run(args: argparse.Namespace) -> int:
                     swap_errors = 0
             except Exception as exc:  # noqa: BLE001 - báo lỗi và dừng khi lỗi kéo dài
                 swap_errors += 1
-                print(f"SWAP_ERROR {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                print(f"SWAP_ERROR {type(exc).__name__}", file=sys.stderr, flush=True)
                 if swap_errors >= _MAX_SWAP_ERRORS:
                     worker_failed.set()
                     break
 
+    def run_v1_swap() -> None:
+        # Only this worker can know when the native swap call has returned.
+        # A timed-out sender must not close a model still in use here.
+        try:
+            swap_loop()
+        finally:
+            cleanup("swapper", swapper.close)
+
+    def render_loop() -> None:
+        nonlocal latest, last_loss, texture
+        installed = None
+        try:
+            while not stop.is_set():
+                # Keep replacing targets during startup. Once a swap is ready
+                # even a paused camera has its last captured image available.
+                swap_ready.wait()
+                item = render_q.get()
+                if item is None or stop.is_set():
+                    break
+                captured, image = item
+                with state_lock:
+                    source, loss = texture, last_loss
+                if (
+                    source is None or not loss < source.captured <= captured
+                    or not _v1_texture_fresh(source.finished, time.perf_counter(), loss)
+                ):
+                    continue
+                det = detect_primary_face_details(image, 640)
+                if stop.is_set():
+                    break
+                with state_lock:
+                    loss = last_loss
+                if source.captured <= loss:
+                    continue
+                if det is None:
+                    comp.reset()
+                    installed = None
+                    with state_lock:
+                        last_loss = max(last_loss, captured)
+                        latest = None
+                        if texture is not None and texture.captured <= last_loss:
+                            texture = None
+                    continue
+                now = time.perf_counter()
+                if not _v1_texture_fresh(source.finished, now, loss):
+                    continue
+                if installed is not None and not _v1_texture_fresh(installed.finished, now, loss):
+                    comp.reset()
+                    installed = None
+                if installed is not source:
+                    source.install(comp)
+                    installed = source
+                candidate, state = comp.composite(image, det[2])
+                output = _virtual_output(image, candidate, state, None)
+                with state_lock:
+                    # A bad capture can arrive during YuNet or composition.
+                    # Reprojection must not renew the original texture lifetime.
+                    if source.captured > last_loss and not stop.is_set():
+                        latest = (source.finished, captured, output) if output is not None else None
+        except Exception as exc:  # noqa: BLE001 - never continue publishing after detector failure
+            if not stop.is_set():
+                print(f"DETECT_ERROR {type(exc).__name__}", file=sys.stderr, flush=True)
+                worker_failed.set()
+        finally:
+            cleanup("compositor", comp.reset)
+
     sender: VirtualCameraSender | None = None
     swap_thread: threading.Thread | None = None
+    render_thread: threading.Thread | None = None
     frames = 0
     started = time.perf_counter()
     next_t = started
@@ -435,8 +515,11 @@ def _run(args: argparse.Namespace) -> int:
             from imageguard.evaluation.live_swap_process import LiveSwapProcess
 
             model_process = LiveSwapProcess()
+        else:
+            render_thread = threading.Thread(target=render_loop, name="v1-reproject", daemon=True)
+            render_thread.start()
         swap_thread = threading.Thread(
-            target=metric_loop if metric else swap_loop, name="deepfake-swap", daemon=True,
+            target=metric_loop if metric else run_v1_swap, name="deepfake-swap", daemon=True,
         )
         swap_thread.start()
         waiting = _placeholder(
@@ -449,48 +532,28 @@ def _run(args: argparse.Namespace) -> int:
                 break
             ok, frame = cap.read()
             captured_at = time.perf_counter()
-            if not ok or frame is None:
-                with comp_lock:
+            if not ok or not _is_valid_bgr_frame(frame):
+                with state_lock:
                     last_loss = captured_at
                     latest = None
-                    if not metric:
-                        comp.reset()
+                    texture = None
                     swap_ready.clear()
                 sender.send(waiting, pace=False)
                 time.sleep(1.0 / args.fps)
                 continue
-            if metric:
-                with comp_lock:
-                    last = latest
-                held = _metric_hold_output(last, captured_at, last_loss)
-                shown = held if held is not None else waiting
-            elif swap_ready.is_set():
-                with comp_lock:
-                    fresh = _v1_texture_fresh(last_swap_at, captured_at, last_loss)
-                    if not fresh:
-                        comp.reset()
-                if not fresh:
-                    shown = waiting
-                else:
-                    det = detect_primary_face_details(frame, 640)
-                    with comp_lock:
-                        if det is None:
-                            comp.reset()
-                            shown = waiting
-                        else:
-                            candidate, state = comp.composite(frame, det[2])
-                            shown = _virtual_output(frame, candidate, state, waiting)
-            else:
-                shown = waiting
-            sender.send(shown, pace=False)
+            with state_lock:
+                last, loss = latest, last_loss
+            held = _metric_hold_output(
+                last, captured_at, loss, _V2_HOLD_SECONDS if metric else _V1_HOLD_SECONDS,
+            )
+            sender.send(held if held is not None else waiting, pace=False)
             frames += 1
-            # Keep one pending input. Replace an older queued capture under load.
-            if swap_q.full():
-                try:
-                    swap_q.get_nowait()
-                except queue.Empty:
-                    pass
-            swap_q.put_nowait((captured_at, frame.copy()))
+            # Both consumers read the same owned camera snapshot. A new swap
+            # finishing during detection belongs to a later projection.
+            snapshot = frame.copy()
+            if not metric:
+                _put_latest(render_q, (captured_at, snapshot))
+            _put_latest(swap_q, (captured_at, snapshot))
             next_t += 1.0 / max(1, args.fps)
             sleep = next_t - time.perf_counter()
             if sleep > 0:
@@ -511,21 +574,35 @@ def _run(args: argparse.Namespace) -> int:
         return 1
     finally:
         stop.set()
-        try:
-            swap_q.put_nowait(None)
-        except queue.Full:
-            pass
-        if model_process is not None:
-            model_process.close(wait=True)
-        if swap_thread is not None:
-            swap_thread.join(timeout=5.0)
-        if swapper is not None:
-            with comp_lock:
-                comp.reset()
-            swapper.close()
+        swap_ready.set()
+        _put_latest(swap_q, None)
+        _put_latest(render_q, None)
+        # Workers only own frame copies. Neither device needs to wait for a
+        # native detector, compositor or swap call to return.
         if sender is not None:
-            sender.close()
-        cap.release()
+            cleanup("virtual_camera", sender.close)
+        cleanup("camera", cap.release)
+        if not metric:
+            deadline = time.perf_counter() + _V1_SHUTDOWN_SECONDS
+            for worker in (swap_thread, render_thread):
+                if worker is None or worker.ident is None:
+                    continue
+                worker.join(timeout=max(0.0, deadline - time.perf_counter()))
+                if worker.is_alive():
+                    worker_failed.set()
+                    print(f"V1_STOP_TIMEOUT {worker.name}", file=sys.stderr, flush=True)
+            if swap_thread is None or swap_thread.ident is None:
+                # Startup failed before ownership passed to run_v1_swap.
+                cleanup("swapper", swapper.close)
+        elif swap_thread is not None and swap_thread.ident is not None:
+            # Give an ordinary request a chance to finish. A stuck pipe
+            # needs the watchdog, never concurrent disposal of its arena.
+            swap_thread.join(timeout=0.25)
+            if swap_thread.is_alive():
+                model_process.request_stop()
+                swap_thread.join()
+        if model_process is not None:
+            cleanup("model_process", model_process.close, wait=True)
     print(f"LIVE_STOPPED frames={frames}", flush=True)
     return int(worker_failed.is_set())
 

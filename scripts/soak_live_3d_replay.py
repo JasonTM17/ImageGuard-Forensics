@@ -5,6 +5,8 @@ path (``Unified3DTracker(use_insightface=True, hybrid_dense=True)`` +
 ``LiveSwapProcess`` with HyperSwap + ``FaceTrackerCompositor`` +
 ``render_metric_frame``) without OBS Virtual Camera or a meeting client.
 This is an offline clip replay, not a live OBS/Meet soak.
+For constant-rate clips with known FPS, tracking follows the video timeline.
+Elapsed time, throughput and the optional pacing limit use the host clock.
 
 Usage:
     .\\.venv\\Scripts\\python.exe -B scripts\\soak_live_3d_replay.py \\
@@ -888,6 +890,9 @@ def _replay_loop(
     next_frame_at = t_loop_start
     capture = components.capture
     foreground = components.foreground
+    clip_info = getattr(components, "clip_info", None) or {}
+    source_fps = _positive_float(clip_info.get("source_fps"))
+    frame_period_ms = max(1.0, 1000.0 / source_fps) if source_fps else None
 
     def _finish_frame(frame_start: float, frame_end: float, frame_output: Any) -> None:
         duration_ms = max(0.0, (frame_end - frame_start) * 1000.0)
@@ -955,7 +960,12 @@ def _replay_loop(
 
             metrics["frames_read"] += 1
             frame_start = clock()
-            timestamp_ms = max(0, round((frame_start - t_loop_start) * 1000.0))
+            # Zero means no capture time to the swapper. Count decoded frames
+            # across rewinds and failed renders, rounding only the final offset.
+            if frame_period_ms is not None:
+                timestamp_ms = 1 + round((metrics["frames_read"] - 1) * frame_period_ms)
+            else:
+                timestamp_ms = max(0, round((frame_start - t_loop_start) * 1000.0))
             metrics["frames_processed"] += 1
             frame_output: Any = None
             failed = False
