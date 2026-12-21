@@ -32,6 +32,17 @@ from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
 from imageguard.ui.widgets.sample_dialog import SampleGeneratorDialog
 
 
+@pytest.fixture(autouse=True)
+def isolated_camera_preferences(monkeypatch, tmp_path):
+    """Do not inherit or modify the desktop user's camera and pipeline choices."""
+    from PySide6.QtCore import QSettings
+
+    from imageguard.ui.widgets import camera_utils
+
+    settings = QSettings(str(tmp_path / "studio.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(camera_utils, "_settings", lambda: settings)
+
+
 @pytest.fixture()
 def services(tmp_path: Path):
     from imageguard.ui.app import build_services
@@ -2990,6 +3001,10 @@ def test_live_activation_checks_models_while_preview_responds(
     try:
         qtbot.mouseClick(dlg.chk_live_swap, Qt.MouseButton.LeftButton)
         assert dlg.chk_live_swap.isChecked()
+        # Toggling invalidates the old provider's anchors. The camera reader
+        # and detector are simulated here, so publish a fresh detection too.
+        assert dlg._det_latest is None
+        _seed_test_foreground(dlg, frame.copy(), 2)
         dlg._on_live_tick()
         qtbot.waitUntil(started.is_set)
         assert len(checks) == 1
@@ -3006,7 +3021,7 @@ def test_live_activation_checks_models_while_preview_responds(
         assert not completed.is_set()
         assert dlg._live_effective_engine != "poisson"
         assert "mô hình" in dlg._live_model_failure
-        _seed_test_foreground(dlg, frame.copy(), 2)
+        _seed_test_foreground(dlg, frame.copy(), 3)
         dlg._on_live_tick()
         qtbot.waitUntil(lambda: dlg._live_render_job is None and not dlg._live_neural_busy)
         assert len(checks) == 1

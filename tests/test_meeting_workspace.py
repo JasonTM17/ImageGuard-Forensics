@@ -17,6 +17,12 @@ from imageguard.ui.widgets import meeting_guard_dialog as meeting
 
 @pytest.fixture()
 def workspace(qtbot, monkeypatch, tmp_path):
+    from PySide6.QtCore import QSettings
+
+    from imageguard.ui.widgets import camera_utils
+
+    settings = QSettings(str(tmp_path / "studio.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(camera_utils, "_settings", lambda: settings)
     monkeypatch.setenv("IMAGEGUARD_PRELOAD_LIVE_MODEL", "0")
     monkeypatch.setattr(live, "friendly_camera_names", list)
     monkeypatch.setattr(live, "list_demo_source_faces", list)
@@ -24,7 +30,7 @@ def workspace(qtbot, monkeypatch, tmp_path):
     monkeypatch.setattr(meeting, "list_visible_windows", list)
     monkeypatch.setattr(meeting, "data_root", lambda: tmp_path)
     services = build_services(db_path=tmp_path / "ui.db", artifacts_root=tmp_path / "art")
-    window = MainWindow(*services)
+    window = MainWindow(*services, preferences_path=tmp_path / "main.ini")
     qtbot.addWidget(window)
     window.show()
     yield window
@@ -88,6 +94,24 @@ def test_studio_handoff_from_another_tab(workspace, valid_png, enhance):
     assert screen._live_demo_dlg is None
     assert screen._path == valid_png
     assert workspace.tabs.currentWidget() is (workspace.enhance if enhance else screen)
+
+
+@pytest.mark.parametrize("enhance", [False, True])
+def test_studio_keeps_results_when_destination_busy(workspace, valid_png, enhance, monkeypatch):
+    screen = workspace.analyze
+    screen._open_live_demo()
+    dlg = screen._live_demo_dlg
+    dlg._dual_result_path = valid_png
+    dlg.btn_expand_compare.click()
+    destination = workspace.enhance if enhance else screen
+    send = dlg._accept_dual_enhance if enhance else dlg._accept_orig
+    with monkeypatch.context() as patch:
+        patch.setattr(destination, "_worker", object())
+        send()
+        assert dlg.isVisible() and not dlg._closed and dlg.lbl_err.isVisible()
+        assert dlg.selected_path is None
+    send()
+    assert screen._live_demo_dlg is None and destination._path == valid_png
 
 
 def test_comparison_reflows_and_refits(workspace, qtbot):
@@ -229,9 +253,11 @@ def test_camera_timeout_discards_late_first_frame(workspace, qtbot, monkeypatch)
     dlg = live.LiveDemoStudioDialog(workspace.analyze._svc)
     qtbot.addWidget(dlg)
     dlg.show()
+    dlg.btn_expand_compare.click()
     dlg.btn_live.click()
     try:
         qtbot.waitUntil(reading.is_set)
+        assert dlg.lbl_live.isVisible()
         assert dlg._first_frame_timer.isActive()
         dlg._first_frame_timer.timeout.emit()
         assert not dlg._live_running.is_set()
