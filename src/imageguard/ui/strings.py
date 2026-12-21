@@ -398,9 +398,9 @@ LIVE_DEMO_START = "Bật Camera trực tiếp"
 LIVE_DEMO_STOP = "Dừng Camera"
 LIVE_DEMO_PREVIEW_STOPPING = "Đang tắt camera…"
 LIVE_DEMO_PREVIEW_STOPPED = "Camera đã tắt."
-LIVE_DEMO_SWAP_CHK = "Gắn Deepfake trực tiếp lên khung Camera"
-LIVE_DEMO_HUD_CHK = "Hiện 5 mốc YuNet && chẩn đoán sáng"
-LIVE_DEMO_COMPARE_BTN = "Chụp && Đối chứng Khép kín: Ảnh gốc so với Gắn Deepfake"
+LIVE_DEMO_SWAP_CHK = "Ghép mặt trực tiếp"
+LIVE_DEMO_HUD_CHK = "Mốc mặt và ánh sáng"
+LIVE_DEMO_COMPARE_BTN = "So sánh ảnh gốc và Deepfake"
 LIVE_DEMO_DUAL_BTN = "Quét Deepfake 2 camera"
 LIVE_DEMO_CROSS_CAM_BTN = "Đối chứng Tráo mặt 2 Camera (ArcFace)"
 LIVE_DEMO_OPEN_ORIG = "Mở ảnh gốc vào Phân tích"
@@ -419,11 +419,11 @@ DEMO_LIVE_COPYMOVE_DESC = (
     "Tự động chọn vùng giàu chi tiết trên ảnh đang mở (hoặc ảnh chụp Camera USB) "
     "để nhân bản dịch vị trí, phục vụ kiểm chứng trực tiếp SIFT Keypoint và Block-DCT."
 )
-LIVE_DEMO_SCREEN_BTN = "Kiểm chứng Quay màn hình qua USB (CoC + FFT)"
-LIVE_DEMO_COPYMOVE_BTN = "Chụp && Tạo Copy-Move trên ảnh thật"
+LIVE_DEMO_SCREEN_BTN = "Kiểm tra quay màn hình qua USB"
+LIVE_DEMO_COPYMOVE_BTN = "Chụp và tạo ảnh Copy-Move"
 
 # --- Đối chứng Burst N khung trên đa Camera (gắn deepfake từng khung rồi dò lại) ---
-LIVE_DEMO_BURST_BTN = "Đối chứng Burst đa Camera (N khung)"
+LIVE_DEMO_BURST_BTN = "Chụp loạt đa camera"
 A11Y_LIVE_DEMO_BURST = (
     "Chụp burst N khung từ mọi camera đang mở, gắn mặt Deepfake từng khung rồi dò lại"
 )

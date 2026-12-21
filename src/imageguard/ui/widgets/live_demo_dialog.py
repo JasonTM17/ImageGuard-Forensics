@@ -35,6 +35,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut, QShowEvent
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -144,6 +145,7 @@ from imageguard.ui.widgets.camera_utils import (
 from imageguard.ui.widgets.camera_utils import (
     studio_camera_names as friendly_camera_names,
 )
+from imageguard.ui.widgets.fitted_image import FittedImage
 from imageguard.ui.widgets.image_canvas import ndarray_to_qimage, ndarray_to_qpixmap
 
 _DEMO_COMPARE_METHODS = [
@@ -1260,7 +1262,7 @@ class LiveDemoStudioDialog(QDialog):
         )
         swap_row.addWidget(self.chk_live_fast)
 
-        self.chk_live_restore = QCheckBox("Phục hồi mặt (GPEN/GFPGAN)")
+        self.chk_live_restore = QCheckBox("Phục hồi mặt")
         # W5 (12/2026): đo thật trên CUDA EP, GFPGAN vẫn ~0,4 s/lần (op rơi về
         # CPU) nên tự bật theo GPU sẽ kéo nhịp mặt tụt ~10 fps → 4 fps; mặc định
         # tắt ở luồng live, bật tay khi cần nét tối đa. GPEN-BFR-256 (nếu có)
@@ -1286,8 +1288,9 @@ class LiveDemoStudioDialog(QDialog):
         )
         swap_row.addWidget(self.lbl_donor_thumb)
 
-        swap_row.addWidget(QLabel("Khuôn mặt nguồn:"))
         self.cmb_donor = QComboBox()
+        self.cmb_donor.setAccessibleName("Khuôn mặt nguồn")
+        self.cmb_donor.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         for label, path in list_demo_source_faces():
             self.cmb_donor.addItem(label, str(path))
         self.cmb_donor.setPlaceholderText("Chưa chọn ảnh nguồn")
@@ -1306,6 +1309,7 @@ class LiveDemoStudioDialog(QDialog):
         swap_row.addWidget(self.cmb_blend)
 
         self.chk_hud = QCheckBox(strings.LIVE_DEMO_HUD_CHK)
+        self.chk_hud.setToolTip("Hiện 5 mốc YuNet và chẩn đoán ánh sáng")
         self.chk_hud.setChecked(True)
         swap_row.addWidget(self.chk_hud)
         root.addLayout(swap_row)
@@ -1369,7 +1373,7 @@ class LiveDemoStudioDialog(QDialog):
         self.cmb_live_pipeline.currentIndexChanged.connect(self._on_live_pipeline_changed)
         rt_row.addWidget(self.cmb_live_pipeline)
 
-        self.chk_pose_delta_gate = QCheckBox("Chống lệch khi quay nhanh")
+        self.chk_pose_delta_gate = QCheckBox("Chống lệch khi quay")
         self.chk_pose_delta_gate.setChecked(self._live_pose_gate.enabled)
         self.chk_pose_delta_gate.setToolTip(
             f"Cổng lệch góc nhìn (PoseDeltaGate, ngưỡng {self._live_pose_gate.max_delta_deg:.0f}°): "
@@ -1383,7 +1387,7 @@ class LiveDemoStudioDialog(QDialog):
         self.chk_pose_delta_gate.toggled.connect(self._on_pose_delta_gate_toggled)
         rt_row.addWidget(self.chk_pose_delta_gate)
 
-        self.chk_swap_eyes = QCheckBox("Giữ gọng kính thật từ camera")
+        self.chk_swap_eyes = QCheckBox("Giữ gọng kính")
         # A launch override must not silently overwrite the user's lens choice.
         eye_override = os.environ.get("IMAGEGUARD_LIVE_SWAP_EYES")
         self._live_swap_eyes = (
@@ -1460,12 +1464,14 @@ class LiveDemoStudioDialog(QDialog):
 
         # Thân chính chia đôi: Trái = Viewfinder + Telemetry | Phải = Đối chứng Khép kín
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
 
         left = QWidget()
         ll = QVBoxLayout(left)
         self.lbl_live = QLabel("Chưa có hình")
         self.lbl_live.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_live.setMinimumSize(480, 360)
+        self.lbl_live.setMinimumSize(360, 220)
+        self.lbl_live.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.lbl_live.setStyleSheet(
             "background:#0f172a; color:#cbd5e1; border:1px solid #334155; "
             "border-radius:4px;"
@@ -1508,7 +1514,7 @@ class LiveDemoStudioDialog(QDialog):
         rl = QVBoxLayout(right)
 
         self.btn_compare = QPushButton(strings.LIVE_DEMO_COMPARE_BTN)
-        self.btn_compare.setToolTip("Phím tắt: F5")
+        self.btn_compare.setToolTip("F5 · Chụp và đối chứng khép kín ảnh gốc với ảnh ghép")
         self.btn_compare.setStyleSheet(
             "font-weight:bold; padding:8px; background:#1d4ed8; color:white; "
             "border-radius:4px;"
@@ -1517,7 +1523,7 @@ class LiveDemoStudioDialog(QDialog):
         rl.addWidget(self.btn_compare)
 
         self.btn_screen_recap = QPushButton(strings.LIVE_DEMO_SCREEN_BTN)
-        self.btn_screen_recap.setToolTip("Phím tắt: F6")
+        self.btn_screen_recap.setToolTip("F6 · Kiểm tra quay màn hình bằng CoC và FFT")
         self.btn_screen_recap.clicked.connect(lambda: self.run_screen_recapture_check())
         self.btn_live_copymove = QPushButton(strings.LIVE_DEMO_COPYMOVE_BTN)
         self.btn_live_copymove.setToolTip("Phím tắt: F7")
@@ -1536,7 +1542,7 @@ class LiveDemoStudioDialog(QDialog):
         apply_a11y(self.btn_burst_control, strings.A11Y_LIVE_DEMO_BURST)
         self.btn_burst_control.clicked.connect(self.run_burst_multi_camera_control)
         burst_row.addWidget(self.btn_burst_control, 1)
-        burst_row.addWidget(QLabel(strings.LIVE_DEMO_BURST_FRAMES_LBL))
+        burst_row.addWidget(QLabel("Số khung"))
         self.spin_burst_frames = QSpinBox()
         self.spin_burst_frames.setRange(3, 12)
         self.spin_burst_frames.setValue(5)
@@ -1607,7 +1613,7 @@ class LiveDemoStudioDialog(QDialog):
 
         self.lbl_compare_status = QLabel()
         self.lbl_compare_status.setWordWrap(True)
-        self.lbl_compare_status.setStyleSheet("color:#4b5563;")
+        self.lbl_compare_status.setTextFormat(Qt.TextFormat.PlainText)
         rl.addWidget(self.lbl_compare_status)
 
         cards_row = QHBoxLayout()
@@ -1630,7 +1636,7 @@ class LiveDemoStudioDialog(QDialog):
         rl.addLayout(cards_row, 1)
 
         self.chk_show_mask = QCheckBox(
-            "Hiện lớp phủ trực quan vùng nghi vấn trên ảnh ghép"
+            "Hiện vùng nghi vấn trên ảnh ghép"
         )
         self.chk_show_mask.setChecked(True)
         self.chk_show_mask.toggled.connect(self._refresh_compare_views)
@@ -1673,12 +1679,7 @@ class LiveDemoStudioDialog(QDialog):
         self.slider_curtain.valueChanged.connect(self._update_curtain)
         curtain_row.addWidget(self.slider_curtain, 1)
         rl.addLayout(curtain_row)
-        self.lbl_curtain = QLabel("Trước   |   Sau")
-        self.lbl_curtain.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_curtain.setMinimumSize(0, 140)
-        self.lbl_curtain.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
+        self.lbl_curtain = FittedImage("Trước   |   Sau")
         self.lbl_curtain.setStyleSheet(
             "background:#0f172a; color:#e2e8f0; border:1px solid #334155;"
         )
@@ -1705,7 +1706,7 @@ class LiveDemoStudioDialog(QDialog):
         self.btn_open_fake.setEnabled(False)
         self.btn_open_fake.clicked.connect(self._accept_fake)
 
-        self.btn_open_enhance = QPushButton("Hiệu chuẩn Camera (Tăng cường)")
+        self.btn_open_enhance = QPushButton("Hiệu chuẩn camera")
         self.btn_open_enhance.setVisible(False)
         self.btn_open_enhance.clicked.connect(self._accept_dual_enhance)
 
@@ -1743,22 +1744,38 @@ class LiveDemoStudioDialog(QDialog):
         rl.addLayout(action_row)
         rl.addLayout(action_row2)
 
-        # W5 (12/2026): cột phải nhiều hàng nút → cuộn dọc được, không cuộn ngang cắt chữ.
-        rl.setContentsMargins(6, 6, 10, 6)
+        rl.setContentsMargins(4, 4, 8, 6)
+        self._compare_rows = (burst_row, action_row, action_row2)
+        panel = QWidget()
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        self.btn_expand_compare = QPushButton("Mở rộng đối chứng")
+        self.btn_expand_compare.setCheckable(True)
+        self.btn_expand_compare.toggled.connect(left.setHidden)
+        self.btn_expand_compare.toggled.connect(
+            lambda expanded: self.btn_expand_compare.setText(
+                "Hiện lại camera" if expanded else "Mở rộng đối chứng"
+            )
+        )
+        panel_layout.addWidget(self.btn_expand_compare)
         right_scroll = QScrollArea()
+        self._compare_scroll = right_scroll
         right_scroll.setWidgetResizable(True)
         right_scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
-        right_scroll.setMinimumWidth(480)
+        right_scroll.setMinimumWidth(460)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
         right_scroll.setWidget(right)
-        splitter.addWidget(right_scroll)
+        panel_layout.addWidget(right_scroll, 1)
+        right_scroll.viewport().installEventFilter(self)
+        right.installEventFilter(self)
+        splitter.addWidget(panel)
         # Giữ viewfinder trái đủ rộng để ảnh 720p rõ nét, đồng thời bảo đảm cột phải
         # chứa trọn 2 thẻ đối chứng, dropdown và nút hành động mà không cắt ngang.
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
-        splitter.setSizes([880, 520])
+        splitter.setSizes([960, 500])
         root.addWidget(splitter, 1)
         apply_a11y(self, strings.LIVE_DEMO_TITLE)
         self.chk_live_swap.toggled.connect(self._on_live_swap_toggled)
@@ -1767,6 +1784,26 @@ class LiveDemoStudioDialog(QDialog):
         self.cmb_burst_engine.currentIndexChanged.connect(self._sync_idle_model)
         self.cmb_blend.currentIndexChanged.connect(self._reset_live_swap)
         self._init_shortcuts()
+
+    def _fit_compare_panel(self) -> None:
+        area = self._compare_scroll
+        width = area.viewport().width() - area.widget().layout().contentsMargins().left() - 8
+        for row in self._compare_rows:
+            controls = [row.itemAt(i).widget() for i in range(row.count())]
+            visible = [control for control in controls if not control.isHidden()]
+            needed = sum(control.minimumSizeHint().width() for control in visible)
+            needed += max(0, len(visible) - 1) * row.spacing()
+            direction = (
+                QBoxLayout.Direction.TopToBottom if needed > width
+                else QBoxLayout.Direction.LeftToRight
+            )
+            if row.direction() != direction:
+                row.setDirection(direction)
+        # Reserve a 16:9 viewport per card, independent of the last pixmap.
+        height = max(126, min(480, (width // 2 - 22) * 9 // 16))
+        for thumb in (self.lbl_orig_thumb, self.lbl_fake_thumb):
+            thumb.setFixedHeight(height)
+        self.lbl_curtain.setFixedHeight(max(160, min(420, width * 9 // 16)))
 
     def _init_shortcuts(self) -> None:
         self._sc_compare = QShortcut(QKeySequence("F5"), self)
@@ -1827,12 +1864,11 @@ class LiveDemoStudioDialog(QDialog):
         lay.setContentsMargins(8, 8, 8, 8)
         head = QLabel(f"<b>{title}</b>")
         head.setWordWrap(True)
-        head.setStyleSheet("border:none;")
+        head.setStyleSheet("border:none; color:#172033;")
         lay.addWidget(head)
 
-        thumb = QLabel("Chưa có ảnh")
-        thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        thumb.setMinimumSize(190, 140)
+        thumb = FittedImage("Chưa có ảnh")
+        thumb.setMinimumHeight(126)
         thumb.setStyleSheet(
             "background:#f8fafc; color:#64748b; border:1px solid #e2e8f0;"
         )
@@ -1841,7 +1877,7 @@ class LiveDemoStudioDialog(QDialog):
         verdict = QLabel("—")
         verdict.setAlignment(Qt.AlignmentFlag.AlignCenter)
         verdict.setWordWrap(True)
-        verdict.setStyleSheet("border:none; font-weight:bold; padding:4px;")
+        verdict.setStyleSheet("border:none; color:#475569; font-weight:bold; padding:4px;")
         lay.addWidget(verdict)
 
         scores = QLabel("")
@@ -2252,6 +2288,10 @@ class LiveDemoStudioDialog(QDialog):
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         """Ô ảnh nguồn: bấm để phóng to; rèm so sánh: kéo trực tiếp trên ảnh."""
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            area = getattr(self, "_compare_scroll", None)
+            if area is not None and obj in (area.viewport(), area.widget()):
+                self._fit_compare_panel()
         if obj is getattr(self, "cmb_burst_engine", None) and event.type() == QEvent.Type.Wheel:
             # Scrolling the camera panel must not silently switch to a flat paste.
             event.ignore()
@@ -7070,6 +7110,9 @@ class LiveDemoStudioDialog(QDialog):
         *,
         smooth: bool = True,
     ) -> None:
+        if isinstance(label, FittedImage):
+            label.set_source(ndarray_to_qpixmap(bgr))
+            return
         target_w, target_h = self._preview_fit_bounds(label, max_w, max_h)
         src = self._downscale_preview(bgr, target_w, target_h, smooth=smooth)
         pix = ndarray_to_qpixmap(src)
