@@ -336,6 +336,8 @@ def test_meeting_dialog_window_source_session_and_payload(
     ]
     monkeypatch.setattr(mgd, "list_visible_windows", lambda: fake_windows)
     monkeypatch.setattr(mgd, "window_exists", lambda wid: wid == 4321)
+    monkeypatch.setattr(mgd, "window_caption", lambda wid: fake_windows[1].title)
+    monkeypatch.setattr(mgd, "window_minimized", lambda wid: False)
     monkeypatch.setattr(
         mgd,
         "grab_window_bgr",
@@ -433,6 +435,8 @@ def test_meeting_dialog_auto_selects_window_and_stops_on_capture_failures(
     ]
     monkeypatch.setattr(mgd, "list_visible_windows", lambda: fake_windows)
     monkeypatch.setattr(mgd, "window_exists", lambda wid: wid == 101)
+    monkeypatch.setattr(mgd, "window_caption", lambda wid: fake_windows[0].title)
+    monkeypatch.setattr(mgd, "window_minimized", lambda wid: False)
     monkeypatch.setattr(mgd, "grab_window_bgr", lambda _wid: None)
     monkeypatch.setattr(mgd, "FrameAnalyzer", _StubAnalyzer)
     monkeypatch.setattr(mgd, "data_root", lambda: tmp_path)

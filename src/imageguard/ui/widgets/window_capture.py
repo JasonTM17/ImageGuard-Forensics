@@ -72,6 +72,29 @@ def is_meeting_window_title(title: str) -> bool:
     return any(pattern in lowered for pattern in _MEETING_TITLE_PATTERNS)
 
 
+def is_browser_meeting(title: str) -> bool:
+    return is_meeting_window_title(title) and any(
+        hint in title.casefold() for hint in _BROWSER_HINTS
+    )
+
+
+def window_minimized(window_id: int) -> bool:
+    return _IS_WINDOWS and bool(_user32.IsIconic(wintypes.HWND(window_id)))
+
+
+def window_caption(window_id: int) -> str:
+    """Read just the selected window, without enumerating unrelated tabs."""
+    if not _IS_WINDOWS:
+        return ""
+    hwnd = wintypes.HWND(window_id)
+    length = _user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    _user32.GetWindowTextW(hwnd, buffer, length + 1)
+    return buffer.value.strip()
+
+
 def _meeting_priority(title: str) -> int:
     """0 = cửa sổ họp chắc chắn (Meet trên trình duyệt, Zoom, Teams); 1 = chỉ gợi ý yếu."""
     lowered = title.casefold()
@@ -123,12 +146,7 @@ def _list_windows_win32() -> list[WindowInfo]:  # pragma: no cover - cần Windo
             or _is_window_cloaked(hwnd)
         ):
             return True
-        length = _user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buffer = ctypes.create_unicode_buffer(length + 1)
-        _user32.GetWindowTextW(hwnd, buffer, length + 1)
-        title = buffer.value.strip()
+        title = window_caption(hwnd)
         if not title:
             return True
         rect = wintypes.RECT()

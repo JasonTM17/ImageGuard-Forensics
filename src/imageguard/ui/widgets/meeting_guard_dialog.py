@@ -31,14 +31,15 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -55,6 +56,7 @@ from imageguard.ui.a11y import apply_a11y
 from imageguard.ui.error_redaction import sanitize_exception_text
 from imageguard.ui.results_folder import open_results_directory
 from imageguard.ui.widgets.camera_utils import friendly_camera_names
+from imageguard.ui.widgets.fitted_image import FittedImage
 from imageguard.ui.widgets.image_canvas import ndarray_to_qpixmap
 from imageguard.ui.widgets.video_deepfake_dialog import (
     _draw_frame_overlay,
@@ -63,10 +65,13 @@ from imageguard.ui.widgets.video_deepfake_dialog import (
 from imageguard.ui.widgets.window_capture import (
     WindowInfo,
     grab_window_bgr,
+    is_browser_meeting,
     list_visible_windows,
     qimage_to_bgr,
     sort_windows_for_meeting,
+    window_caption,
     window_exists,
+    window_minimized,
 )
 
 _MEETING_METHOD_KEYS: tuple[tuple[str, str], ...] = (
@@ -178,9 +183,16 @@ class MeetingGuardDialog(QDialog):
     def __init__(self, cfg: ThresholdSet, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.MEETING_GUARD_TITLE)
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setSizeGripEnabled(True)
         self.setMinimumSize(960, 660)
-        self.resize(1060, 720)
+        self.resize(1280, 820)
+        self._window_wait = ""
         self._cfg = cfg
         self._closed = False
         self._running = False
@@ -237,12 +249,12 @@ class MeetingGuardDialog(QDialog):
         self._set_banner(strings.MEETING_GUARD_IDLE, "idle")
         root.addWidget(self.banner)
 
-        body = QHBoxLayout()
-        root.addLayout(body, 1)
+        body_widget = QWidget()
+        body = QHBoxLayout(body_widget)
+        body.setContentsMargins(0, 0, 0, 0)
 
         left = QVBoxLayout()
-        self.lbl_preview = QLabel()
-        self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_preview = FittedImage()
         self.lbl_preview.setMinimumSize(_PREVIEW_MIN_W, 320)
         self.lbl_preview.setWordWrap(True)
         self.lbl_preview.setStyleSheet(
@@ -270,6 +282,7 @@ class MeetingGuardDialog(QDialog):
         self.lbl_target = QLabel(strings.MEETING_GUARD_SCREEN)
         target_row.addWidget(self.lbl_target)
         self.cmb_target = QComboBox()
+        self.cmb_target.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         target_row.addWidget(self.cmb_target, 1)
         self.btn_refresh_windows = QPushButton(strings.MEETING_GUARD_WINDOW_REFRESH)
         self.btn_refresh_windows.setToolTip(strings.MEETING_GUARD_WINDOW_HINT)
@@ -333,20 +346,12 @@ class MeetingGuardDialog(QDialog):
         )
         self.btn_open_folder.clicked.connect(self._open_session_folder)
         right.addWidget(self.btn_open_folder)
-
-        note = QLabel(strings.MEETING_GUARD_LIMITS)
-        note.setWordWrap(True)
-        note.setStyleSheet("color: #6b7280; font-size: 12px;")
-        right.addWidget(note)
         right.addStretch(1)
         right_host = QWidget()
         right_host.setLayout(right)
         right_host.setMaximumWidth(430)
         body.addWidget(right_host, 2)
 
-        divider = QFrame(self)
-        divider.setFrameShape(QFrame.Shape.HLine)
-        root.addWidget(divider)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
             [
@@ -371,7 +376,14 @@ class MeetingGuardDialog(QDialog):
         for col in (3, 4):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
         apply_a11y(self.table, strings.A11Y_MEETING_GUARD_TABLE)
-        root.addWidget(self.table, 2)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(body_widget)
+        splitter.addWidget(self.table)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([520, 220])
+        root.addWidget(splitter, 1)
 
     def _set_banner(self, text: str, kind: str) -> None:
         palette = {
@@ -547,6 +559,14 @@ class MeetingGuardDialog(QDialog):
             with contextlib.suppress(Exception):
                 cap.release()
 
+    def _window_wait_reason(self, wid: int) -> str:
+        if window_minimized(wid):
+            return strings.MEETING_GUARD_WAIT_MINIMIZED
+        title = self._started_window_title
+        if is_browser_meeting(title) and window_exists(wid) and window_caption(wid) != title:
+            return strings.MEETING_GUARD_WAIT_TAB
+        return ""
+
     def _grab_source_frame(self) -> np.ndarray | None:
         source = self._source()
         if source == "camera":
@@ -563,12 +583,29 @@ class MeetingGuardDialog(QDialog):
                 return None
             return frame
         if source == "window":
-            return grab_window_bgr(self._current_window_id())
+            # Chrome reuses the HWND across tabs. Discard a frame if the
+            # selected meeting changed while PrintWindow was running.
+            wid = self._current_window_id()
+            reason = self._window_wait_reason(wid)
+            frame = None
+            if not reason:
+                frame = grab_window_bgr(wid)
+                reason = self._window_wait_reason(wid)
+            if reason != self._window_wait:
+                self._window_wait = reason
+                if reason:
+                    self.lbl_preview.clear()
+                    self._set_banner(reason, "inconclusive")
+                    self.lbl_status.setText(strings.MEETING_GUARD_WINDOW_HINT)
+                else:
+                    self._set_banner("Đã trở lại cửa sổ cuộc họp.", "running")
+                    self.lbl_status.clear()
+            return None if reason else frame
         return grab_screen_bgr(self._current_screen())
 
     def _mask_own_window(self, frame: np.ndarray) -> np.ndarray:
         """Che vùng cửa sổ ứng dụng trên ảnh chụp màn hình (tránh tự chụp lại)."""
-        if self._source() != "screen" or not self.isVisible():
+        if self._source() != "screen" or not self.isVisible() or self.isMinimized():
             return frame
         screen = self._current_screen()
         if screen is None:
@@ -585,22 +622,10 @@ class MeetingGuardDialog(QDialog):
         return frame
 
     def _show_frame(self, bgr: np.ndarray) -> None:
-        pixmap = ndarray_to_qpixmap(bgr)
-        if pixmap.isNull():
-            return
-        width = max(320, self.lbl_preview.width() - 4)
-        height = max(200, self.lbl_preview.height() - 4)
-        self.lbl_preview.setPixmap(
-            pixmap.scaled(
-                width,
-                height,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        )
+        self.lbl_preview.set_source(ndarray_to_qpixmap(bgr))
 
     def _refresh_preview(self) -> None:
-        if self._closed or not self._running or self._scanning:
+        if self._closed or not self._running or self._scanning or self.isMinimized():
             return
         if time.monotonic() < self._last_overlay_until:
             return
@@ -625,6 +650,9 @@ class MeetingGuardDialog(QDialog):
             return
 
         self._running = True
+        self._window_wait = ""
+        self._last_overlay_until = 0.0
+        self.lbl_preview.clear()
         self._scanning = False
         self._scan_index = 0
         self._alert_count = 0
@@ -674,8 +702,9 @@ class MeetingGuardDialog(QDialog):
             self._worker.cancel()
         self._release_camera()
         self._finalize_session()
-        if not self._records:
+        if not self._records or self._window_wait:
             self._set_banner(strings.MEETING_GUARD_IDLE, "idle")
+        self._window_wait = ""
         self.setWindowTitle(self._base_title)
         self.lbl_status.setText(
             strings.MEETING_GUARD_DONE_FMT.format(
@@ -709,6 +738,9 @@ class MeetingGuardDialog(QDialog):
             return
         frame = self._grab_source_frame()
         if frame is None:
+            if self._window_wait:
+                self._next_scan_timer.start(1500)
+                return
             self._failed_scans += 1
             self._set_banner(strings.MEETING_GUARD_ERR_CAPTURE, "error")
             self.lbl_status.setText(strings.MEETING_GUARD_ERR_CAPTURE)

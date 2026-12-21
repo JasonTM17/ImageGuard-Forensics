@@ -492,7 +492,7 @@ def render_multicam_verification_plate(
     l_vis = _fit_multicam_panel(left_bgr, left_info.get("bbox"), col_l, th)
     r_vis = _fit_multicam_panel(right_bgr, right_info.get("bbox"), col_r, th)
 
-    pad, gap, head_h, foot_h = 20, 18, 68, 152
+    pad, gap, head_h, foot_h = 20, 18, 68, 120
     col_l_w = max(440, l_vis.shape[1])
     col_r_w = max(440, r_vis.shape[1])
     w_tot = pad * 2 + col_l_w + gap + col_r_w
@@ -568,14 +568,6 @@ def render_multicam_verification_plate(
             full_w,
         )
         draw.text((pad, y_foot + 92), pose_txt, fill=(51, 65, 85), font=font_small)
-    disclaimer = _truncate_text_width(
-        draw,
-        "Lưu ý khoa học: Đối chiếu đa cảm biến phục vụ sàng lọc dấu hiệu kỹ thuật "
-        "— không thay thế giám định chuyên gia.",
-        font_small,
-        full_w,
-    )
-    draw.text((pad, y_foot + 118), disclaimer, fill=(100, 116, 139), font=font_small)
     return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
 
 
