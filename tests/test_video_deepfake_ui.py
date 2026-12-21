@@ -367,3 +367,25 @@ def test_video_dialog_closed_guards_and_shutdown(qapp) -> None:
         )
     )
     assert dlg._report is None
+
+
+def test_default_video_start_dir_prefers_sample_folders(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from imageguard.ui.widgets.video_deepfake_dialog import _default_video_start_dir
+
+    monkeypatch.chdir(tmp_path)
+    live_dir = tmp_path / "data" / "live_benchmark_inputs"
+    live_dir.mkdir(parents=True)
+    (live_dir / "sample.mp4").write_bytes(b"mp4")
+    assert Path(_default_video_start_dir()) == Path("data/live_benchmark_inputs")
+
+    sdfvd_dir = tmp_path / "data" / "external" / "deepfake_videos"
+    sdfvd_dir.mkdir(parents=True)
+    (sdfvd_dir / "sdfvd_real_v13.mp4").write_bytes(b"mp4")
+    assert Path(_default_video_start_dir()) == Path("data/external/deepfake_videos")
+
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    current = custom_dir / "clip.mp4"
+    assert Path(_default_video_start_dir(current)) == custom_dir

@@ -53,6 +53,41 @@ from imageguard.ui.error_redaction import sanitize_exception_text
 from imageguard.ui.results_folder import open_results_directory
 from imageguard.ui.widgets.image_canvas import ndarray_to_qpixmap
 
+_VIDEO_SUFFIXES = frozenset({".mp4", ".avi", ".mkv", ".mov", ".webm", ".wmv", ".mjpg"})
+
+
+def _dir_has_suffix(directory: Path, suffixes: frozenset[str]) -> bool:
+    if not directory.is_dir():
+        return False
+    try:
+        return any(
+            entry.is_file() and entry.suffix.lower() in suffixes
+            for entry in directory.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _default_video_start_dir(current_video: Path | None = None) -> str:
+    """Chọn thư mục mặc định chứa video mẫu khi mở hộp thoại chọn video."""
+    if current_video is not None and current_video.parent.is_dir():
+        return str(current_video.parent)
+    from imageguard.core.paths import data_root
+
+    root = data_root()
+    candidates = (
+        root / "external" / "deepfake_videos",
+        root / "video_demo",
+        root / "live_benchmark_inputs",
+        Path("demo_backup"),
+    )
+    for candidate in candidates:
+        if _dir_has_suffix(candidate, _VIDEO_SUFFIXES):
+            return str(candidate)
+    videos_home = Path.home() / "Videos"
+    return str(videos_home) if videos_home.is_dir() else ""
+
+
 _VIDEO_METHOD_KEYS: tuple[tuple[str, str], ...] = (
     ("deepfake_physics", strings.METHOD_LABEL["deepfake_physics"]),
     ("deepfake", strings.METHOD_LABEL["deepfake"]),
@@ -664,7 +699,7 @@ class VideoDeepfakeDialog(QDialog):
     # ------------------------------------------------------------- actions
 
     def _pick_video(self) -> None:
-        start = str(Path.home() / "Videos") if (Path.home() / "Videos").is_dir() else ""
+        start = _default_video_start_dir(self._video_path)
         path, _sel = QFileDialog.getOpenFileNames(
             self,
             strings.VIDEO_BTN_OPEN,

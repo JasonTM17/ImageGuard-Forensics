@@ -62,6 +62,33 @@ from imageguard.ui.widgets.sample_dialog import SampleGeneratorDialog
 from imageguard.ui.widgets.verdict_panel import MethodCard, VerdictBanner
 from imageguard.ui.workers import AnalysisWorker, make_pool
 
+_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"})
+
+
+def _default_image_start_dir(current_path: Path | None = None) -> str:
+    """Chọn thư mục mặc định chứa ảnh mẫu khi mở hộp thoại mở ảnh."""
+    if current_path is not None and current_path.parent.is_dir():
+        return str(current_path.parent)
+    from imageguard.core.paths import data_root
+
+    root = data_root()
+    candidates = (
+        root / "synth_eval",
+        root / "modelforge_audit_holdout_fixed",
+        root / "demo_output" / "sources",
+        root / "demo_samples",
+    )
+    for candidate in candidates:
+        try:
+            if candidate.is_dir() and any(
+                entry.is_file() and entry.suffix.lower() in _IMAGE_SUFFIXES
+                for entry in candidate.iterdir()
+            ):
+                return str(candidate)
+        except OSError:
+            continue
+    return ""
+
 
 class _ProbeSignals(QObject):
     finished = Signal(int, object)  # (gen, error_or_none)
@@ -531,7 +558,7 @@ class AnalyzeScreen(QWidget):
         f, _ = QFileDialog.getOpenFileName(
             self,
             strings.BTN_OPEN,
-            "",
+            _default_image_start_dir(self._path),
             "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)",
         )
         if f:

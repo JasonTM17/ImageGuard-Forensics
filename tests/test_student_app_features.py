@@ -296,3 +296,27 @@ def test_method_card_shows_duration_and_evidence(qtbot) -> None:
     assert "42 ms" in blob
     assert "roi_source=skin_haar_dip" in blob
     assert "lbp_chi2=0.0123" in blob
+
+
+def test_default_image_start_dir_prefers_sample_folders(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from imageguard.ui.screens.analyze import _default_image_start_dir
+
+    monkeypatch.chdir(tmp_path)
+    assert _default_image_start_dir() == ""
+
+    sources_dir = tmp_path / "data" / "demo_output" / "sources"
+    sources_dir.mkdir(parents=True)
+    (sources_dir / "portrait.png").write_bytes(b"png")
+    assert Path(_default_image_start_dir()) == Path("data/demo_output/sources")
+
+    synth_dir = tmp_path / "data" / "synth_eval"
+    synth_dir.mkdir(parents=True)
+    (synth_dir / "sample_O.png").write_bytes(b"png")
+    assert Path(_default_image_start_dir()) == Path("data/synth_eval")
+
+    custom_dir = tmp_path / "custom_imgs"
+    custom_dir.mkdir()
+    current = custom_dir / "test.jpg"
+    assert Path(_default_image_start_dir(current)) == custom_dir
