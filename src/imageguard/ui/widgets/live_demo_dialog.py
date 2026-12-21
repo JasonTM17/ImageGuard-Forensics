@@ -981,6 +981,10 @@ class LiveDemoStudioDialog(QDialog):
         self._live_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._live_timer.setInterval(16)
         self._live_timer.timeout.connect(self._on_live_tick)
+        self._first_frame_timer = QTimer(self)
+        self._first_frame_timer.setSingleShot(True)
+        self._first_frame_timer.setInterval(10000)
+        self._first_frame_timer.timeout.connect(self._on_first_frame_timeout)
         self._sync_timer = QTimer(self)
         self._sync_timer.setSingleShot(True)
         self._sync_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -1091,7 +1095,6 @@ class LiveDemoStudioDialog(QDialog):
         self._mesh_prewarmed_video: Any = None
         self._mesh_prewarm_failed = False
         self._mesh_prewarm_thread: threading.Thread | None = None
-        self._kick_mesh_prewarm()
         self._cam_frame_seq = 0
         self._live_processed_seq = 0
         self._live_last_submit_at = 0.0
@@ -2150,6 +2153,8 @@ class LiveDemoStudioDialog(QDialog):
 
     def _on_live_swap_toggled(self, checked: bool) -> None:
         self._reset_live_swap()
+        if checked:
+            self._kick_mesh_prewarm()
         self._sync_idle_model()
         if not checked and self.chk_virtual_cam.isChecked():
             self._close_virtual_camera()
@@ -2826,12 +2831,13 @@ class LiveDemoStudioDialog(QDialog):
         self._idle_model_timer.stop()
         self._live_opening = True
         self._trt_progress_timer.stop()
-        self._kick_mesh_prewarm()
         # The detector can consume the first frame before Qt's first preview tick.
         self._live_mesh_requested = (
             self.chk_live_swap.isChecked() and self._live_realtime_fast()
             and self._requested_engine() == "neural"
         )
+        if self._live_mesh_requested:
+            self._kick_mesh_prewarm()
         self._live_open_gen += 1
         gen = self._live_open_gen
         self._live_running.set()
@@ -2867,7 +2873,9 @@ class LiveDemoStudioDialog(QDialog):
         self._live_swap_ready = False
         self._last_vcam_frame = None
         self.btn_live.setText(strings.LIVE_DEMO_STOP)
+        self.lbl_live.setText("Đang chờ hình từ camera…")
         self.lbl_telemetry.setText(f"Đang mở camera [{idx}]…")
+        self._first_frame_timer.start()
 
         def _cam_worker() -> None:
             cap = None
@@ -3001,10 +3009,22 @@ class LiveDemoStudioDialog(QDialog):
                 ):
                     self._live_model_process.prefetch_weights()
 
+    @Slot()
+    def _on_first_frame_timeout(self) -> None:
+        if self._closed or not self._live_running.is_set() or self._cam_frame_seq:
+            return
+        idx = self._current_camera_index()
+        self.stop_live_preview()
+        self._show_error(
+            f"Camera [{idx}] chưa trả hình sau 10 giây. Kiểm tra quyền camera, "
+            "đóng ứng dụng đang dùng webcam rồi thử lại khi thiết bị đã được nhả."
+        )
+
     @Slot(int, int, int)
     def _on_live_cam_black(self, gen: int, width: int, height: int) -> None:
         if self._closed or gen != self._live_open_gen or not self._live_running.is_set():
             return
+        self._first_frame_timer.stop()
         # Discard pre-loss work, including queued render/preview completions.
         # Keep the device open for automatic recovery and retain provider errors.
         self._clear_live_swap(preserve_failure=True)
@@ -3023,6 +3043,8 @@ class LiveDemoStudioDialog(QDialog):
 
     @Slot(int)
     def _on_live_cam_frame_ready(self, gen: int) -> None:
+        if gen == self._live_open_gen and self._first_frame_timer.isActive():
+            self._first_frame_timer.stop()
         if (
             self._closed
             or gen != self._live_open_gen
@@ -3072,6 +3094,7 @@ class LiveDemoStudioDialog(QDialog):
         self._resume_camera_switch()
 
     def stop_live_preview(self) -> None:
+        self._first_frame_timer.stop()
         if self._pending_camera_index is not None:
             self.lbl_telemetry.setText(strings.CAMERA_LIVE_IDLE)
         self._pending_camera_index = None
@@ -3134,7 +3157,8 @@ class LiveDemoStudioDialog(QDialog):
         self.btn_live.setText(strings.LIVE_DEMO_START)
         self.btn_live.setEnabled(not releasing and self._worker is None)
         self._close_virtual_camera()
-        self._kick_mesh_prewarm()
+        if not self._closed and self.chk_live_swap.isChecked():
+            self._kick_mesh_prewarm()
 
     def _live_hand_pause_active_locked(self) -> bool:
         """Keep the last clean texture briefly while a hand covers the face."""
@@ -4432,7 +4456,9 @@ class LiveDemoStudioDialog(QDialog):
         # when the machine is already saturated.
         parallel_mesh = os.getenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "0").strip().lower()
 
-        if metric_pose_enabled():
+        # Loading the optional 3D sessions (notably TensorRT engine builds)
+        # can hold the GIL for seconds. Plain camera + YuNet never uses them.
+        if self._live_mesh_requested and metric_pose_enabled():
             onnx_pose_tracker.ensure()
 
         def current_camera() -> bool:
@@ -4600,7 +4626,8 @@ class LiveDemoStudioDialog(QDialog):
                 if not current_camera():
                     break
                 pose_generation = self._live_swap_gen
-                use_metric_pose = metric_pose_enabled()
+                mesh_requested = self._live_mesh_requested
+                use_metric_pose = mesh_requested and metric_pose_enabled()
                 if use_metric_pose:
                     onnx_pose_tracker.ensure()
                 if yunet_graph is not None and (
@@ -4611,7 +4638,6 @@ class LiveDemoStudioDialog(QDialog):
                 onnx_obs = None
                 onnx_pose_ms = 0.0
                 mesh_job = None
-                mesh_requested = self._live_mesh_requested
                 mesh_status = "failed" if mesh_failed else "off"
                 if mesh_requested and not mesh_failed:
                     if tracker is None:
