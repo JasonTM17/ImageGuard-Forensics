@@ -316,6 +316,9 @@ def _outcome_from_result(spec: str, res: AlgorithmResult) -> MethodOutcome:
                 "sensor_intact",
                 "per_face_scores",
                 "suspicious_face_count",
+                "faces_evaluated",
+                "faces_suspicious",
+                "face_detected",
             )
             if k in res.evidence
         },

@@ -51,6 +51,14 @@ ProgressCB = Any  # Callable[[float, str], None] | None
 def probe_video_metadata(video_path: str | Path) -> dict[str, Any]:
     """Đọc nhanh siêu dữ liệu video (số khung, FPS, độ phân giải, thời lượng)."""
     cap = cv2.VideoCapture(str(video_path))
+    try:
+        return capture_metadata(cap)
+    finally:
+        cap.release()
+
+
+def capture_metadata(cap: cv2.VideoCapture) -> dict[str, Any]:
+    """Read an existing decoder without advancing it or taking ownership."""
     if not cap.isOpened():
         return {
             "opened": False,
@@ -60,22 +68,19 @@ def probe_video_metadata(video_path: str | Path) -> dict[str, Any]:
             "height": 0,
             "duration_s": 0.0,
         }
-    try:
-        frame_count = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        width = max(0, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0))
-        height = max(0, int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0))
-        duration_s = frame_count / fps if (frame_count > 0 and fps > 0) else 0.0
-        return {
-            "opened": True,
-            "frame_count": frame_count,
-            "fps": round(fps, 2),
-            "width": width,
-            "height": height,
-            "duration_s": round(duration_s, 2),
-        }
-    finally:
-        cap.release()
+    frame_count = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    width = max(0, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0))
+    height = max(0, int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0))
+    duration_s = frame_count / fps if (frame_count > 0 and fps > 0) else 0.0
+    return {
+        "opened": True,
+        "frame_count": frame_count,
+        "fps": round(fps, 2),
+        "width": width,
+        "height": height,
+        "duration_s": round(duration_s, 2),
+    }
 
 
 def estimate_video_control_seconds(
@@ -652,10 +657,12 @@ def _scan_control_leg(
     methods: list[str],
     max_frames: int,
     cancel: threading.Event | None,
+    progress_cb: ProgressCB = None,
 ) -> tuple[VideoScanReport, ControlLeg]:
     """Quét một nhánh video (gốc hoặc deepfake) và chuyển đổi thành ``ControlLeg``."""
     report = scanner.scan(
-        target_path, methods=methods, max_frames=max_frames, cancel=cancel
+        target_path, methods=methods, max_frames=max_frames, cancel=cancel,
+        progress_cb=progress_cb,
     )
     if isinstance(report, ErrorResult):
         # union-result handling (scan trả ErrorResult | Report), không phải
@@ -811,6 +818,7 @@ def run_video_deepfake_control(
     max_synth_frames: int | None = None,
     progress_cb: ProgressCB = None,
     cancel: threading.Event | None = None,
+    isolated: bool = False,
 ) -> dict[str, Any]:
     """Chạy trọn vòng đối chứng và xuất evidence pack (JSON + MD + plate)."""
     video = Path(video_path)
@@ -818,6 +826,17 @@ def run_video_deepfake_control(
         raise ValueError(f"engine không hỗ trợ: {engine!r} (poisson|neural)")
     if not video.is_file():
         raise ValueError(f"Không phải file tồn tại: {video.name}")
+    if isolated:
+        from imageguard.evaluation.video_control_process import run_isolated
+
+        return run_isolated(
+            video, Path(out_dir), progress_cb, cancel, source_bgr=source_bgr,
+            methods=methods, max_frames=max_frames, cfg=cfg, blend_mode=blend_mode,
+            smooth_skin=smooth_skin, enhance_realism=enhance_realism, engine=engine,
+            swap_goal=swap_goal, boost=boost, enhance=enhance,
+            neutralize_donor=neutralize_donor, sync_expression=sync_expression,
+            lossless=lossless, max_synth_frames=max_synth_frames,
+        )
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     eff_cfg = cfg or load_thresholds()
@@ -847,7 +866,8 @@ def run_video_deepfake_control(
 
     _p(0.02, "quét video gốc")
     clean_scan, clean_leg = _scan_control_leg(
-        scanner, "goc", video, chosen_methods, max_frames, cancel
+        scanner, "goc", video, chosen_methods, max_frames, cancel,
+        progress_cb=lambda f, s: _p(0.02 + 0.32 * f, f"Quét video gốc · {s}"),
     )
     _abort_if_cancelled(
         cancel, bool(getattr(clean_scan, "cancelled", False)), "quét gốc"
@@ -890,7 +910,8 @@ def run_video_deepfake_control(
 
     _p(0.7, "quét video deepfake")
     fake_scan, fake_leg = _scan_control_leg(
-        scanner, "deepfake", fake_path, chosen_methods, max_frames, cancel
+        scanner, "deepfake", fake_path, chosen_methods, max_frames, cancel,
+        progress_cb=lambda f, s: _p(0.70 + 0.28 * f, f"Quét video deepfake · {s}"),
     )
     _abort_if_cancelled(
         cancel, bool(getattr(fake_scan, "cancelled", False)), "quét deepfake", fake_path
@@ -928,6 +949,7 @@ def run_video_deepfake_control(
         "synthetic_disclosure": disclosure_metadata(),
         "disclaimer": CONTROL_DISCLAIMER,
     }
+    _p(0.99, "Đang lưu kết quả đối chứng")
     _write_video_control_artifacts(
         out,
         video,

@@ -120,6 +120,27 @@ def test_run_control_produces_evidence_pack(
     assert reloaded["evidence_files"]["plate"] == "short_face_control_plate.png"
 
 
+def test_cancel_isolated_control_during_loading_preserves_previous_run(tmp_path):
+    import threading
+
+    from imageguard.evaluation.video_deepfake_demo import run_video_deepfake_control
+
+    source = tmp_path / "input.mp4"
+    previous = tmp_path / "input_deepfake.mp4"
+    for path in (source, previous):
+        with path.open("xb") as dest:
+            dest.write(b"synthetic")
+    cancel = threading.Event()
+    with pytest.raises(InterruptedError):
+        run_video_deepfake_control(
+            source, tmp_path, source_bgr=np.zeros((64, 64, 3), np.uint8),
+            isolated=True, methods=["deepfake"], cancel=cancel,
+            progress_cb=lambda *_: cancel.set(),
+        )
+    assert previous.read_bytes() == b"synthetic"
+    assert set(tmp_path.iterdir()) == {source, previous}
+
+
 def test_run_control_rejects_missing_video(tmp_path: Path) -> None:
     from imageguard.evaluation.video_deepfake_demo import run_video_deepfake_control
 
@@ -167,7 +188,9 @@ def test_run_video_deepfake_control_includes_effort_and_forwards_expr_flags(
     out_dir = tmp_path / "out"
     captured: dict[str, object] = {}
 
-    def _fake_scan(_self, _path, *, methods, max_frames, cancel=None):
+    def _fake_scan(_self, _path, *, methods, max_frames, cancel=None, progress_cb=None):
+        if progress_cb is not None:
+            progress_cb(0.5, "khung 1/2")
         captured.setdefault("scan_methods", []).append(list(methods))
         return VideoScanReport(
             report_id="r1",
@@ -224,13 +247,18 @@ def test_run_video_deepfake_control_includes_effort_and_forwards_expr_flags(
     monkeypatch.setattr(vd.VideoDeepfakeScanner, "scan", _fake_scan)
     monkeypatch.setattr(vd, "synthesize_face_swap_video", _fake_synth)
 
+    progress = []
     payload = vd.run_video_deepfake_control(
         vid,
         out_dir,
         source_bgr=np.zeros((64, 64, 3), dtype=np.uint8),
+        progress_cb=lambda frac, stage: progress.append((frac, stage)),
         neutralize_donor=True,
         sync_expression=True,
     )
+    assert any(0.02 < f < 0.35 and "gốc" in s and "1/2" in s for f, s in progress)
+    assert any(0.70 < f < 1.00 and "deepfake" in s and "1/2" in s for f, s in progress)
+    assert [p[0] for p in progress] == sorted(p[0] for p in progress)
     assert "deepfake_effort" in captured["scan_methods"][0]
     assert "deepfake_effort" in payload["methods"]
     assert captured["neutralize_donor"] is True
