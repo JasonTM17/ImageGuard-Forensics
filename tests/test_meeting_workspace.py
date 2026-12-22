@@ -232,6 +232,56 @@ def test_plain_camera_never_initializes_3d(workspace, qtbot, monkeypatch):
         dlg.close()
 
 
+def test_provider_indicator_changes_before_the_first_callback(workspace, qtbot, monkeypatch):
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "tensorrt")
+    monkeypatch.setattr(live.LiveDemoStudioDialog, "_kick_mesh_prewarm", lambda _: None)
+    dlg = live.LiveDemoStudioDialog(workspace.analyze._svc)
+    qtbot.addWidget(dlg)
+    dlg.chk_live_swap.setChecked(True)
+    assert "Chờ TensorRT" in dlg.lbl_rt_ep.text()
+    dlg.chk_live_swap.setChecked(False)
+    assert "tắt ghép" in dlg.lbl_rt_ep.text()
+    dlg.close()
+
+
+def test_studio_close_does_not_join_a_stalled_driver(workspace, qtbot, monkeypatch):
+    import time
+    from threading import Event
+
+    entered, resume, released = Event(), Event(), Event()
+
+    class DelayedCamera:
+        def isOpened(self):
+            return True
+
+        def read(self):
+            raise AssertionError("closed window must not read the camera")
+
+        def release(self):
+            released.set()
+
+    def open_late(_index):
+        entered.set()
+        resume.wait(5)
+        return DelayedCamera()
+
+    monkeypatch.setattr(live, "_open_capture", open_late)
+    dlg = live.LiveDemoStudioDialog(workspace.analyze._svc)
+    qtbot.addWidget(dlg)
+    dlg.show()
+    dlg.start_live_preview()
+    try:
+        qtbot.waitUntil(entered.is_set)
+        start = time.monotonic()
+        dlg.close()
+        assert time.monotonic() - start < 0.75
+        assert not released.is_set()
+    finally:
+        resume.set()
+    qtbot.waitUntil(released.is_set)
+    assert dlg._cam_latest_frame is None
+
+
 def test_camera_timeout_discards_late_first_frame(workspace, qtbot, monkeypatch):
     from threading import Event
 

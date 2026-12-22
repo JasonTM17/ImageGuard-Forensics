@@ -165,6 +165,28 @@ def _prepare_dialog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     return mgd.MeetingGuardDialog(load_thresholds())
 
 
+def test_result_uses_full_preview_area_at_small_size(qtbot, monkeypatch, tmp_path):
+    dlg = _prepare_dialog(monkeypatch, tmp_path)
+    qtbot.addWidget(dlg)
+    dlg._auto_select_meeting_source = lambda: None
+    dlg.resize(1000, 660)
+    dlg.show()
+    dlg.chk_beep.setChecked(False)
+    dlg._start()
+    qtbot.waitUntil(lambda: dlg.btn_result.isEnabled())
+    # Finish the pending layout pass for the first scan status before comparing pages.
+    mgd.QApplication.processEvents()
+    assert dlg.findChild(mgd.QScrollArea).horizontalScrollBar().maximum() == 0
+    live_size = dlg.lbl_preview.size()
+    dlg.btn_result.click()
+    assert dlg.scan_image.isVisible() and dlg.scan_image.size() == live_size
+    assert dlg.scan_image.height() >= 320
+    assert dlg.btn_stop.isVisible() and dlg.btn_stop.isEnabled()
+    dlg.btn_result.click()
+    assert dlg.lbl_preview.isVisible()
+    dlg._stop()
+
+
 def test_meeting_dialog_screen_session_alerts_and_evidence(
     qapp, qtbot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -210,7 +232,7 @@ class _FakeCapture:
         return True
 
     def read(self):
-        return True, np.zeros((240, 320, 3), np.uint8)
+        return True, np.full((240, 320, 3), 90, np.uint8)
 
     def release(self) -> None:
         self.released = True
@@ -238,6 +260,7 @@ def test_meeting_dialog_camera_source_releases_device(
     finally:
         dlg._stop()
         dlg.close()
+    qtbot.waitUntil(lambda: cap.released)
     assert cap.released is True
 
 
@@ -275,17 +298,81 @@ class _ClosedCapture:
 
 
 def test_meeting_dialog_camera_open_failure(
-    qapp, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    qapp, qtbot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cap = _ClosedCapture()
     monkeypatch.setattr(mgd, "open_camera_capture", lambda _idx: cap)
     dlg = _prepare_dialog(monkeypatch, tmp_path)
     dlg.cmb_source.setCurrentIndex(dlg.cmb_source.findData("camera"))
     dlg._start()
+    qtbot.waitUntil(lambda: not dlg._running and cap.released)
     assert dlg._running is False
     assert "Không mở được camera" in dlg.banner.text()
     assert cap.released is True
     dlg.close()
+
+
+@pytest.mark.parametrize("stall", ["open", "read"])
+def test_meeting_slow_camera_drops_late_frame(qtbot, monkeypatch, tmp_path, stall):
+    import threading
+
+    entered, resume = threading.Event(), threading.Event()
+    owners = []
+
+    class Camera(_FakeCapture):
+        def read(self):
+            owners.append(threading.get_ident())
+            if stall == "read":
+                entered.set()
+                resume.wait(3)
+            return super().read()
+
+        def release(self):
+            owners.append(threading.get_ident())
+            super().release()
+
+    cap = Camera()
+
+    def slow_open(index):
+        owners.append(threading.get_ident())
+        if stall == "open":
+            entered.set()
+            resume.wait(3)
+        return cap
+
+    monkeypatch.setattr(mgd, "open_camera_capture", slow_open)
+    dlg = _prepare_dialog(monkeypatch, tmp_path)
+    qtbot.addWidget(dlg)
+    dlg.cmb_source.setCurrentIndex(dlg.cmb_source.findData("camera"))
+    dlg._start()
+    try:
+        qtbot.waitUntil(entered.is_set)
+        assert owners[0] != threading.get_ident()
+        dlg._stop()
+        assert not cap.released
+        dlg._start()
+        assert not dlg._running
+    finally:
+        resume.set()
+    qtbot.waitUntil(lambda: cap.released)
+    assert len(set(owners)) == 1
+    assert not dlg._records and dlg._camera is None
+
+
+def test_meeting_black_camera_expires_without_scanning(qtbot, monkeypatch, tmp_path):
+    cap = _FakeCapture()
+    monkeypatch.setattr(cap, "read", lambda: (True, np.zeros((48, 64, 3), np.uint8)))
+    monkeypatch.setattr(mgd, "open_camera_capture", lambda _: cap)
+    dlg = _prepare_dialog(monkeypatch, tmp_path)
+    qtbot.addWidget(dlg)
+    dlg.cmb_source.setCurrentIndex(dlg.cmb_source.findData("camera"))
+    dlg._start()
+    qtbot.wait(160)
+    assert dlg._running and not dlg._records
+    dlg._camera.last_signal -= 11
+    dlg._preview_tick()
+    assert not dlg._running and "10 giây" in dlg.banner.text()
+    qtbot.waitUntil(lambda: cap.released)
 
 
 def test_is_meeting_window_title_matches_meet_zoom_teams() -> None:

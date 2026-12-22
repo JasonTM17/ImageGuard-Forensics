@@ -283,6 +283,15 @@ class DeepfakeScreenCoC:
             "alignment": "coc_5point_similarity_scale_1_3",
             "fake_prob": fake_prob,
             "faces_evaluated": len(scored_faces),
+            "per_face_scores": [
+                {
+                    "face_index": int(i),
+                    "roi_rect": [int(v) for v in box],
+                    "fake_prob": float(prob),
+                    "verdict": decision.value,
+                }
+                for prob, i, box, _, decision in scored_faces
+            ],
             "faces_suspicious": n_suspicious_faces,
             "model_sha256_16": MODEL_SHA256[:16],
             "fake_thresh": fake_thresh,

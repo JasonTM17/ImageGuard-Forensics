@@ -893,6 +893,7 @@ class DeepfakePhysics:
                 )
             res = analyze_face_physics_native(doc.array, bbox, pts5, cfg)
             if res is not None:
+                res["face_index"] = idx
                 evaluated.append(res)
 
         if not evaluated:
@@ -938,6 +939,15 @@ class DeepfakePhysics:
             {
                 "face_detected": True,
                 "faces_evaluated": len(evaluated),
+                "per_face_scores": [
+                    {
+                        "face_index": int(face.get("face_index", i)),
+                        "roi_rect": [int(v) for v in face["face_bbox"]],
+                        "score": float(face["score"]),
+                        "verdict": face["verdict"].value,
+                    }
+                    for i, face in enumerate(evaluated)
+                ],
                 "roi_rect": [int(v) for v in best["face_bbox"]],
                 "bisenet_used": best["bisenet_used"],
                 "cfa_kv_in": best["cfa_kv_in"],

@@ -205,7 +205,7 @@ class _BITMAPINFO(ctypes.Structure):
 
 def _grab_window_win32(hwnd: int) -> np.ndarray | None:  # pragma: no cover - Windows thật
     """Chụp 1 lần bằng PrintWindow(PW_RENDERFULLCONTENT) → ndarray BGR."""
-    if _user32.IsIconic(hwnd):
+    if _user32.IsIconic(hwnd) or _user32.IsHungAppWindow(hwnd):
         return None
     rect = wintypes.RECT()
     if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
@@ -220,9 +220,17 @@ def _grab_window_win32(hwnd: int) -> np.ndarray | None:  # pragma: no cover - Wi
     hdc_mem = _gdi32.CreateCompatibleDC(hdc_window)
     hbmp = _gdi32.CreateCompatibleBitmap(hdc_window, width, height)
     try:
-        _gdi32.SelectObject(hdc_mem, hbmp)
-        if not _user32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT):
+        if not hdc_mem or not hbmp:
             return None
+        previous = _gdi32.SelectObject(hdc_mem, hbmp)
+        if not previous:
+            return None
+        try:
+            if not _user32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT):
+                return None
+        finally:
+            # GetDIBits and DeleteObject require a deselected bitmap.
+            _gdi32.SelectObject(hdc_mem, previous)
         bmi = _BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = width
@@ -243,7 +251,7 @@ def _grab_window_win32(hwnd: int) -> np.ndarray | None:  # pragma: no cover - Wi
         )
         if copied != height:
             return None
-        bgr = np.ascontiguousarray(buffer[:, :, :3])
+        bgr = cv2.cvtColor(buffer, cv2.COLOR_BGRA2BGR)
         if int(bgr.max()) == 0:
             return None
         return bgr
