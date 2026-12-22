@@ -818,6 +818,22 @@ def _gfpgan_restore(
         return swapped, False
 
 
+def _restore_live_detail(crop: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Recover mid-scale edge contrast without reusing an older pose or its rims."""
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    # Suppress fine noise and limit halos on strong edges. Add one signed
+    # correction to all channels to keep the local skin colour stable.
+    fine = cv2.GaussianBlur(gray, (5, 5), 0.85)
+    detail = cv2.subtract(fine, cv2.GaussianBlur(fine, (11, 11), 2.1))
+    weight = np.clip((np.abs(detail) - 1.0) * 0.25, 0.0, 1.0)
+    weight *= np.clip(mask, 0.0, 1.0)
+    detail *= weight * 0.65
+    np.clip(detail, -8.0, 8.0, out=detail)
+    if cv2.norm(detail, cv2.NORM_INF) < 0.5:
+        return crop, False
+    return cv2.add(crop, cv2.merge((detail, detail, detail)), dtype=cv2.CV_8U), True
+
+
 def _gfpgan_restore_crop(
     crop_bgr: np.ndarray, template_pts: np.ndarray, ref_aligned: np.ndarray
 ) -> tuple[np.ndarray, bool]:
@@ -836,7 +852,7 @@ def _gfpgan_restore_crop(
         out, ok = enhance_face(
             crop_bgr,
             np.asarray(template_pts, dtype=np.float32),
-            blend=0.62,
+            blend=0.35,
             target_ref_bgr=ref_aligned,
         )
         return np.ascontiguousarray(out), bool(ok)
@@ -964,6 +980,7 @@ class RealtimeFaceSwapper:
         async_mask: bool = False,
         restore: bool = False,
         restore_every: int = 1,
+        live_detail_restore: bool = False,
         max_reproj_px: float = ALIGN_MAX_REPROJ_PX,
         prefer_model_mask: bool = False,
         instrument: bool = False,
@@ -1041,7 +1058,7 @@ class RealtimeFaceSwapper:
         elif use_cached_emb:
             self._embedding = np.asarray(source_embedding, dtype=np.float32).reshape(1, 512).copy()
         elif (
-            model == "hyperswap" and prefer_model_mask and not restore
+            model == "hyperswap" and prefer_model_mask and (not restore or live_detail_restore)
             and os.environ.get("IMAGEGUARD_LIVE_EMBEDDING_ONLY", "1") == "1"
         ):
             # Fast live blending uses the camera's eyewear and the model mask.
@@ -1081,6 +1098,7 @@ class RealtimeFaceSwapper:
         self._lock = threading.Lock()
         self._async_mask = bool(async_mask) and not self._live_r18
         self._restore = bool(restore)
+        self._live_detail_restore = live_detail_restore
         self._restore_every = max(1, int(restore_every))
         self._max_reproj_px = float(max_reproj_px)
         self._prefer_model_mask = bool(prefer_model_mask)
@@ -1877,7 +1895,13 @@ class RealtimeFaceSwapper:
                     "ms": round(ms, 1),
                 }
             restored = False
-            if self._should_restore():
+            live_detail = crop_only and getattr(self, "_live_detail_restore", False) and self._restore
+            if live_detail:
+                restore_start = time.perf_counter()
+                face_bgr, restored = _restore_live_detail(face_bgr, maskf)
+                restore_ms = (time.perf_counter() - restore_start) * 1000
+                swapped = face_bgr
+            elif self._should_restore():
                 if crop_only:
                     # Live fast path: prefer the fast GPEN-BFR-256 enhancer on
                     # the clean aligned crop; fall back to GFPGAN 1.4 when GPEN
@@ -1959,6 +1983,8 @@ class RealtimeFaceSwapper:
                 "glasses_rim": has_rim,
                 "mask_cached": self._mask_cache is not None,
                 "restored": restored,
+                **({"restore_method": "local_detail", "restore_ms": round(restore_ms, 2)}
+                   if live_detail else {}),
                 **({"crop_only": True} if crop_only else {}),
                 **align_meta,
                 "lab_stats": [[round(float(v), 2) for v in row] for row in lab_stats],

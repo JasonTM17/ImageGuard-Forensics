@@ -3,6 +3,7 @@ cho valid case) + tmp_path cho edge cases."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import cv2
@@ -10,6 +11,31 @@ import numpy as np
 import pytest
 
 from imageguard.core.config import load_thresholds
+
+
+@pytest.fixture(autouse=True)
+def _isolate_qt_camera_preferences(monkeypatch, tmp_path: Path):
+    """Không đọc/ghi registry/QSettings thật hoặc rò rỉ biến môi trường giữa test."""
+    try:
+        from PySide6.QtCore import QSettings
+    except ImportError:
+        yield
+        return
+    from imageguard.ui.widgets import camera_utils
+
+    settings = QSettings(
+        str(tmp_path / "camera_preferences.ini"), QSettings.Format.IniFormat
+    )
+    monkeypatch.setattr(camera_utils, "_settings", lambda: settings)
+    for key in ("IMAGEGUARD_LIVE_3D_PIPELINE", "IMAGEGUARD_SWAP_PROVIDER"):
+        if key in os.environ:
+            monkeypatch.setenv(key, os.environ[key])
+        else:
+            monkeypatch.delenv(key, raising=False)
+    # Native MediaPipe construction is serialized and can outlive a test's
+    # dialog; keep unit tests off that background thread unless a test opts in.
+    monkeypatch.setenv("IMAGEGUARD_DISABLE_MESH_PREWARM", "1")
+    yield
 
 
 @pytest.fixture()

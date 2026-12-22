@@ -299,20 +299,23 @@ _SESSION_GLOBALS: tuple[tuple[str, str], ...] = (
 )
 
 
-def unload_swap_sessions(keep: set[str] | None = None) -> list[str]:
+def unload_swap_sessions(
+    keep: set[str] | None = None, *, only: set[str] | None = None
+) -> list[str]:
     """Giải phóng các ONNX session/cache swap toàn cục khỏi VRAM/RAM.
 
     Nếu truyền ``keep`` (tên khóa như ``{"hyperswap", "arcface", "bisenet"}``),
     các session nằm trong ``keep`` được giữ lại. Trả danh sách tên đã giải phóng.
     ``liveportrait_4d`` giữ cả bộ trung tính hóa và bộ phụ trợ ảnh nguồn.
     Các tracker và decoder do bên gọi tạo riêng vẫn thuộc về bên gọi.
+    Với `only`, chỉ giải phóng các mục chỉ định trong bộ nhớ đệm ONNX tại đây.
     """
     keep_set = {str(k) for k in keep} if keep is not None else set()
     released: list[str] = []
     mod_globals = globals()
     with _session_lock:
         for name, var_name in _SESSION_GLOBALS:
-            if name in keep_set:
+            if name in keep_set or (only is not None and name not in only):
                 continue
             if mod_globals.get(var_name) is not None:
                 mod_globals[var_name] = None
@@ -332,7 +335,7 @@ def unload_swap_sessions(keep: set[str] | None = None) -> list[str]:
     while runners:
         with contextlib.suppress(Exception):
             runners.pop().close()
-    for mod_name, attr in (
+    for mod_name, attr in () if only is not None else (
         ("imageguard.evaluation.expression_sync", "unload_sessions"),
         ("imageguard.evaluation.donor_bank", "unload_sessions"),
         ("imageguard.evaluation.face_3dmm", "unload_3d_sessions"),
@@ -870,6 +873,16 @@ def _session_providers(model_path: Path | None = None) -> list[Any]:
         _preload_cuda_runtime(ort)
         from imageguard.forensics.ml.ort_runtime import _tensorrt_provider_entry
 
+        # The live generator stays on TensorRT. Landmark refinement and
+        # identity extraction are one-off donor work, not per-frame kernels.
+        # Building separate TRT engines for them can stall the first swap.
+        if (
+            _IN_LIVE_WORKER.get()
+            and model_path in (FAN68_PATH, ARCFACE_PATH)
+            and "CUDAExecutionProvider" in avail
+        ):
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
         chain: list[Any] = [_tensorrt_provider_entry(model_path)]
         if "CUDAExecutionProvider" in avail:
             chain.append("CUDAExecutionProvider")
@@ -1284,6 +1297,8 @@ def refine_landmarks_68(
     bgr: np.ndarray,
     bbox: tuple[int, int, int, int],
     pts5: np.ndarray,
+    *,
+    session: Any = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Tinh chỉnh 5 mốc mắt/mũi/miệng + 68 điểm viền hàm qua 2DFAN-4 (ICCV 2017)."""
     pts5_arr = np.asarray(pts5, dtype=np.float32).reshape(-1, 2)
@@ -1308,7 +1323,7 @@ def refine_landmarks_68(
         inp = np.ascontiguousarray(
             (crop[:, :, ::-1].astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
         )
-        sess = _fan68_session()
+        sess = session if session is not None else _fan68_session()
         in_name = sess.get_inputs()[0].name
         lm = np.asarray(sess.run(None, {in_name: inp})[0])[0]
         if lm.shape[0] < 68 or not np.isfinite(lm[:, :2]).all():
@@ -2932,8 +2947,8 @@ def _run_inswapper(
     return face_rgb[:, :, ::-1].copy()
 
 
-def _embedding_from_aligned(aligned_112: np.ndarray) -> np.ndarray:
-    arc = _arcface_session()
+def _embedding_from_aligned(aligned_112: np.ndarray, *, session: Any = None) -> np.ndarray:
+    arc = session if session is not None else _arcface_session()
     blob = cv2.dnn.blobFromImage(
         aligned_112,
         1.0 / 127.5,
@@ -3561,6 +3576,7 @@ class NeuralFaceSwapper:
         sync_expression: bool = False,
         mar_gate: float = 0.08,
         face_detection: FaceDetection | None = None,
+        sharpen: bool = False,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Swap toàn bộ khuôn mặt vào khung đích với 68-pt TPS & đa băng tần.
 
@@ -3634,6 +3650,7 @@ class NeuralFaceSwapper:
             enhance_blend=enhance_blend,
             micrograin=micrograin,
             preserve_glasses=apply_rim,
+            sharpen_live=sharpen,
             blend_mode=blend_mode,
             source_crop=source.get("source_crop_256"),
             face_detail=face_detail,

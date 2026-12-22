@@ -24,7 +24,7 @@ import functools
 import math
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import cv2
@@ -66,6 +66,7 @@ from imageguard.evaluation.live_eyewear import (
     _apply_layers,
     current_light_rims,
     current_rims,
+    profile_lens_plane,
     recheck_lenses,
     recover_blurred_rims,
     recover_profile_rims,
@@ -1379,11 +1380,16 @@ def _restore_feature_detail(
         x1, y1 = min(face.shape[1], x + w + pad), min(face.shape[0], y + h + pad)
         if x1 <= x0 or y1 <= y0:
             continue
+        # Camera-only lenses have zero sharpening weight. Avoid three
+        # Gaussian passes over a completely hidden eye.
+        local_alpha = alpha[y0:y1, x0:x1]
+        if cv2.minMaxLoc(local_alpha)[1] <= 0.65:
+            continue
         roi = face[y0:y1, x0:x1]
         coverage = np.zeros(roi.shape[:2], np.float32)
         cv2.fillPoly(coverage, [poly], 1.0, offset=(-x0, -y0))
         coverage = cv2.GaussianBlur(coverage, (0, 0), sigma)
-        coverage *= np.clip((alpha[y0:y1, x0:x1] - 0.65) / 0.35, 0, 1)
+        coverage *= np.clip((local_alpha - 0.65) / 0.35, 0, 1)
         # Use only generated luminance, excluding camera texture, sensor
         # noise and high-contrast rims. Limit channel change near edges.
         luma = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -1953,6 +1959,7 @@ class FaceTrackerCompositor:
         model_eyes: bool | None = None,
         coherent_3d_mode: bool | None = None,
         full_face: bool = False,
+        fast_preview: bool = False,
     ) -> None:
         self._patched: _Patched | None = None
         if coherent_3d_mode is None:
@@ -1960,6 +1967,7 @@ class FaceTrackerCompositor:
                 os.environ.get("IMAGEGUARD_LIVE_3D_PIPELINE", "v1").strip().lower() == "v2"
             )
         self.coherent_3d_mode = bool(coherent_3d_mode)
+        self._fast_preview = fast_preview and self.coherent_3d_mode
         self._blend_workspace = None
         self.full_face = full_face or self.coherent_3d_mode
         self._pose_gate = pose_gate if pose_gate is not None else PoseDeltaGate.from_env()
@@ -2566,6 +2574,12 @@ class FaceTrackerCompositor:
             "mesh_current": bool(mesh_current),
         }
         lighting_step = self._sh_step
+        if self._fast_preview and self._blend_workspace is None:
+            # Direct alpha blending skips the pyramid stage that normally
+            # creates this per-stream workspace for motion and sharpening.
+            from imageguard.evaluation.face_renderer_3d import BlendWorkspace
+
+            self._blend_workspace = BlendWorkspace()
         out, state = self._composite(
             frame_bgr, landmarks,
             mesh_landmarks=mesh_landmarks, mesh_current=mesh_current,
@@ -3016,6 +3030,20 @@ class FaceTrackerCompositor:
             return frame_bgr, "held"
         out = frame_bgr.copy()
         tracked_lenses = None
+        # On a turn, camera rims around generated pupils can move in opposite
+        # directions. Keep both lenses from this capture only when detected.
+        # Use the same policy for the worker and its synchronous fallback.
+        lenses = self.eyewear
+        turn_lenses = (
+            self.full_face and self.coherent_3d_mode and lenses.rim_only
+            and lenses.keep_lenses and lenses.follow_bridge and lenses.protect_rims
+            and mesh_current and mesh_landmarks is not None and not extrapolated_jump
+            and profile_lens_plane(
+                mesh_landmarks, x0, y0, min_offset=6.0 if self.last_decision.get("turn_lenses") else 7.5,
+            ) is not None
+        )
+        if turn_lenses:
+            lenses = replace(lenses, rim_only=False)
         adjusted = None
         camera_roi = None
         if sample_visible_rgb:
@@ -3036,7 +3064,7 @@ class FaceTrackerCompositor:
                     cx, cy = x0 + left, y0 + top
                     camera_roi = _camera_region(frame_bgr, cx, cy, width, height, render_scale)
                     tracked_lenses = self._lens_worker.track(
-                        camera_roi, mesh_landmarks, cx, cy, self.eyewear,
+                        camera_roi, mesh_landmarks, cx, cy, lenses,
                     )
                 if motion_maps is None:
                     mx, my = _affine_crop_maps(mat, (width, height), (x0 + left, y0 + top))
@@ -3117,6 +3145,10 @@ class FaceTrackerCompositor:
                 )
             # A generated rim can move inside the camera lens on a turn.
             rims = ()
+            recent_lenses = (
+                self._lens_confirmed_at is not None
+                and 0 <= now - self._lens_confirmed_at <= self.eyewear.profile_window_s
+            )
             if (
                 self.fade_s == 0.0 and p.is_clean_crop
                 and self.eyewear.protect_rims
@@ -3131,7 +3163,7 @@ class FaceTrackerCompositor:
                     compact_lenses=self.eyewear.compact_lenses,
                     keep_temples=self.eyewear.keep_temples, pending=tracked_lenses,
                     turn_bridge=self.eyewear.turn_bridge,
-                    rim_only=self.eyewear.rim_only,
+                    rim_only=lenses.rim_only,
                 )
                 if (
                     not rims and self.coherent_3d_mode and p.rim is None
@@ -3142,7 +3174,11 @@ class FaceTrackerCompositor:
                         self._decision["light_rim"] = True
             if rims:
                 self._decision["camera_rim"] = True
-                self._decision["rim_only"] = self.eyewear.rim_only and not rims[0].obstructed
+                if turn_lenses and not self._decision.get("light_rim"):
+                    self._decision["turn_lenses"] = True
+                self._decision["rim_only"] = (
+                    self.eyewear.rim_only and not self._decision.get("turn_lenses") and not rims[0].obstructed
+                )
                 self._decision["camera_lenses"] = self.eyewear.keep_lenses
                 if model_alpha is not None and p.generated_mesh is not None and not rims[0].obstructed:
                     lens_mask = np.ones(eff_mask.shape, np.float32)
@@ -3165,7 +3201,7 @@ class FaceTrackerCompositor:
             elif (
                 mesh_current and mesh_landmarks is not None and not extrapolated_jump
                 and self.fade_s == 0.0 and p.is_clean_crop and self.eyewear.keep_lenses
-                and not self.eyewear.rim_only and self.eyewear.recover_motion and self._lens_confirmed_at is not None
+                and self.eyewear.recover_motion and self._lens_confirmed_at is not None
                 and 0 <= now - self._lens_confirmed_at <= self.eyewear.max_gap_s
                 and self.last_decision.get("camera_lenses") and self.last_decision.get("mesh_current")
                 and recover_blurred_rims(camera_roi, eff_mask, mesh_landmarks, x0, y0, self.eyewear)
@@ -3175,13 +3211,15 @@ class FaceTrackerCompositor:
             elif (
                 mesh_current and mesh_landmarks is not None and not extrapolated_jump
                 and self.fade_s == 0.0 and p.is_clean_crop and self.eyewear.keep_lenses
-                and not self.eyewear.rim_only
                 and self.eyewear.recover_profile and self.eyewear.keep_temples and self.eyewear.follow_bridge
-                and self._lens_confirmed_at is not None
-                and 0 <= now - self._lens_confirmed_at <= self.eyewear.profile_window_s
-                and recover_profile_rims(camera_roi, eff_mask, mesh_landmarks, x0, y0)
+                and (recent_lenses or turn_lenses)
+                and recover_profile_rims(
+                    camera_roi, eff_mask, mesh_landmarks, x0, y0,
+                    require_outer_wall=not recent_lenses,
+                )
             ):
-                # The far rim can disappear for the duration of a turn.
+                # Even in rim-only mode, keep the current camera lens while
+                # the far wall is missing rather than inventing a second rim.
                 # Only the normal two-lens detector renews the time limit.
                 self._decision.update(camera_rim=True, camera_lenses=True, profile_rims=True)
             else:
@@ -3244,7 +3282,7 @@ class FaceTrackerCompositor:
                 _restore_feature_detail(warped_roi, eff_mask, mesh_landmarks, x0, y0, eye, tracked=True)
                 self._decision["tracked_detail"] = True
             if (
-                self.coherent_3d_mode and self._live_relight and mesh_current
+                self.coherent_3d_mode and not self._fast_preview and self._live_relight and mesh_current
                 and not extrapolated_jump and mesh_landmarks is not None
                 and mesh_depth is not None and len(mesh_landmarks) >= 468
                 and len(mesh_depth) >= 468
@@ -3272,7 +3310,7 @@ class FaceTrackerCompositor:
                     upscale_factor,
                     enable_deconv=os.environ.get("IMAGEGUARD_LIVE_UPSCALE_SHARPEN", "1") == "1",
                     enable_grain=(
-                        self.coherent_3d_mode
+                        self.coherent_3d_mode and not self._fast_preview
                         and os.environ.get("IMAGEGUARD_LIVE_MICROGRAIN", "1") == "1"
                     ),
                     workspace=self._blend_workspace,
@@ -3281,7 +3319,10 @@ class FaceTrackerCompositor:
                     self._decision["upscale_sharpen"] = True
                 if did_gr:
                     self._decision["sensor_micrograin"] = True
-            if self.coherent_3d_mode:
+            # Studio fast preview already matched the live lighting above.
+            # Keep native sharpening and use the fitted alpha directly,
+            # avoiding the extra image pyramids on every camera frame.
+            if self.coherent_3d_mode and not self._fast_preview:
                 from imageguard.evaluation.face_renderer_3d import (
                     BlendWorkspace,
                     fast_two_band_blend_roi,

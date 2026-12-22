@@ -44,10 +44,19 @@ DETECT_MAX_SIDE = 1280
 _MIN_FACE_SIDE = 32  # px — dưới này crop quá nhỏ cho classifier 224×224
 
 
-def sha256_file(path: Path) -> str:
+class HashCancelled(Exception):
+    """Raised when a cancellable SHA-256 calculation is stopped by its caller."""
+
+
+def sha256_file(path: Path, *, cancel: threading.Event | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise HashCancelled
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -111,8 +120,13 @@ def cached_sha256_file(
     path: Path,
     *,
     hash_fn: Callable[[Path], str] = sha256_file,
+    cancel: threading.Event | None = None,
 ) -> str:
-    """SHA-256 của ``path`` có cache an toàn đa luồng theo ``(resolved, size, mtime_ns)``."""
+    """SHA-256 của ``path`` có cache an toàn đa luồng theo ``(resolved, size, mtime_ns)``.
+
+    Nếu truyền ``cancel`` (chỉ có tác dụng với hàm băm gốc), vòng đọc kiểm tra cờ
+    hủy mỗi MiB và ném ``HashCancelled`` thay vì giữ luồng UI chờ đóng hộp thoại.
+    """
     effective_fn = sha256_file if hash_fn is _ORIG_SHA256_FILE else hash_fn
     key = _stat_cache_key(path)
     fn_token: Any = _ORIG_SHA256_FILE if effective_fn is _ORIG_SHA256_FILE else id(effective_fn)
@@ -127,12 +141,23 @@ def cached_sha256_file(
             key_lock = threading.RLock()
             _SHA256_INFLIGHT_LOCKS[inflight_key] = key_lock
 
-    with key_lock:
+    if cancel is not None:
+        while not key_lock.acquire(timeout=0.05):
+            if cancel.is_set():
+                raise HashCancelled
+    else:
+        key_lock.acquire()
+    try:
         with _SHA256_CACHE_LOCK:
             cached = _lookup_cached_digest(key, effective_fn)
             if cached is not None:
                 return cached
-        digest = effective_fn(path)
+        if cancel is not None and cancel.is_set():
+            raise HashCancelled
+        if effective_fn is _ORIG_SHA256_FILE:
+            digest = sha256_file(path, cancel=cancel)
+        else:
+            digest = effective_fn(path)
         try:
             post_key = _stat_cache_key(path)
         except OSError:
@@ -141,6 +166,8 @@ def cached_sha256_file(
             with _SHA256_CACHE_LOCK:
                 _store_cached_digest(key, effective_fn, digest)
         return digest
+    finally:
+        key_lock.release()
 
 
 def yunet_integrity_error() -> str | None:

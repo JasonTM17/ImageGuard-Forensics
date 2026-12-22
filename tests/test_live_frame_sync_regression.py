@@ -35,7 +35,7 @@ def _setup_neural(dlg) -> None:
 
 
 def test_yunet_graph_refreshes_only_seeded_target_and_defers_on_same_frame(monkeypatch):
-    from threading import Event, Lock
+    from threading import Condition, Event, Lock
 
     from imageguard.evaluation import insight_tracker, live_yunet
     from imageguard.forensics.ml import face_detect
@@ -71,8 +71,10 @@ def test_yunet_graph_refreshes_only_seeded_target_and_defers_on_same_frame(monke
     monkeypatch.setattr(live_yunet.StudioYuNet, "open", lambda: graph)
     monkeypatch.setattr(insight_tracker, "StudioPoseTracker", lambda: pose)
     monkeypatch.setattr(face_detect, "detect_faces_details", detect)
+    frame_lock = Lock()
     dlg = SimpleNamespace(
-        _live_running=Event(), _live_open_gen=1, _live_swap_gen=2, _cam_frame_lock=Lock(),
+        _live_running=Event(), _live_open_gen=1, _live_swap_gen=2, _cam_frame_lock=frame_lock,
+        _cam_frame_cond=Condition(frame_lock),
         _cam_latest_frame=frames[0], _cam_frame_seq=1, _cam_lost_through=-1,
         _cam_latest_at=12.25, _det_lock=Lock(), _mesh_prewarm_lock=Lock(),
         _mesh_prewarmed_video=None, _mesh_prewarm_failed=False, _live_mesh_requested=True,
@@ -91,7 +93,7 @@ def test_yunet_graph_refreshes_only_seeded_target_and_defers_on_same_frame(monke
     "provider", "provider_back", "disabled", "partial", "thread_error", "switch_before_mesh",
     "switch_in_combine", "serial_switch_in_combine", "switch_at_publish", "default",
     "deadline_late", "deadline_early", "deadline_expired", "deadline_future",
-    "deadline_missing", "deadline_partial",
+    "deadline_missing", "deadline_partial", "glasses_cuda", "glasses_serial",
 ])
 def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
     from concurrent.futures import ThreadPoolExecutor
@@ -105,8 +107,10 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
     monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
     disabled = case in {"disabled", "serial_switch_in_combine"}
     monkeypatch.setenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "0" if disabled else "1")
-    if case == "default":
+    if case in {"default", "glasses_cuda"}:
         monkeypatch.delenv("IMAGEGUARD_LIVE_PARALLEL_MESH")
+    if case == "glasses_serial":
+        monkeypatch.setenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "0")
     if case.startswith("deadline_"):
         monkeypatch.setenv("IMAGEGUARD_LIVE_PARALLEL_MESH", "deadline")
         # Only the worker sees this clock. The two Event waits use real time.
@@ -179,6 +183,7 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
 
     tracker = Dense()
     dlg = SimpleNamespace(
+        _live_swap_eyes=case.startswith("glasses_"),
         _closed=False, _det_latest=None, _live_det_wakeup_pending=True, _live_metric_pose=None,
         _live_running=Event(), _live_open_gen=2, _live_swap_gen=2, _cam_frame_lock=Lock(),
         _cam_frame_cond=Condition(), _cam_latest_frame=frame, _cam_frame_seq=8, _cam_lost_through=-1,
@@ -195,7 +200,7 @@ def test_parallel_mesh_keeps_one_capture_and_graph_owner(monkeypatch, case):
             raise RuntimeError("cannot start a thread")
 
         monkeypatch.setattr(ThreadPoolExecutor, "_adjust_thread_count", fail_launch)
-    serial = disabled or case in {"partial", "thread_error", "default"} or (
+    serial = disabled or case in {"partial", "thread_error", "default", "glasses_serial"} or (
         case.startswith("deadline_") and case != "deadline_late"
     )
     if case == "deadline_missing":

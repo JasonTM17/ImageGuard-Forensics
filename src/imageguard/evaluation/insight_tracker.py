@@ -47,6 +47,7 @@ _STUDIO_PROVIDERS = {
     "tensorrt": "TensorrtExecutionProvider",
     "trt": "TensorrtExecutionProvider",
 }
+_TENSORRT_PROVIDERS = frozenset(("tensorrt", "trt"))
 
 
 class _LandmarkGraph:
@@ -211,6 +212,10 @@ class StudioPoseTracker:
         if self._attempted:
             return
         self._attempted = True
+        if provider in _TENSORRT_PROVIDERS:
+            # TensorRT engine compilation belongs to the swap child process;
+            # auxiliary tracker sessions stay off in the UI process.
+            return
         if os.environ.get("IMAGEGUARD_LIVE_ONNX_TRACKER", "1") == "0":
             return
         from imageguard.evaluation.neural_swap import _io_binding_enabled

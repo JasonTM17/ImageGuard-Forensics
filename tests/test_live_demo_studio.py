@@ -678,7 +678,8 @@ def test_live_demo_studio_lifecycle_stops_capture_and_requests_model_shutdown(
     assert dlg._closed is True
     assert not dlg._live_running.is_set()
     assert not dlg._live_timer.isActive()
-    assert released.is_set()
+    # Reader thread owns release and finishes asynchronously after close.
+    qtbot.waitUntil(released.is_set, timeout=2000)
     assert shutdown == [True]
     assert priority == [(0x20, 0x8000), (0x8000, 0x20)]
 

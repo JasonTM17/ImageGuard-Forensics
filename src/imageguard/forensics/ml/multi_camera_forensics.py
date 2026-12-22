@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import threading
 import time
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -30,9 +32,10 @@ from imageguard.forensics.base import cancelled
 from imageguard.forensics.ml.deepfake_genconvit import DeepfakeGenConViT
 from imageguard.forensics.ml.deepfake_physics import DeepfakePhysics
 from imageguard.forensics.ml.face_detect import (
-    detect_primary_face_details,
+    detect_faces_details,
     yunet_integrity_error,
 )
+from imageguard.forensics.ml.face_regions import box_iou, parse_rect
 from imageguard.forensics.video.scan import MethodOutcome, _apply_physics_corroboration
 
 SCORE_DEF = (
@@ -58,6 +61,14 @@ def _single_doc(bgr: np.ndarray, label: str) -> ImageDocument:
     )
 
 
+@lru_cache(maxsize=2)
+def analysis_session(path: Path) -> Any:
+    """Use the detector provider. Studio's TensorRT selection is for swapping only."""
+    from imageguard.forensics.ml.ort_runtime import create_onnx_session
+
+    return create_onnx_session(path)
+
+
 def _extract_arcface_embedding(bgr: np.ndarray, pts5: np.ndarray) -> np.ndarray | None:
     """Trích vector ArcFace L2-normalized (512,) nếu w600k_r50.onnx sẵn sàng."""
     try:
@@ -77,7 +88,9 @@ def _extract_arcface_embedding(bgr: np.ndarray, pts5: np.ndarray) -> np.ndarray 
         aligned, _ = _align_face(
             bgr, np.asarray(pts5, dtype=np.float32).reshape(5, 2), ARC_DST, 112
         )
-        emb = _embedding_from_aligned(aligned).reshape(-1).astype(np.float32)
+        emb = _embedding_from_aligned(
+            aligned, session=analysis_session(ARCFACE_PATH)
+        ).reshape(-1).astype(np.float32)
         norm = float(np.linalg.norm(emb))
         if norm <= 1e-8 or not np.isfinite(emb).all():
             return None
@@ -106,13 +119,16 @@ def _pose_expression_metrics(
     """Đo EAR, MAR và đối xứng yaw từ 68 điểm 2DFAN-4 (nếu model có sẵn)."""
     try:
         from imageguard.evaluation.neural_swap import (
+            FAN68_PATH,
             fan68_available,
             refine_landmarks_68,
         )
 
         if not fan68_available():
             return None
-        _ref5, pts68 = refine_landmarks_68(bgr, bbox, pts5)
+        _ref5, pts68 = refine_landmarks_68(
+            bgr, bbox, pts5, session=analysis_session(FAN68_PATH)
+        )
         if pts68 is None or pts68.shape[0] < 68:
             return None
         ear = 0.5 * (_eye_aspect_ratio(pts68[36:42]) + _eye_aspect_ratio(pts68[42:48]))
@@ -139,9 +155,25 @@ def _run_per_camera_screen(
     doc = _single_doc(bgr, label)
     physics_res = DeepfakePhysics().analyze(doc, cfg, cancel)
     ml_res = DeepfakeGenConViT().analyze(doc, cfg, cancel)
-    det = detect_primary_face_details(bgr, detect_max_side=640)
+    faces = detect_faces_details(bgr, detect_max_side=640, max_faces=2)
+    det = faces[0] if faces else None
+    face_count = max(
+        len(faces),
+        len(physics_res.evidence.get("per_face_scores") or []),
+        len(ml_res.evidence.get("per_face_scores") or []),
+    )
     bbox = tuple(int(v) for v in det[0]) if det is not None else None
-    pts5 = det[2] if det is not None else None
+    conflict = False
+    if bbox is not None and face_count == 1:
+        for detector in (physics_res, ml_res):
+            if detector.verdict in (Verdict.ERROR, Verdict.NOT_APPLICABLE):
+                continue
+            regions = detector.evidence.get("per_face_scores") or [detector.evidence]
+            region = parse_rect(regions[0].get("roi_rect"))
+            if region is None or box_iou(bbox, region) < 0.5:
+                conflict = True
+                break
+    pts5 = det[2] if det is not None and face_count == 1 and not conflict else None
     emb = _extract_arcface_embedding(bgr, pts5) if pts5 is not None else None
     pose = (
         _pose_expression_metrics(bgr, bbox, pts5)
@@ -184,6 +216,8 @@ def _run_per_camera_screen(
     return {
         "label": label,
         "face_detected": det is not None,
+        "face_count": face_count,
+        "region_conflict": conflict,
         "bbox": list(bbox) if bbox is not None else None,
         "physics_verdict": physics_res.verdict.value,
         "physics_score": phys_score,
@@ -194,6 +228,13 @@ def _run_per_camera_screen(
         "embedding": emb,
         "pose": pose,
     }
+
+
+def _physics_corroborated_suspicion(side: dict[str, Any]) -> bool:
+    """Chỉ nghi vấn được vật lý (physics) xác nhận mới đủ căn cứ quy kết camera."""
+    return bool(side.get("suspicious")) and (
+        side.get("physics_verdict") == Verdict.SUSPICIOUS_INDICATION.value
+    )
 
 
 def analyze_dual_camera_pair(
@@ -265,17 +306,53 @@ def analyze_dual_camera_pair(
     match_t = float(cfg.value("deepfake_multicam", "identity_match_thresh"))
 
     def _attribute_suspect() -> str:
-        rl = float(left_res["risk"])
-        rr = float(right_res["risk"])
-        if bool(left_res["suspicious"]) != bool(right_res["suspicious"]):
-            return "left" if left_res["suspicious"] else "right"
-        if abs(rl - rr) >= 0.08:
-            return "left" if rl > rr else "right"
+        # Identity mismatch is symmetric. A raw classifier maximum alone
+        # cannot tell which of the two cameras was manipulated, and missing
+        # physics evidence on the other side cannot be treated as clean.
+        left_supported = _physics_corroborated_suspicion(left_res)
+        right_supported = _physics_corroborated_suspicion(right_res)
+        if (
+            left_supported
+            and not right_supported
+            and right_res.get("physics_verdict") == Verdict.NO_INDICATION.value
+        ):
+            return "left"
+        if (
+            right_supported
+            and not left_supported
+            and left_res.get("physics_verdict") == Verdict.NO_INDICATION.value
+        ):
+            return "right"
         return "undetermined"
+
+    def _undetermined_attribution_caveat() -> str:
+        if _physics_corroborated_suspicion(left_res) and (
+            _physics_corroborated_suspicion(right_res)
+        ):
+            return (
+                "bằng chứng vật lý (physics) nghi vấn trên cả 2 camera — "
+                "chưa đủ căn cứ quy kết một camera duy nhất"
+            )
+        return (
+            "bằng chứng vật lý (physics) chưa đủ để quy kết camera — "
+            "chưa phân tách rõ luồng nghi vấn"
+        )
 
     suspect_camera = "none"
     identity_status = "no_arcface"
-    if cos_id is not None and cos_id < mismatch_t:
+    if any(side.get("face_count", 1) > 1 for side in (left_res, right_res)):
+        identity_status = "multiple_faces"
+        verdict, score, cos_id, pose_sync = Verdict.INCONCLUSIVE, None, None, None
+        lim.insert(0, "Nhiều mặt trong một nguồn. Chỉ để cùng một người trong mỗi camera.")
+    elif left_res.get("region_conflict") or right_res.get("region_conflict"):
+        identity_status = "region_conflict"
+        verdict, score, cos_id, pose_sync = Verdict.INCONCLUSIVE, None, None, None
+        lim.insert(0, "Các bộ dò chưa khớp cùng vùng mặt. Hãy căn lại hai camera.")
+    elif np.array_equal(left_bgr, right_bgr) and np.any(left_bgr):
+        identity_status = "duplicate_frame"
+        verdict, score, cos_id, pose_sync = Verdict.INCONCLUSIVE, None, None, None
+        lim.insert(0, "Hai khung giống hệt nhau. Hãy chọn hai nguồn camera độc lập.")
+    elif cos_id is not None and cos_id < mismatch_t:
         identity_status = "identity_mismatch"
         verdict = Verdict.SUSPICIOUS_INDICATION
         score = round(
@@ -295,6 +372,18 @@ def analyze_dual_camera_pair(
             f"danh tính 2 camera KHÔNG KHỚP (ArcFace cos={cos_id:.3f} < "
             f"{mismatch_t:.2f}) — {suspect_clause}",
         )
+    elif (
+        cos_id is not None and cos_id >= match_t
+        and (left_res["suspicious"] or right_res["suspicious"])
+        and not any(
+            _physics_corroborated_suspicion(side)
+            and side.get("ml_verdict") == Verdict.SUSPICIOUS_INDICATION.value
+            for side in (left_res, right_res)
+        )
+    ):
+        identity_status = "sensor_conflict"
+        verdict, score = Verdict.INCONCLUSIVE, None
+        lim.insert(0, "Danh tính khớp. AI và dấu vết vật lý chưa cùng xác nhận trên một camera.")
     elif left_res["suspicious"] or right_res["suspicious"]:
         verdict = Verdict.SUSPICIOUS_INDICATION
         score = round(max(float(left_res["risk"]), float(right_res["risk"])), 4)
@@ -316,6 +405,8 @@ def analyze_dual_camera_pair(
         both_clean = (
             left_res["physics_verdict"] == Verdict.NO_INDICATION.value
             and right_res["physics_verdict"] == Verdict.NO_INDICATION.value
+            and left_res.get("ml_verdict") == Verdict.NO_INDICATION.value
+            and right_res.get("ml_verdict") == Verdict.NO_INDICATION.value
         )
         verdict = Verdict.NO_INDICATION if both_clean else Verdict.INCONCLUSIVE
         score = round(float(np.clip((1.0 - cos_id) * 0.35, 0.0, 1.0)), 4)
@@ -323,6 +414,9 @@ def analyze_dual_camera_pair(
         identity_status = "gray_zone" if cos_id is not None else "no_arcface"
         verdict = Verdict.INCONCLUSIVE
         score = round(max(float(left_res["risk"]), float(right_res["risk"]), 0.35), 4)
+
+    if verdict is Verdict.SUSPICIOUS_INDICATION and suspect_camera == "undetermined":
+        lim.insert(1, _undetermined_attribution_caveat())
 
     return {
         "verdict": verdict,
@@ -338,6 +432,10 @@ def analyze_dual_camera_pair(
 
 
 IDENTITY_STATUS_VI: dict[str, str] = {
+    "multiple_faces": "Chưa ghép được từng người giữa hai camera",
+    "region_conflict": "Các bộ dò chưa khớp vùng mặt",
+    "duplicate_frame": "Hai khung trùng nhau",
+    "sensor_conflict": "Khớp danh tính, cần kiểm tra thêm",
     "identity_matched": "Khớp danh tính 2 cảm biến",
     "identity_mismatch": "Lệch danh tính giữa 2 cảm biến",
     "single_sensor_flag": "Cảnh báo đơn cảm biến",
@@ -421,12 +519,17 @@ def _draw_multicam_column(
     y_base: int,
     col_w: int,
     is_sus: bool,
+    unresolved: bool,
     font_sub: Any,
     font_body: Any,
 ) -> None:
-    tag = " [NGHI VẤN]" if is_sus else " [ĐỐI CHỨNG]"
+    if unresolved:
+        tag, clr = " [CHƯA XÁC ĐỊNH]", (161, 98, 7)
+    elif is_sus:
+        tag, clr = " [NGHI VẤN]", (185, 28, 28)
+    else:
+        tag, clr = " [ĐỐI CHỨNG]", (21, 128, 61)
     hdr = _truncate_text_width(draw, f"{info['label']}{tag}", font_sub, col_w)
-    clr = (185, 28, 28) if is_sus else (21, 128, 61)
     draw.text((x0, y_base + 10), hdr, fill=clr, font=font_sub)
     ps, ms = info.get("physics_score"), info.get("ml_score")
     p_txt = "—" if ps is None else f"{ps:.3f}".replace(".", ",")
@@ -487,8 +590,12 @@ def render_multicam_verification_plate(
     verdict = analysis["verdict"]
     verdict_val = verdict.value if isinstance(verdict, Verdict) else str(verdict)
     verdict_vi = _multicam_verdict_vi(verdict_val)
-    col_l = (30, 80, 220) if suspect == "left" else (50, 175, 65)
-    col_r = (30, 80, 220) if suspect == "right" else (50, 175, 65)
+    unresolved = suspect not in ("left", "right") and verdict_val != "no_indication"
+    if unresolved:
+        suspect_vi = "Chưa xác định"
+    neutral = (40, 170, 230) if unresolved else (50, 175, 65)
+    col_l = (30, 80, 220) if suspect == "left" else neutral
+    col_r = (30, 80, 220) if suspect == "right" else neutral
     l_vis = _fit_multicam_panel(left_bgr, left_info.get("bbox"), col_l, th)
     r_vis = _fit_multicam_panel(right_bgr, right_info.get("bbox"), col_r, th)
 
@@ -543,6 +650,7 @@ def render_multicam_verification_plate(
         y_base=y_foot,
         col_w=col_l_w,
         is_sus=suspect == "left",
+        unresolved=unresolved,
         font_sub=font_sub,
         font_body=font_body,
     )
@@ -553,6 +661,7 @@ def render_multicam_verification_plate(
         y_base=y_foot,
         col_w=col_r_w,
         is_sus=suspect == "right",
+        unresolved=unresolved,
         font_sub=font_sub,
         font_body=font_body,
     )

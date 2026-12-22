@@ -21,7 +21,10 @@ from PySide6.QtWidgets import (
 )
 
 from imageguard.evaluation.multicam_live import MAX_AGE, LivePair, Scan
-from imageguard.forensics.ml.multi_camera_forensics import format_suspect_camera_vi
+from imageguard.forensics.ml.multi_camera_forensics import (
+    IDENTITY_STATUS_VI,
+    format_suspect_camera_vi,
+)
 from imageguard.ui import strings
 
 
@@ -60,6 +63,13 @@ class MultiCamLiveDialog(QDialog):
             "Gương mặt gốc  /  Deepfake" if self.demo else "Quét Deepfake liên tục"
         )
         self.setWindowTitle(heading)
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setSizeGripEnabled(True)
         self.resize(1080, 680)
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self.setStyleSheet("""
@@ -74,6 +84,10 @@ class MultiCamLiveDialog(QDialog):
                           border: 0; border-radius: 7px; padding: 10px 20px; }
             QPushButton:hover { background: #ffccc2; }
             QPushButton#expand { background: #253853; color: #f1f6ff; }
+            QPushButton#toggle_deepfake { background: #1d4ed8; color: #ffffff; }
+            QPushButton#toggle_deepfake:hover { background: #2563eb; }
+            QPushButton#toggle_deepfake_real { background: #253853; color: #f1f6ff; }
+            QPushButton#toggle_deepfake_real:hover { background: #334e73; }
             QLabel#real { color:#60efce; font-weight:700; font-size:16px; }
             QLabel#fake { color:#ffae83; font-weight:700; font-size:16px; }
             QSlider::groove:horizontal { height:5px; border-radius:2px; background:#ffae83; }
@@ -88,6 +102,23 @@ class MultiCamLiveDialog(QDialog):
         title.setWordWrap(False)
         top.addWidget(title)
         top.addStretch()
+        self.btn_toggle_deepfake = QPushButton(
+            "Xem 2 camera gốc" if self.demo else "Gắn Deepfake Camera phụ"
+        )
+        self.btn_toggle_deepfake.setObjectName(
+            "toggle_deepfake_real" if self.demo else "toggle_deepfake"
+        )
+        self.btn_toggle_deepfake.setAutoDefault(False)
+        self.btn_toggle_deepfake.setToolTip(
+            "Quay lại chế độ xem 2 camera gốc nguyên bản (không gắn mặt) để đối chứng sạch."
+            if self.demo
+            else "Chuyển sang chế độ 1 camera gốc + 1 camera gắn Deepfake trực tiếp "
+            "(kèm thanh kéo rèm so sánh) để kiểm chứng phát hiện."
+        )
+        self.btn_toggle_deepfake.clicked.connect(self._toggle_deepfake_mode)
+        if parent is None or self.session.single or not hasattr(parent, "_request_pair_monitor_switch"):
+            self.btn_toggle_deepfake.hide()
+        top.addWidget(self.btn_toggle_deepfake)
         self.expand = QPushButton("Toàn màn hình   F11")
         self.expand.setObjectName("expand")
         self.expand.setAutoDefault(False)
@@ -141,7 +172,7 @@ class MultiCamLiveDialog(QDialog):
             reset = QPushButton("Đặt lại")
             reset.setObjectName("expand")
             reset.setAutoDefault(False)
-            reset.clicked.connect(lambda: self.wipe.setValue(0))
+            reset.clicked.connect(self._reset_wipe)
             tools.addWidget(reset)
             root.addLayout(tools)
         self.verdict = self._label("Chưa có kết quả", "title")
@@ -165,6 +196,14 @@ class MultiCamLiveDialog(QDialog):
         label.setText(text)
         return label
 
+    def _toggle_deepfake_mode(self) -> None:
+        parent = self.parent()
+        if parent is None or not hasattr(parent, "_request_pair_monitor_switch"):
+            return
+        want_demo = "" if self.demo else "pair"
+        self.btn_toggle_deepfake.setEnabled(False)
+        parent._request_pair_monitor_switch(want_demo)
+
     def _fullscreen(self):
         if self.isFullScreen():
             self.showNormal()
@@ -173,6 +212,9 @@ class MultiCamLiveDialog(QDialog):
             self.showFullScreen()
             self.expand.setText("Thu nhỏ   F11")
         self._seen = [-1, -1]
+
+    def _reset_wipe(self, _checked=False):
+        self.wipe.setValue(0)
 
     def _wipe_changed(self, value):
         self._seen[1] = -1
@@ -300,7 +342,8 @@ class MultiCamLiveDialog(QDialog):
                 speed = f"{rate:.1f} FPS" if len(recent) > 1 else "Đang đo FPS"
                 self._set_text(
                     self.health[i],
-                    f"{w} × {h}   ·   {speed}   ·   Khung {feed.seq}",
+                    f"{w} × {h}   ·   {speed}   ·   Khung {feed.seq}"
+                    + (f"   ·   {feed.model_label}" if feed.model_label else ""),
                 )
         self._render_scan(scan, now)
 
@@ -335,6 +378,10 @@ class MultiCamLiveDialog(QDialog):
                 if not result[key]["face_detected"]
             ]
             title = "Chưa thấy rõ mặt ở khung " + " và ".join(missing)
+        elif result["identity_status"] in (
+            "duplicate_frame", "multiple_faces", "region_conflict", "sensor_conflict"
+        ):
+            title += " · " + IDENTITY_STATUS_VI[result["identity_status"]]
         elif result.get("suspect_camera") in ("left", "right", "undetermined"):
             title += " · " + format_suspect_camera_vi(
                 result["suspect_camera"],

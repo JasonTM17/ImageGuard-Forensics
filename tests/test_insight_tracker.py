@@ -17,7 +17,7 @@ from imageguard.evaluation.live_metric_pose import matched_pose
 @pytest.mark.parametrize(
     ("provider", "graph", "binding", "use_graph"),
     [("cuda", "1", "1", True), ("cpu", "1", "1", False), ("auto", "1", "1", False),
-     ("tensorrt", "1", "1", False), ("cuda", "0", "1", False), ("cuda", "1", "off", False)],
+     ("cuda", "0", "1", False), ("cuda", "1", "off", False)],
 )
 def test_studio_pose_respects_provider_and_binding(monkeypatch, provider, graph, binding, use_graph):
     monkeypatch.setenv("IMAGEGUARD_LIVE_ONNX_TRACKER", "1")
@@ -50,6 +50,61 @@ def _pose_session(provider="CUDA", *, graph=False):
     session = Mock(spec=insight._LandmarkGraph) if graph else Mock()
     session.get_providers.return_value = [provider + "ExecutionProvider"]
     return session
+
+
+@pytest.mark.parametrize("provider", ["tensorrt", "trt"])
+def test_studio_pose_skips_tensorrt_auxiliary_sessions(monkeypatch, provider):
+    monkeypatch.setenv("IMAGEGUARD_LIVE_ONNX_TRACKER", "1")
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", provider)
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "1")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+    discover = Mock()
+    monkeypatch.setattr(Onnx3DModels, "discover", discover)
+    tracker = insight.StudioPoseTracker()
+    tracker.ensure()
+    tracker.ensure()
+    assert not tracker.ready and tracker.graph_count == 0
+    discover.assert_not_called()
+    frame = np.zeros((32, 32, 3), np.uint8)
+    assert tracker.detect_observation(frame, foreground=None) is None
+    tracker.close()
+    tracker.close()
+    assert not tracker.ready and tracker.graph_count == 0
+
+
+@pytest.mark.parametrize("provider", ["tensorrt", "trt"])
+def test_studio_pose_switches_between_cuda_and_tensorrt(monkeypatch, provider):
+    from imageguard.evaluation import face_3dmm as mm
+
+    monkeypatch.setenv("IMAGEGUARD_LIVE_ONNX_TRACKER", "1")
+    monkeypatch.setenv("IMAGEGUARD_LIVE_CUDA_GRAPH", "0")
+    monkeypatch.setenv("IMAGEGUARD_ORT_IO_BINDING", "1")
+    keys = ("scrfd", "1k3d68", "2d106det")
+    opened = []
+
+    def discover(*, session_factory=None):
+        assert not opened or not opened[-1].sessions
+        opened.append(Onnx3DModels({}, {key: _pose_session() for key in keys}))
+        return opened[-1]
+
+    monkeypatch.setattr(mm.Onnx3DModels, "discover", discover)
+    tracker = insight.StudioPoseTracker()
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    tracker.ensure()
+    tracker.ensure()
+    assert tracker.ready and len(opened) == 1
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", provider)
+    tracker.ensure()
+    tracker.ensure()
+    assert not tracker.ready and tracker.graph_count == 0
+    assert not opened[0].sessions and len(opened) == 1
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+    tracker.ensure()
+    tracker.ensure()
+    assert tracker.ready and len(opened) == 2
+    tracker.close()
+    tracker.close()
+    assert not tracker.ready and not opened[-1].sessions
 
 
 @pytest.mark.parametrize("recover", [True, False])

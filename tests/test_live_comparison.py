@@ -2,6 +2,7 @@
 
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,6 +13,88 @@ from imageguard.evaluation.live_comparison import FaceComparison
 from imageguard.forensics.ml import multi_camera_forensics as detector
 from imageguard.services.analysis_service import AnalysisService
 from imageguard.ui.widgets import live_demo_dialog as studio
+
+
+@pytest.mark.parametrize(
+    ("preset", "cache"), [("identity", "_swap_session"), ("live_expression", "_ghost3_session_obj")]
+)
+def test_dual_switch_from_cached_cpu_to_cuda_before_model_load(tmp_path, monkeypatch, preset, cache):
+    from imageguard.evaluation import neural_swap, swap_goals
+
+    donor = tmp_path / "source.png"
+    with donor.open("xb") as f:
+        f.write(mc.cv2.imencode(".png", np.zeros((16, 16, 3), np.uint8))[1].tobytes())
+    cpu = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+    cuda = SimpleNamespace(get_providers=lambda: ["CUDAExecutionProvider"])
+    monkeypatch.setattr(neural_swap, "_file_ready", lambda *_: True)
+    monkeypatch.setattr(neural_swap, cache, cpu)
+    monkeypatch.setattr(neural_swap, "_arc_session", cuda)
+    monkeypatch.setenv("IMAGEGUARD_SWAP_PROVIDER", "cuda")
+
+    def build(goal, *, allow_fallback):
+        assert goal == preset and not allow_fallback
+        assert getattr(neural_swap, cache) is None and neural_swap._arc_session is cuda
+        setattr(neural_swap, cache, cuda)
+        engine = neural_swap.normalize_swap_model(swap_goals.SWAP_PRESETS[preset][0])
+        return SimpleNamespace(model=engine, source_identity=lambda img: ([], [])), 1
+
+    monkeypatch.setattr(swap_goals, "build_swapper", build)
+    renderer = FaceComparison(donor, single=False, goal=preset, provider="cuda")
+    renderer.prepare()
+    assert getattr(neural_swap, cache) is cuda
+
+
+@pytest.mark.parametrize("case", ["ok", "cpu", "missing", "ellipse", "gap", "expired"])
+def test_dual_model_keeps_exact_capture_pair(ts, tmp_path, monkeypatch, case):
+    from imageguard.evaluation import neural_swap
+
+    renderer = FaceComparison(
+        tmp_path / "source.png", single=False, goal="identity", provider="cuda"
+    )
+    renderer.prepare = lambda: None
+    renderer.engine = "inswapper"
+    renderer.source = {"embedding": np.zeros(512, np.float32)}
+    session = mc.LivePair((1, 0), ts, comparison=renderer)
+    left, right, result = [np.full((20, 20, 3), n, np.uint8) for n in (30, 60, 90)]
+    now = [10.0]
+    monkeypatch.setattr(mc.time, "monotonic", lambda: now[0])
+    session._publish(0, mc.Feed(1, 9.99, left, ""))
+    session._publish(1, mc.Feed(2, 10.0, right, ""))
+    waits = iter([False, True])
+    monkeypatch.setattr(session.cancel, "wait", lambda delay: next(waits))
+    calls = []
+
+    def swap(frame, source, **kwargs):
+        calls.append((frame, source, kwargs))
+        if case == "gap":
+            session._publish(0, mc.Feed(issue="lost"))
+        session._publish(0, mc.Feed(3, 10.04, left.copy(), ""))
+        session._publish(1, mc.Feed(4, 10.05, right.copy(), ""))
+        now[0] = 11.1 if case == "expired" else 10.06
+        return result, {"mask_area_frac": 0.2, "semantic_mask": case != "ellipse"}
+
+    renderer.swapper = SimpleNamespace(swap=swap)
+    chains = {"hyperswap": ["CUDAExecutionProvider"]}
+    if case != "missing":
+        chains["inswapper"] = (["CUDAExecutionProvider"] if case != "cpu" else []) + [
+            "CPUExecutionProvider"
+        ]
+    monkeypatch.setattr(neural_swap, "active_session_providers", lambda: chains)
+    session._generate()
+    assert len(calls) == 1
+    frame, source, options = calls[0]
+    assert frame is right and source is renderer.source
+    assert options["preserve_glasses"] and not options["nonrigid_align"]
+    assert session._texture is None and renderer.tracker is None
+    if case == "ok":
+        (a, b), _, _ = session.snapshot()
+        assert a.frame is left and b.frame is result and b.original is right
+        assert (a.seq, b.seq, b.when) == (1, 2, 10.0)
+        assert "CUDA" in b.model_label and "inswapper" in b.model_label.lower()
+    else:
+        assert session._rendered is None
+        if case in {"cpu", "missing"}:
+            assert "CUDA" in session._render_note
 
 
 class Device:

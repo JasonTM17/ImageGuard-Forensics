@@ -503,25 +503,37 @@ def recover_blurred_rims(
     return _apply_layers(opacity, layers)
 
 
-def recover_profile_rims(
-    camera: np.ndarray, opacity: np.ndarray, mesh: np.ndarray, x0: int, y0: int,
-) -> bool:
-    """On a turn, require the near arm, two walls and a lower lens edge."""
+def profile_lens_plane(
+    mesh: np.ndarray, x0: int, y0: int, *, min_offset: float = _PROFILE_START,
+) -> tuple[np.ndarray, float] | None:
+    """Measure bridge displacement along the eye axis, independent of camera roll."""
     if mesh.shape not in ((478, 2), (468, 2)):
-        return False
+        return None
     eyes = mesh[[33, 133, 362, 263]].reshape(2, 2, 2).mean(axis=1)
     dx, dy = (eyes[1] - eyes[0]) / 80
     if not np.isfinite([*eyes[0], dx, dy]).all() or dx < 0.5 or abs(dy) > dx:
-        return False
+        return None
     matrix = np.float32([[dx, -dy, 0], [dy, dx, 0]])
     matrix[:, 2] = eyes[0] - (x0, y0) - matrix[:, :2] @ (52, 36)
     nose, lower = cv2.transform(mesh[[168, 6]][None] - (x0, y0), cv2.invertAffineTransform(matrix))[0]
     offset = nose[0] - 92
     if not (
-        _PROFILE_START <= abs(offset) <= 36 and 12 <= nose[1] <= 48
+        min_offset <= abs(offset) <= 36 and 12 <= nose[1] <= 48
         and abs(lower[0] - nose[0]) <= 10 and 2 <= lower[1] - nose[1] <= 28
     ):
+        return None
+    return matrix, float(offset)
+
+
+def recover_profile_rims(
+    camera: np.ndarray, opacity: np.ndarray, mesh: np.ndarray, x0: int, y0: int,
+    *, require_outer_wall: bool = False,
+) -> bool:
+    """On a turn, require the near arm, two walls and a lower lens edge."""
+    plane = profile_lens_plane(mesh, x0, y0)
+    if plane is None:
         return False
+    matrix, offset = plane
     # Normalize both directions to the same near eye on the right. Add
     # 16 samples each side to include the arm outside the usual lens crop.
     temple = _temple_matrix(matrix, offset)
@@ -539,6 +551,14 @@ def recover_profile_rims(
         or np.count_nonzero(ink[32:68, 25:76].max(axis=1) > 25) < 21
         or np.count_nonzero(ink[32:68, 88:121].max(axis=1) > 25) < 21
         or np.count_nonzero(ink[64:100, 109:161].max(axis=0) > 18) < 36
+    ):
+        return False
+    # Without a recent confirmation require a pronounced turn, a third
+    # wall and a continuous high-contrast arm in the same normalized patch.
+    if require_outer_wall and (
+        abs(offset) < 14
+        or np.count_nonzero(ink[37:74, 146:186].max(axis=1) > 25) < 28
+        or np.count_nonzero(ink[:37, 158:198].max(axis=0) > 38) < 38
     ):
         return False
     # Eye separation foreshortens during yaw while the lens height stays
@@ -747,7 +767,11 @@ def _eye_layers(
         else:
             # Cover the generated outline immediately beside the real rim.
             # Keep the aperture clear of this transition even on low glasses.
-            band = cv2.dilate(support, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            # On a turn, the generated wall can drift into the lens. Increase
+            # only the horizontal margin, keeping the eyelid cutouts below.
+            extra = min(9, max(0, round(abs(offset) - 5)))
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7 + 2 * extra, 7))
+            band = cv2.dilate(support, kernel)
             band = cv2.GaussianBlur(band, (5, 5), 0.85)
             for cx in (52, 132):
                 cv2.ellipse(band, (cx - shift, 36), (21, 9), 0, 0, 360, 0, -1)

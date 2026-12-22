@@ -889,8 +889,16 @@ def _synthesize_cross_camera_target(
 
         sw, def_boost = build_swapper(swap_goal, allow_fallback=True)
         prep = sw.prepare_source(source_bgr)
-        enh = False if enhance is None else bool(enhance)
-        return sw.swap(right_real, prep, boost=def_boost, enhance=enh)
+        # Preserve the camera rim in the original alignment. A second TPS
+        # warp can displace the generated glasses before the rim is restored.
+        return sw.swap(
+            right_real,
+            prep,
+            boost=def_boost,
+            nonrigid_align=False,
+            sharpen=True,
+            enhance=bool(enhance),
+        )
     prep_c = prepare_source_face(source_bgr, label="cross-cam-source")
     return synthesize_face_swap_prepared(
         right_real,

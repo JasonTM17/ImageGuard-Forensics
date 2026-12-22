@@ -384,6 +384,7 @@ class _LiveModels:
         self, path: Path, model: str, restore: bool, generation: int = 0,
     ) -> None:
         from imageguard.evaluation.neural_swap import (
+            live_graph_active,
             load_cached_donor_embedding,
             save_cached_donor_embedding,
         )
@@ -443,6 +444,7 @@ class _LiveModels:
                 async_mask=True,
                 restore=restore,
                 restore_every=3,
+                live_detail_restore=True,
                 max_reproj_px=5.5,
                 prefer_model_mask=(model == "hyperswap"),
                 source_embedding=cached_emb,
@@ -456,7 +458,9 @@ class _LiveModels:
             # Keep tracker creation on its owner thread. Never let a dummy
             # inference compete with a real frame or touch the temporal state.
             prefetch = None
-            if model == "hyperswap" and not restore:
+            # Capture the CUDA graph on the model thread under the load
+            # deadline. Local restoration uses the same generator and crop.
+            if model == "hyperswap" and (not restore or live_graph_active()):
                 prefetch = self._start_kernel_prefetch()
             try:
                 swapper._generated_mesh = self._ensure_generated_mesh()
@@ -542,10 +546,11 @@ class _LiveModels:
 
     def swap_full(
         self, frame: np.ndarray, face_detection: FaceDetection | None = None,
+        restore: bool = False,
     ) -> tuple[np.ndarray | None, dict[str, Any]]:
         return self._full.swap(
             frame, self._full_source, boost=1, landmark_filter=self._filter,
-            face_detection=face_detection,
+            face_detection=face_detection, nonrigid_align=False, sharpen=restore,
         )
 
     def precompile_tensorrt(self, donor_path: Path | None = None) -> dict[str, Any]:
@@ -803,7 +808,6 @@ class LiveSwapProcess:
         self._failure = ""
         self._warmup_started = False
         self._transport = _LiveTransport.from_environment()
-        self._realtime_restore = False
         self._realtime_model = "hyperswap"
         self._provider_choice = os.environ.get("IMAGEGUARD_SWAP_PROVIDER", "cpu").strip().lower()
         self._status_lock = threading.Lock()
@@ -819,6 +823,8 @@ class LiveSwapProcess:
         self._warm_heartbeat_count = 0
         self._warm_timeout_s = 0.0
         self._trt_compiled = False
+        self._trt_request = ""
+        self._trt_previous_ms = 0.0
         self._trt_target: str | None = None
         self._arena: LiveSharedArena | None = None
         self._shm_failed = False
@@ -852,6 +858,8 @@ class LiveSwapProcess:
             "stage": self._warm_stage,
             "progress": self._warm_progress,
             "elapsed_ms": elapsed_ms,
+            "trt_request": self._trt_request,
+            "startup_ms": self._trt_previous_ms + (elapsed_ms if self._trt_request else 0.0),
             "heartbeat_at": self._warm_heartbeat_at,
             "heartbeat_count": self._warm_heartbeat_count,
             "timeout_s": self._warm_timeout_s,
@@ -981,7 +989,6 @@ class LiveSwapProcess:
 
     def prepare_realtime(self, path: Path, model: str, restore: bool, generation: int) -> None:
         self._select_generation(generation)
-        self._realtime_restore = bool(restore)
         self._realtime_model = model
         self._note_trt_target(f"realtime:{str(model).strip().lower()}")
         self._call("prepare_realtime", path, model, restore, generation)
@@ -1009,7 +1016,6 @@ class LiveSwapProcess:
                 extra = (_CropClock(captured_at),)
         if (
             crop_only
-            and not self._realtime_restore
             and self._transport.compact_frame_request
             and face_detection is not None
         ):
@@ -1048,7 +1054,10 @@ class LiveSwapProcess:
 
     def swap_full(
         self, frame: np.ndarray, face_detection: FaceDetection | None = None,
+        restore: bool = False,
     ) -> tuple[np.ndarray | None, dict[str, Any]]:
+        if restore:
+            return self._call("swap_full", frame, face_detection, True)
         return self._call("swap_full", frame, face_detection)
 
     def precompile_tensorrt_engines(self, donor_path: Path | None = None) -> dict[str, Any]:
@@ -1082,11 +1091,8 @@ class LiveSwapProcess:
         now = time.monotonic()
         with self._status_lock:
             self._warm_stage = "trt_compile"
-            self._warm_progress = (
-                "EP: đang tối ưu TensorRT lần đầu…"
-                if name.startswith("warmup") or name == "precompile_tensorrt"
-                else "TensorRT: đang biên dịch engine lần đầu…"
-            )
+            self._trt_request = name
+            self._warm_progress = "Đang chuẩn bị TensorRT…"
             self._warm_started_at = now
             self._warm_heartbeat_at = now
             self._warm_heartbeat_count = 0
@@ -1118,6 +1124,9 @@ class LiveSwapProcess:
             thread.join(timeout=0.2)
         with self._status_lock:
             now = time.monotonic()
+            # Sum active requests only. Exclude time spent waiting for a face.
+            self._trt_previous_ms += round(max(0.0, now - self._warm_started_at) * 1000, 1)
+            self._trt_request = ""
             self._warm_heartbeat_at = max(self._warm_heartbeat_at, now)
             if self._warm_state in ("ready", "failed"):
                 self._warm_stage = self._warm_state
@@ -1179,7 +1188,7 @@ class LiveSwapProcess:
             # Keep the full-frame RPC intact on Pipe fallback. Close-ups and
             # reflected crop edges can still use the arena with zero origin.
             if (len(args) not in (4, 5) or not args[1] or args[3] is None
-                    or self._realtime_restore or not self._transport.compact_frame_request):
+                    or not self._transport.compact_frame_request):
                 return None
             frame = args[0]
             if not isinstance(frame, np.ndarray) or frame.ndim != 3:
@@ -1325,9 +1334,13 @@ class LiveSwapProcess:
                 raise LiveModelProcessError(self._failure)
             timeout_s = self._request_timeout_s(name)
             compile_wait = self._uses_tensorrt_provider() and not self._trt_compiled
+            completes_startup = name in _TRT_COMPILE_DONE_REQUESTS or (
+                name == "warmup_hyperswap" and not (args and args[0] is True)
+            )
             heartbeat = (
                 self._begin_trt_heartbeat(name, timeout_s) if compile_wait else None
             )
+            ok = False
             try:
                 try:
                     conn = self._conn if self._conn is not None else self._start()
@@ -1356,15 +1369,12 @@ class LiveSwapProcess:
             finally:
                 if heartbeat is not None:
                     self._end_trt_heartbeat(heartbeat)
+                    if not ok or completes_startup:
+                        with self._status_lock:
+                            self._trt_previous_ms = 0.0
             if not ok:
                 raise RuntimeError(result)
-            if compile_wait and (
-                name in _TRT_COMPILE_DONE_REQUESTS
-                or (
-                    name == "warmup_hyperswap"
-                    and not (len(args) >= 1 and args[0] is True)
-                )
-            ):
+            if compile_wait and completes_startup:
                 self._trt_compiled = True
             return result
 

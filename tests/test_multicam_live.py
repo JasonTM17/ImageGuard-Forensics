@@ -397,6 +397,21 @@ def test_livepair_generation_error_retires_texture_before_retry(ts, monkeypatch)
     assert waits[-1] >= 1
 
 
+def test_multicam_dialog_explains_inconclusive_pair(qtbot):
+    from imageguard.ui.widgets.multicam_live_dialog import MultiCamLiveDialog
+
+    session = SimpleNamespace(
+        comparison=None, single=False, indices=(0, 1), running=lambda: False, stop=lambda: None,
+    )
+    dlg = MultiCamLiveDialog(None, session, ("A", "B"))
+    qtbot.addWidget(dlg)
+    for status in ("duplicate_frame", "multiple_faces", "region_conflict", "sensor_conflict"):
+        result = {"left": {}, "right": {}, "verdict": Verdict.INCONCLUSIVE, "identity_status": status}
+        dlg._render_scan(live.Scan(1, 5, 0.01, 0.2, result), 6)
+        assert detector.IDENTITY_STATUS_VI[status] in dlg.verdict.text()
+    dlg.close()
+
+
 def test_multicam_dialog_hidpi_pixmap_and_split_alignment(qtbot, ts, monkeypatch):
     from imageguard.ui.widgets.multicam_live_dialog import MultiCamLiveDialog
 
@@ -442,3 +457,56 @@ def test_multicam_dialog_hidpi_pixmap_and_split_alignment(qtbot, ts, monkeypatch
     right = img.pixelColor(img.width() - 20, img.height() // 2)
     assert left.blue() > 180 and left.red() < 60
     assert right.red() > 180 and right.blue() < 60
+
+
+def test_multicam_dialog_has_maximize_and_deepfake_toggle(qtbot):
+    from PySide6.QtWidgets import QWidget
+
+    from imageguard.ui.widgets.multicam_live_dialog import MultiCamLiveDialog
+
+    # Standalone (no parent switcher): maximize button present, toggle hidden.
+    plain_session = SimpleNamespace(
+        comparison=None,
+        single=False,
+        indices=(0, 1),
+        running=lambda: False,
+        stop=lambda: None,
+    )
+    standalone = MultiCamLiveDialog(None, plain_session, ("A", "B"))
+    qtbot.addWidget(standalone)
+    assert bool(standalone.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint)
+    assert standalone.btn_toggle_deepfake.isHidden()
+    standalone.close()
+
+    # With parent switcher: button toggles plain <-> live Deepfake pair mode.
+    switched = []
+
+    class _Parent(QWidget):
+        def _request_pair_monitor_switch(self, want_demo: str) -> None:
+            switched.append(want_demo)
+
+    parent = _Parent()
+    qtbot.addWidget(parent)
+
+    dlg_real = MultiCamLiveDialog(parent, plain_session, ("A", "B"))
+    qtbot.addWidget(dlg_real)
+    assert not dlg_real.btn_toggle_deepfake.isHidden()
+    assert dlg_real.btn_toggle_deepfake.text() == "Gắn Deepfake Camera phụ"
+    dlg_real.btn_toggle_deepfake.click()
+    assert switched == ["pair"]
+    dlg_real.close()
+
+    demo_session = SimpleNamespace(
+        comparison=object(),
+        single=False,
+        indices=(0, 1),
+        running=lambda: False,
+        stop=lambda: None,
+    )
+    dlg_demo = MultiCamLiveDialog(parent, demo_session, ("A", "B"))
+    qtbot.addWidget(dlg_demo)
+    assert not dlg_demo.btn_toggle_deepfake.isHidden()
+    assert dlg_demo.btn_toggle_deepfake.text() == "Xem 2 camera gốc"
+    dlg_demo.btn_toggle_deepfake.click()
+    assert switched == ["pair", ""]
+    dlg_demo.close()

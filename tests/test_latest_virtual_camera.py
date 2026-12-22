@@ -17,6 +17,44 @@ def _frame(value: int, *, width: int = 12) -> np.ndarray:
     return np.full((8, width, 3), value, dtype=np.uint8)
 
 
+def test_obs_refresh_stops_at_deadline_and_resumes_without_reopening(monkeypatch):
+    sent = queue.Queue()
+    opens = []
+
+    class Sender:
+        device, backend = "Test", "test"
+
+        def __init__(self, w, h, fps):
+            self.width, self.height = w, h
+            opens.append((w, h))
+
+        def send(self, frame, *, pace):
+            sent.put(int(frame[0, 0, 0]))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vc, "VirtualCameraSender", Sender)
+    sink = vc.LatestVirtualCameraPublisher(standby=lambda w, h: _frame(19))
+    try:
+        sink.submit(_frame(105), waiting=False)
+        assert sent.get(timeout=2) == sent.get(timeout=2) == 105
+        for _ in range(5):
+            if sent.get(timeout=2) == 19:
+                break
+        else:
+            pytest.fail("OBS continued using the expired frame")
+        assert sent.get(timeout=2) == 19
+        assert sink.poll().waiting
+        sink.submit(_frame(98, width=16), waiting=False)
+        assert sent.get(timeout=2) == 98
+        sink.clear_pending()
+        assert sent.get(timeout=2) == 19
+        assert opens == [(12, 8)]
+    finally:
+        assert sink.close()
+
+
 def test_windows_obs_sends_i420_from_reusable_conversion_buffer(monkeypatch):
     opened = []
     sent = []

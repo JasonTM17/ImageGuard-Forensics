@@ -41,6 +41,58 @@ def _need_assets() -> tuple[list[np.ndarray], np.ndarray]:
     return frames, source_bgr
 
 
+def test_cross_camera_keeps_single_rim_and_sharpens_soft_edge(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from imageguard.evaluation import neural_swap, swap_goals
+    from imageguard.evaluation.camera_deepfake_demo import (
+        _synthesize_cross_camera_target,
+    )
+
+    frame = np.full((256, 256, 3), 155, np.uint8)
+    frame[65:116, 170:174] = 25
+    face = frame.copy()
+    face[172:177, 95:160] = 85
+    face = cv2.GaussianBlur(face, (7, 7), 1.4)
+    rim = np.zeros(frame.shape[:2], np.float32)
+    rim[65:116, 168:176] = 1
+    pts = np.float32([[90, 90], [160, 90], [125, 125], [105, 170], [150, 170]])
+    sw = neural_swap.NeuralFaceSwapper.__new__(neural_swap.NeuralFaceSwapper)
+    sw.model = "inswapper"
+    sw.video_color = SimpleNamespace(use_lut=lambda *_: False)
+    monkeypatch.setattr(swap_goals, "build_swapper", lambda *a, **kw: (sw, 2))
+    monkeypatch.setattr(sw, "prepare_source", lambda _: {"embedding": np.zeros(512)})
+    monkeypatch.setattr(
+        neural_swap, "detect_primary_face_details", lambda _: ((40, 35, 180, 190), 1, pts)
+    )
+    monkeypatch.setattr(sw, "_prepare_landmarks", lambda *_: (pts, None, False))
+    monkeypatch.setattr(
+        sw, "_run_generator",
+        lambda *a, **kw: (face.copy(), frame, np.eye(2, 3), None, 256),
+    )
+
+    # Simulate a side pose where the second warp displaces the generated rim.
+    def warp(crop, mask, landmarks, mat, size, enabled, **kw):
+        if enabled:
+            crop = np.roll(crop, 21, axis=1)
+        return crop, mask, None, enabled
+
+    monkeypatch.setattr(sw, "_apply_tps_alignment", warp)
+    monkeypatch.setattr(
+        sw, "_build_crop_blend_mask",
+        lambda *_: (np.ones_like(rim), None, None, rim, True),
+    )
+    monkeypatch.setattr(neural_swap, "_match_pure_skin_lab", lambda f, *a, **kw: f)
+    monkeypatch.setattr(neural_swap, "_match_local_shading", lambda f, *a, **kw: f)
+    result, meta = _synthesize_cross_camera_target(
+        frame, frame, engine="neural", swap_goal="identity", enhance=False
+    )
+    assert meta["glasses_rim_preserved"]
+    assert result[80:105, 170:174].mean() < 60
+    assert result[80:105, 191:195].mean() > 140
+    assert result[172:177, 115:145].mean() < face[172:177, 115:145].mean()
+
+
 def test_method_enum_mapping_is_complete() -> None:
     from imageguard.evaluation.camera_deepfake_demo import (
         _SPEC_BY_METHOD,

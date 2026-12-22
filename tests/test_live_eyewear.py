@@ -305,6 +305,114 @@ def test_opaque_object_over_one_lens_keeps_visible_eye(covered):
     assert np.all(alpha == 1)
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_turn_protects_offset_rim_without_covering_eye(direction):
+    from imageguard.evaluation.live_eyewear import _apply_layers, current_rims
+
+    frame, mesh, _ = _glasses(0, False)
+    mesh[168] = (120 + 9 + direction * 14, 74 + 17)
+    mesh[6] = mesh[168] + [0, 14]
+    layers = current_rims(
+        frame, mesh, 9, 17, keep_lenses=True, follow_bridge=True, compact_lenses=True,
+        keep_temples=True, pending=None, rim_only=True,
+    )
+    alpha = np.ones(frame.shape[:2], np.float32)
+    assert _apply_layers(alpha, layers)
+    # A second generated wall 11 samples inside the real one must be hidden.
+    assert alpha[74, 120 + direction * 63] < 0.20
+    assert alpha[74, 120 + direction * 40] > 0.90
+
+
+@pytest.mark.parametrize("offset", [-14, 14, 8, 0])
+@pytest.mark.parametrize("fast", [False, True])
+def test_live_glasses_anchor_both_eyes_only_on_turn(offset, fast):
+    from imageguard.evaluation.face_mesh import EYE_CONTOURS
+    from imageguard.evaluation.live_eyewear import EyewearConfig
+
+    frame, mesh, _ = _glasses(0, False)
+    mesh -= [9, 17]
+    theta = np.arange(16) * np.pi / 8
+    for center, indices in zip((80, 160), EYE_CONTOURS, strict=True):
+        mesh[list(indices)] = np.column_stack((center - 14 * np.cos(theta), 74 + 5 * np.sin(theta)))
+    mesh[168] = (120 + offset, 74)
+    mesh[6] = (120 + offset, 88)
+    pts = np.float32([[80, 74], [160, 74], [120, 92], [95, 120], [145, 120]])
+    comp = FaceTrackerCompositor(
+        fade_seconds=0, full_face=True, coherent_3d_mode=True, model_eyes=True, fast_preview=fast,
+        eyewear=EyewearConfig(rim_only=True),
+    )
+    crop = np.full_like(frame, 120)
+    comp.update(crop, pts, face_crop=crop, crop_mat=np.eye(2, 3),
+                crop_mask=np.ones(frame.shape[:2], np.float32), generated_mesh=mesh)
+    shown, state = comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+    assert state == "pasted" and comp.last_decision["camera_lenses"]
+    assert comp.eyewear.rim_only
+    if fast:
+        assert comp._blend_workspace is not None
+        workspace = comp._blend_workspace
+        subsequent, _ = comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+        assert comp._blend_workspace is workspace
+        np.testing.assert_array_equal(shown, subsequent)
+        comp.reset()
+        assert comp._blend_workspace is None
+    for x in (80, 160):
+        np.testing.assert_array_equal(shown[74, x], (frame if offset else crop)[74, x])
+        np.testing.assert_array_equal(shown[107, x], frame[107, x])
+    assert not np.array_equal(shown[120, 120], frame[120, 120])
+
+
+def test_strong_profile_can_reacquire_without_renewing_old_rims(monkeypatch):
+    from imageguard.evaluation import tracker_compositor as tc
+    from imageguard.evaluation.live_eyewear import EyewearConfig
+
+    frame, mesh, _ = _glasses(0, False)
+    mesh -= [9, 17]
+    mesh[[168, 6]] = [[100, 68], [98, 84]]
+    pts = np.float32([[80, 74], [160, 74], [120, 92], [95, 120], [145, 120]])
+    comp = FaceTrackerCompositor(
+        fade_seconds=0, coherent_3d_mode=True, eyewear=EyewearConfig(rim_only=True),
+    )
+    crop = np.full_like(frame, 120)
+    comp.update(crop, pts, face_crop=crop, crop_mat=np.eye(2, 3),
+                crop_mask=np.ones(frame.shape[:2], np.float32))
+    monkeypatch.setattr(tc, "current_rims", lambda *a, **kw: ())
+    # No arm visible. Even a pair of rectangles is insufficient.
+    comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+    assert not comp.last_decision.get("camera_lenses")
+    cv2.line(frame, (160, 60), (229, 55), (30, 30, 30), 4)
+    shown, _ = comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+    assert comp.last_decision.get("profile_rims")
+    assert comp._lens_confirmed_at is None
+    np.testing.assert_array_equal(shown[74, 160], frame[74, 160])
+    comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=False)
+    assert not comp.last_decision.get("camera_lenses")
+
+
+def test_rim_only_recovers_current_profile_without_extending_confirmation(monkeypatch):
+    from imageguard.evaluation import tracker_compositor as tc
+    from imageguard.evaluation.live_eyewear import EyewearConfig
+
+    frame, mesh, _ = _glasses(0, False)
+    mesh -= [9, 17]
+    pts = np.float32([[80, 74], [160, 74], [120, 92], [95, 120], [145, 120]])
+    comp = FaceTrackerCompositor(fade_seconds=0, eyewear=EyewearConfig(rim_only=True))
+    crop = np.full_like(frame, 120)
+    comp.update(crop, pts, face_crop=crop, crop_mat=np.eye(2, 3),
+                crop_mask=np.ones(frame.shape[:2], np.float32))
+    comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+    confirmed = comp._lens_confirmed_at
+    assert confirmed is not None
+    monkeypatch.setattr(tc, "current_rims", lambda *a, **kw: ())
+    monkeypatch.setattr(tc, "recover_blurred_rims", lambda *a: False)
+    monkeypatch.setattr(tc, "recover_profile_rims", lambda *a, require_outer_wall: not require_outer_wall)
+    comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+    assert comp.last_decision.get("profile_rims")
+    assert comp._lens_confirmed_at == confirmed
+    comp._lens_confirmed_at -= 2
+    comp.composite(frame, pts, mesh_landmarks=mesh, mesh_current=True)
+    assert not comp.last_decision.get("profile_rims")
+
+
 def test_keep_camera_lenses_switch(monkeypatch):
     monkeypatch.delenv("IMAGEGUARD_LIVE_KEEP_LENSES", raising=False)
     assert FaceTrackerCompositor().eyewear.keep_lenses

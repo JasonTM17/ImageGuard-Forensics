@@ -12,7 +12,11 @@ import cv2
 import numpy as np
 
 from imageguard.core.config import ThresholdSet
-from imageguard.evaluation.live_comparison import FaceComparison
+from imageguard.evaluation.live_comparison import (
+    ComparisonError,
+    FaceComparison,
+    ModelFrame,
+)
 from imageguard.ingest.camera import (
     _is_valid_bgr_frame,
     has_camera_signal,
@@ -35,6 +39,7 @@ class Feed:
     frame: np.ndarray | None = None
     issue: str = "Đang mở camera…"
     original: np.ndarray | None = None
+    model_label: str = ""
 
 
 @dataclass(frozen=True)
@@ -98,7 +103,8 @@ class LivePair:
         jobs = [(self._read, (side, idx)) for side, idx in enumerate(sources)]
         if self.comparison:
             jobs.append((self._generate, ()))
-            jobs.append((self._render, ()))
+            if self.single:
+                jobs.append((self._render, ()))
         jobs.append((self._analyze, ()))
         try:
             for fn, args in jobs:
@@ -219,7 +225,11 @@ class LivePair:
             renderer.prepare()
         except Exception:  # noqa: BLE001 - optional ONNX runtime or invalid donor
             with self._lock:
-                self._render_note = "Kiểm tra ảnh nguồn và mô hình ghép mặt"
+                self._render_note = (
+                    "Kiểm tra CUDA, ảnh nguồn và mô hình ghép mặt"
+                    if getattr(renderer, "provider", "") == "cuda"
+                    else "Kiểm tra ảnh nguồn và mô hình ghép mặt"
+                )
             return
         previous = 0
         initial_attempt = True
@@ -235,6 +245,11 @@ class LivePair:
                     or self._feeds[0].issue or now - target.when > MAX_AGE
                 ):
                     continue
+                left = self._feeds[0]
+                pair_epoch = self._epoch
+                if not self.single and (issue := pair_issue((left, target), now)):
+                    self._render_note = issue
+                    continue
                 previous = target.seq
                 epoch = self._source_epoch
                 if initial_attempt:
@@ -243,6 +258,10 @@ class LivePair:
             started = time.monotonic()
             try:
                 texture = renderer.generate(target.frame)
+                if not self.single and texture is not None:
+                    output = renderer.render(target.frame, texture)
+                    if output is None:
+                        texture = None
                 note = "Chưa ghép được mặt · Hãy nhìn thẳng vào camera và kiểm tra ánh sáng"
                 # Charge inference to the frame period. A slow model can pick
                 # up the newest capture immediately, never replay a backlog.
@@ -250,9 +269,16 @@ class LivePair:
                     max(0.0, _FRAME_PERIOD - (time.monotonic() - started))
                     if texture is not None else 0.12
                 )
+            except ComparisonError as exc:
+                texture = None
+                note = str(exc)
+                delay = 1.0
             except Exception:  # noqa: BLE001 - model errors must not publish raw frames
                 texture = None
-                note = "Lỗi mô hình ghép mặt"
+                note = (
+                    "Lỗi ghép mặt · Kiểm tra CUDA và bộ nhớ GPU"
+                    if getattr(renderer, "provider", "") == "cuda" else "Lỗi mô hình ghép mặt"
+                )
                 delay = 1.0
             with self._lock:
                 if self.cancel.is_set():
@@ -260,7 +286,22 @@ class LivePair:
                 self._expire_dark_locked(time.monotonic())
                 if epoch != self._source_epoch:
                     continue
-                self._texture = texture
+                if not self.single:
+                    # Publish the exact inputs captured before inference. Never
+                    # project a previous expression onto a newer camera frame.
+                    if pair_epoch != self._epoch:
+                        continue
+                    if texture is not None:
+                        if not pair_issue((left, target), time.monotonic()):
+                            label = texture.label if isinstance(texture, ModelFrame) else ""
+                            self._rendered = (
+                                left, Feed(target.seq, target.when, output, "", target.frame, label)
+                            )
+                            continue
+                        texture = None
+                        note = "Ghép chậm · Chờ khung mới"
+                else:
+                    self._texture = texture
                 if texture is None:
                     self._epoch += 1
                     self._rendered = None

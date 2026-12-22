@@ -66,11 +66,12 @@ def test_stats_records_and_fps() -> None:
 
 
 @pytest.mark.parametrize(
-    "enabled,prefer,restore,skip",
-    [(True, True, False, True), (False, True, False, False),
-     (True, False, False, False), (True, True, True, False)],
+    "enabled,prefer,restore,local,skip",
+    [(True, True, False, False, True), (False, True, False, False, False),
+     (True, False, False, False, False), (True, True, True, False, False),
+     (True, True, True, True, True)],
 )
-def test_live_skips_unused_donor_extras(monkeypatch, enabled, prefer, restore, skip):
+def test_live_skips_unused_donor_extras(monkeypatch, enabled, prefer, restore, local, skip):
     from imageguard.evaluation import neural_swap as ns
 
     monkeypatch.setenv("IMAGEGUARD_LIVE_EMBEDDING_ONLY", str(int(enabled)))
@@ -89,7 +90,9 @@ def test_live_skips_unused_donor_extras(monkeypatch, enabled, prefer, restore, s
 
     monkeypatch.setattr(ns, "predict_bisenet_classes", classify)
     image = np.full((144, 144, 3), 90, np.uint8)
-    sw = RealtimeFaceSwapper(image, prefer_model_mask=prefer, restore=restore)
+    sw = RealtimeFaceSwapper(
+        image, prefer_model_mask=prefer, restore=restore, live_detail_restore=local,
+    )
     assert calls == ([] if skip else [(256, 256, 3)])
     full = ns.NeuralFaceSwapper(model="hyperswap").prepare_source(image)
     assert full["source_wears_glasses"] and full["source_crop_256"].shape == (256, 256, 3)
@@ -1952,6 +1955,34 @@ def test_realtime_constructor_accepts_donor_bank_without_single_image_prepare(mo
             donor_bank=object(),
             neutralize_donor=False,
         )
+
+
+def test_studio_restore_never_blocks_on_gan_or_reuses_previous_crop(monkeypatch):
+    _stub_no_semantics(monkeypatch)
+    monkeypatch.setattr(mod, "_hyper_session", lambda: None)
+    monkeypatch.setattr(mod, "gpen_available", lambda: False)
+    monkeypatch.setattr(mod, "_gfpgan_restore_crop", lambda *_: pytest.fail("blocking GFPGAN"))
+    crop = np.full((256, 256, 3), 135, np.uint8)
+    cv2.line(crop, (60, 160), (180, 160), (75, 75, 75), 4)
+    crop = cv2.GaussianBlur(crop, (9, 9), 2)
+    monkeypatch.setattr(
+        mod, "_run_hyperswap",
+        lambda *_: (crop.copy(), np.ones(crop.shape[:2], np.float32)),
+    )
+    frame = np.full((240, 320, 3), 135, np.uint8)
+    sw = _build_synth_swapper(_tpl_pts5(160.0, 130.0, 0.9), (100, 60, 120, 130))
+    sw._restore_every = 3
+    sw._live_detail_restore = True
+    sw._restore = False
+    base, _ = sw.swap(frame, crop_only=True)
+    sw._restore = True
+    for row in (160, 150, 140, 130):
+        out, meta = sw.swap(frame, crop_only=True)
+        assert meta["restored"] and meta["restore_method"] == "local_detail"
+        assert out is meta["face_crop"]
+        assert abs(int(out[:, 110, 0].argmin()) - row) <= 2
+        assert out[row, 110, 0] < base[160, 110, 0]
+        crop[:] = np.roll(crop, -10, axis=0)
 
 
 def test_gpen_restore_crop_prefers_gpen_and_fails_closed(monkeypatch) -> None:

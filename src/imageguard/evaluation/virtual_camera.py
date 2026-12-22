@@ -14,6 +14,7 @@ import contextlib
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Self
 
@@ -395,11 +396,16 @@ class LatestVirtualCameraPublisher:
     Bên gọi phải giữ nguyên nội dung mảng sau khi chuyển cho publisher.
     """
 
-    def __init__(self, fps: int = 30) -> None:
+    def __init__(
+        self, fps: int = 30, *, standby: Callable[[int, int], np.ndarray] | None = None,
+        frame_deadline: Callable[[np.ndarray], float] | None = None,
+    ) -> None:
         self._fps = fps
+        self._standby = standby
+        self._frame_deadline = frame_deadline
         self._condition = threading.Condition()
         self._thread: threading.Thread | None = None
-        self._pending: tuple[np.ndarray, bool] | None = None
+        self._pending: tuple[np.ndarray, bool, float] | None = None
         self._published: PublishedVirtualFrame | None = None
         self._generation = 0
         self._closed = False
@@ -411,7 +417,11 @@ class LatestVirtualCameraPublisher:
         with self._condition:
             if self._closed:
                 raise VirtualCameraError(self._error or "Virtual camera đã đóng.")
-            self._pending = frame, waiting
+            if not waiting and self._frame_deadline:
+                expires_at = self._frame_deadline(frame)
+            else:
+                expires_at = time.perf_counter() + 0.25
+            self._pending = frame, waiting, expires_at
             if self._thread is None:
                 thread = threading.Thread(
                     target=self._run, name="VirtualCameraPublisher", daemon=True
@@ -435,6 +445,7 @@ class LatestVirtualCameraPublisher:
             self._pending = None
             self._published = None
             self._generation += 1
+            self._condition.notify()
 
     def close(self, timeout: float = 0.5) -> bool:
         """Dừng nhận khung và cho biết luồng đã giải phóng thiết bị hay chưa."""
@@ -451,32 +462,62 @@ class LatestVirtualCameraPublisher:
 
     def _run(self) -> None:
         sender: VirtualCameraSender | None = None
+        last = None
+        board = None
+        next_send = 0.0
         try:
             while True:
                 with self._condition:
-                    self._condition.wait_for(lambda: self._closed or self._pending is not None)
+                    while not self._closed and self._pending is None:
+                        if self._standby is None or sender is None:
+                            self._condition.wait()
+                            continue
+                        delay = next_send - time.perf_counter()
+                        if delay <= 0:
+                            break
+                        self._condition.wait(delay)
                     if self._closed:
                         return
-                    assert self._pending is not None
-                    frame, waiting = self._pending
+                    pending = self._pending
                     generation = self._generation
                     self._pending = None
-
+                repeat = pending is None
+                if pending is not None:
+                    frame, waiting, expires = pending
+                elif last is not None and last[0] == generation:
+                    _, frame, waiting, expires = last
+                else:
+                    frame, waiting, expires = board, True, 0.0
                 height, width = frame.shape[:2]
-                if sender is None or (sender.width, sender.height) != (width, height):
+                if sender is None or (
+                    self._standby is None and (sender.width, sender.height) != (width, height)
+                ):
                     if sender is not None:
                         sender.close()
                         sender = None
                     sender = VirtualCameraSender(width, height, self._fps)
+                    if self._standby:
+                        board = self._standby(width, height)
 
                 # A native device open can be slow. Recheck before committing
                 # the frame to the backend, then release the lock during send.
                 with self._condition:
                     if self._closed or generation != self._generation:
                         continue
+                    if repeat and self._pending is not None:
+                        continue
+                if board is not None and not waiting and time.perf_counter() >= expires:
+                    frame, waiting = board, True
+                    repeat = False
                 sender.send(frame, pace=False)
+                if board is not None:
+                    # Only refresh the driver on gaps. Never renew the age of a paste.
+                    last = generation, frame, waiting, expires
+                    next_send = time.perf_counter() + max(1 / self._fps, 0.08)
+                    if not waiting:
+                        next_send = min(next_send, expires)
                 with self._condition:
-                    if not self._closed and generation == self._generation:
+                    if not repeat and not self._closed and generation == self._generation:
                         self._published = PublishedVirtualFrame(
                             frame, waiting, sender.device, sender.backend
                         )
