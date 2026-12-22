@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +40,29 @@ from imageguard.ui.method_presets import (
 )
 
 DEFAULT_DEMO_DIR = data_root() / "demo_samples"
+_ACTIVE_FACESWAP_WORKERS: dict[int, object] = {}
+
+
+def _default_sample_face_start_dir(kind: str = "faceswap") -> str:
+    """Chọn thư mục ảnh mẫu mặc định theo kịch bản tạo mẫu."""
+    root = data_root()
+    if kind == "live_copymove":
+        candidates = (
+            root / "bo_mau_chuan" / "01_copy_move_comofod",
+            root / "comofod_examples",
+            root / "bo_mau_chuan" / "07_anh_goc_chan_dung",
+            root / "demo_output" / "sources",
+        )
+    else:
+        candidates = (
+            root / "bo_mau_chuan" / "07_anh_goc_chan_dung",
+            root / "demo_output" / "sources",
+            root / "bo_mau_chuan" / "01_copy_move_comofod",
+        )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return str(candidate.resolve())
+    return ""
 
 _DEMO_SPECS: dict[str, tuple[str, list[str]]] = {
     "copymove": (
@@ -277,6 +301,12 @@ class _SampleFaceSwapWorker(QRunnable):
 
     def run(self) -> None:
         try:
+            self._run_worker()
+        finally:
+            _ACTIVE_FACESWAP_WORKERS.pop(id(self), None)
+
+    def _run_worker(self) -> None:
+        try:
             out_path = _run_faceswap_synthesis(
                 self._target,
                 self._source,
@@ -326,7 +356,8 @@ class SampleGeneratorDialog(QDialog):
         self._worker: _SampleFaceSwapWorker | None = None
         self._closed = False
         self.setWindowTitle(strings.DEMO_DIALOG_TITLE)
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(540)
+        self.resize(680, 320)
         self._build()
 
     def _build(self) -> None:
@@ -362,6 +393,8 @@ class SampleGeneratorDialog(QDialog):
         )
         for key, rad in self._radios:
             desc, methods = _DEMO_SPECS[key]
+            rad.setMinimumWidth(0)
+            rad.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             rad.setToolTip(f"{desc}\nPhương pháp gợi ý: {', '.join(methods)}")
             rad.setAccessibleDescription(desc)
             rad.toggled.connect(self._update_options)
@@ -417,9 +450,7 @@ class SampleGeneratorDialog(QDialog):
         t_row.addWidget(QLabel(strings.DEMO_FACESWAP_TARGET_LBL))
         self.txt_fs_target = QLineEdit(init_target)
         self.btn_fs_target = QPushButton(strings.DEMO_FACESWAP_BTN_BROWSE)
-        self.btn_fs_target.clicked.connect(
-            lambda: self._pick_face_file(self.txt_fs_target)
-        )
+        self.btn_fs_target.clicked.connect(self._pick_fs_target)
         t_row.addWidget(self.txt_fs_target, 1)
         t_row.addWidget(self.btn_fs_target)
         fs_lay.addLayout(t_row)
@@ -432,9 +463,7 @@ class SampleGeneratorDialog(QDialog):
         s_row.addWidget(QLabel(strings.DEMO_FACESWAP_SOURCE_LBL))
         self.txt_fs_source = QLineEdit(init_source)
         self.btn_fs_source = QPushButton(strings.DEMO_FACESWAP_BTN_BROWSE)
-        self.btn_fs_source.clicked.connect(
-            lambda: self._pick_face_file(self.txt_fs_source)
-        )
+        self.btn_fs_source.clicked.connect(self._pick_fs_source)
         s_row.addWidget(self.txt_fs_source, 1)
         s_row.addWidget(self.btn_fs_source)
         extra_lay.addLayout(s_row)
@@ -467,11 +496,20 @@ class SampleGeneratorDialog(QDialog):
         fs_lay.addWidget(self.faceswap_extra)
         return box
 
+    def _pick_fs_target(self, _checked: bool = False) -> None:
+        self._pick_face_file(self.txt_fs_target)
+
+    def _pick_fs_source(self, _checked: bool = False) -> None:
+        self._pick_face_file(self.txt_fs_source)
+
     def _pick_face_file(self, line_edit: QLineEdit) -> None:
+        start = line_edit.text().strip() or _default_sample_face_start_dir(
+            self._selected_kind()
+        )
         selected, _ = QFileDialog.getOpenFileName(
             self,
             strings.DEMO_DIALOG_TITLE,
-            line_edit.text().strip() or "",
+            start,
             "Ảnh (*.png *.jpg *.jpeg *.bmp *.webp)",
         )
         if selected:
@@ -531,6 +569,7 @@ class SampleGeneratorDialog(QDialog):
         worker.signals.finished.connect(self._on_faceswap_done)
         worker.signals.failed.connect(self._on_faceswap_failed)
         worker.signals.cancelled.connect(self._on_faceswap_cancelled)
+        _ACTIVE_FACESWAP_WORKERS[id(worker)] = worker
         self._pool.start(worker)
 
     @Slot(object)

@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -101,6 +102,45 @@ _FIELD_SPECS = {
 }
 
 
+_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"})
+
+
+def _default_enhance_start_dir(current_path: Path | None = None) -> str:
+    """Chọn thư mục ảnh mẫu phù hợp khi mở hộp thoại ở tab Tăng cường."""
+    if current_path is not None and current_path.parent.is_dir():
+        return str(current_path.parent.resolve())
+    from imageguard.core.paths import data_root
+
+    root = data_root()
+    candidates = (
+        root / "bo_mau_chuan" / "08_khoi_phuc_va_ela",
+        root / "bo_mau_chuan" / "01_copy_move_comofod",
+        root / "comofod_examples",
+        root / "bo_mau_chuan" / "07_anh_goc_chan_dung",
+        root / "demo_output" / "sources",
+    )
+    for candidate in candidates:
+        try:
+            if candidate.is_dir() and any(
+                entry.is_file() and entry.suffix.lower() in _IMAGE_SUFFIXES
+                for entry in candidate.iterdir()
+            ):
+                return str(candidate.resolve())
+        except OSError:
+            continue
+    return ""
+
+
+def _make_shrinkable(widget: QWidget) -> None:
+    """Cho phép nút thu nhỏ theo viewport mà không làm tràn khung bên phải."""
+    widget.setMinimumWidth(0)
+    widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+    if not widget.toolTip() and hasattr(widget, "text"):
+        txt = widget.text().strip()
+        if txt:
+            widget.setToolTip(txt)
+
+
 def _to_gray_2d(img: np.ndarray) -> np.ndarray:
     if img.ndim == 2:
         return img
@@ -146,15 +186,19 @@ class EnhanceScreen(QWidget):
 
     def _build(self) -> None:
         split = QSplitter(self)
+        split.setChildrenCollapsible(False)
         lay = QVBoxLayout(self)
         lay.addWidget(split)
 
         self.canvas = ImageCanvas()
+        self.canvas.setMinimumWidth(280)
         self.canvas.image_dropped.connect(self.load_path)
         split.addWidget(self.canvas)
 
         right = QWidget()
         rl = QVBoxLayout(right)
+        rl.setContentsMargins(6, 4, 6, 6)
+        rl.setSpacing(6)
 
         self.ai_banner = QFrame()
         self.ai_banner.setObjectName("enhance_ai_banner")
@@ -178,6 +222,8 @@ class EnhanceScreen(QWidget):
         self.btn_camera = QPushButton(strings.CAMERA_BTN_OPEN)
         apply_a11y(self.btn_camera, strings.A11Y_CAMERA_OPEN)
         self.btn_camera.clicked.connect(self._capture_camera)
+        _make_shrinkable(self.btn_open)
+        _make_shrinkable(self.btn_camera)
         file_row.addWidget(self.btn_open, 1)
         file_row.addWidget(self.btn_camera, 1)
         rl.addLayout(file_row)
@@ -193,6 +239,11 @@ class EnhanceScreen(QWidget):
 
         rl.addWidget(QLabel(strings.LBL_ENHANCE_METHODS))
         self.combo_op = QComboBox()
+        self.combo_op.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.combo_op.setMinimumContentsLength(16)
+        self.combo_op.setMinimumWidth(0)
         apply_a11y(self.combo_op, strings.A11Y_ENHANCE_OPERATOR)
         for kind, label in _OPERATORS:
             self.combo_op.addItem(label, kind)
@@ -203,6 +254,7 @@ class EnhanceScreen(QWidget):
         apply_a11y(box, strings.A11Y_ENHANCE_PARAMS)
         self.params_box = box
         form = QFormLayout(box)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         for kind, specs in _FIELD_SPECS.items():
             for name, text, wtype, mn, mx, step, default in specs:
                 if wtype == "int":
@@ -216,6 +268,7 @@ class EnhanceScreen(QWidget):
                     w.setSingleStep(float(step))
                     w.setValue(float(default))
                 label = QLabel(text)
+                label.setWordWrap(True)
                 label.setBuddy(w)
                 apply_a11y(w, f"{strings.LBL_PARAMS_GROUP} — {text}")
                 form.addRow(label, w)
@@ -224,10 +277,12 @@ class EnhanceScreen(QWidget):
 
         self.btn_run = QPushButton(strings.BTN_ENHANCE_RUN)
         apply_a11y(self.btn_run, strings.A11Y_ENHANCE_RUN)
+        _make_shrinkable(self.btn_run)
         self.btn_run.setEnabled(False)
         self.btn_run.clicked.connect(self._run)
         self.btn_cancel = QPushButton(strings.BTN_CANCEL)
         apply_a11y(self.btn_cancel, strings.A11Y_ENHANCE_CANCEL)
+        _make_shrinkable(self.btn_cancel)
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self._cancel)
         rl.addWidget(self.btn_run)
@@ -270,6 +325,7 @@ class EnhanceScreen(QWidget):
 
         self.btn_export = QPushButton(strings.BTN_EXPORT_ENHANCED)
         apply_a11y(self.btn_export, strings.A11Y_ENHANCE_EXPORT)
+        _make_shrinkable(self.btn_export)
         self.btn_export.clicked.connect(self._export)
         self.btn_export.hide()
         rl.addWidget(self.btn_export)
@@ -278,10 +334,13 @@ class EnhanceScreen(QWidget):
         right_scroll = QScrollArea()
         right_scroll.setWidgetResizable(True)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right_scroll.setMinimumWidth(260)
         right_scroll.setWidget(right)
         split.addWidget(right_scroll)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
+        split.setSizes([740, 440])
 
         self.setAcceptDrops(True)
         self._on_operator_changed()
@@ -298,8 +357,11 @@ class EnhanceScreen(QWidget):
             self._show_busy_open()
             return  # không mở file mới khi đang chạy
         f, _ = QFileDialog.getOpenFileName(
-            self, strings.BTN_OPEN, "",
-            "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)")
+            self,
+            strings.BTN_OPEN,
+            _default_enhance_start_dir(self._path),
+            "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)",
+        )
         if f:
             self.load_path(Path(f))
 

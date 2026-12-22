@@ -106,6 +106,7 @@ class ImageCanvas(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setAcceptDrops(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMinimumSize(140, 140)
         apply_a11y(self, strings.A11Y_CANVAS, strings.A11Y_CANVAS_DESC)
         self._show_placeholder()
 
@@ -129,11 +130,16 @@ class ImageCanvas(QGraphicsView):
         font = text_item.font()
         font.setPointSize(11)
         text_item.setFont(font)
-        text_item.setPos(
-            -text_item.boundingRect().width() / 2,
-            -text_item.boundingRect().height() / 2,
+        rect = text_item.boundingRect()
+        text_item.setPos(-rect.width() / 2, -rect.height() / 2)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSceneRect(
+            -rect.width() / 2 - 12,
+            -rect.height() / 2 - 12,
+            rect.width() + 24,
+            rect.height() + 24,
         )
-        self.setSceneRect(-250, -150, 500, 300)
         self.centerOn(0, 0)
 
     def clear_image(self) -> None:
@@ -145,6 +151,8 @@ class ImageCanvas(QGraphicsView):
             self.clear_image()
             return
         self._scene.clear()
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._base = self._scene.addPixmap(pm)
         self._overlay = None
         self._overlay_full = None

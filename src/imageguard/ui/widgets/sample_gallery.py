@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QIcon, QImageReader, QPixmap
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -32,11 +33,12 @@ from imageguard.ui.method_presets import (
     DEMO_DEEPFAKE_METHODS,
     DEMO_SPLICING_METHODS,
 )
-from imageguard.ui.widgets.image_canvas import ndarray_to_qpixmap
+from imageguard.ui.widgets.image_canvas import ndarray_to_qimage, ndarray_to_qpixmap
 from imageguard.ui.widgets.sample_dialog import generate_demo_sample, render_demo_sample
 
 _LOCAL_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
-_MAX_LOCAL_SAMPLES = 240
+_MAX_LOCAL_SAMPLES = 360
+_SYNC_THUMB_COUNT = 16
 _MAX_HASH_BYTES = 25 * 1024 * 1024
 _SYNTH_DEMO_DUP_PREFIXES = (
     "demo_clean_",
@@ -48,11 +50,18 @@ _SYNTH_DEMO_DUP_PREFIXES = (
 
 _ROLE_CATEGORY = Qt.ItemDataRole.UserRole + 1
 _ROLE_SEARCH = Qt.ItemDataRole.UserRole + 2
+_FACESWAP_06_GROUP = "data/bo_mau_chuan/06_faceswap_doi_chung"
+_EVIDENCE_GROUP = "docs/evidence"
+# 06_faceswap_doi_chung là bản sao chuẩn hoá của docs/evidence: dùng chung phạm vi
+# khử trùng để một nội dung ảnh chỉ xuất hiện một lần dù tên tệp/thư mục khác nhau.
+_FACESWAP_DEDUP_SCOPE = "faceswap_control"
+_FACESWAP_DEDUP_SOURCES = frozenset({_FACESWAP_06_GROUP, _EVIDENCE_GROUP})
 
 _CATEGORIES: tuple[tuple[str, str], ...] = (
     ("all", "Tất cả"),
     ("copymove", "Copy-Move"),
     ("splicing", "Cắt ghép / Xóa AI"),
+    ("jpeg_ela", "Nén JPEG / ELA"),
     ("deepfake", "Deepfake / Face-Swap"),
     ("original", "Ảnh gốc / Đối chứng"),
     ("builtin", "Mẫu tổng hợp nhanh"),
@@ -105,6 +114,21 @@ def _sha256_prefix(path: Path) -> str | None:
         return None
 
 
+def _is_opaque_rgb_image(path: Path) -> bool:
+    """Trả True cho ảnh màu đục; loại PNG grayscale mask (0), gray+alpha (4) và RGBA (6)."""
+    if path.suffix.lower() != ".png":
+        return True
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(26)
+    except OSError:
+        return False
+    if len(header) < 26 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+        return False
+    color_type = header[25]
+    return color_type in (2, 3)
+
+
 def _read_bgr_unicode(path: Path) -> np.ndarray | None:
     try:
         raw = np.fromfile(str(path), dtype=np.uint8)
@@ -115,8 +139,10 @@ def _read_bgr_unicode(path: Path) -> np.ndarray | None:
     return cv2.imdecode(raw, cv2.IMREAD_COLOR)
 
 
-def _load_thumbnail(path: Path, icon_size: QSize) -> tuple[QPixmap | None, tuple[int, int] | None]:
-    """Nạp nhanh ảnh thu nhỏ theo đúng tỉ lệ và hỗ trợ đường dẫn Unicode trên Windows."""
+def _load_thumbnail_image(
+    path: Path, icon_size: QSize
+) -> tuple[QImage | None, tuple[int, int] | None]:
+    """Nạp nhanh QImage thu nhỏ (an toàn trên worker thread, hỗ trợ Unicode Windows)."""
     dims: tuple[int, int] | None = None
     reader = QImageReader(str(path))
     reader.setAutoTransform(True)
@@ -127,21 +153,69 @@ def _load_thumbnail(path: Path, icon_size: QSize) -> tuple[QPixmap | None, tuple
         reader.setScaledSize(scaled)
     qimg = reader.read()
     if not qimg.isNull():
-        pm = QPixmap.fromImage(qimg)
-        if not pm.isNull():
-            return pm, dims
+        return qimg, dims
 
     image = _read_bgr_unicode(path)
     if image is None:
         return None, None
     h, w = image.shape[:2]
     dims = (w, h)
-    pm = ndarray_to_qpixmap(image).scaled(
+    qimg = ndarray_to_qimage(image)
+    if qimg.isNull():
+        return None, None
+    scaled_img = qimg.scaled(
         icon_size,
         Qt.AspectRatioMode.KeepAspectRatio,
         Qt.TransformationMode.SmoothTransformation,
     )
+    return (scaled_img if not scaled_img.isNull() else None), dims
+
+
+def _load_thumbnail(path: Path, icon_size: QSize) -> tuple[QPixmap | None, tuple[int, int] | None]:
+    """Nạp nhanh ảnh thu nhỏ theo đúng tỉ lệ và hỗ trợ đường dẫn Unicode trên Windows."""
+    qimg, dims = _load_thumbnail_image(path, icon_size)
+    if qimg is None:
+        return None, dims
+    pm = QPixmap.fromImage(qimg)
     return (pm if not pm.isNull() else None), dims
+
+
+def _make_placeholder_icon(icon_size: QSize) -> QIcon:
+    pm = QPixmap(icon_size)
+    pm.fill(QColor("#1e293b"))
+    return QIcon(pm)
+
+
+class _ThumbSignals(QObject):
+    ready = Signal(int, object, object)
+
+
+class _ThumbBatchWorker(QRunnable):
+    """Giải mã ảnh thu nhỏ ở nền để hộp thoại Chọn ảnh mẫu mở tức thì."""
+
+    def __init__(
+        self,
+        tasks: list[tuple[int, Path]],
+        icon_size: QSize,
+        cancel: threading.Event,
+    ) -> None:
+        super().__init__()
+        self._tasks = tasks
+        self._icon_size = QSize(icon_size)
+        self._cancel = cancel
+        self.signals = _ThumbSignals()
+
+    def run(self) -> None:
+        for row, path in self._tasks:
+            if self._cancel.is_set():
+                return
+            qimg, dims = _load_thumbnail_image(path, self._icon_size)
+            if self._cancel.is_set():
+                return
+            try:
+                self.signals.ready.emit(row, qimg, dims)
+            except RuntimeError:
+                return
 
 
 def _classify_modelforge(stem: str, split_tag: str) -> tuple[str, str, tuple[str, ...]] | None:
@@ -193,88 +267,174 @@ def _discover_local_sample_entries() -> list[SampleImageEntry]:
     candidates: list[SampleImageEntry] = []
 
     # 0. Ảnh Copy-Move vật tĩnh thực tế (CoMoFoD nếu có trên máy cục bộ).
+    # Xếp xen kẽ từng cặp: ảnh giả (và biến thể hậu xử lý) ngay cạnh ảnh gốc.
     for folder_name, label_tag in (
         ("comofod_examples", "CoMoFoD"),
         ("comofod_base", "CoMoFoD"),
     ):
         folder = root / folder_name
-        cm_forged: list[Path] = []
-        cm_orig: list[Path] = []
+        groups: dict[str, tuple[list[Path], list[Path]]] = {}
         for p in _iter_images(folder):
             stem = p.stem
             if stem.endswith(("_B", "_M")):
                 continue
-            if stem.endswith("_F") or "_F_" in stem:
-                cm_forged.append(p)
+            if stem.endswith("_F"):
+                groups.setdefault(stem[:-2], ([], []))[0].append(p)
+            elif "_F_" in stem:
+                groups.setdefault(stem.split("_F_", 1)[0], ([], []))[0].append(p)
             elif stem.endswith("_O"):
-                cm_orig.append(p)
-        limit_each = 20
-        for p in cm_forged[:limit_each]:
-            candidates.append(
-                SampleImageEntry(
-                    label=f"Copy-Move {label_tag} giả ({p.stem})",
-                    path=p,
-                    methods=tuple(DEMO_COPYMOVE_METHODS),
-                    category="copymove",
-                    group_note=f"data/{folder_name}",
+                groups.setdefault(stem[:-2], ([], []))[1].append(p)
+        limit_pairs = 20
+        for base_id in sorted(groups, key=lambda s: _natural_key(Path(s)))[:limit_pairs]:
+            forged_list, orig_list = groups[base_id]
+            for p in forged_list:
+                stem = p.stem
+                if "_JC" in stem:
+                    lbl = f"Copy-Move + ELA JPEG {label_tag} ({stem})"
+                elif "_IB" in stem:
+                    lbl = f"Copy-Move mờ / Enhance {label_tag} ({stem})"
+                else:
+                    lbl = f"Copy-Move {label_tag} giả ({stem})"
+                candidates.append(
+                    SampleImageEntry(
+                        label=lbl,
+                        path=p,
+                        methods=tuple(DEMO_COPYMOVE_METHODS),
+                        category="copymove",
+                        group_note=f"data/{folder_name}",
+                    )
                 )
-            )
-        for p in cm_orig[:limit_each]:
-            candidates.append(
-                SampleImageEntry(
-                    label=f"Ảnh gốc {label_tag} ({p.stem})",
-                    path=p,
-                    methods=tuple(DEMO_COPYMOVE_METHODS),
-                    category="original",
-                    group_note=f"data/{folder_name}",
+            for p in orig_list:
+                candidates.append(
+                    SampleImageEntry(
+                        label=f"Ảnh gốc {label_tag} ({p.stem})",
+                        path=p,
+                        methods=tuple(DEMO_COPYMOVE_METHODS),
+                        category="original",
+                        group_note=f"data/{folder_name}",
+                    )
                 )
-            )
 
-    # 0b. Ảnh Copy-Move thực tế FAU (nếu đã trích vào data/fau_samples).
+    # 0b. Ảnh Copy-Move thực tế FAU (chỉ giữ ảnh toàn cảnh RGB đục; bỏ mask/cutout RGBA).
     for p in _iter_images(root / "fau_samples"):
+        low_stem = p.stem.lower()
+        if any(tok in low_stem for tok in ("_alpha", "_trim", "_mask", "_gt")):
+            continue
+        if not _is_opaque_rgb_image(p):
+            continue
+        if low_stem.endswith(("_orig", "_o")):
+            label = f"FAU Ảnh gốc ({p.stem})"
+            category = "original"
+        else:
+            label = f"FAU Copy-Move giả ({p.stem})"
+            category = "copymove"
         candidates.append(
             SampleImageEntry(
-                label=f"FAU Copy-Move ({p.stem})",
+                label=label,
                 path=p,
                 methods=tuple(DEMO_COPYMOVE_METHODS),
-                category="copymove",
+                category=category,
                 group_note="data/fau_samples",
             )
         )
 
-    # 0c. Ảnh Caught-on-Camera (CoC) Deepfake chụp lại màn hình (nếu có).
-    for sub, prefix, cat in (
-        ("fake", "CoC Deepfake", "deepfake"),
-        ("real", "CoC Thật", "original"),
-    ):
-        for p in _iter_images(root / "coc_samples" / sub):
+    # 0c. Ảnh Caught-on-Camera (CoC) Deepfake chụp lại màn hình (xếp xen kẽ từng cặp).
+    coc_groups: dict[str, tuple[list[Path], list[Path]]] = {}
+    for p in _iter_images(root / "coc_samples" / "fake"):
+        m = re.match(r"^coc_fake_(\d+)$", p.stem, re.IGNORECASE)
+        coc_groups.setdefault(m.group(1) if m else p.stem, ([], []))[0].append(p)
+    for p in _iter_images(root / "coc_samples" / "real"):
+        m = re.match(r"^coc_real_(\d+)$", p.stem, re.IGNORECASE)
+        coc_groups.setdefault(m.group(1) if m else p.stem, ([], []))[1].append(p)
+    for key in sorted(coc_groups, key=lambda s: _natural_key(Path(s))):
+        f_list, r_list = coc_groups[key]
+        for p in f_list:
             candidates.append(
                 SampleImageEntry(
-                    label=f"{prefix} ({p.stem})",
+                    label=f"CoC Deepfake ({p.stem})",
                     path=p,
                     methods=tuple(DEMO_DEEPFAKE_METHODS),
-                    category=cat,
-                    group_note=f"data/coc_samples/{sub}",
+                    category="deepfake",
+                    group_note="data/coc_samples/fake",
+                )
+            )
+        for p in r_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"CoC Thật ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_DEEPFAKE_METHODS),
+                    category="original",
+                    group_note="data/coc_samples/real",
                 )
             )
 
-    # 1. Bộ Deepfake thật SDFVD (tất cả khung giả + khung thật, sắp theo số thứ tự).
-    for sub, prefix, cat in (
-        ("fake", "Deepfake SDFVD", "deepfake"),
-        ("real", "Ảnh thật SDFVD", "original"),
-    ):
-        for p in _iter_images(root / "deepfake_test_pack" / sub):
+    # 1. Bộ Deepfake thật SDFVD (xếp xen kẽ từng cặp giả ↔ thật theo số ID).
+    sdfvd_groups: dict[str, tuple[list[Path], list[Path]]] = {}
+    for p in _iter_images(root / "deepfake_test_pack" / "fake"):
+        m = re.match(r"^sdfvd_fake_vs(\d+)$", p.stem, re.IGNORECASE)
+        sdfvd_groups.setdefault(m.group(1) if m else p.stem, ([], []))[0].append(p)
+    for p in _iter_images(root / "deepfake_test_pack" / "real"):
+        m = re.match(r"^sdfvd_real_v(\d+)$", p.stem, re.IGNORECASE)
+        sdfvd_groups.setdefault(m.group(1) if m else p.stem, ([], []))[1].append(p)
+    for key in sorted(sdfvd_groups, key=lambda s: _natural_key(Path(s))):
+        f_list, r_list = sdfvd_groups[key]
+        for p in f_list:
             candidates.append(
                 SampleImageEntry(
-                    label=f"{prefix} ({p.stem})",
+                    label=f"Deepfake SDFVD ({p.stem})",
                     path=p,
                     methods=tuple(DEMO_DEEPFAKE_METHODS),
-                    category=cat,
-                    group_note=f"data/deepfake_test_pack/{sub}",
+                    category="deepfake",
+                    group_note="data/deepfake_test_pack/fake",
+                )
+            )
+        for p in r_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Ảnh thật SDFVD ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_DEEPFAKE_METHODS),
+                    category="original",
+                    group_note="data/deepfake_test_pack/real",
                 )
             )
 
-    # 2. Ảnh bằng chứng Face-Swap trong docs/evidence (chỉ khi chạy trong cùng repo).
+    # 2. Bộ Face-Swap đối chứng chuẩn data/bo_mau_chuan/06_faceswap_doi_chung
+    # (xếp xen kẽ F ↔ O theo case). Đặt trước docs/evidence để tên tệp chuẩn
+    # case*_F/_O là mục đại diện khi hai thư mục chứa ảnh trùng nội dung.
+    fs_groups: dict[str, tuple[list[Path], list[Path]]] = {}
+    for p in _iter_images(root / "bo_mau_chuan" / "06_faceswap_doi_chung"):
+        stem = p.stem
+        if stem.endswith("_F"):
+            fs_groups.setdefault(stem[:-2], ([], []))[0].append(p)
+        elif stem.endswith("_O"):
+            fs_groups.setdefault(stem[:-2], ([], []))[1].append(p)
+    for key in sorted(fs_groups, key=lambda s: _natural_key(Path(s))):
+        f_list, o_list = fs_groups[key]
+        for p in f_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Face-Swap đối chứng ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_DEEPFAKE_METHODS),
+                    category="deepfake",
+                    group_note=_FACESWAP_06_GROUP,
+                )
+            )
+        for p in o_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Ảnh gốc Face-Swap ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_DEEPFAKE_METHODS),
+                    category="original",
+                    group_note=_FACESWAP_06_GROUP,
+                )
+            )
+
+    # 2b. Ảnh bằng chứng Face-Swap trong docs/evidence (xếp xen kẽ từng cặp;
+    # bổ sung ảnh riêng nếu có, ảnh trùng nội dung với 06 được lọc ở bước khử trùng).
     mroot = model_root()
     try:
         same_workspace = root.resolve().parent == mroot.resolve()
@@ -282,27 +442,34 @@ def _discover_local_sample_entries() -> list[SampleImageEntry]:
         same_workspace = False
     if same_workspace:
         ev_dir = mroot / "docs" / "evidence"
+        ev_groups: dict[str, tuple[list[Path], list[Path]]] = {}
         for p in _iter_images(ev_dir):
             if p.name == "swap_contact_sheet.png" or not p.name.startswith("case"):
                 continue
             if p.stem.endswith("_swapped"):
+                ev_groups.setdefault(p.stem[:-8], ([], []))[0].append(p)
+            elif p.stem.endswith("_target"):
+                ev_groups.setdefault(p.stem[:-7], ([], []))[1].append(p)
+        for key in sorted(ev_groups, key=lambda s: _natural_key(Path(s))):
+            f_list, r_list = ev_groups[key]
+            for p in f_list:
                 candidates.append(
                     SampleImageEntry(
                         label=f"Face-Swap ({p.stem})",
                         path=p,
                         methods=tuple(DEMO_DEEPFAKE_METHODS),
                         category="deepfake",
-                        group_note="docs/evidence",
+                        group_note=_EVIDENCE_GROUP,
                     )
                 )
-            elif p.stem.endswith("_target"):
+            for p in r_list:
                 candidates.append(
                     SampleImageEntry(
                         label=f"Mặt gốc ({p.stem})",
                         path=p,
                         methods=tuple(DEMO_DEEPFAKE_METHODS),
                         category="original",
-                        group_note="docs/evidence",
+                        group_note=_EVIDENCE_GROUP,
                     )
                 )
 
@@ -410,12 +577,123 @@ def _discover_local_sample_entries() -> list[SampleImageEntry]:
                 )
             )
 
-    # Khử trùng theo đường dẫn và theo nội dung SHA-256 trong cùng thư mục nguồn
-    # (chỉ băm khi trùng kích thước byte để mở hộp thoại tức thì).
+    # 8. Bộ mẫu chuẩn bổ sung trong data/bo_mau_chuan/.
+    bmc = root / "bo_mau_chuan"
+    for p in _iter_images(bmc / "02_copy_move_tong_hop"):
+        stem = p.stem
+        if stem.endswith("_M"):
+            continue
+        if stem.endswith("_F"):
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Copy-Move tổng hợp ({stem})",
+                    path=p,
+                    methods=tuple(DEMO_COPYMOVE_METHODS),
+                    category="copymove",
+                    group_note="data/bo_mau_chuan/02_copy_move_tong_hop",
+                )
+            )
+        elif stem.endswith("_O"):
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Copy-Move gốc ({stem})",
+                    path=p,
+                    methods=tuple(DEMO_COPYMOVE_METHODS),
+                    category="original",
+                    group_note="data/bo_mau_chuan/02_copy_move_tong_hop",
+                )
+            )
+    for p in _iter_images(bmc / "03_splicing_xoa_ai"):
+        stem = p.stem
+        if not stem.startswith("splice_photo_") or stem.endswith("_M"):
+            continue
+        if stem.endswith("_F"):
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Cắt ghép ảnh thật ({stem})",
+                    path=p,
+                    methods=tuple(DEMO_SPLICING_METHODS),
+                    category="splicing",
+                    group_note="data/bo_mau_chuan/03_splicing_xoa_ai",
+                )
+            )
+        elif stem.endswith("_O"):
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Ảnh gốc cắt ghép ({stem})",
+                    path=p,
+                    methods=tuple(DEMO_SPLICING_METHODS),
+                    category="original",
+                    group_note="data/bo_mau_chuan/03_splicing_xoa_ai",
+                )
+            )
+    ela_methods = ("ela", "noise", "splicing")
+    for p in _iter_images(bmc / "03b_nen_jpeg_ela"):
+        stem = p.stem
+        if not stem.startswith("ela_jpeg_") or stem.endswith("_M"):
+            continue
+        if stem.endswith("_F"):
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Nén JPEG / ELA ({stem})",
+                    path=p,
+                    methods=ela_methods,
+                    category="jpeg_ela",
+                    group_note="data/bo_mau_chuan/03b_nen_jpeg_ela",
+                )
+            )
+        elif stem.endswith("_O"):
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Ảnh gốc JPEG ({stem})",
+                    path=p,
+                    methods=ela_methods,
+                    category="original",
+                    group_note="data/bo_mau_chuan/03b_nen_jpeg_ela",
+                )
+            )
+
+    # Khử trùng theo đường dẫn/hardlink, và theo nội dung SHA-256 trong cùng nhóm
+    # (06_faceswap_doi_chung và docs/evidence dùng chung phạm vi để lọc ảnh trùng
+    # nội dung dù khác tên tệp) hoặc khi trùng cả tên tệp lẫn nội dung giữa các
+    # thư mục sao chép.
     seen_paths: set[Path] = set()
+    seen_inodes: set[tuple[int, int]] = set()
     by_group_size: dict[tuple[str, int], list[Path]] = {}
     group_hashes: dict[tuple[str, int], set[str]] = {}
+    by_name_size: dict[tuple[str, int], list[Path]] = {}
+    name_hashes: dict[tuple[str, int], set[str]] = {}
     unique: list[SampleImageEntry] = []
+
+    def _is_dup(
+        buckets: dict[tuple[str, int], list[Path]],
+        hashes_map: dict[tuple[str, int], set[str]],
+        bkey: tuple[str, int],
+        path: Path,
+        digest_cache: list[str | None],
+    ) -> bool:
+        prev = buckets.get(bkey)
+        if prev is None:
+            buckets[bkey] = [path]
+            return False
+        hashes = hashes_map.get(bkey)
+        if hashes is None:
+            hashes = set()
+            for prev_path in prev:
+                d0 = _sha256_prefix(prev_path)
+                if d0 is not None:
+                    hashes.add(d0)
+            hashes_map[bkey] = hashes
+        if digest_cache[0] is None:
+            digest_cache[0] = _sha256_prefix(path)
+        digest = digest_cache[0]
+        if digest is not None and digest in hashes:
+            return True
+        if digest is not None:
+            hashes.add(digest)
+        prev.append(path)
+        return False
+
     for entry in candidates:
         try:
             key = entry.path.resolve()
@@ -425,29 +703,37 @@ def _discover_local_sample_entries() -> list[SampleImageEntry]:
             continue
         seen_paths.add(key)
         try:
-            size = entry.path.stat().st_size
+            st = entry.path.stat()
+            size = st.st_size
+            ino_key = (st.st_dev, st.st_ino) if st.st_ino else None
         except OSError:
             size = -1
+            ino_key = None
+        if ino_key is not None:
+            if ino_key in seen_inodes:
+                continue
+            seen_inodes.add(ino_key)
         if size >= 0:
-            bucket_key = (entry.group_note, size)
-            prev = by_group_size.get(bucket_key)
-            if prev is None:
-                by_group_size[bucket_key] = [entry.path]
-            else:
-                hashes = group_hashes.get(bucket_key)
-                if hashes is None:
-                    hashes = set()
-                    for prev_path in prev:
-                        d0 = _sha256_prefix(prev_path)
-                        if d0 is not None:
-                            hashes.add(d0)
-                    group_hashes[bucket_key] = hashes
-                digest = _sha256_prefix(entry.path)
-                if digest is not None and digest in hashes:
-                    continue
-                if digest is not None:
-                    hashes.add(digest)
-                prev.append(entry.path)
+            dedup_group = (
+                _FACESWAP_DEDUP_SCOPE
+                if entry.group_note in _FACESWAP_DEDUP_SOURCES
+                else entry.group_note
+            )
+            digest_cache: list[str | None] = [None]
+            if _is_dup(
+                by_group_size,
+                group_hashes,
+                (dedup_group, size),
+                entry.path,
+                digest_cache,
+            ) or _is_dup(
+                by_name_size,
+                name_hashes,
+                (entry.path.name.lower(), size),
+                entry.path,
+                digest_cache,
+            ):
+                continue
         unique.append(entry)
         if len(unique) >= _MAX_LOCAL_SAMPLES:
             break
@@ -468,6 +754,11 @@ class SampleGalleryDialog(QDialog):
         self._out_dir = out_dir
         self.selected_path: Path | None = None
         self.recommended_methods: list[str] = []
+        self._thumb_cancel = threading.Event()
+        self._thumb_closed = False
+        self._thumb_pool = QThreadPool(self)
+        self._thumb_pool.setMaxThreadCount(1)
+        self._entry_meta_by_row: dict[int, SampleImageEntry] = {}
         self.setWindowTitle(strings.SAMPLE_GALLERY_TITLE)
         self.setWindowFlags(
             self.windowFlags()
@@ -494,7 +785,7 @@ class SampleGalleryDialog(QDialog):
         filter_row.addWidget(self.txt_search, 1)
 
         self.lbl_count = QLabel("")
-        self.lbl_count.setStyleSheet("color: #334155; font-weight: 600;")
+        self.lbl_count.setStyleSheet("color: #94a3b8; font-weight: 600;")
         filter_row.addWidget(self.lbl_count)
 
         self.samples = QListWidget()
@@ -513,19 +804,27 @@ class SampleGalleryDialog(QDialog):
 
         cat_counts: dict[str, int] = {k: 0 for k, _ in _CATEGORIES}
 
-        # Đưa ảnh mẫu thực tế trên đĩa lên trước để thấy ngay ảnh báo cáo / ảnh thật.
-        for entry in _discover_local_sample_entries():
-            preview, dims = _load_thumbnail(entry.path, self.samples.iconSize())
-            if preview is None:
-                continue
-            item = QListWidgetItem(QIcon(preview), entry.label)
+        # Nạp đồng bộ màn hình đầu để mở tức thì; phần còn lại giải mã ở nền.
+        icon_size = self.samples.iconSize()
+        placeholder_icon = _make_placeholder_icon(icon_size)
+        pending_thumbs: list[tuple[int, Path]] = []
+        for idx, entry in enumerate(_discover_local_sample_entries()):
+            if idx < _SYNC_THUMB_COUNT:
+                preview, dims = _load_thumbnail(entry.path, icon_size)
+                if preview is None:
+                    continue
+                icon = QIcon(preview)
+            else:
+                icon = placeholder_icon
+                dims = None
+            item = QListWidgetItem(icon, entry.label)
             item.setData(Qt.ItemDataRole.UserRole, (entry.path, list(entry.methods)))
             item.setData(_ROLE_CATEGORY, entry.category)
             item.setData(
                 _ROLE_SEARCH,
                 f"{entry.label} {entry.path.name} {entry.group_note} {entry.category}".lower(),
             )
-            size_txt = f"{dims[0]}×{dims[1]} px" if dims is not None else "—"
+            size_txt = f"{dims[0]}×{dims[1]} px" if dims is not None else "đang nạp…"
             methods_txt = ", ".join(entry.methods)
             item.setToolTip(
                 f"{entry.label}\n"
@@ -533,7 +832,11 @@ class SampleGalleryDialog(QDialog):
                 f"Thư mục: {entry.group_note}\n"
                 f"Phương pháp gợi ý: {methods_txt}"
             )
+            row = self.samples.count()
             self.samples.addItem(item)
+            if idx >= _SYNC_THUMB_COUNT:
+                self._entry_meta_by_row[row] = entry
+                pending_thumbs.append((row, entry.path))
             cat_counts[entry.category] = cat_counts.get(entry.category, 0) + 1
             cat_counts["all"] += 1
 
@@ -581,6 +884,50 @@ class SampleGalleryDialog(QDialog):
         layout.addWidget(buttons)
         self._apply_filter()
         self.samples.setFocus()
+        if pending_thumbs:
+            worker = _ThumbBatchWorker(pending_thumbs, icon_size, self._thumb_cancel)
+            worker.signals.ready.connect(self._on_thumb_ready)
+            self._thumb_pool.start(worker)
+
+    def _on_thumb_ready(
+        self, row: int, qimg: QImage | None, dims: tuple[int, int] | None
+    ) -> None:
+        if self._thumb_closed or row < 0 or row >= self.samples.count():
+            return
+        item = self.samples.item(row)
+        if item is None:
+            return
+        if qimg is not None and not qimg.isNull():
+            pm = QPixmap.fromImage(qimg)
+            if not pm.isNull():
+                item.setIcon(QIcon(pm))
+        entry = self._entry_meta_by_row.get(row)
+        if entry is not None:
+            size_txt = f"{dims[0]}×{dims[1]} px" if dims is not None else "—"
+            methods_txt = ", ".join(entry.methods)
+            item.setToolTip(
+                f"{entry.label}\n"
+                f"Tệp: {entry.path.name} ({size_txt})\n"
+                f"Thư mục: {entry.group_note}\n"
+                f"Phương pháp gợi ý: {methods_txt}"
+            )
+
+    def _stop_thumbs(self) -> None:
+        self._thumb_closed = True
+        self._thumb_cancel.set()
+        self._thumb_pool.waitForDone(200)
+
+    def accept(self) -> None:
+        self._stop_thumbs()
+        super().accept()
+
+    def reject(self) -> None:
+        self._stop_thumbs()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._stop_thumbs()
+        super().closeEvent(event)
 
     def _apply_filter(self) -> None:
         cat = str(self.cmb_category.currentData() or "all")

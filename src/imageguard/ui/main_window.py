@@ -40,6 +40,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self.setWindowTitle(strings.APP_TITLE)
+        self.setMinimumSize(760, 520)
         self.resize(1200, 800)
         self.setAcceptDrops(True)
         self._closing = False

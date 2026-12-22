@@ -506,8 +506,8 @@ def build_part1(doc: Document) -> None:
 def build_part2(doc: Document) -> None:
     add_h1(doc, "Phần 2. Giải thích từng công nghệ bằng ngôn ngữ đời thường")
     add_rich_para(doc, [
-        ("Mục này dịch toàn bộ thuật ngữ \"hàn lâm\" trong báo cáo và mã nguồn thành hình ảnh dễ hình dung. "
-         "Mỗi công nghệ đều có ", "n"),
+        (("Mục này dịch toàn bộ thuật ngữ \"hàn lâm\" trong báo cáo và mã nguồn thành hình ảnh dễ hình dung. "
+         "Mỗi công nghệ đều có "), "n"),
         ("câu nói gọn", "b"),
         (" để bạn trả lời thầy tự tin.", "n"),
     ])
@@ -794,9 +794,9 @@ def build_part4(doc: Document) -> None:
     add_h2(doc, "4.1. Luồng 1 — Khi bạn chọn ảnh và bấm \"Phân tích\" trên GUI")
     add_rich_para(doc, [
         ("Đường đi: ", "b"),
-        ("imageguard_gui.py → ui/app.py → MainWindow (5 tab) → AnalyzeScreen → ui/workers.py (AnalysisWorker trên QThreadPool) "
+        (("imageguard_gui.py → ui/app.py → MainWindow (5 tab) → AnalyzeScreen → ui/workers.py (AnalysisWorker trên QThreadPool) "
          "→ services/analysis_service.py (AnalysisService.analyze) → safe_open() → registry.load_method() → "
-         "method.analyze(doc, cfg, cancel) → fusion.combine() → SQLite WAL + artifacts → signal trả ForensicReport về GUI.", "c"),
+         "method.analyze(doc, cfg, cancel) → fusion.combine() → SQLite WAL + artifacts → signal trả ForensicReport về GUI."), "c"),
     ])
     add_figure(
         doc,
@@ -839,8 +839,8 @@ def load_method(spec: str) -> Method:
     add_rich_para(doc, [
         ("Giải thích: ", "b"),
         ("Nhờ dùng ", "n"), ("importlib.import_module", "c"),
-        (", khi người dùng chỉ chạy ELA thì chương trình không cần nạp các mô hình Deepfake nặng. "
-         "Muốn thêm thuật toán mới chỉ cần viết class có hàm ", "n"),
+        ((", khi người dùng chỉ chạy ELA thì chương trình không cần nạp các mô hình Deepfake nặng. "
+         "Muốn thêm thuật toán mới chỉ cần viết class có hàm "), "n"),
         ("analyze(doc, cfg, cancel)", "c"), (" rồi đăng ký 1 dòng vào ", "n"), ("METHOD_SPECS", "c"), (".", "n"),
     ])
 
@@ -996,64 +996,64 @@ def build_part6(doc: Document) -> None:
     qa = [
         (
             "1. Công cụ có khẳng định chắc chắn ảnh thật hay ảnh giả 100% không?",
-            "Không. Kết quả chỉ là dấu hiệu kỹ thuật theo 5 trạng thái thận trọng (enums.py cố tình không có FAKE/REAL). "
-            "Các tín hiệu phụ AUX như ELA/EXIF/Noise/Freq bị khóa tối đa INCONCLUSIVE; NO_INDICATION chỉ nghĩa là chưa thấy bất thường theo bộ dò đã chọn.",
+            ("Không. Kết quả chỉ là dấu hiệu kỹ thuật theo 5 trạng thái thận trọng (enums.py cố tình không có FAKE/REAL). "
+            "Các tín hiệu phụ AUX như ELA/EXIF/Noise/Freq bị khóa tối đa INCONCLUSIVE; NO_INDICATION chỉ nghĩa là chưa thấy bất thường theo bộ dò đã chọn."),
         ),
         (
             "2. Tại sao không dùng một model AI duy nhất cho mọi tác vụ Deepfake?",
-            "Vì dữ liệu khác miền vật lý: ảnh camera gốc còn vết Bayer CFA (Physics đạt AUC 1,0000); video họp nén 4:2:0 làm mất CFA "
-            "(cần Effort ICML 2025 đạt Video AUC 1,0000); ảnh quay màn hình có vân moiré (cần CoC Xception AUC 0,9847, nếu chạy GenConViT sẽ báo nhầm 33,1%).",
+            ("Vì dữ liệu khác miền vật lý: ảnh camera gốc còn vết Bayer CFA (Physics đạt AUC 1,0000); video họp nén 4:2:0 làm mất CFA "
+            "(cần Effort ICML 2025 đạt Video AUC 1,0000); ảnh quay màn hình có vân moiré (cần CoC Xception AUC 0,9847, nếu chạy GenConViT sẽ báo nhầm 33,1%)."),
         ),
         (
             "3. SIFT/ORB (Keypoint) khác Block-DCT ở điểm nào?",
-            "Keypoint tìm điểm nổi bật + RANSAC lọc hình học nên bắt được copy có xoay/đổi tỉ lệ (94/103 trên CASIA), nhưng dễ nhầm họa tiết lặp tự nhiên. "
-            "Block-DCT (16×16, 24 hệ số zigzag) không bắt xoay nhưng rất mạnh trên mảng trơn không nén mất dữ liệu (CoMoFoD PNG: Macro IoU = 0,7074).",
+            ("Keypoint tìm điểm nổi bật + RANSAC lọc hình học nên bắt được copy có xoay/đổi tỉ lệ (94/103 trên CASIA), nhưng dễ nhầm họa tiết lặp tự nhiên. "
+            "Block-DCT (16×16, 24 hệ số zigzag) không bắt xoay nhưng rất mạnh trên mảng trơn không nén mất dữ liệu (CoMoFoD PNG: Macro IoU = 0,7074)."),
         ),
         (
             "4. Copy-Move khác Splicing ở điểm nào?",
-            "Copy-Move là sao chép một vùng TRONG CÙNG bức ảnh (tìm 2 vùng giống nhau). Splicing là cắt ghép TỪ ẢNH KHÁC sang (không có bản sao trong ảnh). "
-            "Trong dự án, Splicing dùng giao mask Noise ∩ ELA (splicing_cues) và mạng AI TruFor (splicing_trufor, Pixel F1 = 0,9910).",
+            ("Copy-Move là sao chép một vùng TRONG CÙNG bức ảnh (tìm 2 vùng giống nhau). Splicing là cắt ghép TỪ ẢNH KHÁC sang (không có bản sao trong ảnh). "
+            "Trong dự án, Splicing dùng giao mask Noise ∩ ELA (splicing_cues) và mạng AI TruFor (splicing_trufor, Pixel F1 = 0,9910)."),
         ),
         (
             "5. Vì sao không cho Tab Tăng cường đưa ảnh đã làm nét quay ngược lại bộ dò?",
-            "Thực nghiệm đối chứng (N=24) chứng minh tăng cường làm méo bằng chứng gốc: CLAHE kéo Block-DCT về 0/24, "
-            "Richardson-Lucy tăng PSNR (+1,76 dB) nhưng giảm Block-DCT IoU (−0,1086), còn Wiener sai PSF gây 3 cảnh báo giả trên ảnh gốc.",
+            ("Thực nghiệm đối chứng (N=24) chứng minh tăng cường làm méo bằng chứng gốc: CLAHE kéo Block-DCT về 0/24, "
+            "Richardson-Lucy tăng PSNR (+1,76 dB) nhưng giảm Block-DCT IoU (−0,1086), còn Wiener sai PSF gây 3 cảnh báo giả trên ảnh gốc."),
         ),
         (
             "6. Khi ảnh bị AI xóa hẳn vật thể (LaMa inpainting) thì Copy-Move chịu thua, xử lý sao?",
-            "Đúng, vì không còn bản sao để so khớp. Lúc này noise_local (2 tầng MAD) phát hiện vùng AI tô lại mịn bất thường hơn nền "
-            "(IoU = 0,665 cho erase, 0,376 cho move). Do tường phẳng/trời xanh tự nhiên cũng mịn nên noise_local thuộc nhóm AUX.",
+            ("Đúng, vì không còn bản sao để so khớp. Lúc này noise_local (2 tầng MAD) phát hiện vùng AI tô lại mịn bất thường hơn nền "
+            "(IoU = 0,665 cho erase, 0,376 cho move). Do tường phẳng/trời xanh tự nhiên cũng mịn nên noise_local thuộc nhóm AUX."),
         ),
         (
             "7. Vì sao người đeo kính khi gắn mặt thử nghiệm không bị mất gọng?",
-            "Nhánh neural dùng BiSeNet-19 trích lớp kính (eye_g) rồi loại bỏ hai elip mắt (_extract_glasses_rim_512) "
-            "để giữ lại đúng vành gọng của người đích và tránh đè đồng tử của mặt nguồn.",
+            ("Nhánh neural dùng BiSeNet-19 trích lớp kính (eye_g) rồi loại bỏ hai elip mắt (_extract_glasses_rim_512) "
+            "để giữ lại đúng vành gọng của người đích và tránh đè đồng tử của mặt nguồn."),
         ),
         (
             "8. Có phải toàn bộ SIFT/ORB nhóm tự viết không?",
-            "Không — phải nói thật: SIFT/ORB lấy từ OpenCV. Phần nhóm tự làm là quy trình self-match chunked an toàn cancel, "
-            "RANSAC lọc hình học (SVD + hub-collapse), block-DCT tự viết, luật fusion và gói ipkit (17 module thuần NumPy).",
+            ("Không — phải nói thật: SIFT/ORB lấy từ OpenCV. Phần nhóm tự làm là quy trình self-match chunked an toàn cancel, "
+            "RANSAC lọc hình học (SVD + hub-collapse), block-DCT tự viết, luật fusion và gói ipkit (17 module thuần NumPy)."),
         ),
         (
             "9. Thư viện ipkit để làm gì khi đã có OpenCV?",
-            "Chứng minh nắm vững lý thuyết Chương 2–7 môn Xử lý ảnh bằng NumPy thuần, đồng thời được gọi trực tiếp khi chẩn đoán quang học "
-            "camera thời gian thực (Otsu, clip%, Laplacian nét, LBPH) và các toán tử hiệu chuẩn/lọc tần số.",
+            ("Chứng minh nắm vững lý thuyết Chương 2–7 môn Xử lý ảnh bằng NumPy thuần, đồng thời được gọi trực tiếp khi chẩn đoán quang học "
+            "camera thời gian thực (Otsu, clip%, Laplacian nét, LBPH) và các toán tử hiệu chuẩn/lọc tần số."),
         ),
         (
             "10. Tại sao tốc độ bản mới nhanh hơn hẳn bản cũ?",
-            "Trước tối ưu, SIFT không giới hạn điểm làm ảnh 2048 px mất 47,60 s. Nhóm giới hạn top 8.000 điểm + chunked BFMatcher + "
-            "chiếu trực tiếp 24 hệ số zigzag cho Block-DCT → rút toàn pipeline từ 51,22 s xuống 3,34 s (nhanh hơn 15,3×).",
+            ("Trước tối ưu, SIFT không giới hạn điểm làm ảnh 2048 px mất 47,60 s. Nhóm giới hạn top 8.000 điểm + chunked BFMatcher + "
+            "chiếu trực tiếp 24 hệ số zigzag cho Block-DCT → rút toàn pipeline từ 51,22 s xuống 3,34 s (nhanh hơn 15,3×)."),
         ),
         (
             "11. Meeting Guard chụp cửa sổ Google Meet trên Chrome bằng cách nào để không bị đen?",
-            "Dùng Win32 API PrintWindow kèm cờ PW_RENDERFULLCONTENT trong src/imageguard/ui/widgets/window_capture.py — "
-            "bắt được nội dung cửa sổ trình duyệt tăng tốc GPU nơi QScreen.grabWindow thường trả khung đen.",
+            ("Dùng Win32 API PrintWindow kèm cờ PW_RENDERFULLCONTENT trong src/imageguard/ui/widgets/window_capture.py — "
+            "bắt được nội dung cửa sổ trình duyệt tăng tốc GPU nơi QScreen.grabWindow thường trả khung đen."),
         ),
         (
             "12. Hạn chế lớn nhất hiện nay là gì?",
-            "Ảnh/video nén quá mạnh (q≤70) làm suy giảm dấu vết cảm biến Bayer CFA; mẫu thử thực địa còn nhỏ nên ngưỡng chưa hiệu chuẩn "
+            ("Ảnh/video nén quá mạnh (q≤70) làm suy giảm dấu vết cảm biến Bayer CFA; mẫu thử thực địa còn nhỏ nên ngưỡng chưa hiệu chuẩn "
             "trên bộ lớn; model Effort trên CPU chậm hơn GPU; và nhánh nghiên cứu SBI+NPR (AUC 0,8500 trên ảnh số) chưa gộp vào production "
-            "do bị lệch miền trên webcam mờ (0,5324) và ảnh chụp màn hình CoC (0,5625).",
+            "do bị lệch miền trên webcam mờ (0,5324) và ảnh chụp màn hình CoC (0,5625)."),
         ),
     ]
     for q, a in qa:

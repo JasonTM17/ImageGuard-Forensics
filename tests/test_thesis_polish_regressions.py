@@ -1013,8 +1013,8 @@ def test_comparison_plate_adapts_16_9_aspect_without_letterbox() -> None:
     )
     # 3-panel 16:9 dùng panel_w=480, panel_h=270 (khít 16:9, không letterbox)
     assert plate_rich.shape[1] == 22 * 4 + 480 * 3
-    top_panel_px = plate_rich[70 + 11 + 2, 22 + 240]
-    bot_panel_px = plate_rich[70 + 11 + 267, 22 + 240]
+    top_panel_px = plate_rich[64 + 11 + 2, 22 + 240]
+    bot_panel_px = plate_rich[64 + 11 + 267, 22 + 240]
     assert abs(int(top_panel_px[1]) - fill_bgr[1]) <= 3
     assert abs(int(bot_panel_px[1]) - fill_bgr[1]) <= 3
 
@@ -1502,7 +1502,7 @@ def test_multicam_portrait_plate_clamping_and_card_without_arcface() -> None:
         "pose_sync": {"ear_diff": 0.02, "mar_diff": 0.04},
     }
     plate = render_multicam_verification_plate(p_l, p_r, analysis)
-    assert plate.shape[1] >= 938 and plate.shape[0] == 68 + 360 + 152
+    assert plate.shape[1] >= 938 and plate.shape[0] == 68 + 360 + 120
 
     # fit_metrics rỗng nội dung không tạo dải thừa 38px trên comparison plate
     hd = np.full((720, 1280, 3), 120, dtype=np.uint8)

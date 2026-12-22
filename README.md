@@ -13,27 +13,125 @@ Kịch bản trung tâm của đồ án: một người tham gia cuộc họp b�
 desktop để nhận cảnh báo dấu hiệu Deepfake kèm bằng chứng. Cùng một engine, bốn bề
 mặt: ảnh tĩnh, file video, camera trực tiếp và màn hình cuộc họp.
 
-- **Ba nguồn:** **Cửa sổ cuộc họp (Google Meet)** — tự dò cửa sổ Google Meet/Zoom/Teams
+- **Tab Meet chạy nền (Chrome / Edge)** — mở Meet trong trình duyệt mặc định.
+  Trong ImageGuard bấm `Ctrl+Shift+M`, chọn **Tab Meet chạy nền** → **Bắt đầu
+  giám sát**. Trên trang ImageGuard vừa mở, bấm **Chọn tab Meet** rồi chọn
+  đúng thẻ cuộc họp và **Chia sẻ**. Khi số khung đã gửi tăng, bạn có thể
+  chuyển tab. Giữ cả hai thẻ mở. Không cần cài tiện ích hoặc bật mic.
+  Chỉ hình ảnh của tab được chia sẻ đi qua địa chỉ cục bộ `127.0.0.1`.
+  Trang này không kiểm tra được địa chỉ của thẻ bạn chọn. Dừng chia sẻ trước
+  khi dùng chính thẻ đó để mở nội dung khác. Dừng từ trình duyệt hoặc ImageGuard.
+  Nếu không nhận được hình mới, giám sát chờ và không chuyển sang chụp màn hình.
+  Bỏ chọn **Lưu khung nghi vấn** nếu chỉ muốn lưu nhật ký và điểm.
+- Dùng **Xem kết quả** và **Xem trực tiếp** để chuyển chế độ. Bấm một dòng
+  trong bảng để xem ảnh đánh dấu trong 3 giây. Chu kỳ quét tính từ đầu lần
+  quét trước. Nếu AI chạy lâu hơn chu kỳ, lần sau chờ xử lý xong rồi lấy hình mới.
+  Với nguồn tab, hai khung giống hệt nhau không tự xác nhận một cảnh báo.
+- **Ba nguồn khác** gồm **Cửa sổ cuộc họp (Google Meet)** — tự dò cửa sổ Google Meet/Zoom/Teams
   theo tiêu đề, chọn sẵn cửa sổ họp và chỉ chụp đúng cửa sổ đó bằng
   `PrintWindow(PW_RENDERFULLCONTENT)` (bắt được cả cửa sổ trình duyệt tăng tốc GPU,
   nơi `QScreen.grabWindow` cho khung đen); *Màn hình cuộc họp* (chụp toàn màn hình
   đang hiển thị cuộc họp); hoặc *Camera trực tiếp* (webcam/USB/virtual camera — OBS
   Virtual Camera cho phép mở song song để tự kiểm tra luồng camera chính). Mỗi chu
   kỳ 3–60 giây chấm một khung bằng `deepfake_effort + deepfake_physics +
-  deepfake_screen`; cảnh báo sớm khi 1 khung nghi vấn, cảnh báo đỏ + âm báo khi 2/3
-  lần quét gần nhất vượt ngưỡng; có bảng theo giây và evidence pack JSON/Markdown/PNG
-  trong `data/meeting_guard/`.
+  deepfake_screen`. Trên ảnh số, khi điểm Effort chưa rõ hoặc nghi vấn, ứng dụng
+  kiểm tra lại cùng vùng mặt với ảnh lật ngang và khung cắt sát hơn. Điểm gốc
+  vẫn hiển thị. Vùng cắt cần bù ảnh ngoài biên không đủ để Effort tự cảnh báo.
+  CoC chỉ được xác nhận khi cùng vùng mặt chồng lấp được Effort ủng hộ; nếu
+  CoC nghi vấn nhưng Effort sạch, thiếu vùng mặt hoặc vùng sát mép không có
+  bằng chứng ổn định, kết quả là chưa đủ bằng chứng và có cảnh báo. Nếu Effort
+  cùng vùng chỉ ở mức chưa đủ kết luận (không sát mép), CoC vẫn giữ dấu hiệu
+  nghi vấn nhưng kết quả ghi rõ chưa đồng thuận. Bằng chứng từng mặt được đối
+  chiếu theo vùng chồng lấp, không gộp theo chỉ số mặt hay tên tệp.
+  Trên nguồn số, **Đối chiếu AI theo mặt** bật mặc định khi dùng Effort.
+  GenConViT và SBI kiểm tra từng vùng mặt. Nếu cả hai đều cho điểm thấp,
+  ứng dụng hạ nghi vấn riêng của Effort xuống mức chưa đủ bằng chứng.
+  Với mặt đủ lớn, rõ và có điểm cao ở nhiều cách cắt, ứng dụng có thể kiểm tra
+  thêm vùng mặt cắt sát, vùng rộng hơn và bản nén JPEG 90 theo cả hai chiều.
+  Nếu tín hiệu vẫn mạnh, ứng dụng ghi riêng dấu hiệu này trong kết quả đối
+  chiếu và giữ nguyên điểm từng bộ dò. Sáu lần kiểm tra vẫn chỉ là một khung.
+  Với mặt lớn sát mép có điểm định vị từ 0,85 đến dưới 0,90, ứng dụng
+  dò lại ở độ phân giải thấp hơn và yêu cầu đúng một vùng trùng khớp.
+  Nếu điểm ban đầu dưới 0,85, riêng việc đổi vùng cắt và nén lại
+  không đủ để nâng kết quả thành nghi vấn.
+  Nếu điểm giảm xuống vùng thấp khi cắt sát và thiếu bằng chứng khác,
+  ứng dụng giữ kết quả ở mức chưa đủ bằng chứng.
+  Với mặt nhỏ có cạnh ngắn dưới 128 pixel, khi có đủ điểm đối chiếu, ứng
+  dụng yêu cầu GenConViT và SBI cùng ủng hộ mới giữ nghi vấn từ Effort.
+  Vùng nhỏ hơn ngưỡng phân tích kết cấu (mặc định 64 pixel ở cạnh ngắn)
+  không thể tự kích hoạt cảnh báo vật lý khi bật đối chiếu.
+  Với mặt sát mép, bước kiểm tra bổ sung dịch ô cắt vào trong hình để
+  chỉ dùng điểm ảnh quan sát được. Khi Effort còn phân vân và có tín hiệu
+  từ SBI cùng bộ dò vật lý tại vùng đó, ứng dụng có thể thử nén lại vùng
+  mặt ở chất lượng JPEG 90 trong bộ nhớ và kiểm tra cả hai chiều ảnh.
+  Các quy tắc này còn thử nghiệm. Khi ô họp cắt mất mặt, hãy đổi bố cục
+  hoặc ghim video để thấy đủ khuôn mặt trước khi đánh giá.
+  Hai điểm cao ở hai khuôn mặt khác nhau không được cộng chung. Khi thiếu
+  mô hình phụ, ứng dụng giữ kết quả chính và ghi rõ phần chưa kiểm tra.
+  Có thể tắt bước này khi máy chậm. **Xem kết quả** hiển thị khung quét
+  mới nhất ở kích thước lớn, trong khi tác vụ giám sát vẫn chạy.
+  Nguồn camera đọc trên luồng nền và dừng nếu mất tín hiệu 10 giây.
+  Một khung nghi vấn cho cảnh báo sớm. Cảnh báo đỏ cần vùng mặt chồng lấp trong
+  ít nhất 2/3 lần quét gần nhất. Quy tắc vị trí không xác định danh tính khi
+  người tham gia đổi chỗ. Kết quả lưu trong `data/meeting_guard/`.
 - **Nút:** *Giám sát họp trực tuyến (Deepfake)…* trên tab Phân tích (`Ctrl+Shift+M`).
 - **Làm việc khi đang giám sát trên Windows.** Giám sát và Camera (`Ctrl+Shift+D`)
   mở độc lập. Bạn có thể chuyển tab trong ứng dụng và thu nhỏ mỗi cửa sổ xuống
-  thanh tác vụ. Để tiếp tục quét khi duyệt web, kéo tab Meet ra cửa sổ riêng
+  thanh tác vụ. Nếu dùng nguồn **Cửa sổ** thay cho chia sẻ tab, kéo tab Meet ra cửa sổ riêng
   trước khi chọn nguồn, giữ tab Meet hiển thị trong cửa sổ đó và để cửa sổ mở
   phía sau. Khi thu nhỏ cửa sổ nguồn hoặc đổi tab làm thay đổi tiêu đề Meet,
   giám sát tạm chờ. Mở lại đúng cửa sổ và tab để tiếp tục. Nếu tiêu đề đổi hẳn,
   dừng phiên, bấm **Làm mới** và chọn lại nguồn. Ứng dụng nhận diện theo
   tiêu đề cửa sổ, không phân biệt được hai tab trùng tiêu đề.
-- **Camera và đối chứng.** Bấm `F8` để bật hoặc dừng xem camera. Khi chưa
-  bật ghép mặt, chế độ xem thường bỏ qua khởi tạo mô hình tư thế 3D. Nếu sau
+- **Đối chứng video.** Khi mở một video có sẵn bản đối ứng, bấm
+  **Xem ngay cặp gốc / ghép** để phát đồng bộ hai bản mà không chạy AI.
+  Chọn **Rèm kéo** để xem chồng hình hoặc bấm **So sánh cặp Gốc ↔ Deepfake** để chấm điểm.
+  **Đối chứng khép kín** tạo thêm một bản ghép để thử bộ dò. Khi mở bản
+  ghép có cặp, kiểm tra tên video gốc hiện trên nút trước khi bấm. Bạn có
+  thể phát và tua bản gốc trong khi quét. Thanh trạng thái cho biết khung
+  đang xử lý và số giây đã chạy. Mỗi lần đối chứng từ giao diện lưu vào một
+  thư mục riêng trong `data/video_demo/` để giữ nguyên các kết quả cũ.
+- **Đối chiếu hai camera.** Khi danh tính khớp, ứng dụng yêu cầu cả dấu vết
+  vật lý và AI cùng nghi vấn trên một camera trước khi cảnh báo. Nếu hai
+  camera lệch danh tính, riêng điểm lệch chưa cho biết bên nào bị chỉnh sửa.
+- **Camera và đối chứng.** Bấm `F8` để bật hoặc dừng xem camera. Chọn ảnh
+  nguồn và tích **Ghép mặt trực tiếp** để thử hiệu ứng. Với **Nhanh** và
+  Neural AI, **Phục hồi mặt** tăng độ tương phản cục bộ trên từng mặt mới
+  ghép, không chờ GFPGAN. Bật **Giữ gọng kính** để bảo vệ viền kính.
+  Với **3D Toàn Mặt (v2)**, khi quay nghiêng và nhận ra gọng tối, ứng dụng
+  giữ cả mắt và kính từ cùng khung camera. Khi nhìn thẳng, mắt ghép hiện lại.
+  Khi bật thêm **Nhanh**, khung xem trước dùng hòa trộn trực tiếp, giữ làm
+  nét và cân sáng cơ bản, bỏ lớp hạt ảnh và bước chiếu sáng 3D bổ sung.
+  Ở chế độ này, **CUDA bắt buộc** cho phép theo dõi lưới mặt và tư thế song
+  song khi đủ ba đồ thị CUDA. Đặt `IMAGEGUARD_LIVE_PARALLEL_MESH=0` nếu
+  cần chạy tuần tự.
+  Trên Windows, **Nhanh** + **Neural AI** + **CUDA bắt buộc** khi mở camera
+  USB 720p `4C4A:4A55` với phơi sáng tự động mặc định sẽ thử dùng mức 0
+  của trình điều khiển để tăng tốc độ thu. Ảnh có thể tối hơn. Khi dừng,
+  ứng dụng trả lại phơi sáng tự động. Đặt `IMAGEGUARD_LIVE_USB_EXPOSURE=0`
+  trước khi mở ứng dụng để giữ nguyên phơi sáng. FPS thu và FPS ghép mới
+  được hiển thị riêng.
+  **Chụp quét 2 cam gốc** kiểm tra hai ảnh gốc. Để thử ghép khi
+  quét liên tục, chọn **Quét liên tục 2 camera** rồi **Gắn Deepfake Camera phụ**.
+  Khi trình diễn hai camera, khung phải hiển thị kết quả của model trên đúng
+  ảnh gốc dùng cho thanh so sánh. Tên model và bộ xử lý hiện cạnh FPS.
+  Với **CUDA bắt buộc**, nếu chưa xác nhận được CUDA cho model ghép, khung
+  phải sẽ báo lỗi. FPS phụ thuộc vào thời gian ghép từng ảnh.
+  Với **Đối chứng Tráo mặt 2 Camera (ArcFace)**, Neural AI làm nét vùng mặt
+  ghép trên ảnh camera phụ và bỏ bước nắn TPS để hạn chế viền kính kép.
+  Bật **Phục hồi mặt** để dùng thêm GFPGAN nếu có. Ảnh gốc được giữ nguyên.
+  Khi trình diễn, ưu tiên **Tự động GPU** nếu TensorRT còn đang tối ưu.
+  Muốn dùng **TensorRT FP16**, chọn ảnh nguồn, bật **Nhanh** và **Ghép
+  mặt trực tiếp**, để **Phục hồi mặt** tắt. Có thể đợi nạp xong trước khi
+  bật camera. Với HyperSwap, Studio chuẩn bị cả ảnh nguồn trong lúc chờ.
+  Mô hình ghép vẫn chạy TensorRT. Hai bước phụ dò 68 mốc mặt và trích đặc
+  trưng ArcFace dùng CUDA nếu có trong tiến trình ghép. Bộ đếm cộng thời gian
+  xử lý qua từng bước. Dòng **Ghép mới** có thể hiện 0 FPS trong lúc nạp.
+  Lần chạy TensorRT đầu tiên có thể mất nhiều phút cho từng mô hình.
+  Khi chưa bật ghép mặt, chế độ xem thường bỏ qua khởi tạo mô hình tư thế 3D. Khi chọn
+  TensorRT, đường ghép mặt vẫn biên dịch TensorRT trong tiến trình mô hình
+  riêng; bộ theo dõi tư thế 3D phụ trong tiến trình giao diện không tạo phiên
+  TensorRT mà dùng lưới 3D MediaPipe. Nếu sau
   10 giây chưa có khung đầu, kiểm tra quyền camera và các ứng dụng đang dùng
   webcam. Bấm **Mở rộng đối chứng** để xem hai ảnh trên toàn chiều rộng,
   sau đó bấm **Hiện lại camera** để trở về bố cục chia đôi.
@@ -49,6 +147,14 @@ mặt: ảnh tĩnh, file video, camera trực tiếp và màn hình cuộc họp
   **Bật Deepfake Camera cho Meet** (tự phát lên OBS Virtual Camera) → trong Meet chọn
   **OBS Virtual Camera** → **Kiểm tra Deepfake bằng model**. Hoặc phát clip có sẵn:
   `python scripts\send_deepfake_camera.py`.
+  Khi phát trực tiếp, ứng dụng giữ kích thước đầu ra trong một phiên và
+  gửi lại hình đã ghép tối đa 250 ms khi thiếu khung mới. Khi mất dấu hoặc
+  hết hạn, OBS nhận bảng chờ thay cho camera gốc. Dừng rồi bật lại nếu muốn
+  đổi độ phân giải đầu ra. Ở chế độ hai camera, lệch danh tính có thể xuất
+  hiện nếu hai máy quay hai người khác nhau. Chỉ quy kết một camera khi bằng
+  chứng vật lý nghi vấn ở đúng một luồng; nếu thiếu bằng chứng hoặc cả hai
+  luồng đều nghi vấn, kết quả ghi chưa phân tách rõ. Chỉ dùng để đối chiếu cùng
+  một người và kiểm tra thêm trước khi kết luận.
 - **Toàn bộ ứng dụng, 8 bối cảnh, bản đồ môn Xử lý ảnh và kịch bản demo 7 phút:**
   [`docs/ung-dung-thuc-tien.md`](docs/ung-dung-thuc-tien.md).
 
@@ -244,6 +350,8 @@ python -m venv .venv
 **Dùng riêng camera USB.** Mở tab Phân tích, nhấn `Ctrl+Shift+D`, chọn **USB Camera** ở **Camera chính** rồi nhấn `F8`. Nếu vừa cắm USB, nhấn **Dò thiết bị** trước khi chọn. Nhấn lại `F8` để dừng.
 
 **Quét Deepfake 2 camera (`deepfake_multicam`).** Chọn webcam ở **Camera chính** và USB ở **Camera phụ** hoặc đảo lại. Đặt cả hai hướng về cùng một người, giữ yên rồi nhấn **Quét Deepfake 2 camera**. Mỗi lần bấm phân tích một cặp ảnh. Ảnh bên trái đến từ camera chính. ArcFace đo độ giống khuôn mặt. Khi có đủ điểm mốc, ΔEAR và ΔMAR cho biết độ mở mắt và miệng chênh nhau bao nhiêu giữa hai ảnh.
+
+Nếu hai khung giống hệt nhau hoặc một camera thấy nhiều người, hãy chọn lại nguồn hoặc điều chỉnh góc quay. Khi danh tính khớp nhưng chỉ AI báo nghi vấn và tín hiệu vật lý chưa xác nhận, kết quả đối chiếu là **Không đủ bằng chứng**.
 
 **Quét liên tục 2 camera.** Chọn hai thiết bị vật lý rồi nhấn **Quét liên tục 2 camera**. Cửa sổ riêng hiển thị hai luồng, tự chọn cặp ảnh mới và chạy lại bộ dò khi lượt trước hoàn tất. Chế độ này dừng phiên F8, không ghi hình và không phát sang OBS. Nhấn **Dừng quét** hoặc Esc để nhả thiết bị trước khi đổi nguồn.
 

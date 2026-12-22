@@ -61,7 +61,7 @@ class VerdictBanner(QFrame):
         bg_rgba = _hex_to_rgba(color, 34)
         self.setStyleSheet(
             f"QFrame#verdict_banner {{ background:{bg_rgba}; border:2px solid {color}; "
-            "border-radius:6px; }}"
+            "border-radius:6px; }"
         )
         self._label.setStyleSheet(
             f"font-size:20px; font-weight:bold; color:{color}; "
@@ -396,6 +396,10 @@ def _format_per_face_scores(per_face: object) -> list[str]:
             continue
         idx = item.get("face_index", pos)
         prob = item.get("fake_prob")
+        if not isinstance(prob, (int, float)):
+            prob = item.get("fake_frac")
+        if not isinstance(prob, (int, float)):
+            prob = item.get("score")
         prob_txt = f"{float(prob):.3f}" if isinstance(prob, (int, float)) else "—"
         verdict_key = str(item.get("verdict", ""))
         verdict_txt = strings.VERDICT_LABEL.get(verdict_key, verdict_key)

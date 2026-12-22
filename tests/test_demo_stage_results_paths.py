@@ -234,6 +234,32 @@ def test_f9_multi_pack_opens_plate_markdown_json(qtbot, tmp_path, monkeypatch) -
     dlg.close()
 
 
+@pytest.mark.parametrize("restore", [False, True])
+def test_f10_cross_captures_restore_choice(qtbot, tmp_path, monkeypatch, restore) -> None:
+    from imageguard.evaluation import camera_deepfake_demo as demo
+    from imageguard.ui.app import build_services
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+
+    donor = tmp_path / "source.png"
+    with donor.open("xb") as stream:
+        stream.write(cv2.imencode(".png", np.full((32, 32, 3), 90, np.uint8))[1].tobytes())
+    analysis, _ = build_services(db_path=tmp_path / "demo.db", artifacts_root=tmp_path / "art")
+    dlg = LiveDemoStudioDialog(analysis, out_dir=tmp_path)
+    qtbot.addWidget(dlg)
+    monkeypatch.setattr(dlg.cmb_donor, "currentData", lambda: str(donor))
+    monkeypatch.setattr(dlg, "_selected_pair", lambda: (0, 1))
+    monkeypatch.setattr(dlg, "_selected_engine", lambda: "neural")
+    tasks = {}
+    monkeypatch.setattr(dlg, "_start_worker", lambda key, task: tasks.update({key: task}))
+    monkeypatch.setattr(demo, "run_cross_camera_deepfake_control", lambda *a, **kw: kw)
+    dlg.chk_live_restore.setChecked(restore)
+    dlg.run_cross_camera_tamper_demo()
+    dlg.chk_live_restore.setChecked(not restore)
+    result = tasks["cross"](lambda *_: None, threading.Event())
+    assert result["enhance"] is restore
+    dlg.close()
+
+
 def test_f10_cross_pack_opens_plate_markdown_json(qtbot, tmp_path, monkeypatch) -> None:
     from imageguard.evaluation import camera_deepfake_demo as demo
     from imageguard.ui.app import build_services

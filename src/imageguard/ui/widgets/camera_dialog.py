@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QRadioButton,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
 )
@@ -257,7 +258,10 @@ class _CameraWorker(QRunnable):
         except Exception as exc:  # noqa: BLE001 - surface device/decode failures through Qt signals
             error = sanitize_exception_text(exc)
         finally:
-            self.signals.completed.emit(value, error)
+            try:
+                self.signals.completed.emit(value, error)
+            except RuntimeError:
+                pass
 
 
 class _LiveFaceDetection:
@@ -316,18 +320,30 @@ class CameraCaptureDialog(QDialog):
         self._live_face_frame: np.ndarray | None = None
         self.captured_path: Path | None = None
         self.setWindowTitle(strings.CAMERA_DIALOG_TITLE)
-        self.setMinimumWidth(680)
+        self.setMinimumSize(560, 480)
+        self.resize(700, 580)
         self._build()
+
+    @staticmethod
+    def _shrink(widget) -> None:
+        widget.setMinimumWidth(0)
+        widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        if not widget.toolTip() and hasattr(widget, "text"):
+            txt = widget.text().strip()
+            if txt:
+                widget.setToolTip(txt)
 
     def _build(self) -> None:
         lay = QVBoxLayout(self)
 
         self.rad_webcam = QRadioButton(strings.CAMERA_SOURCE_WEBCAM)
         self.rad_webcam.setChecked(True)
+        self._shrink(self.rad_webcam)
         lay.addWidget(self.rad_webcam)
 
         usb_row = QHBoxLayout()
         self.rad_usb = QRadioButton(strings.CAMERA_SOURCE_USB)
+        self._shrink(self.rad_usb)
         self.spin_usb = QSpinBox()
         self.spin_usb.setRange(1, 5)
         self.spin_usb.setValue(1)
@@ -337,9 +353,11 @@ class CameraCaptureDialog(QDialog):
         lay.addLayout(usb_row)
 
         self.rad_dual = QRadioButton(strings.CAMERA_SOURCE_DUAL)
+        self._shrink(self.rad_dual)
         lay.addWidget(self.rad_dual)
 
         self.rad_iot = QRadioButton(strings.CAMERA_SOURCE_IOT)
+        self._shrink(self.rad_iot)
         lay.addWidget(self.rad_iot)
         self.edit_url = QLineEdit()
         self.edit_url.setPlaceholderText("http://192.168.1.100:8080/shot.jpg")
@@ -348,6 +366,7 @@ class CameraCaptureDialog(QDialog):
 
         self.chk_burst = QCheckBox(strings.CAMERA_BURST_CHECK)
         self.chk_burst.setToolTip(strings.CAMERA_BURST_HINT)
+        self._shrink(self.chk_burst)
         self._burst_enabled = True
         self.chk_burst.blockSignals(True)
         self.chk_burst.setChecked(True)
@@ -377,25 +396,29 @@ class CameraCaptureDialog(QDialog):
         self.lbl_probe_info.setStyleSheet("color:#1e40af; font-size:12px;")
         lay.addWidget(self.lbl_probe_info)
 
-        btn_row = QHBoxLayout()
+        tool_row = QHBoxLayout()
         self.btn_probe = QPushButton(strings.CAMERA_BTN_PROBE)
         self.btn_probe.clicked.connect(self.probe_ports)
         self.btn_live = QPushButton(strings.CAMERA_BTN_LIVE_START)
         self.btn_live.clicked.connect(self._toggle_live_preview)
         self.btn_preview = QPushButton("Xem thử thiết bị")
         self.btn_preview.clicked.connect(self.preview_now)
+        for b in (self.btn_probe, self.btn_live, self.btn_preview):
+            self._shrink(b)
+            tool_row.addWidget(b, 1)
+        lay.addLayout(tool_row)
+
+        action_row = QHBoxLayout()
         self.btn_capture = QPushButton("Chụp khung hình")
         apply_a11y(self.btn_capture, strings.A11Y_CAMERA_OPEN)
         self.btn_capture.clicked.connect(self.capture_now)
         self.btn_cancel = QPushButton(strings.BTN_CANCEL)
         self.btn_cancel.clicked.connect(self.reject)
-        btn_row.addWidget(self.btn_probe)
-        btn_row.addWidget(self.btn_live)
-        btn_row.addWidget(self.btn_preview)
-        btn_row.addStretch(1)
-        btn_row.addWidget(self.btn_capture)
-        btn_row.addWidget(self.btn_cancel)
-        lay.addLayout(btn_row)
+        self._shrink(self.btn_capture)
+        self._shrink(self.btn_cancel)
+        action_row.addWidget(self.btn_capture, 2)
+        action_row.addWidget(self.btn_cancel, 1)
+        lay.addLayout(action_row)
 
         post_row = QHBoxLayout()
         self.btn_accept_frame = QPushButton(strings.CAMERA_BTN_ACCEPT_FRAME)

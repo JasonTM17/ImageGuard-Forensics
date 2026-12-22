@@ -336,11 +336,58 @@ def test_default_image_start_dir_prefers_sample_folders(
     got_comofod = Path(_default_image_start_dir())
     assert got_comofod.is_absolute() and got_comofod == comofod_dir.resolve()
 
+    bmc_dir = tmp_path / "data" / "bo_mau_chuan" / "01_copy_move_comofod"
+    bmc_dir.mkdir(parents=True)
+    (bmc_dir / "006_F.png").write_bytes(b"png")
+    got_bmc = Path(_default_image_start_dir())
+    assert got_bmc.is_absolute() and got_bmc == bmc_dir.resolve()
+
     custom_dir = tmp_path / "custom_imgs"
     custom_dir.mkdir()
     current = custom_dir / "test.jpg"
     got_custom = Path(_default_image_start_dir(current))
     assert got_custom.is_absolute() and got_custom == custom_dir.resolve()
+
+
+def test_analyze_compare_modes_and_auto_paired_original(
+    qtbot, services, tmp_path: Path
+) -> None:
+    import cv2
+
+    from imageguard.ui.main_window import MainWindow
+
+    orig = np.full((64, 80, 3), 120, dtype=np.uint8)
+    forged = orig.copy()
+    forged[10:30, 15:45] = (40, 200, 220)
+    ok_o, buf_o = cv2.imencode(".png", orig)
+    ok_f, buf_f = cv2.imencode(".png", forged)
+    assert ok_o and ok_f
+    orig_p = tmp_path / "028_O.png"
+    forged_p = tmp_path / "028_F.png"
+    orig_p.write_bytes(buf_o.tobytes())
+    forged_p.write_bytes(buf_f.tobytes())
+
+    window = MainWindow(*services)
+    qtbot.addWidget(window)
+    window.show()
+    a = window.analyze
+    a.load_path(forged_p)
+    assert a._compare_orig_path == orig_p
+    assert "028_O.png" in a.lbl_orig_badge.text()
+
+    a.btn_view_side.click()
+    assert a.orig_pane.isVisible()
+    assert a.orig_canvas._base is not None
+
+    a.btn_view_wipe.click()
+    assert a.top_wipe_row.isVisible()
+    assert not a.orig_pane.isVisible()
+    assert a.canvas._overlay is not None
+
+    a.btn_view_single.click()
+    assert not a.orig_pane.isVisible()
+    assert not a.top_wipe_row.isVisible()
+    assert a.canvas._base is not None
 
 
 def test_sample_gallery_lists_and_selects_local_samples(
@@ -517,3 +564,413 @@ def test_sample_gallery_discovers_all_groups_dedups_and_filters(
         if not dlg.samples.item(i).isHidden()
     ]
     assert len(visible_foreign) == 2
+
+
+def test_sample_gallery_filters_fau_masks_and_includes_coc(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import cv2
+
+    from imageguard.ui.widgets.sample_gallery import _discover_local_sample_entries
+
+    monkeypatch.chdir(tmp_path)
+
+    fau_dir = tmp_path / "data" / "fau_samples"
+    fau_dir.mkdir(parents=True)
+    # 3-channel opaque RGB PNG -> kept
+    rgb = np.full((32, 32, 3), 120, dtype=np.uint8)
+    ok, rgb_buf = cv2.imencode(".png", rgb)
+    assert ok
+    (fau_dir / "disconnected_shift_copy.png").write_bytes(rgb_buf.tobytes())
+    # 4-channel RGBA PNG cutout -> excluded
+    rgba = np.full((32, 32, 4), 120, dtype=np.uint8)
+    rgba[:, :, 3] = 0
+    ok, rgba_buf = cv2.imencode(".png", rgba)
+    assert ok
+    (fau_dir / "dark_and_bright_1.png").write_bytes(rgba_buf.tobytes())
+    # 1-channel grayscale mask -> excluded
+    gray = np.full((32, 32), 255, dtype=np.uint8)
+    ok, gray_buf = cv2.imencode(".png", gray)
+    assert ok
+    (fau_dir / "swan_1_alpha.png").write_bytes(gray_buf.tobytes())
+    # _trim cutout even if RGB -> excluded by stem token
+    (fau_dir / "barrier_1_trim.png").write_bytes(rgb_buf.tobytes())
+    # Original scene RGB (distinct content so same-folder dedup keeps both) -> kept as original
+    orig_rgb = np.full((32, 32, 3), 180, dtype=np.uint8)
+    ok, orig_buf = cv2.imencode(".png", orig_rgb)
+    assert ok
+    (fau_dir / "sample_orig.png").write_bytes(orig_buf.tobytes())
+
+    coc_fake = tmp_path / "data" / "coc_samples" / "fake"
+    coc_real = tmp_path / "data" / "coc_samples" / "real"
+    coc_fake.mkdir(parents=True)
+    coc_real.mkdir(parents=True)
+    coc_fake_rgb = np.full((32, 32, 3), 90, dtype=np.uint8)
+    ok, coc_fake_buf = cv2.imencode(".png", coc_fake_rgb)
+    assert ok
+    coc_real_rgb = np.full((32, 32, 3), 210, dtype=np.uint8)
+    ok, coc_real_buf = cv2.imencode(".png", coc_real_rgb)
+    assert ok
+    (coc_fake / "coc_fake_01.png").write_bytes(coc_fake_buf.tobytes())
+    (coc_real / "coc_real_01.png").write_bytes(coc_real_buf.tobytes())
+
+    entries = _discover_local_sample_entries()
+    by_name = {e.path.name: e for e in entries}
+
+    assert "disconnected_shift_copy.png" in by_name
+    assert by_name["disconnected_shift_copy.png"].category == "copymove"
+    assert "sample_orig.png" in by_name
+    assert by_name["sample_orig.png"].category == "original"
+    assert "dark_and_bright_1.png" not in by_name
+    assert "swan_1_alpha.png" not in by_name
+    assert "barrier_1_trim.png" not in by_name
+    assert "coc_fake_01.png" in by_name
+    assert by_name["coc_fake_01.png"].category == "deepfake"
+    assert "coc_real_01.png" in by_name
+    assert by_name["coc_real_01.png"].category == "original"
+
+
+def test_analyze_and_enhance_responsive_no_horizontal_clipping(
+    qtbot, services
+) -> None:
+    from PySide6.QtWidgets import QCheckBox, QPushButton, QScrollArea
+
+    from imageguard.ui.main_window import MainWindow
+
+    w = MainWindow(*services)
+    qtbot.addWidget(w)
+
+    for size in ((860, 620), (960, 680), (1200, 800)):
+        w.resize(*size)
+        w.show()
+        w.tabs.setCurrentIndex(0)
+        qtbot.wait(20)
+        a = w.analyze
+        a._set_view_mode("side")
+        qtbot.wait(20)
+
+        rscroll = next(s for s in a.findChildren(QScrollArea) if s is not a.cards_area)
+        rw = rscroll.widget()
+        assert rw.width() <= rscroll.viewport().width() + 2
+        for ctrl in list(rw.findChildren(QPushButton)) + list(
+            rw.findChildren(QCheckBox)
+        ):
+            if ctrl.isVisible():
+                right_edge = ctrl.mapTo(rw, ctrl.rect().bottomRight()).x()
+                assert right_edge <= rscroll.viewport().width() + 2, (
+                    f"{ctrl.text()} clipped at {size}: {right_edge} > {rscroll.viewport().width()}"
+                )
+        sizes = a.canvas_splitter.sizes()
+        assert abs(sizes[0] - sizes[1]) <= 4, f"Unbalanced split at {size}: {sizes}"
+        assert not a.orig_canvas.horizontalScrollBar().isVisible()
+        assert not a.canvas.horizontalScrollBar().isVisible()
+
+        w.tabs.setCurrentIndex(1)
+        qtbot.wait(20)
+        escroll = w.enhance.findChildren(QScrollArea)[0]
+        assert escroll.widget().width() <= escroll.viewport().width() + 2
+
+
+def test_default_demo_start_dirs_and_bo_mau_chuan_pairing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from imageguard.ui.screens.analyze import _find_paired_original
+    from imageguard.ui.screens.enhance import _default_enhance_start_dir
+    from imageguard.ui.widgets.batch_folder_dialog import _default_batch_start_dir
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+    from imageguard.ui.widgets.sample_dialog import _default_sample_face_start_dir
+    from imageguard.ui.widgets.video_deepfake_dialog import _default_face_start_dir
+
+    monkeypatch.chdir(tmp_path)
+    bm = tmp_path / "data" / "bo_mau_chuan"
+    c01 = bm / "01_copy_move_comofod"
+    c07 = bm / "07_anh_goc_chan_dung"
+    c08 = bm / "08_khoi_phuc_va_ela"
+    for d in (c01, c07, c08):
+        d.mkdir(parents=True)
+    (c01 / "006_O.png").write_bytes(b"o")
+    (c01 / "006_F_JC7.jpg").write_bytes(b"f")
+    (c01 / "098_O.png").write_bytes(b"o")
+    (c01 / "098_F_IB2.png").write_bytes(b"f")
+    (c08 / "098_F_IB2.png").write_bytes(b"f")
+
+    assert _find_paired_original(c01 / "006_F_JC7.jpg") == c01 / "006_O.png"
+    assert _find_paired_original(c01 / "098_F_IB2.png") == c01 / "098_O.png"
+    assert Path(_default_enhance_start_dir()) == c08.resolve()
+    assert Path(_default_batch_start_dir()) == bm.resolve()
+    assert Path(_default_sample_face_start_dir("live_copymove")) == c01.resolve()
+    assert Path(_default_sample_face_start_dir("faceswap")) == c07.resolve()
+    assert Path(_default_face_start_dir()) == c07.resolve()
+    assert Path(LiveDemoStudioDialog._default_donor_start_dir()) == c07.resolve()
+
+
+def test_sample_gallery_interleaves_pairs_and_labels_variants(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import cv2
+
+    from imageguard.ui.widgets.sample_gallery import _discover_local_sample_entries
+
+    monkeypatch.chdir(tmp_path)
+
+    def _png(seed: int) -> bytes:
+        arr = np.full((32, 32, 3), seed % 255, dtype=np.uint8)
+        ok, buf = cv2.imencode(".png", arr)
+        assert ok
+        return buf.tobytes()
+
+    como = tmp_path / "data" / "comofod_examples"
+    como.mkdir(parents=True)
+    (como / "006_O.png").write_bytes(_png(10))
+    (como / "006_F.png").write_bytes(_png(20))
+    (como / "006_F_JC7.jpg").write_bytes(_png(30))
+    (como / "028_O.png").write_bytes(_png(40))
+    (como / "028_F.png").write_bytes(_png(50))
+
+    bm02 = tmp_path / "data" / "bo_mau_chuan" / "02_copy_move_tong_hop"
+    bm02.mkdir(parents=True)
+    (bm02 / "easy_0000_F.png").write_bytes(_png(60))
+    (bm02 / "easy_0000_O.png").write_bytes(_png(70))
+    med_f = _png(80)
+    (bm02 / "medium_0000_F.png").write_bytes(med_f)
+
+    synth = tmp_path / "data" / "synth_eval"
+    synth.mkdir(parents=True)
+    (synth / "medium_0000_F.png").write_bytes(med_f)
+
+    entries = _discover_local_sample_entries()
+    names = [e.path.name for e in entries]
+    by_name = {e.path.name: e for e in entries}
+
+    assert names.index("028_F.png") + 1 == names.index("028_O.png")
+    assert "ELA JPEG" in by_name["006_F_JC7.jpg"].label
+    assert "easy_0000_F.png" in by_name
+    assert "easy_0000_O.png" in by_name
+    assert names.count("medium_0000_F.png") == 1
+
+
+def test_all_dialogs_no_clipping_and_fast_gallery_open(qtbot, services, tmp_path: Path) -> None:
+    import time
+
+    from PySide6.QtWidgets import QPushButton, QScrollArea
+
+    from imageguard.ui.widgets.camera_dialog import CameraCaptureDialog
+    from imageguard.ui.widgets.live_demo_dialog import LiveDemoStudioDialog
+    from imageguard.ui.widgets.sample_dialog import SampleGeneratorDialog
+    from imageguard.ui.widgets.sample_gallery import SampleGalleryDialog
+    from imageguard.ui.widgets.video_deepfake_dialog import VideoDeepfakeDialog
+
+    t0 = time.perf_counter()
+    gallery = SampleGalleryDialog(out_dir=tmp_path)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    qtbot.addWidget(gallery)
+    assert elapsed_ms < 1500.0, f"SampleGalleryDialog slow open: {elapsed_ms:.0f}ms"
+    for i in range(gallery.samples.count()):
+        assert not gallery.samples.item(i).icon().isNull()
+    gallery.close()
+
+    def _clipped_buttons(dlg) -> list[str]:
+        bad: list[str] = []
+        for b in dlg.findChildren(QPushButton):
+            if not b.isVisible():
+                continue
+            par = b.parentWidget()
+            sc_anc = None
+            while par is not None and par is not dlg:
+                if isinstance(par, QScrollArea):
+                    sc_anc = par
+                    break
+                par = par.parentWidget()
+            if sc_anc is not None and sc_anc.widget() is not None:
+                lim = sc_anc.viewport().width()
+                edge = b.mapTo(sc_anc.widget(), b.rect().bottomRight()).x()
+            else:
+                lim = dlg.width()
+                edge = b.mapTo(dlg, b.rect().bottomRight()).x()
+            if edge > lim + 4:
+                bad.append(f"{b.text()[:22]}({edge}>{lim})")
+        return bad
+
+    vd = VideoDeepfakeDialog(services[0].cfg)
+    qtbot.addWidget(vd)
+    for sz in ((960, 680), (1320, 840)):
+        vd.resize(*sz)
+        vd.show()
+        qtbot.wait(20)
+        assert _clipped_buttons(vd) == [], f"VideoDeepfakeDialog clipped@{sz}: {_clipped_buttons(vd)}"
+    vd.close()
+
+    ld = LiveDemoStudioDialog(services[0])
+    qtbot.addWidget(ld)
+    assert ld.minimumSizeHint().width() <= 960
+    for sz in ((960, 680), (1280, 800)):
+        ld.resize(*sz)
+        ld.show()
+        qtbot.wait(20)
+        assert _clipped_buttons(ld) == [], f"LiveDemoStudioDialog clipped@{sz}: {_clipped_buttons(ld)}"
+    ld.close()
+
+    cd = CameraCaptureDialog(out_dir=tmp_path)
+    qtbot.addWidget(cd)
+    assert cd.minimumSizeHint().width() <= 680
+    cd.resize(700, 580)
+    cd.show()
+    qtbot.wait(20)
+    assert _clipped_buttons(cd) == []
+    cd.close()
+
+    sd = SampleGeneratorDialog(out_dir=tmp_path)
+    qtbot.addWidget(sd)
+    assert sd.minimumSizeHint().width() <= 680
+    sd.close()
+
+
+def test_sample_gallery_includes_jpeg_ela_category(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    import cv2
+
+    from imageguard.ui.widgets.sample_gallery import SampleGalleryDialog
+
+    monkeypatch.chdir(tmp_path)
+    ela_dir = tmp_path / "data" / "bo_mau_chuan" / "03b_nen_jpeg_ela"
+    ela_dir.mkdir(parents=True)
+    img = np.full((64, 64, 3), 128, dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    assert ok
+    (ela_dir / "ela_jpeg_01_F.jpg").write_bytes(buf.tobytes())
+
+    dlg = SampleGalleryDialog()
+    qtbot.addWidget(dlg)
+    ela_idx = dlg.cmb_category.findData("jpeg_ela")
+    assert ela_idx >= 0
+    dlg.cmb_category.setCurrentIndex(ela_idx)
+    visible = [
+        dlg.samples.item(i).text()
+        for i in range(dlg.samples.count())
+        if not dlg.samples.item(i).isHidden()
+    ]
+    assert any("ela_jpeg_01_F" in t for t in visible)
+
+
+def test_sample_gallery_includes_06_faceswap_and_dedups_internal(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import cv2
+
+    from imageguard.ui.method_presets import DEMO_DEEPFAKE_METHODS
+    from imageguard.ui.widgets.sample_gallery import _discover_local_sample_entries
+
+    monkeypatch.chdir(tmp_path)
+
+    def _png(seed: int) -> bytes:
+        rng = np.random.default_rng(seed)
+        arr = rng.integers(0, 255, size=(32, 32, 3), dtype=np.uint8)
+        ok, buf = cv2.imencode(".png", arr)
+        assert ok
+        return buf.tobytes()
+
+    fs_dir = tmp_path / "data" / "bo_mau_chuan" / "06_faceswap_doi_chung"
+    fs_dir.mkdir(parents=True)
+    case1_o = _png(2)
+    case4_o = _png(8)
+    payloads = {
+        "case1_F.png": _png(1),
+        "case1_O.png": case1_o,
+        "case2_F.png": _png(3),
+        "case2_O.png": _png(4),
+        "case3_F.png": _png(5),
+        "case3_O.png": case1_o,  # trùng nội dung với case1_O
+        "case4_F.png": _png(7),
+        "case4_O.png": case4_o,
+        "case5_F.png": _png(9),
+        "case5_O.png": _png(10),
+        "case6_F.png": _png(11),
+        "case6_O.png": case4_o,  # trùng nội dung với case4_O
+    }
+    for name, data in payloads.items():
+        (fs_dir / name).write_bytes(data)
+
+    entries = _discover_local_sample_entries()
+    names = [e.path.name for e in entries]
+    assert names == [
+        "case1_F.png",
+        "case1_O.png",
+        "case2_F.png",
+        "case2_O.png",
+        "case3_F.png",
+        "case4_F.png",
+        "case4_O.png",
+        "case5_F.png",
+        "case5_O.png",
+        "case6_F.png",
+    ]
+    by_name = {e.path.name: e for e in entries}
+    assert by_name["case1_F.png"].category == "deepfake"
+    assert by_name["case1_F.png"].label == "Face-Swap đối chứng (case1_F)"
+    assert by_name["case1_O.png"].category == "original"
+    assert by_name["case1_O.png"].label == "Ảnh gốc Face-Swap (case1_O)"
+    assert by_name["case4_F.png"].category == "deepfake"
+    assert by_name["case4_O.png"].category == "original"
+    assert all(
+        e.group_note == "data/bo_mau_chuan/06_faceswap_doi_chung" for e in entries
+    )
+    assert all(e.methods == DEMO_DEEPFAKE_METHODS for e in entries)
+
+
+def test_sample_gallery_dedups_evidence_and_06_same_content(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import cv2
+
+    from imageguard.ui.widgets import sample_gallery
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sample_gallery, "model_root", lambda: tmp_path.resolve())
+
+    def _png(seed: int) -> bytes:
+        rng = np.random.default_rng(seed)
+        arr = rng.integers(0, 255, size=(32, 32, 3), dtype=np.uint8)
+        ok, buf = cv2.imencode(".png", arr)
+        assert ok
+        return buf.tobytes()
+
+    shared_f = _png(31)
+    shared_o = _png(32)
+    evidence_only = _png(33)
+
+    ev_dir = tmp_path / "docs" / "evidence"
+    ev_dir.mkdir(parents=True)
+    (ev_dir / "case1_portrait_p11_swapped.png").write_bytes(shared_f)
+    (ev_dir / "case1_portrait_p11_target.png").write_bytes(shared_o)
+    (ev_dir / "case9_portrait_x_swapped.png").write_bytes(evidence_only)
+
+    # Chưa có 06: docs/evidence vẫn hoạt động như nguồn dự phòng.
+    entries_ev = sample_gallery._discover_local_sample_entries()
+    assert [e.path.name for e in entries_ev] == [
+        "case1_portrait_p11_swapped.png",
+        "case1_portrait_p11_target.png",
+        "case9_portrait_x_swapped.png",
+    ]
+
+    fs_dir = tmp_path / "data" / "bo_mau_chuan" / "06_faceswap_doi_chung"
+    fs_dir.mkdir(parents=True)
+    (fs_dir / "case1_F.png").write_bytes(shared_f)
+    (fs_dir / "case1_O.png").write_bytes(shared_o)
+
+    entries = sample_gallery._discover_local_sample_entries()
+    names = [e.path.name for e in entries]
+    assert names == [
+        "case1_F.png",
+        "case1_O.png",
+        "case9_portrait_x_swapped.png",
+    ]
+    by_name = {e.path.name: e for e in entries}
+    assert by_name["case1_F.png"].category == "deepfake"
+    assert by_name["case1_F.png"].label == "Face-Swap đối chứng (case1_F)"
+    assert by_name["case1_O.png"].category == "original"
+    assert by_name["case1_O.png"].label == "Ảnh gốc Face-Swap (case1_O)"
+    # Ảnh riêng trong docs/evidence vẫn được giữ dù 06 đã có mặt.
+    unique = by_name["case9_portrait_x_swapped.png"]
+    assert unique.category == "deepfake"
+    assert unique.label == "Face-Swap (case9_portrait_x_swapped)"

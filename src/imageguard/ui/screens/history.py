@@ -120,16 +120,16 @@ class HistoryScreen(QWidget):
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.table.itemActivated.connect(lambda _item: self._reopen())
+        self.table.itemActivated.connect(self._on_item_activated)
         lay.addWidget(self.table)
         nav = QHBoxLayout()
         self.lbl_page = QLabel()
         nav.addWidget(self.lbl_page, 1)
         self.btn_previous = QPushButton(strings.HISTORY_PAGE_PREVIOUS)
-        self.btn_previous.clicked.connect(lambda: self._move_page(-1))
+        self.btn_previous.clicked.connect(self._on_prev_page)
         nav.addWidget(self.btn_previous)
         self.btn_next = QPushButton(strings.HISTORY_PAGE_NEXT)
-        self.btn_next.clicked.connect(lambda: self._move_page(1))
+        self.btn_next.clicked.connect(self._on_next_page)
         nav.addWidget(self.btn_next)
         lay.addLayout(nav)
         btns = QHBoxLayout()
@@ -165,7 +165,7 @@ class HistoryScreen(QWidget):
         self.lbl_empty.setWordWrap(True)
         lay.addWidget(self.lbl_empty)
         self.btn_analyze_empty = QPushButton(strings.HISTORY_GO_ANALYZE)
-        self.btn_analyze_empty.clicked.connect(lambda: self.analysis_requested.emit())
+        self.btn_analyze_empty.clicked.connect(self._request_analyze)
         lay.addWidget(self.btn_analyze_empty)
         self.search.returnPressed.connect(self._apply_filters)
         self.btn_search.clicked.connect(self._apply_filters)
@@ -197,6 +197,18 @@ class HistoryScreen(QWidget):
     def _clear_filters(self) -> None:
         self.set_filters(None, None, None)
         self.refresh()
+
+    def _on_item_activated(self, _item) -> None:
+        self._reopen()
+
+    def _on_prev_page(self, _checked: bool = False) -> None:
+        self._move_page(-1)
+
+    def _on_next_page(self, _checked: bool = False) -> None:
+        self._move_page(1)
+
+    def _request_analyze(self, _checked: bool = False) -> None:
+        self.analysis_requested.emit()
 
     def _move_page(self, direction: int) -> None:
         self._offset = max(0, self._offset + direction * self._PAGE_SIZE)

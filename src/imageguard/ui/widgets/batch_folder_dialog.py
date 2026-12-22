@@ -44,6 +44,21 @@ from imageguard.ui.method_presets import (
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
 
+def _default_batch_start_dir(current_folder: Path | None = None) -> str:
+    """Chọn thư mục mẫu mặc định cho hộp thoại quét hàng loạt."""
+    if current_folder is not None and current_folder.is_dir():
+        return str(current_folder.resolve())
+    root = data_root()
+    for candidate in (
+        root / "bo_mau_chuan",
+        root / "comofod_examples",
+        root / "synth_eval",
+    ):
+        if candidate.is_dir():
+            return str(candidate.resolve())
+    return ""
+
+
 def _write_export_bytes(dest: Path, data: bytes) -> None:
     """Ghi nguyên tử file tổng hợp ra ngoài thư mục data runtime."""
     target = dest.resolve()
@@ -217,10 +232,10 @@ class BatchFolderDialog(QDialog):
         self.lbl_summary = QLabel("")
         self.btn_export_json = QPushButton("Xuất JSON…")
         self.btn_export_json.setEnabled(False)
-        self.btn_export_json.clicked.connect(lambda: self._export_summary("json"))
+        self.btn_export_json.clicked.connect(self._export_json)
         self.btn_export_csv = QPushButton("Xuất CSV…")
         self.btn_export_csv.setEnabled(False)
-        self.btn_export_csv.clicked.connect(lambda: self._export_summary("csv"))
+        self.btn_export_csv.clicked.connect(self._export_csv)
         bottom.addWidget(self.lbl_summary, 1)
         bottom.addWidget(self.btn_export_json)
         bottom.addWidget(self.btn_export_csv)
@@ -233,7 +248,11 @@ class BatchFolderDialog(QDialog):
         self.btn_run.setEnabled(bool(files))
 
     def _pick_folder(self) -> None:
-        picked = QFileDialog.getExistingDirectory(self, "Chọn thư mục ảnh")
+        picked = QFileDialog.getExistingDirectory(
+            self,
+            "Chọn thư mục ảnh",
+            _default_batch_start_dir(self._folder),
+        )
         if picked:
             self.set_folder(Path(picked))
 
@@ -293,6 +312,12 @@ class BatchFolderDialog(QDialog):
         susp = sum(1 for r in self._rows if r["verdict"] == "suspicious_indication")
         self.lbl_summary.setText(f"Hoàn tất {len(self._rows)} ảnh — {susp} ảnh có dấu hiệu nghi vấn.")
         self._set_busy(False)
+
+    def _export_json(self, _checked: bool = False) -> None:
+        self._export_summary("json")
+
+    def _export_csv(self, _checked: bool = False) -> None:
+        self._export_summary("csv")
 
     def _export_summary(self, kind: str) -> None:
         if not self._rows:

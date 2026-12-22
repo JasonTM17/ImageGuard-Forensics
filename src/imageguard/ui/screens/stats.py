@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -84,7 +86,7 @@ class StatsScreen(QWidget):
         else:
             self.period.setCurrentIndex(0)
 
-    def _open_result(self, item: QTableWidgetItem) -> None:
+    def _open_result(self, item: QTableWidgetItem, _checked: bool = False) -> None:
         action = self.table.item(item.row(), 3)
         if action is not None:
             filters = action.data(Qt.ItemDataRole.UserRole)
@@ -133,7 +135,7 @@ class StatsScreen(QWidget):
             self.table.setItem(row, 3, action)
             view = QPushButton(strings.STATS_OPEN_RECORDS)
             apply_a11y(view, action_name)
-            view.clicked.connect(lambda _checked=False, item=action: self._open_result(item))
+            view.clicked.connect(partial(self._open_result, action))
             self.table.setCellWidget(row, 3, view)
         self.table.resizeRowsToContents()
         self.lbl_empty.setText(strings.EMPTY_STATS if total == 0 else "")

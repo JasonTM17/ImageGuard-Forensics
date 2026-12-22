@@ -6,13 +6,17 @@ metadata, methods, progress, verdict banner + method cards khi xong).
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, Qt, Signal
+import cv2
+import numpy as np
+from PySide6.QtCore import QObject, QRunnable, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -25,6 +29,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSplitter,
     QVBoxLayout,
@@ -63,6 +68,63 @@ from imageguard.ui.widgets.verdict_panel import MethodCard, VerdictBanner
 from imageguard.ui.workers import AnalysisWorker, make_pool
 
 _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"})
+_PAIR_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+
+
+def _make_shrinkable(widget: QWidget) -> None:
+    """Cho phép widget co giãn theo viewport hẹp mà không kéo rộng sidebar."""
+    widget.setMinimumWidth(0)
+    widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+    if not widget.toolTip() and hasattr(widget, "text"):
+        txt = widget.text().strip()
+        if txt:
+            widget.setToolTip(txt)
+
+
+def _find_paired_original(path: Path) -> Path | None:
+    """Tìm ảnh gốc tương ứng cạnh ảnh đang mở (chỉ đọc, hỗ trợ nhiều quy ước)."""
+    stem = path.stem
+    parent = path.parent
+    candidates: list[Path] = []
+    if stem.endswith("_F"):
+        base = stem[:-2]
+        for ext in _PAIR_EXTS:
+            candidates.append(parent / f"{base}_O{ext}")
+    elif "_F_" in stem:
+        base = stem.split("_F_", 1)[0]
+        for ext in _PAIR_EXTS:
+            candidates.append(parent / f"{base}_O{ext}")
+    elif stem.endswith("_swapped"):
+        base = stem[:-8]
+        for ext in _PAIR_EXTS:
+            candidates.append(parent / f"{base}_target{ext}")
+    else:
+        m_sf = re.match(r"^sdfvd_fake_vs(\d+)$", stem, re.IGNORECASE)
+        if m_sf:
+            vid = m_sf.group(1)
+            for folder in (parent, parent.parent / "real"):
+                for ext in _PAIR_EXTS:
+                    candidates.append(folder / f"sdfvd_real_v{vid}{ext}")
+        m_coc = re.match(r"^coc_fake_(\d+)$", stem, re.IGNORECASE)
+        if m_coc:
+            cid = m_coc.group(1)
+            for folder in (parent, parent.parent / "real"):
+                for ext in _PAIR_EXTS:
+                    candidates.append(folder / f"coc_real_{cid}{ext}")
+    try:
+        self_resolved = path.resolve()
+    except OSError:
+        self_resolved = path
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            if cand.resolve() == self_resolved:
+                continue
+        except OSError:
+            pass
+        return cand
+    return None
 
 
 def _default_image_start_dir(current_path: Path | None = None) -> str:
@@ -73,6 +135,7 @@ def _default_image_start_dir(current_path: Path | None = None) -> str:
 
     root = data_root()
     candidates = (
+        root / "bo_mau_chuan" / "01_copy_move_comofod",
         root / "comofod_examples",
         root / "synth_eval",
         root / "deepfake_test_pack" / "fake",
@@ -150,77 +213,185 @@ class AnalyzeScreen(QWidget):
         self._meeting_guard_dlg: QDialog | None = None
         self._live_demo_dlg: LiveDemoStudioDialog | None = None
         self.can_open_enhance: Callable[[], bool] = lambda: True
+        self._view_mode: str = "single"
+        self._compare_orig_path: Path | None = None
+        self._compare_orig_bgr: np.ndarray | None = None
+        self._canvas_showing_orig_base: bool = False
         self._build()
 
     def _build(self) -> None:
         split = QSplitter(self)
+        split.setChildrenCollapsible(False)
         lay = QVBoxLayout(self)
         lay.addWidget(split)
 
+        left_panel = QWidget()
+        left_panel.setMinimumWidth(300)
+        left_lay = QVBoxLayout(left_panel)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setSpacing(4)
+
+        compare_row = QHBoxLayout()
+        compare_row.setContentsMargins(0, 0, 0, 0)
+        compare_row.setSpacing(4)
+        self.btn_view_single = QPushButton("1 ảnh")
+        self.btn_view_single.setCheckable(True)
+        self.btn_view_single.setChecked(True)
+        self.btn_view_side = QPushButton("Song song")
+        self.btn_view_side.setToolTip("Xem song song Bản gốc | Kết quả phân tích")
+        self.btn_view_side.setCheckable(True)
+        self.btn_view_wipe = QPushButton("Rèm kéo")
+        self.btn_view_wipe.setCheckable(True)
+        self._view_mode_group = QButtonGroup(self)
+        self._view_mode_group.setExclusive(True)
+        self._view_mode_group.addButton(self.btn_view_single, 0)
+        self._view_mode_group.addButton(self.btn_view_side, 1)
+        self._view_mode_group.addButton(self.btn_view_wipe, 2)
+        self.btn_view_single.clicked.connect(self._on_view_single)
+        self.btn_view_side.clicked.connect(self._on_view_side)
+        self.btn_view_wipe.clicked.connect(self._on_view_wipe)
+        compare_row.addWidget(self.btn_view_single)
+        compare_row.addWidget(self.btn_view_side)
+        compare_row.addWidget(self.btn_view_wipe)
+        self.btn_pick_orig = QPushButton("Chọn ảnh gốc…")
+        self.btn_pick_orig.clicked.connect(self._pick_compare_original)
+        compare_row.addWidget(self.btn_pick_orig)
+        self.lbl_orig_badge = QLabel("")
+        self.lbl_orig_badge.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        self.lbl_orig_badge.setMinimumWidth(0)
+        self.lbl_orig_badge.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        compare_row.addWidget(self.lbl_orig_badge, 1)
+        left_lay.addLayout(compare_row)
+
+        self.top_wipe_row = QWidget()
+        top_wipe_lay = QHBoxLayout(self.top_wipe_row)
+        top_wipe_lay.setContentsMargins(0, 0, 0, 0)
+        top_wipe_lay.addWidget(QLabel("Bản gốc ◀ Rèm so sánh ▶ Kết quả:"))
+        self.sld_top_wipe = QSlider(Qt.Orientation.Horizontal)
+        self.sld_top_wipe.setRange(0, 100)
+        self.sld_top_wipe.setValue(50)
+        self.sld_top_wipe.valueChanged.connect(self._on_top_wipe_changed)
+        top_wipe_lay.addWidget(self.sld_top_wipe, 1)
+        self.lbl_wipe_pct = QLabel("50%")
+        top_wipe_lay.addWidget(self.lbl_wipe_pct)
+        self.top_wipe_row.hide()
+        left_lay.addWidget(self.top_wipe_row)
+
+        self.canvas_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.canvas_splitter.setChildrenCollapsible(False)
+        self.orig_pane = QWidget()
+        self.orig_pane.setMinimumWidth(140)
+        orig_lay = QVBoxLayout(self.orig_pane)
+        orig_lay.setContentsMargins(0, 0, 0, 0)
+        orig_lay.setSpacing(2)
+        self.lbl_orig_title = QLabel("Bản gốc")
+        self.lbl_orig_title.setStyleSheet("font-weight: 600; padding: 2px 6px;")
+        self.lbl_orig_title.setMinimumWidth(0)
+        self.lbl_orig_title.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        orig_lay.addWidget(self.lbl_orig_title)
+        self.orig_canvas = ImageCanvas()
+        orig_lay.addWidget(self.orig_canvas, 1)
+        self.orig_pane.hide()
+        self.canvas_splitter.addWidget(self.orig_pane)
+
+        result_pane = QWidget()
+        result_pane.setMinimumWidth(140)
+        result_lay = QVBoxLayout(result_pane)
+        result_lay.setContentsMargins(0, 0, 0, 0)
+        result_lay.setSpacing(2)
+        self.lbl_result_title = QLabel("Kết quả phân tích")
+        self.lbl_result_title.setStyleSheet("font-weight: 600; padding: 2px 6px;")
+        self.lbl_result_title.setMinimumWidth(0)
+        self.lbl_result_title.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.lbl_result_title.hide()
+        result_lay.addWidget(self.lbl_result_title)
         self.canvas = ImageCanvas()
         self.canvas.image_dropped.connect(self.load_path)
-        split.addWidget(self.canvas)
+        result_lay.addWidget(self.canvas, 1)
+        self.canvas_splitter.addWidget(result_pane)
+        self.canvas_splitter.setStretchFactor(0, 1)
+        self.canvas_splitter.setStretchFactor(1, 1)
+        self.canvas_splitter.setSizes([360, 360])
+        left_lay.addWidget(self.canvas_splitter, 1)
+        split.addWidget(left_panel)
 
         right = QWidget()
         rl = QVBoxLayout(right)
+        rl.setContentsMargins(6, 4, 6, 6)
+        rl.setSpacing(6)
         file_row = QHBoxLayout()
+        file_row.setSpacing(6)
         self.btn_open = QPushButton(strings.BTN_OPEN)
         apply_a11y(self.btn_open, strings.A11Y_ANALYZE_OPEN)
         self.btn_open.clicked.connect(self._pick_file)
         self.btn_open_sample = QPushButton(strings.BTN_OPEN_SAMPLE)
         apply_a11y(self.btn_open_sample, strings.BTN_OPEN_SAMPLE)
         self.btn_open_sample.clicked.connect(self._open_quick_sample)
+        _make_shrinkable(self.btn_open)
+        _make_shrinkable(self.btn_open_sample)
         file_row.addWidget(self.btn_open, 1)
         file_row.addWidget(self.btn_open_sample, 1)
         rl.addLayout(file_row)
 
         capture_row = QHBoxLayout()
+        capture_row.setSpacing(6)
         self.btn_camera = QPushButton(strings.CAMERA_BTN_OPEN)
         self.btn_camera.setToolTip("Phím tắt: Ctrl+Shift+C")
         apply_a11y(self.btn_camera, strings.A11Y_CAMERA_OPEN)
         self.btn_camera.clicked.connect(self._capture_camera)
+        self.btn_batch_folder = QPushButton(strings.BTN_BATCH_FOLDER)
+        apply_a11y(self.btn_batch_folder, strings.A11Y_BATCH_FOLDER)
+        self.btn_batch_folder.clicked.connect(self._open_batch_folder)
+        _make_shrinkable(self.btn_camera)
+        _make_shrinkable(self.btn_batch_folder)
+        capture_row.addWidget(self.btn_camera, 1)
+        capture_row.addWidget(self.btn_batch_folder, 1)
+        rl.addLayout(capture_row)
+
         self.btn_video = QPushButton(strings.BTN_VIDEO_SCAN)
         apply_a11y(self.btn_video, strings.A11Y_VIDEO_SCAN)
         self.btn_video.clicked.connect(self._open_video_scan)
-        capture_row.addWidget(self.btn_camera, 1)
-        capture_row.addWidget(self.btn_video, 1)
-        rl.addLayout(capture_row)
+        _make_shrinkable(self.btn_video)
+        rl.addWidget(self.btn_video)
 
-        demo_row = QHBoxLayout()
-        self.btn_demo_sample = QPushButton(strings.BTN_DEMO_SAMPLE)
-        apply_a11y(self.btn_demo_sample, strings.A11Y_DEMO_SAMPLE)
-        self.btn_demo_sample.clicked.connect(self._open_demo_sample)
         self.btn_live_demo = QPushButton(strings.BTN_LIVE_DEMO)
         self.btn_live_demo.setToolTip("Phím tắt: Ctrl+Shift+D")
         apply_a11y(self.btn_live_demo, strings.A11Y_LIVE_DEMO)
         self.btn_live_demo.clicked.connect(self._open_live_demo)
-        demo_row.addWidget(self.btn_demo_sample, 1)
-        demo_row.addWidget(self.btn_live_demo, 1)
-        self.btn_batch_folder = QPushButton(strings.BTN_BATCH_FOLDER)
-        apply_a11y(self.btn_batch_folder, strings.A11Y_BATCH_FOLDER)
-        self.btn_batch_folder.clicked.connect(self._open_batch_folder)
-        demo_row.addWidget(self.btn_batch_folder, 1)
-        rl.addLayout(demo_row)
+        _make_shrinkable(self.btn_live_demo)
+        rl.addWidget(self.btn_live_demo)
 
-        meeting_row = QHBoxLayout()
         self.btn_meeting_guard = QPushButton(strings.BTN_MEETING_GUARD)
         self.btn_meeting_guard.setToolTip("Phím tắt: Ctrl+Shift+M")
         apply_a11y(self.btn_meeting_guard, strings.A11Y_MEETING_GUARD)
         self.btn_meeting_guard.clicked.connect(self._open_meeting_guard)
-        meeting_row.addWidget(self.btn_meeting_guard, 1)
-        rl.addLayout(meeting_row)
+        _make_shrinkable(self.btn_meeting_guard)
+        rl.addWidget(self.btn_meeting_guard)
 
-        ref_row = QHBoxLayout()
+        self.btn_demo_sample = QPushButton(strings.BTN_DEMO_SAMPLE)
+        apply_a11y(self.btn_demo_sample, strings.A11Y_DEMO_SAMPLE)
+        self.btn_demo_sample.clicked.connect(self._open_demo_sample)
+        _make_shrinkable(self.btn_demo_sample)
+        rl.addWidget(self.btn_demo_sample)
+
         self.btn_set_ref = QPushButton(strings.ANALYZE_BTN_SET_REFERENCE)
         apply_a11y(self.btn_set_ref, strings.ANALYZE_BTN_SET_REFERENCE)
         self.btn_set_ref.setToolTip(strings.ANALYZE_CAMERA_NEXT_STEP)
         self.btn_set_ref.clicked.connect(self._set_reference)
+        _make_shrinkable(self.btn_set_ref)
+        rl.addWidget(self.btn_set_ref)
+
         self.btn_clear_ref = QPushButton(strings.ANALYZE_BTN_CLEAR_REFERENCE)
         apply_a11y(self.btn_clear_ref, strings.ANALYZE_BTN_CLEAR_REFERENCE)
         self.btn_clear_ref.clicked.connect(self._clear_reference)
-        ref_row.addWidget(self.btn_set_ref, 1)
-        ref_row.addWidget(self.btn_clear_ref, 1)
-        rl.addLayout(ref_row)
+        _make_shrinkable(self.btn_clear_ref)
+        rl.addWidget(self.btn_clear_ref)
         self.lbl_ref = QLabel("")
         self.lbl_ref.setWordWrap(True)
         rl.addWidget(self.lbl_ref)
@@ -237,21 +408,21 @@ class AnalyzeScreen(QWidget):
         methods_box = QGroupBox(strings.LBL_METHODS)
         self.methods_box = methods_box
         methods_outer = QVBoxLayout(methods_box)
-        preset_row = QHBoxLayout()
+        preset_grid = QGridLayout()
+        preset_grid.setSpacing(6)
         self.btn_preset_default = QPushButton(strings.BTN_PRESET_DEFAULT)
         self.btn_preset_camera = QPushButton(strings.BTN_PRESET_CAMERA)
         self.btn_preset_all = QPushButton(strings.BTN_PRESET_ALL)
         self.btn_preset_default.clicked.connect(self._apply_saved_defaults)
-        self.btn_preset_camera.clicked.connect(
-            lambda: self._apply_method_preset(list(CAMERA_AI_METHODS))
-        )
-        self.btn_preset_all.clicked.connect(
-            lambda: self._apply_method_preset(list(ALL_ANALYZE_METHODS))
-        )
-        preset_row.addWidget(self.btn_preset_default)
-        preset_row.addWidget(self.btn_preset_camera)
-        preset_row.addWidget(self.btn_preset_all)
-        methods_outer.addLayout(preset_row)
+        self.btn_preset_camera.clicked.connect(self._on_preset_camera)
+        self.btn_preset_all.clicked.connect(self._on_preset_all)
+        _make_shrinkable(self.btn_preset_default)
+        _make_shrinkable(self.btn_preset_all)
+        _make_shrinkable(self.btn_preset_camera)
+        preset_grid.addWidget(self.btn_preset_default, 0, 0)
+        preset_grid.addWidget(self.btn_preset_all, 0, 1)
+        preset_grid.addWidget(self.btn_preset_camera, 1, 0, 1, 2)
+        methods_outer.addLayout(preset_grid)
 
         methods_grid = QGridLayout()
         self.chk_kp = QCheckBox(strings.METHOD_LABEL["copy_move_keypoint"])
@@ -295,11 +466,7 @@ class AnalyzeScreen(QWidget):
             *self._deepfake_screening_checks.values(),
             self.chk_dfmc,
         ):
-            check.toggled.connect(
-                lambda _checked, check=check: self._automatic_deepfake_checks.discard(
-                    check
-                )
-            )
+            check.toggled.connect(self._on_screening_check_toggled)
         method_checks = (
             ("copy_move_keypoint", self.chk_kp),
             ("copy_move_block", self.chk_bl),
@@ -327,14 +494,16 @@ class AnalyzeScreen(QWidget):
             )
             description = strings.METHOD_HELP[method_key]
             c.setToolTip(description)
+            _make_shrinkable(c)
             apply_a11y(c, a11y_name, description)
             methods_grid.addWidget(c, i, 0)
         methods_outer.addLayout(methods_grid)
-        model_row = QHBoxLayout()
         self.btn_deepfake_model = QPushButton(strings.BTN_DEEPFAKE_MODEL)
         self.btn_deepfake_model_clear = QPushButton(strings.BTN_DEEPFAKE_MODEL_CLEAR)
         self.btn_deepfake_model.setToolTip(strings.HELP_DEEPFAKE_MODEL)
         self.btn_deepfake_model_clear.setToolTip(strings.HELP_DEEPFAKE_MODEL_CLEAR)
+        _make_shrinkable(self.btn_deepfake_model)
+        _make_shrinkable(self.btn_deepfake_model_clear)
         apply_a11y(
             self.btn_deepfake_model, strings.BTN_DEEPFAKE_MODEL, strings.HELP_DEEPFAKE_MODEL,
         )
@@ -346,9 +515,8 @@ class AnalyzeScreen(QWidget):
         self.btn_deepfake_model.clicked.connect(self._pick_deepfake_model)
         self.btn_deepfake_model_clear.clicked.connect(self._clear_deepfake_model)
         self.btn_deepfake_model_clear.setEnabled(False)
-        model_row.addWidget(self.btn_deepfake_model)
-        model_row.addWidget(self.btn_deepfake_model_clear)
-        methods_outer.addLayout(model_row)
+        methods_outer.addWidget(self.btn_deepfake_model)
+        methods_outer.addWidget(self.btn_deepfake_model_clear)
         self.lbl_deepfake_model = QLabel(strings.DEEPFAKE_MODEL_DEFAULT)
         self.lbl_deepfake_model.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_deepfake_model.setWordWrap(True)
@@ -357,6 +525,7 @@ class AnalyzeScreen(QWidget):
         self.chk_corroborated_fusion = QCheckBox(strings.CHK_CORROBORATED_FUSION)
         self.chk_corroborated_fusion.setChecked(False)
         self.chk_corroborated_fusion.setToolTip(strings.HELP_CORROBORATED_FUSION)
+        _make_shrinkable(self.chk_corroborated_fusion)
         apply_a11y(
             self.chk_corroborated_fusion,
             strings.CHK_CORROBORATED_FUSION,
@@ -367,10 +536,12 @@ class AnalyzeScreen(QWidget):
 
         self.btn_run = QPushButton(strings.BTN_RUN)
         self.btn_run.setToolTip("Phím tắt: F5")
+        _make_shrinkable(self.btn_run)
         apply_a11y(self.btn_run, strings.A11Y_ANALYZE_RUN)
         self.btn_run.setEnabled(False)
         self.btn_run.clicked.connect(self._run)
         self.btn_cancel = QPushButton(strings.BTN_CANCEL)
+        _make_shrinkable(self.btn_cancel)
         apply_a11y(self.btn_cancel, strings.A11Y_ANALYZE_CANCEL)
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self._cancel)
@@ -393,6 +564,11 @@ class AnalyzeScreen(QWidget):
         self.banner.hide()
         rl.addWidget(self.banner)
         self.overlay_box = QComboBox()
+        self.overlay_box.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.overlay_box.setMinimumContentsLength(14)
+        self.overlay_box.setMinimumWidth(0)
         apply_a11y(self.overlay_box, strings.A11Y_ANALYZE_OVERLAY)
         self.overlay_box.addItem(strings.OVERLAY_NONE, None)
         self.overlay_box.currentIndexChanged.connect(self._apply_overlay)
@@ -405,27 +581,28 @@ class AnalyzeScreen(QWidget):
         self.sld_split = QSlider(Qt.Orientation.Horizontal)
         self.sld_split.setRange(0, 100)
         self.sld_split.setValue(100)
-        self.sld_split.valueChanged.connect(lambda v: self.canvas.set_overlay_split(v / 100.0))
+        self.sld_split.valueChanged.connect(self._on_split_changed)
         split_lay.addWidget(self.sld_split, 1)
         self.split_row.hide()
         rl.addWidget(self.split_row)
         self.trufor_colorbar = ProbabilityColorbar()
         self.trufor_colorbar.hide()
         rl.addWidget(self.trufor_colorbar)
-        export_row = QHBoxLayout()
         self.btn_export = QPushButton(strings.BTN_EXPORT_REPORT)
+        _make_shrinkable(self.btn_export)
         apply_a11y(self.btn_export, strings.A11Y_ANALYZE_EXPORT)
         self.btn_export.clicked.connect(self._export_report)
         self.btn_export.hide()
         self.btn_export_json = QPushButton(strings.BTN_EXPORT_JSON)
+        _make_shrinkable(self.btn_export_json)
         apply_a11y(self.btn_export_json, strings.A11Y_EXPORT_JSON)
         self.btn_export_json.clicked.connect(self._export_json)
         self.btn_export_json.hide()
-        export_row.addWidget(self.btn_export, 1)
-        export_row.addWidget(self.btn_export_json, 1)
-        rl.addLayout(export_row)
+        rl.addWidget(self.btn_export)
+        rl.addWidget(self.btn_export_json)
 
         self.btn_send_enhance = QPushButton(strings.BTN_SEND_TO_ENHANCE)
+        _make_shrinkable(self.btn_send_enhance)
         self.btn_send_enhance.setEnabled(False)
         self.btn_send_enhance.clicked.connect(self._emit_send_to_enhance)
         rl.addWidget(self.btn_send_enhance)
@@ -442,37 +619,54 @@ class AnalyzeScreen(QWidget):
         right_scroll = QScrollArea()
         right_scroll.setWidgetResizable(True)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right_scroll.setMinimumWidth(260)
         right_scroll.setWidget(right)
         split.addWidget(right_scroll)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
-        split.setSizes([720, 480])
+        split.setSizes([740, 440])
 
         self._refresh_ref_status()
         self.setAcceptDrops(True)
         self._init_shortcuts()
 
+    def _on_preset_camera(self, _checked: bool = False) -> None:
+        self._apply_method_preset(list(CAMERA_AI_METHODS))
+
+    def _on_preset_all(self, _checked: bool = False) -> None:
+        self._apply_method_preset(list(ALL_ANALYZE_METHODS))
+
+    def _on_screening_check_toggled(self, _checked: bool = False) -> None:
+        check = self.sender()
+        if isinstance(check, QCheckBox):
+            self._automatic_deepfake_checks.discard(check)
+
+    def _on_shortcut_run(self) -> None:
+        if self.btn_run.isEnabled():
+            self._run()
+
+    def _on_shortcut_live_demo(self) -> None:
+        if self.btn_live_demo.isEnabled():
+            self._open_live_demo()
+
+    def _on_shortcut_meeting_guard(self) -> None:
+        if self.btn_meeting_guard.isEnabled():
+            self._open_meeting_guard()
+
+    def _on_shortcut_camera(self) -> None:
+        if self.btn_camera.isEnabled():
+            self._capture_camera()
+
     def _init_shortcuts(self) -> None:
         self._sc_run = QShortcut(QKeySequence("F5"), self)
-        self._sc_run.activated.connect(
-            lambda: self._run() if self.btn_run.isEnabled() else None
-        )
+        self._sc_run.activated.connect(self._on_shortcut_run)
         self._sc_live_demo = QShortcut(QKeySequence("Ctrl+Shift+D"), self)
-        self._sc_live_demo.activated.connect(
-            lambda: self._open_live_demo() if self.btn_live_demo.isEnabled() else None
-        )
+        self._sc_live_demo.activated.connect(self._on_shortcut_live_demo)
         self._sc_meeting_guard = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
-        self._sc_meeting_guard.activated.connect(
-            lambda: (
-                self._open_meeting_guard()
-                if self.btn_meeting_guard.isEnabled()
-                else None
-            )
-        )
+        self._sc_meeting_guard.activated.connect(self._on_shortcut_meeting_guard)
         self._sc_camera = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
-        self._sc_camera.activated.connect(
-            lambda: self._capture_camera() if self.btn_camera.isEnabled() else None
-        )
+        self._sc_camera.activated.connect(self._on_shortcut_camera)
 
     # --- session reference ---
     def _refresh_ref_status(self) -> None:
@@ -917,7 +1111,12 @@ class AnalyzeScreen(QWidget):
         if isinstance(out, ErrorResult):
             self._path = None
             self._doc = None
+            self._compare_orig_path = None
+            self._compare_orig_bgr = None
+            self._canvas_showing_orig_base = False
             self.canvas.clear_image()
+            self.orig_canvas.clear_image()
+            self.lbl_orig_badge.setText("")
             self.lbl_err.setText(
                 f"{out.code.value}: {redact_paths_in_message(out.message)}"
             )
@@ -927,7 +1126,10 @@ class AnalyzeScreen(QWidget):
             return
         self._path = path
         self._doc = out
+        self._canvas_showing_orig_base = False
         self.canvas.set_image(out.array)
+        self._load_compare_original(_find_paired_original(path))
+        self._refresh_compare_view()
         ex = out.exif.get("present", {})
         ex_txt = ", ".join(f"{k}={v}" for k, v in list(ex.items())[:3]) or "—"
         self.lbl_meta.setText(
@@ -1153,7 +1355,12 @@ class AnalyzeScreen(QWidget):
         self._clear_results()
         self._doc = None
         self._path = None
+        self._compare_orig_path = None
+        self._compare_orig_bgr = None
+        self._canvas_showing_orig_base = False
         self.canvas.clear_image()
+        self.orig_canvas.clear_image()
+        self.lbl_orig_badge.setText("")
         self.lbl_meta.setText("")
         self.lbl_err.setText(strings.ERR_SOURCE_CHANGED_REOPEN)
         self.btn_run.setEnabled(False)
@@ -1266,13 +1473,134 @@ class AnalyzeScreen(QWidget):
         dlg = BatchFolderDialog(self._svc, self, fusion_policy=policy)
         dlg.exec()
 
+    def _on_top_wipe_changed(self, value: int) -> None:
+        self.lbl_wipe_pct.setText(f"{value}%")
+        self.sld_split.blockSignals(True)
+        self.sld_split.setValue(value)
+        self.sld_split.blockSignals(False)
+        self.canvas.set_overlay_split(value / 100.0)
+
+    def _on_split_changed(self, value: int) -> None:
+        self.lbl_wipe_pct.setText(f"{value}%")
+        self.sld_top_wipe.blockSignals(True)
+        self.sld_top_wipe.setValue(value)
+        self.sld_top_wipe.blockSignals(False)
+        self.canvas.set_overlay_split(value / 100.0)
+
+    def _load_compare_original(self, orig_path: Path | None) -> None:
+        self._compare_orig_path = None
+        self._compare_orig_bgr = None
+        if orig_path is not None and orig_path.is_file():
+            try:
+                raw = np.fromfile(str(orig_path), dtype=np.uint8)
+                bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR) if raw.size > 0 else None
+            except OSError:
+                bgr = None
+            if bgr is not None and bgr.size > 0:
+                self._compare_orig_path = orig_path
+                self._compare_orig_bgr = bgr
+                self.lbl_orig_badge.setText(f"Gốc cặp: {orig_path.name}")
+                self.lbl_orig_title.setText(f"Bản gốc — {orig_path.name}")
+                self.orig_canvas.set_image(bgr)
+                return
+        if self._doc is not None:
+            self.lbl_orig_badge.setText("Gốc: ảnh hiện tại")
+            self.lbl_orig_title.setText("Ảnh gốc (chưa tô)")
+            self.orig_canvas.set_image(self._doc.array)
+        else:
+            self.lbl_orig_badge.setText("")
+            self.orig_canvas.clear_image()
+
+    def _pick_compare_original(self) -> None:
+        start = _default_image_start_dir(self._path)
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Chọn ảnh gốc để so sánh",
+            start,
+            "Images (*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp)",
+        )
+        if not selected:
+            return
+        self._load_compare_original(Path(selected))
+        self._refresh_compare_view()
+
+    def _on_view_single(self, _checked: bool = False) -> None:
+        self._set_view_mode("single")
+
+    def _on_view_side(self, _checked: bool = False) -> None:
+        self._set_view_mode("side")
+
+    def _on_view_wipe(self, _checked: bool = False) -> None:
+        self._set_view_mode("wipe")
+
+    def _set_view_mode(self, mode: str) -> None:
+        self._view_mode = mode
+        self.btn_view_single.setChecked(mode == "single")
+        self.btn_view_side.setChecked(mode == "side")
+        self.btn_view_wipe.setChecked(mode == "wipe")
+        if mode == "wipe" and self.sld_top_wipe.value() in (0, 100):
+            self.sld_top_wipe.setValue(50)
+        elif mode in ("single", "side"):
+            self.sld_split.blockSignals(True)
+            self.sld_split.setValue(100)
+            self.sld_split.blockSignals(False)
+            self.sld_top_wipe.blockSignals(True)
+            self.sld_top_wipe.setValue(100)
+            self.sld_top_wipe.blockSignals(False)
+            self.lbl_wipe_pct.setText("100%")
+        self._refresh_compare_view()
+
+    def _equalize_compare_splitter(self) -> None:
+        if self._view_mode != "side" or not self.orig_pane.isVisible():
+            return
+        total = self.canvas_splitter.width()
+        if total <= 2:
+            total = max(2, self.canvas_splitter.sizeHint().width())
+        half = max(1, total // 2)
+        self.canvas_splitter.setSizes([half, max(1, total - half)])
+
+    def _refresh_compare_view(self) -> None:
+        mode = self._view_mode
+        if mode == "side":
+            self.orig_pane.show()
+            self.lbl_result_title.show()
+            self.top_wipe_row.hide()
+            self._equalize_compare_splitter()
+            QTimer.singleShot(0, self._equalize_compare_splitter)
+        elif mode == "wipe":
+            self.orig_pane.hide()
+            self.lbl_result_title.hide()
+            self.top_wipe_row.show()
+        else:
+            self.orig_pane.hide()
+            self.lbl_result_title.hide()
+            self.top_wipe_row.hide()
+
+        if self._doc is None:
+            return
+        if mode == "wipe" and self._compare_orig_bgr is not None:
+            h, w = self._doc.array.shape[:2]
+            orig = self._compare_orig_bgr
+            if orig.shape[:2] != (h, w):
+                orig = cv2.resize(orig, (w, h), interpolation=cv2.INTER_AREA)
+            self.canvas.set_image(orig)
+            self._canvas_showing_orig_base = True
+        elif self._canvas_showing_orig_base:
+            self.canvas.set_image(self._doc.array)
+            self._canvas_showing_orig_base = False
+        self._apply_overlay()
+
     def _apply_overlay(self) -> None:
         data = self.overlay_box.currentData()
         if data is None or self._doc is None:
             self.lbl_err.setText("")
             self.split_row.hide()
             self.trufor_colorbar.hide()
-            self.canvas.set_overlay(None)
+            if self._view_mode == "wipe" and self._canvas_showing_orig_base and self._doc is not None:
+                self.canvas.set_overlay(ndarray_to_qpixmap(self._doc.array), alpha=1.0)
+                self.canvas.set_overlay_split(self.sld_top_wipe.value() / 100.0)
+            else:
+                self.canvas.set_overlay(None)
             return
         kind, m = data
         shape = self._doc.array.shape[:2]
@@ -1321,5 +1649,17 @@ class AnalyzeScreen(QWidget):
                 or ev.get("heatmap_scale") == "probability_0_1"
             )
         self.trufor_colorbar.setVisible(show_cb)
-        self.canvas.set_overlay(pix, alpha=alpha)
-        self.canvas.set_overlay_split(self.sld_split.value() / 100.0)
+        if self._view_mode == "wipe" and self._canvas_showing_orig_base:
+            from PySide6.QtGui import QPainter
+
+            merged = ndarray_to_qpixmap(self._doc.array)
+            if not merged.isNull() and not pix.isNull():
+                painter = QPainter(merged)
+                painter.setOpacity(alpha)
+                painter.drawPixmap(0, 0, pix)
+                painter.end()
+            self.canvas.set_overlay(merged, alpha=1.0)
+            self.canvas.set_overlay_split(self.sld_top_wipe.value() / 100.0)
+        else:
+            self.canvas.set_overlay(pix, alpha=alpha)
+            self.canvas.set_overlay_split(self.sld_split.value() / 100.0)
