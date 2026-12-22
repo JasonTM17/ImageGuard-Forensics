@@ -3,6 +3,7 @@ title ImageGuard Forensics - Giam sat hop truc tuyen (Meeting Guard)
 chcp 65001 >nul
 set PYTHONUTF8=1
 if not defined IMAGEGUARD_SWAP_PROVIDER set IMAGEGUARD_SWAP_PROVIDER=auto
+if not defined IMAGEGUARD_LIVE_3D_PIPELINE set IMAGEGUARD_LIVE_3D_PIPELINE=v2
 cd /d "%~dp0"
 echo ========================================================
 echo   ImageGuard - Giam sat hop truc tuyen (Meeting Guard)

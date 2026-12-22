@@ -853,6 +853,61 @@ def test_sample_gallery_includes_jpeg_ela_category(
     assert any("ela_jpeg_01_F" in t for t in visible)
 
 
+def test_sample_gallery_surfaces_celebdf_camera_live_and_fau_pairing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import cv2
+
+    from imageguard.ui.screens.analyze import _find_paired_original
+    from imageguard.ui.widgets.sample_gallery import _discover_local_sample_entries
+
+    monkeypatch.chdir(tmp_path)
+
+    def _png(seed: int) -> bytes:
+        arr = np.full((32, 32, 3), seed % 255, dtype=np.uint8)
+        ok, buf = cv2.imencode(".png", arr)
+        assert ok
+        return buf.tobytes()
+
+    fau = tmp_path / "data" / "fau_samples"
+    fau.mkdir(parents=True)
+    (fau / "scene_orig.png").write_bytes(_png(11))
+    (fau / "scene_copy.png").write_bytes(_png(22))
+
+    df_vid = tmp_path / "data" / "bo_mau_chuan" / "04b_deepfake_celebdf_dfd"
+    df_vid.mkdir(parents=True)
+    (df_vid / "celebdf_id0_0000_O.png").write_bytes(_png(33))
+    (df_vid / "celebdf_id0_0000_F.png").write_bytes(_png(44))
+    (df_vid / "dfd_01_exit_O.png").write_bytes(_png(55))
+    (df_vid / "dfd_01_exit_F.png").write_bytes(_png(66))
+    (df_vid / "multiface_smile_O.png").write_bytes(_png(77))
+    (df_vid / "multiface_smile_F_vn01.png").write_bytes(_png(88))
+
+    cam_live = tmp_path / "data" / "bo_mau_chuan" / "06b_camera_live_doi_chung"
+    cam_live.mkdir(parents=True)
+    (cam_live / "cam_live_t01_f33_O.png").write_bytes(_png(99))
+    (cam_live / "cam_live_t01_f33_F.png").write_bytes(_png(111))
+
+    entries = _discover_local_sample_entries()
+    by_name = {e.path.name: e for e in entries}
+    assert by_name["celebdf_id0_0000_F.png"].category == "deepfake"
+    assert by_name["celebdf_id0_0000_O.png"].category == "original"
+    assert by_name["dfd_01_exit_F.png"].category == "deepfake"
+    assert by_name["multiface_smile_F_vn01.png"].category == "deepfake"
+    assert by_name["cam_live_t01_f33_F.png"].category == "deepfake"
+    assert by_name["cam_live_t01_f33_O.png"].category == "original"
+
+    assert _find_paired_original(fau / "scene_copy.png") == fau / "scene_orig.png"
+    assert (
+        _find_paired_original(df_vid / "multiface_smile_F_vn01.png")
+        == df_vid / "multiface_smile_O.png"
+    )
+    assert (
+        _find_paired_original(cam_live / "cam_live_t01_f33_F.png")
+        == cam_live / "cam_live_t01_f33_O.png"
+    )
+
+
 def test_sample_gallery_includes_06_faceswap_and_dedups_internal(
     tmp_path: Path, monkeypatch
 ) -> None:

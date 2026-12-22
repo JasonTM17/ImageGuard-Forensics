@@ -37,7 +37,7 @@ from imageguard.ui.widgets.image_canvas import ndarray_to_qimage, ndarray_to_qpi
 from imageguard.ui.widgets.sample_dialog import generate_demo_sample, render_demo_sample
 
 _LOCAL_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
-_MAX_LOCAL_SAMPLES = 360
+_MAX_LOCAL_SAMPLES = 600
 _SYNC_THUMB_COUNT = 16
 _MAX_HASH_BYTES = 25 * 1024 * 1024
 _SYNTH_DEMO_DUP_PREFIXES = (
@@ -315,28 +315,78 @@ def _discover_local_sample_entries() -> list[SampleImageEntry]:
                     )
                 )
 
-    # 0b. Ảnh Copy-Move thực tế FAU (chỉ giữ ảnh toàn cảnh RGB đục; bỏ mask/cutout RGBA).
+    # 0a. Ảnh Copy-Move ảnh chụp thật đã chuẩn hoá (cặp gốc ↔ giả 1-1).
+    cm_real_dir = root / "bo_mau_chuan" / "01b_copy_move_anh_that"
+    cm_groups: dict[str, tuple[list[Path], list[Path]]] = {}
+    for p in _iter_images(cm_real_dir):
+        stem = p.stem
+        if stem.endswith(("_B", "_M")):
+            continue
+        if stem.endswith("_F"):
+            cm_groups.setdefault(stem[:-2], ([], []))[0].append(p)
+        elif stem.endswith("_O"):
+            cm_groups.setdefault(stem[:-2], ([], []))[1].append(p)
+    for base_id in sorted(cm_groups, key=lambda s: _natural_key(Path(s))):
+        forged_list, orig_list = cm_groups[base_id]
+        for p in forged_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Copy-Move ảnh thật ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_COPYMOVE_METHODS),
+                    category="copymove",
+                    group_note="data/bo_mau_chuan/01b_copy_move_anh_that",
+                )
+            )
+        for p in orig_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"Ảnh gốc Copy-Move ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_COPYMOVE_METHODS),
+                    category="original",
+                    group_note="data/bo_mau_chuan/01b_copy_move_anh_that",
+                )
+            )
+
+    # 0b. Ảnh Copy-Move thực tế FAU (chỉ giữ ảnh toàn cảnh RGB đục; xếp xen kẽ cặp _copy ↔ _orig).
+    fau_groups: dict[str, tuple[list[Path], list[Path]]] = {}
     for p in _iter_images(root / "fau_samples"):
         low_stem = p.stem.lower()
         if any(tok in low_stem for tok in ("_alpha", "_trim", "_mask", "_gt")):
             continue
         if not _is_opaque_rgb_image(p):
             continue
-        if low_stem.endswith(("_orig", "_o")):
-            label = f"FAU Ảnh gốc ({p.stem})"
-            category = "original"
+        if low_stem.endswith("_orig"):
+            fau_groups.setdefault(low_stem[:-5], ([], []))[1].append(p)
+        elif low_stem.endswith("_o"):
+            fau_groups.setdefault(low_stem[:-2], ([], []))[1].append(p)
+        elif low_stem.endswith("_copy"):
+            fau_groups.setdefault(low_stem[:-5], ([], []))[0].append(p)
         else:
-            label = f"FAU Copy-Move giả ({p.stem})"
-            category = "copymove"
-        candidates.append(
-            SampleImageEntry(
-                label=label,
-                path=p,
-                methods=tuple(DEMO_COPYMOVE_METHODS),
-                category=category,
-                group_note="data/fau_samples",
+            fau_groups.setdefault(low_stem, ([], []))[0].append(p)
+    for key in sorted(fau_groups, key=lambda s: _natural_key(Path(s))):
+        f_list, o_list = fau_groups[key]
+        for p in f_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"FAU Copy-Move giả ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_COPYMOVE_METHODS),
+                    category="copymove",
+                    group_note="data/fau_samples",
+                )
             )
-        )
+        for p in o_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"FAU Ảnh gốc ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_COPYMOVE_METHODS),
+                    category="original",
+                    group_note="data/fau_samples",
+                )
+            )
 
     # 0c. Ảnh Caught-on-Camera (CoC) Deepfake chụp lại màn hình (xếp xen kẽ từng cặp).
     coc_groups: dict[str, tuple[list[Path], list[Path]]] = {}
@@ -397,6 +447,47 @@ def _discover_local_sample_entries() -> list[SampleImageEntry]:
                     methods=tuple(DEMO_DEEPFAKE_METHODS),
                     category="original",
                     group_note="data/deepfake_test_pack/real",
+                )
+            )
+
+    # 1b. Keyframes Celeb-DF v2, Google DFD & Đa mặt AI (xếp xen kẽ từng cặp).
+    df_vid_dir = root / "bo_mau_chuan" / "04b_deepfake_celebdf_dfd"
+    df_vid_groups: dict[str, tuple[list[Path], list[Path]]] = {}
+    for p in _iter_images(df_vid_dir):
+        stem = p.stem
+        if stem.endswith("_O"):
+            df_vid_groups.setdefault(stem[:-2], ([], []))[1].append(p)
+        elif "_F_" in stem:
+            df_vid_groups.setdefault(stem.split("_F_", 1)[0], ([], []))[0].append(p)
+        elif stem.endswith("_F"):
+            df_vid_groups.setdefault(stem[:-2], ([], []))[0].append(p)
+    for key in sorted(df_vid_groups, key=lambda s: _natural_key(Path(s))):
+        f_list, o_list = df_vid_groups[key]
+        low_k = key.lower()
+        if low_k.startswith("celebdf_"):
+            tag_f, tag_o = "Deepfake Celeb-DF v2", "Ảnh thật Celeb-DF v2"
+        elif low_k.startswith("dfd_"):
+            tag_f, tag_o = "Deepfake Google DFD", "Ảnh thật Google DFD"
+        else:
+            tag_f, tag_o = "Đa mặt AI (HyperSwap)", "Ảnh gốc Đa mặt AI"
+        for p in f_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"{tag_f} ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_DEEPFAKE_METHODS),
+                    category="deepfake",
+                    group_note="data/bo_mau_chuan/04b_deepfake_celebdf_dfd",
+                )
+            )
+        for p in o_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"{tag_o} ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_DEEPFAKE_METHODS),
+                    category="original",
+                    group_note="data/bo_mau_chuan/04b_deepfake_celebdf_dfd",
                 )
             )
 
@@ -473,6 +564,41 @@ def _discover_local_sample_entries() -> list[SampleImageEntry]:
                     )
                 )
 
+    # 2c. Ảnh Webcam & Đa camera HD 1280x720 gốc ↔ Face-Swap GPU thực tế.
+    cam_live_dir = root / "bo_mau_chuan" / "06b_camera_live_doi_chung"
+    cam_groups: dict[str, tuple[list[Path], list[Path]]] = {}
+    for p in _iter_images(cam_live_dir):
+        stem = p.stem
+        if stem.endswith("_F"):
+            cam_groups.setdefault(stem[:-2], ([], []))[0].append(p)
+        elif stem.endswith("_O"):
+            cam_groups.setdefault(stem[:-2], ([], []))[1].append(p)
+    for key in sorted(cam_groups, key=lambda s: _natural_key(Path(s))):
+        f_list, o_list = cam_groups[key]
+        is_dual = key.lower().startswith("cam_dual_")
+        tag_f = "Đa camera ghép mặt" if is_dual else "Webcam ghép mặt GPU"
+        tag_o = "Đa camera gốc" if is_dual else "Webcam gốc HD"
+        for p in f_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"{tag_f} ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_DEEPFAKE_METHODS),
+                    category="deepfake",
+                    group_note="data/bo_mau_chuan/06b_camera_live_doi_chung",
+                )
+            )
+        for p in o_list:
+            candidates.append(
+                SampleImageEntry(
+                    label=f"{tag_o} ({p.stem})",
+                    path=p,
+                    methods=tuple(DEMO_DEEPFAKE_METHODS),
+                    category="original",
+                    group_note="data/bo_mau_chuan/06b_camera_live_doi_chung",
+                )
+            )
+
     # 3. Ảnh webcam thật & ảnh webcam đã ghép mặt lưu trong demo_samples.
     for p in _iter_images(root / "demo_samples"):
         low = p.name.lower()
@@ -513,10 +639,10 @@ def _discover_local_sample_entries() -> list[SampleImageEntry]:
             )
         )
 
-    # 5. Ảnh chân dung mẫu (mới & legacy).
+    # 5. Ảnh mặt nguồn cho Face-Swap (mới & legacy).
     for rel_parts, prefix in (
-        (("demo_output", "sources"), "Chân dung mẫu"),
-        (("demo_output", "sources", "legacy"), "Chân dung gốc"),
+        (("demo_output", "sources"), "Mặt nguồn Face-Swap"),
+        (("demo_output", "sources", "legacy"), "Mặt nguồn Face-Swap"),
     ):
         folder = root.joinpath(*rel_parts)
         note = "data/" + "/".join(rel_parts)

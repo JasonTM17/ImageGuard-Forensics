@@ -147,6 +147,14 @@ def _dir_has_suffix(directory: Path, suffixes: frozenset[str]) -> bool:
         return False
 
 
+def _is_sample_video_file(path: Path) -> bool:
+    return (
+        path.is_file()
+        and path.suffix.lower() in _VIDEO_SUFFIXES
+        and ".tmp" not in path.name.lower()
+    )
+
+
 def _default_video_start_dir(current_video: Path | None = None) -> str:
     """Chọn thư mục mặc định chứa video mẫu khi mở hộp thoại chọn video."""
     if current_video is not None and current_video.parent.is_dir():
@@ -226,7 +234,7 @@ def _discover_paired_videos() -> list[tuple[str, Path, Path]]:
                 (
                     demo_res / entry.name
                     for entry in demo_dir.iterdir()
-                    if entry.is_file() and entry.suffix.lower() in _VIDEO_SUFFIXES
+                    if _is_sample_video_file(entry)
                 ),
                 key=_natural_video_key,
             )
@@ -245,7 +253,7 @@ def _discover_paired_videos() -> list[tuple[str, Path, Path]]:
             folder_res = _resolve_dir(folder)
             try:
                 for q in folder.iterdir():
-                    if q.is_file() and q.suffix.lower() in _VIDEO_SUFFIXES:
+                    if _is_sample_video_file(q):
                         by_stem.setdefault(q.stem.lower(), folder_res / q.name)
             except OSError:
                 continue
@@ -322,7 +330,7 @@ def _discover_paired_videos() -> list[tuple[str, Path, Path]]:
                 (
                     sdfvd_res / p.name
                     for p in sdfvd_dir.iterdir()
-                    if p.is_file() and p.suffix.lower() in _VIDEO_SUFFIXES
+                    if _is_sample_video_file(p)
                 ),
                 key=_natural_video_key,
             )
@@ -361,7 +369,7 @@ def _discover_paired_videos() -> list[tuple[str, Path, Path]]:
                 (
                     p
                     for p in bmc_fake.iterdir()
-                    if p.is_file() and p.suffix.lower() in _VIDEO_SUFFIXES
+                    if _is_sample_video_file(p)
                 ),
                 key=_natural_video_key,
             )
@@ -509,7 +517,7 @@ def _list_sample_videos_typed() -> list[tuple[str, str, Path]]:
                 (
                     folder_res / p.name
                     for p in folder.iterdir()
-                    if p.is_file() and p.suffix.lower() in _VIDEO_SUFFIXES
+                    if _is_sample_video_file(p)
                 ),
                 key=_natural_video_key,
             )

@@ -292,6 +292,11 @@ class VideoSampleGalleryDialog(QDialog):
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel("Danh mục:"))
         self.cmb_category = QComboBox()
+        self.cmb_category.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.cmb_category.setMinimumContentsLength(18)
+        self.cmb_category.setMinimumWidth(0)
         for cat_key, cat_label in _VIDEO_CATEGORIES:
             self.cmb_category.addItem(cat_label, cat_key)
         apply_a11y(self.cmb_category, "Lọc video mẫu theo danh mục gốc hoặc deepfake")

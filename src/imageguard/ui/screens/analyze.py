@@ -98,6 +98,14 @@ def _find_paired_original(path: Path) -> Path | None:
         base = stem[:-8]
         for ext in _PAIR_EXTS:
             candidates.append(parent / f"{base}_target{ext}")
+    elif stem.endswith("_copy"):
+        base = stem[:-5]
+        for ext in _PAIR_EXTS:
+            candidates.append(parent / f"{base}_orig{ext}")
+    elif stem.endswith("_swap"):
+        base = stem[:-5]
+        for ext in _PAIR_EXTS:
+            candidates.append(parent / f"{base}_camera{ext}")
     else:
         m_sf = re.match(r"^sdfvd_fake_vs(\d+)$", stem, re.IGNORECASE)
         if m_sf:

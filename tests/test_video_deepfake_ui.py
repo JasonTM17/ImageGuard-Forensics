@@ -1067,3 +1067,32 @@ def test_pair_compare_fast_mode_and_default_methods(qtbot) -> None:
     assert "neural:identity:enhance" in items
     assert "neural:reconstruction:enhance" in items
     dlg.close()
+
+
+def test_tmp_videos_ignored_and_gallery_compact_width(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    from imageguard.ui.widgets.video_deepfake_dialog import (
+        _discover_paired_videos,
+        _list_sample_videos_typed,
+    )
+    from imageguard.ui.widgets.video_sample_gallery import VideoSampleGalleryDialog
+
+    monkeypatch.chdir(tmp_path)
+    rdir = tmp_path / "data" / "bo_mau_chuan" / "08_video_goc_va_deepfake" / "01_video_goc"
+    fdir = tmp_path / "data" / "bo_mau_chuan" / "08_video_goc_va_deepfake" / "02_video_deepfake"
+    rdir.mkdir(parents=True)
+    fdir.mkdir(parents=True)
+    _write_test_clip(rdir / "scene_O.mp4", (40, 150, 40), frames=4)
+    _write_test_clip(fdir / "scene_F_vn01.mp4", (40, 40, 170), frames=4)
+    (fdir / "scene_F_kr01.tmp.mp4").write_bytes(b"corrupt-partial")
+
+    pairs = _discover_paired_videos()
+    typed = _list_sample_videos_typed()
+    assert all(".tmp" not in p[2].name.lower() for p in pairs)
+    assert all(".tmp" not in t[2].name.lower() for t in typed)
+
+    gallery = VideoSampleGalleryDialog()
+    qtbot.addWidget(gallery)
+    assert gallery.minimumSizeHint().width() <= 780
+    gallery.close()
