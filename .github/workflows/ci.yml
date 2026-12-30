@@ -6,7 +6,30 @@ on:
     branches: [main]
 
 jobs:
+  prepare-models:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check for shared ONNX weights
+        id: weights
+        uses: actions/cache@v6
+        with:
+          path: &model-paths |
+            models/face_detection_yunet_2023mar.onnx
+            models/genconvit_ed_inference.onnx
+            models/coc_xception_screen_deepfake.onnx
+            models/deepfake_sbi_efficientnet_b0.onnx
+            models/lama_fp32.onnx
+            models/deblurring_nafnet_2025may.onnx
+          key: &model-key onnx-v1-${{ hashFiles('scripts/download_models.py') }}
+          enableCrossOsArchive: true
+          lookup-only: true
+      - name: Download and verify weights on a cache miss
+        if: steps.weights.outputs.cache-hit != 'true'
+        run: &fetch-models python scripts/download_models.py --only yunet,genconvit,coc,sbi,lama,nafnet
+
   test:
+    needs: prepare-models
     runs-on: windows-latest
     env:
       QT_QPA_PLATFORM: offscreen
@@ -22,14 +45,23 @@ jobs:
           python -m pip install -e ".[lama]"
       - name: Ruff
         run: python -m ruff check src tests scripts
-      - name: Download and verify ONNX test weights
-        run: python scripts/download_models.py --only yunet,genconvit,coc,sbi,lama,nafnet
+      - &restore-models
+        name: Restore ONNX test weights
+        uses: actions/cache/restore@v6
+        with:
+          path: *model-paths
+          key: *model-key
+          enableCrossOsArchive: true
+      - &verify-models
+        name: Verify ONNX weights and fetch missing or invalid files
+        run: *fetch-models
       - name: Pytest
         env:
           IMAGEGUARD_TEST_SHM_SOAK: "1"
         run: python -m pytest -q -rs --cov=imageguard --cov-report=term-missing
 
   test-linux:
+    needs: prepare-models
     runs-on: ubuntu-24.04
     env:
       QT_QPA_PLATFORM: offscreen
@@ -49,8 +81,8 @@ jobs:
           python -m pip install -e ".[lama]"
       - name: Ruff
         run: python -m ruff check src tests scripts
-      - name: Download and verify ONNX test weights
-        run: python scripts/download_models.py --only yunet,genconvit,coc,sbi,lama,nafnet
+      - *restore-models
+      - *verify-models
       - name: Pytest
         env:
           IMAGEGUARD_TEST_SHM_SOAK: "1"
@@ -100,6 +132,7 @@ jobs:
           }
 
   test-py313:
+    needs: prepare-models
     runs-on: windows-latest
     env:
       QT_QPA_PLATFORM: offscreen
@@ -115,8 +148,8 @@ jobs:
           python -m pip install -e ".[lama]"
       - name: Ruff
         run: python -m ruff check src tests scripts
-      - name: Download and verify ONNX test weights
-        run: python scripts/download_models.py --only yunet,genconvit,coc,sbi,lama,nafnet
+      - *restore-models
+      - *verify-models
       - name: Pytest
         env:
           IMAGEGUARD_TEST_SHM_SOAK: "1"

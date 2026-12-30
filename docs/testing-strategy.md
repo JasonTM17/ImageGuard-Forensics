@@ -4,12 +4,13 @@
 
 Để kiểm tra một phiên bản, tìm lần chạy có **đúng mã commit** rồi mở từng job. Một lần đóng gói thành công chỉ chứng minh ứng dụng khởi động được trong điều kiện của phép thử. Luồng phân tích, xử lý lỗi và giao diện có các phép thử riêng.
 
-## Bốn job trên GitHub
+## Các job trên GitHub
 
-Workflow chạy khi có pull request hoặc khi push vào `main`. Các job chạy song song nên một job có thể đã báo lỗi trong lúc những job còn lại vẫn đang chạy.
+Workflow chạy khi có pull request hoặc khi push vào `main`. Ba job pytest chờ `prepare-models` hoàn tất. Job đóng gói chạy độc lập.
 
 | Job | Môi trường | Phạm vi kiểm tra |
 | --- | --- | --- |
+| `prepare-models` | Ubuntu 24.04 | Kiểm tra cache chung và tạo cache khi thiếu |
 | `test` | Windows, Python 3.14 | Ruff, pytest và báo cáo độ phủ theo dòng của `imageguard` |
 | `test-py313` | Windows, Python 3.13 | Ruff và pytest ở phiên bản Python tối thiểu của dự án |
 | `test-linux` | Ubuntu 24.04, Python 3.13 | Thư viện Qt hệ thống, Ruff và pytest trên Linux |
@@ -17,7 +18,13 @@ Workflow chạy khi có pull request hoặc khi push vào `main`. Các job chạ
 
 Job đóng gói yêu cầu đúng một tệp XML nhận diện mặt chính diện có nội dung. Bản đóng gói phải bắt đầu với thư mục dữ liệu chưa có `imageguard.db`, tạo cơ sở dữ liệu trong vòng 30 giây và vẫn chạy tại thời điểm kiểm tra. Xem [hướng dẫn đóng gói](packaging.md) khi cần đối chiếu bản phát hành.
 
-Ba job pytest tải YuNet, GenConViT, CoC, SBI, LaMa và NAFNet từ [models-v0.2](https://github.com/JasonTM17/ImageGuard-Forensics/releases/tag/models-v0.2). [Trình tải](../scripts/download_models.py) kiểm tra kích thước và SHA-256 của từng tệp. Nếu tải hoặc xác minh thất bại, job dừng trước pytest. Job đóng gói không tải bộ trọng số này.
+### Cache trọng số ONNX
+
+Khi chưa có cache, `prepare-models` tải YuNet, GenConViT, CoC, SBI, LaMa và NAFNet từ [models-v0.2](https://github.com/JasonTM17/ImageGuard-Forensics/releases/tag/models-v0.2). Job lưu riêng sáu tệp ONNX sau khi kiểm tra kích thước và SHA-256. Khi đã có cache, job chỉ tra cứu khóa và bỏ qua bước tải. Đây là hành vi dự kiến của workflow.
+
+Mỗi runner Windows và Linux khôi phục cùng gói cache rồi chạy [trình xác minh](../scripts/download_models.py). Tìm sáu dòng `verified_existing` trong log để xác nhận không tải lại từ release. Dòng `downloaded` cho biết tệp bị thiếu hoặc sai nên phải tải lại. Nếu không lấy được tệp hợp lệ, job dừng trước pytest.
+
+Khóa `onnx-v1-` kèm mã băm của `scripts/download_models.py` tự đổi khi cập nhật thông tin trọng số trong script. Nếu thay đổi danh sách tệp trong workflow hoặc cần tạo lại cache bị lỗi, tăng phiên bản tiền tố trong [ci.yml](../.github/workflows/ci.yml).
 
 ## Chạy kiểm thử trên Windows
 
@@ -76,7 +83,7 @@ Trên GitHub, mở **Actions → ci → lần chạy → job → Pytest** và t�
 2. **Đối chiếu tài nguyên.** Runner không tải toàn bộ trọng số AI. Trong kiểm thử bằng dữ liệu tổng hợp, mô phỏng cả trạng thái sẵn sàng lẫn bộ dò tương ứng trong phạm vi một phép thử. Giữ kiểm tra tính toàn vẹn khi chạy ứng dụng thật.
 3. **Tách thời điểm xử lý và thời điểm gửi.** Một lần cập nhật giao diện có thể tương ứng với nhiều lần gửi lại cùng một khung cho thiết bị. Kiểm tra thứ tự chuyển trạng thái riêng với nhịp làm mới của bộ phát.
 4. **So sánh các môi trường.** Nếu chỉ Windows hoặc Linux lỗi, kiểm tra đường dẫn, tên tệp, thư viện Qt và quyền hệ thống. Nếu cùng một phép thử lỗi ở mọi job, kiểm tra đầu vào chung trước.
-5. **Xác nhận sau khi sửa.** Chạy lại phép thử đã thất bại cùng nhóm liên quan, sau đó kiểm tra cả bốn job trên commit mới. Lưu mã commit và liên kết lần chạy khi trích kết quả.
+5. **Xác nhận sau khi sửa.** Chạy lại phép thử đã thất bại cùng nhóm liên quan, sau đó kiểm tra tất cả các job trên commit mới. Lưu mã commit và liên kết lần chạy khi trích kết quả.
 
 ## Giới hạn của kết quả
 
