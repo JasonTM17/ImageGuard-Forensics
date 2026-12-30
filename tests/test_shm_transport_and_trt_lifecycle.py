@@ -458,13 +458,42 @@ def _running_fake_serve(monkeypatch: pytest.MonkeyPatch):
     try:
         yield client
     finally:
-        with contextlib.suppress(Exception):
-            client._dispose()
-        with contextlib.suppress(Exception):
-            parent.close()
-        with contextlib.suppress(Exception):
-            child.close()
+        # Unlike a spawned process, the thread shares the exact child handle.
+        # Signal EOF via the parent. Only _serve may close its pending read.
+        client.close(wait=True)
         thread.join(timeout=3.0)
+        assert not thread.is_alive(), "live test worker did not exit after EOF"
+        assert child.closed
+
+
+def test_fake_serve_only_reader_closes_child_pipe(monkeypatch):
+    """Observe ownership without actually closing a pending Windows read."""
+    reading = threading.Event()
+    closed_by_reader = []
+    serve = lsp._serve
+
+    def observe(conn):
+        owner = threading.current_thread()
+        recv, close = conn.recv_bytes, conn.close
+
+        def read():
+            reading.set()
+            return recv()
+
+        def record_close():
+            is_reader = threading.current_thread() is owner
+            closed_by_reader.append(is_reader)
+            if is_reader:
+                close()
+
+        monkeypatch.setattr(conn, "recv_bytes", read)
+        monkeypatch.setattr(conn, "close", record_close)
+        serve(conn)
+
+    monkeypatch.setattr(lsp, "_serve", observe)
+    with _running_fake_serve(monkeypatch):
+        assert reading.wait(timeout=5)
+    assert closed_by_reader == [True]
 
 
 def test_live_worker_priority_wraps_request_loop(monkeypatch):
