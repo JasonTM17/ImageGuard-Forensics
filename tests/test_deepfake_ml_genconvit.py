@@ -1,7 +1,7 @@
 """Contract & behavioral tests cho DeepfakeGenConViT (``deepfake_ml``).
 
 Hai lớp: unit thuần (không cần model — monkeypatch) và model-dependent
-(skip khi file model/YuNet vắng mặt, vd CI không bundle weights).
+(skip khi file model/YuNet vắng mặt).
 """
 
 from __future__ import annotations
@@ -259,25 +259,21 @@ def test_mask_only_when_scored_and_suspicious_or_inconclusive() -> None:
 
 
 @needs_model
-def test_analysis_service_integration() -> None:
+def test_analysis_service_integration(tmp_path: Path) -> None:
     from imageguard.services.analysis_service import AnalysisRequest, AnalysisService
 
     frame = _synthetic_face_frame(smooth_face=False)
-    path = Path("data") / "_tmp_dfml_probe.png"
-    path.parent.mkdir(exist_ok=True)
+    path = tmp_path / "probe.png"
     ok, buf = cv2.imencode(".png", frame)
     assert ok
     path.write_bytes(buf.tobytes())
-    try:
-        report = AnalysisService().analyze(
-            AnalysisRequest(path=path, methods=["deepfake_ml"], include_exif=False)
-        )
-        method = next(m for m in report.methods if m.method is MethodName.DEEPFAKE_ML)
-        assert method.verdict is not Verdict.ERROR
-        assert report.overall_verdict in {
-            Verdict.SUSPICIOUS_INDICATION,
-            Verdict.INCONCLUSIVE,
-            Verdict.NO_INDICATION,
-        }
-    finally:
-        path.unlink(missing_ok=True)
+    report = AnalysisService().analyze(
+        AnalysisRequest(path=path, methods=["deepfake_ml"], include_exif=False)
+    )
+    method = next(m for m in report.methods if m.method is MethodName.DEEPFAKE_ML)
+    assert method.verdict is not Verdict.ERROR
+    assert report.overall_verdict in {
+        Verdict.SUSPICIOUS_INDICATION,
+        Verdict.INCONCLUSIVE,
+        Verdict.NO_INDICATION,
+    }

@@ -22,6 +22,8 @@ jobs:
           python -m pip install -e ".[lama]"
       - name: Ruff
         run: python -m ruff check src tests scripts
+      - name: Download and verify ONNX test weights
+        run: python scripts/download_models.py --only yunet,genconvit,coc,sbi,lama,nafnet
       - name: Pytest
         env:
           IMAGEGUARD_TEST_SHM_SOAK: "1"
@@ -47,6 +49,8 @@ jobs:
           python -m pip install -e ".[lama]"
       - name: Ruff
         run: python -m ruff check src tests scripts
+      - name: Download and verify ONNX test weights
+        run: python scripts/download_models.py --only yunet,genconvit,coc,sbi,lama,nafnet
       - name: Pytest
         env:
           IMAGEGUARD_TEST_SHM_SOAK: "1"
@@ -111,6 +115,8 @@ jobs:
           python -m pip install -e ".[lama]"
       - name: Ruff
         run: python -m ruff check src tests scripts
+      - name: Download and verify ONNX test weights
+        run: python scripts/download_models.py --only yunet,genconvit,coc,sbi,lama,nafnet
       - name: Pytest
         env:
           IMAGEGUARD_TEST_SHM_SOAK: "1"

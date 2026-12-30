@@ -17,6 +17,8 @@ Workflow chạy khi có pull request hoặc khi push vào `main`. Các job chạ
 
 Job đóng gói yêu cầu đúng một tệp XML nhận diện mặt chính diện có nội dung. Bản đóng gói phải bắt đầu với thư mục dữ liệu chưa có `imageguard.db`, tạo cơ sở dữ liệu trong vòng 30 giây và vẫn chạy tại thời điểm kiểm tra. Xem [hướng dẫn đóng gói](packaging.md) khi cần đối chiếu bản phát hành.
 
+Ba job pytest tải YuNet, GenConViT, CoC, SBI, LaMa và NAFNet từ [models-v0.2](https://github.com/JasonTM17/ImageGuard-Forensics/releases/tag/models-v0.2). [Trình tải](../scripts/download_models.py) kiểm tra kích thước và SHA-256 của từng tệp. Nếu tải hoặc xác minh thất bại, job dừng trước pytest. Job đóng gói không tải bộ trọng số này.
+
 ## Chạy kiểm thử trên Windows
 
 Dùng bản sao sạch trong thư mục thử nghiệm riêng, không chép `data/`, `models/` hay môi trường ảo đang dùng. Mở PowerShell tại thư mục chứa `pyproject.toml`. Ví dụ dùng Python 3.13 và Qt không hiển thị cửa sổ.
@@ -29,12 +31,15 @@ $py = ".\.venv\Scripts\python.exe"
 $env:QT_QPA_PLATFORM = "offscreen"
 $env:IMAGEGUARD_TEST_SHM_SOAK = "1"
 & $py -m ruff check src tests scripts
+& $py scripts/download_models.py --only yunet,genconvit,coc,sbi,lama,nafnet
 & $py -m pytest -q -rs
 ```
 
 Tùy chọn `-rs` liệt kê nguyên nhân bỏ qua ở cuối phiên. Khi cần tái hiện chính xác một job, dùng phiên bản Python và các gói đã ghim trong bước cài đặt của [ci.yml](../.github/workflows/ci.yml). Job đo độ phủ còn cài `pytest-cov`.
 
 Hai thiết lập chỉ phục vụ kiểm thử chuyên sâu. [Bộ kiểm tra chỉ số](../tests/test_deepfake_metrics.py) dùng scikit-learn làm kết quả tham chiếu cho AUC, AP, TPR tại mức FPR cho trước và EER. [Kiểm thử bộ nhớ dùng chung](../tests/test_shm_transport_and_trt_lifecycle.py) dùng biến `IMAGEGUARD_TEST_SHM_SOAK=1` để khởi động 50 tiến trình con lần lượt, kiểm tra cả thoát bình thường, lỗi và buộc dừng. Ứng dụng desktop không cần hai thiết lập này để khởi động.
+
+Để chạy ngoại tuyến, bỏ dòng tải trọng số. Các bài cần mô hình chưa cài sẽ báo `SKIPPED`. Lần tải đầu cần khoảng 522 MB. Xem [điều kiện sử dụng](third-party-models.md) trước khi tải. Bài kiểm tra NAFNet xác minh tệp thật rồi dùng phiên giả lập để kiểm tra tensor và kích thước đầu ra.
 
 ### Chọn phép thử theo phần đã sửa
 
