@@ -1,6 +1,8 @@
 # Hợp đồng JSON máy đọc — `python -m imageguard analyze`
 
-Lệnh `analyze` ghi **một dòng JSON** ra stdout (UTF-8, `indent=1`). Caller phân biệt hai dạng:
+[Thực hành PowerShell](first-analysis.md) · [Lưu trữ báo cáo](database.md) · [Luật tổng hợp](architecture.md#tổng-hợp-kết-quả)
+
+Lệnh `analyze` ghi **một đối tượng JSON trên nhiều dòng** ra stdout với `indent=1`. Chờ tiến trình kết thúc, kiểm tra mã thoát rồi đọc toàn bộ stdout bằng một lần phân tích JSON. Giữ stderr riêng để tránh trộn thông báo lỗi với dữ liệu.
 
 | Dạng | Khi nào | Mã thoát |
 |------|---------|----------|
@@ -9,7 +11,7 @@ Lệnh `analyze` ghi **một dòng JSON** ra stdout (UTF-8, `indent=1`). Caller 
 
 Lỗi **cú pháp CLI / tham số / cấu hình** (`--config`, `--methods`, `--deepfake-model`) trên `analyze`, `eval` hoặc `ingest` dùng mã thoát `2` (không in ForensicReport/ErrorResult JSON kiểu trên).
 
-Nguồn sự thật trong mã: `report_to_dict()` (`imageguard.services.analysis_service`), payload ErrorResult trong `imageguard.cli._run_analyze_command`, enum `Verdict` / `ErrorCode`, model `ForensicReport` / `AlgorithmResult`.
+Đối chiếu [hàm tạo báo cáo](../src/imageguard/services/analysis_service.py), [xử lý lệnh](../src/imageguard/cli.py), [kiểu dữ liệu](../src/imageguard/core/models.py) và [kiểm thử hợp đồng](../tests/test_report_schema_doc.py).
 
 ## Khóa cố định (drift test)
 
@@ -176,8 +178,7 @@ CLI `--methods` nhận alias registry (`keypoint`, `block`, `ela`, …); JSON lu
 
 ## Ổn định giữa các lần chạy
 
-Chỉ ba trường sau **thay đổi** giữa hai lần chạy trên cùng file byte, cùng
-`--methods`, cùng bản build và cùng ngưỡng:
+Các trường dưới đây mô tả từng lần chạy. Khi kiểm tra tính lặp lại, tách chúng khỏi phần so sánh bằng chứng.
 
 | Trường | Nguồn trong mã |
 |--------|-----------------|
@@ -185,15 +186,9 @@ Chỉ ba trường sau **thay đổi** giữa hai lần chạy trên cùng file 
 | `created_at` | `datetime.now(UTC).isoformat()` khi dựng report |
 | `methods[].duration_ms` | `time.perf_counter()` của từng pipeline, làm tròn xuống mili-giây |
 
-Mọi trường forensic còn lại giữ nguyên: `image_sha256`, `image_name`,
-`image_width`, `image_height`, `thresholds_hash`, `overall_verdict`,
-`limitations`, `disclaimer`, và trong từng phần tử `methods[]`: `method`,
-`verdict`, `score`, `score_definition`, `evidence`, `limitations`,
-`params_hash`, `has_mask`. Ngoại lệ duy nhất là khi lần chạy gặp lỗi lưu
-lịch sử/artifact: report thêm một cảnh báo vào `limitations` (xem
-`AnalysisService.analyze`). `tool_version` và `env.*` chỉ đổi khi đổi bản cài
-hoặc môi trường Python/OpenCV/NumPy, không đổi giữa hai lần chạy trên cùng
-máy.
+Để so sánh, ghép theo `image_sha256` và tên `method`. Đổi tên tệp có thể làm `image_name` thay đổi dù nội dung vẫn giống nhau. Kiểm tra `thresholds_hash`, `params_hash`, `tool_version` và `env`. Ghi thêm lệnh đã chạy, trọng số, chính sách fusion và các tệp đi kèm khi có. Cùng một ảnh và cùng ngưỡng chưa đủ để xác nhận hai lần chạy có điều kiện giống nhau.
+
+So sánh `limitations` trước khi kết luận điểm số thay đổi. Một lần chạy thiếu trọng số có thể không sử dụng được phương pháp tương ứng. Lỗi ghi lịch sử cũng có thể thêm cảnh báo dù phép tính trên ảnh đã hoàn tất.
 
 Tổng thời gian pipeline (wall-clock) **không** có trường ở JSON stdout; chỉ tổng `methods[].duration_ms` có thể dùng để ước lượng (không bằng wall-clock).
 

@@ -1,5 +1,7 @@
 # Hướng dẫn sử dụng — ImageGuard Forensics
 
+[Cài đặt](../README.md#chạy-thử) · [Thực hành với ảnh mẫu](first-analysis.md) · [Khắc phục sự cố](troubleshooting.md)
+
 ## Chạy app
 
 **Khuyến nghị (source):**
@@ -23,17 +25,14 @@ mới, dùng source hiện tại thay vì mặc định executable cũ đã ch�
 
 ## Phân tích qua CLI (báo cáo JSON)
 
+Ví dụ dưới dùng bảng ghép minh họa trong repo. Chạy tại thư mục gốc và thay `$anh` bằng tệp riêng khi phân tích một trường hợp thực tế.
+
 ```powershell
-.\.venv\Scripts\python.exe -m imageguard analyze <file> `
-  [--methods keypoint,block,ela] [--fusion-policy any|corroborated] [--no-persist]
+$anh = ".\docs\report\figures\chuyen_sau\03_so_khop_diem_va_khoi.png"
+.\.venv\Scripts\python.exe -m imageguard analyze $anh --methods keypoint,block --fusion-policy any --no-persist
 ```
 
-Lệnh in ra stdout cùng cấu trúc JSON mà ứng dụng lưu khi phân tích (báo cáo dấu hiệu).
-Exit 1 là `ErrorResult` đầu vào (ví dụ file không đọc được); exit 2 là lỗi
-tham số/cấu hình/model. Các mã này không phải verdict forensics trên ảnh.
-Giữa hai lần chạy trên cùng file, chỉ `report_id`, `created_at` và
-`methods[].duration_ms` có thể thay đổi; các trường forensic còn lại giữ nguyên khi cùng
-byte file, cùng `--methods`, cùng bản build và cùng ngưỡng.
+Mã thoát 0 cho biết lệnh tạo được báo cáo, kể cả khi có dấu hiệu nghi vấn. Mã 1 đi kèm đối tượng lỗi, ví dụ đường dẫn không tồn tại. Mã 2 thường chỉ ra tham số hoặc cấu hình không hợp lệ. Xem [cách xử lý JSON nhiều dòng](first-analysis.md) và [quy tắc so sánh hai lần chạy](forensic-report-schema.md#ổn-định-giữa-các-lần-chạy).
 
 Nếu đã huấn luyện mô hình DIP theo [giao thức Deepfake](deepfake-evaluation.md),
 thêm `--methods deepfake --deepfake-model <model.json> --config <thresholds.yaml>`.

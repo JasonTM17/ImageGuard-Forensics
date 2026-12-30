@@ -4,10 +4,17 @@
 
 Để chạy thử, bắt đầu từ trang dự án. Khi trích số liệu, đọc điều kiện lấy mẫu và giới hạn của từng nghiên cứu. Các báo cáo và slide phản ánh phiên bản tại thời điểm biên soạn.
 
+## Lộ trình đọc
+
+- **Lần đầu dùng ứng dụng** — thực hiện [bài phân tích ảnh mẫu](first-analysis.md), sau đó mở [lịch sử và thư mục đầu ra](database.md).
+- **Phát triển tính năng** — theo dõi [vòng đời một ảnh](architecture.md#vòng-đời-một-ảnh), kiểm tra [JSON đầu ra](forensic-report-schema.md) và chọn [bộ kiểm thử](testing-strategy.md).
+- **Chuẩn bị báo cáo** — xem [các phương pháp](algorithms.md), [giới hạn phép đo](limitations.md) và [kết quả CASIA](casia-formal-evidence-summary.md).
+
 ## Bắt đầu và vận hành
 
 | Tài liệu | Nội dung |
 | --- | --- |
+| [Bài thực hành đầu tiên](first-analysis.md) | Đọc kết quả trên ảnh mẫu, đối chiếu SHA-256 và mở lại tệp đã lưu |
 | [Sử dụng GUI và CLI](user-guide.md) | Vận hành GUI/CLI, verdict, Enhance, ingest |
 | [Ứng dụng thực tiễn](ung-dung-thuc-tien.md) | Ứng dụng thực tiễn, Giám sát họp trực tuyến, 8 bối cảnh, bản đồ môn Xử lý ảnh & kịch bản demo 7 phút |
 | [Thu nhận camera](camera-dialog.md) | Luồng hộp thoại camera, worker và hủy thao tác |
@@ -21,14 +28,14 @@
 | Tài liệu | Nội dung |
 | --- | --- |
 | [Kiến trúc hệ thống](architecture.md) | Ranh giới thành phần, sơ đồ luồng xử lý và lưu trữ |
-| [Thiết kế giao diện](ui-design.md) | Tab, worker, overlay, wording |
-| [Giao diện dịch vụ](service-interface.md) | Analysis / History / Eval services |
-| [Cơ sở dữ liệu](database.md) | SQLite, artifact store |
+| [Thiết kế giao diện](ui-design.md) | Các tab, tác vụ nền và lớp hiển thị bằng chứng |
+| [Giao diện dịch vụ](service-interface.md) | Phân tích, tra lịch sử và đánh giá |
+| [Cơ sở dữ liệu](database.md) | Sơ đồ quan hệ, truy vấn SQLite và xử lý thiếu tệp kết quả |
 | [Cấu trúc báo cáo](forensic-report-schema.md) | Hợp đồng JSON stdout của lệnh `analyze` |
 | [Bảo mật và xử lý lỗi](security-error-handling.md) | safe_open, giới hạn tài nguyên |
-| [Quyết định thiết kế](decisions.md) | Nhật ký quyết định kiến trúc (ADR-001 → ADR-055) kèm số liệu đo thực nghiệm |
+| [Quyết định thiết kế](decisions.md) | Các quyết định kiến trúc và cơ sở thực nghiệm |
 | [Môi trường](environment.md) | Phiên bản runtime đã xác minh |
-| [Chiến lược kiểm thử](testing-strategy.md) | Kim tự tháp test, determinism, lệnh pytest |
+| [Chiến lược kiểm thử](testing-strategy.md) | Chạy pytest, đọc kết quả GitHub Actions và phân loại bài bị bỏ qua |
 | [Hiệu năng](performance.md) | Thời gian wall-clock đo trên một máy |
 | [Đóng gói](packaging.md) | PyInstaller; giới hạn build `.exe` |
 
