@@ -8,12 +8,12 @@
 
 ImageGuard Forensics is a desktop application for reviewing digital images, video files, camera captures and shared meeting tabs. Start with a single image even if you have no reference original. Inspect matching point pairs, switch between masks and heatmaps, or use the command line to retrieve the underlying evidence as JSON.
 
-![The analysis window shows an overlay on a street photograph, method selection and a result panel on the right](report/figures/v2/fig_10_gui_analyze_current.png)
+![The analysis window shows an overlay on a street photograph, method selection and a result panel on the right](assets/en/analysis.png)
 
 > [!IMPORTANT]
 > A highlighted region is a lead for inspection. Repeating architecture, recompression, poor lighting and small face crops can all affect the result. A score alone cannot establish authenticity, intent or identity.
 
-This guide uses English explanations alongside the Vietnamese labels shown in the application. The screenshots come from the project. Most linked research notes and detailed guides are in Vietnamese.
+The illustrations use English labels for this guide. The desktop application uses Vietnamese. Most linked research notes and detailed guides are in Vietnamese.
 
 ## Choose a workflow
 
@@ -196,9 +196,9 @@ For a JPEG compression study, start with the JPEG you received. Converting a PNG
 
 ### Copy-move analysis
 
-![Four panels show the original, the pasted region, the keypoint mask and the block mask](report/figures/chuyen_sau/03_so_khop_diem_va_khoi.png)
+![Four panels show the original, the pasted region, the keypoint mask and the block mask](assets/en/copy-move.png)
 
-1. Compare the first two panels. The green outline in the second marks the pasted region.
+1. Compare the first two panels. The outline in the second marks the pasted region.
 2. Read the red masks in the last two panels separately. Keypoint looks for local features that move together. Block looks for similar frequency patterns with the same displacement.
 3. Look for a plausible source and destination. In a building facade, several identical windows may already have been present at capture time.
 4. If only Keypoint raises an alert, inspect the pair visualization and check the fusion policy before citing the overall result.
@@ -207,7 +207,7 @@ See the [Keypoint study](algorithms/02-keypoint.md), [Block study](algorithms/03
 
 ### Splice localization
 
-![Original scene, composite with a circular object, TruFor localization and reference overlay](report/figures/chuyen_sau/05_dinh_vi_cat_ghep_trufor.png)
+![Original scene, composite with a circular object, TruFor localization and reference overlay](assets/en/splice.png)
 
 The circular object appears in the second panel. The third shows TruFor's highlighted region. In the last panel, compare the red prediction with the green reference boundary. Look for both spillover beyond the outline and missed pixels inside it.
 
@@ -225,13 +225,13 @@ Choose a clip you have permission to analyze. This example limits the sample cou
 & $py -m imageguard video ".\clip.mp4" --methods deepfake_effort,deepfake_physics,deepfake_screen --max-frames 48
 ```
 
-![Two webcam recordings at one second, with a face box and the corresponding alert row on the edited version](report/figures/chuyen_sau/02_doi_chieu_video_deepfake.png)
+![Two webcam recordings at one second, with a face box and the corresponding alert row on the edited version](assets/en/video.png)
 
 In this example, seek to **1.0 seconds** and compare the frames immediately before and after it. Check motion, lighting and focus. The CLI emits a `VideoScanReport` and leaves still-image history unchanged. Use `suspicious_timestamps_s` to find review points.
 
 ### Facial signal maps
 
-![Original webcam image, edited face and a CFA/SRM signal map over the face](report/figures/chuyen_sau/04_ban_do_dau_hieu_cfa_srm.png)
+![Original webcam image, edited face and a CFA/SRM signal map over the face](assets/en/face-signals.png)
 
 Compare the same facial region across all three panels. Brighter areas in the last panel show stronger local signals. Color filter array (CFA) traces and spatial rich model (SRM) noise residuals can also change with lighting, compression or camera processing. Check the source footage and neighboring frames before attributing a difference to manipulation.
 
@@ -255,7 +255,7 @@ Only monitor meetings with permission. Clear **Lưu khung nghi vấn** (Save sus
 3. Keep both tabs open. Use **Xem kết quả** (View results) to inspect an alert and **Xem trực tiếp** (Live view) to return to the feed.
 4. Stop sharing before navigating the shared tab elsewhere. The receiver cannot verify that tab's URL. If frames stop arriving, the application waits for the shared source.
 
-![Meeting Guard with a preview, source controls, detector choices and a timestamped alert table](assets/meeting_guard_ui.png)
+![Meeting Guard with a preview, source controls, detector choices and a timestamped alert table](assets/en/meeting.png)
 
 Read the time and status in the bottom table. Match the marked face to the source selected on the right. Several crops from the same frame still represent one observation.
 
