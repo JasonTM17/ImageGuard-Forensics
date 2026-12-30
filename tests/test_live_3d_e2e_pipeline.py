@@ -521,9 +521,14 @@ def test_virtual_camera_never_publishes_raw_face_in_either_pipeline(
         assert pub.sent[-1][1] is False
         assert np.array_equal(pub.sent[-1][0], swapped)
         dlg._last_pasted_at = now - 0.30
+        assert dlg._virtual_frame_deadline(swapped) <= now
         dlg._send_virtual_camera(swapped, allow_frozen=True)
         assert pub.sent[-1][1] is True
         dlg._last_pasted_at = now
+        dlg._live_comp_texture = (gen - 1, 2, now)
+        dlg._send_virtual_camera(swapped, allow_frozen=True)
+        assert pub.sent[-1][1] is True
+        dlg._live_comp_texture = (gen, 2, now)
         dlg._last_pasted_gen = gen - 1
         dlg._send_virtual_camera(swapped, allow_frozen=True)
         assert pub.sent[-1][1] is True

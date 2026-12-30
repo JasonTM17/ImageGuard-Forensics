@@ -611,6 +611,7 @@ def test_physics_per_face_keeps_original_detection_indices(monkeypatch):
         ((110, 10, 10, 10), 0.99, np.zeros((5, 2))),
         ((220, 10, 80, 80), 0.99, np.zeros((5, 2))),
     ]
+    monkeypatch.setattr(phys, "yunet_integrity_error", lambda: None)
     monkeypatch.setattr(phys, "detect_faces_details", lambda *_a, **_k: faces)
     monkeypatch.setattr(phys, "_merge_face_overlays", lambda *_a, **_k: (None, None))
 

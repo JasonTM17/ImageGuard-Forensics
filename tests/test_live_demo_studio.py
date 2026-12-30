@@ -2640,6 +2640,8 @@ def test_live_tracking_loss_keeps_preview_moving_and_uses_vcam_waiting_frame(
     dlg._live_running.set()
     dlg._cam_reader_thread = threading.Thread()
     pasted = np.full((120, 160, 3), 155, np.uint8)
+    # Count one send per tick. Driver refreshes are tested in test_latest_virtual_camera.
+    dlg._vcam = vc.LatestVirtualCameraPublisher(standby=None)
     comp_results = iter([(pasted, "pasted"), (None, "held"), (pasted, "pasted")])
 
     class FakeCompositor:
@@ -2712,6 +2714,7 @@ def test_live_neural_worker_replaces_pending_frame_on_source_change(
     dlg = LiveDemoStudioDialog(analysis)
     qtbot.addWidget(dlg)
     dlg._live_running.set()
+    monkeypatch.setattr("imageguard.evaluation.neural_swap.neural_swap_error", lambda _m=None: None)
     monkeypatch.setattr(dlg, "_get_realtime_swapper", lambda path, **_kw: FakeSwapper(path))
     old_donor, new_donor = tmp_path / "old.png", tmp_path / "new.png"
     old_donor.touch()
@@ -2780,6 +2783,7 @@ def test_live_neural_worker_registers_yunet_anchor_semantics(
     dlg = LiveDemoStudioDialog(analysis)
     qtbot.addWidget(dlg)
     dlg._live_running.set()
+    monkeypatch.setattr("imageguard.evaluation.neural_swap.neural_swap_error", lambda _m=None: None)
     monkeypatch.setattr(dlg, "_get_realtime_swapper", lambda path, **_kw: FakeSwapper())
     donor = tmp_path / "d.png"
     donor.write_bytes(b"x")

@@ -192,7 +192,6 @@ _LIVE_MAX_DET_LAG_FRAMES = 5
 _LIVE_FOREGROUND_LOST_FRAMES = 12
 _LIVE_MESH_ERROR_LIMIT = 5
 _LIVE_FROZEN_HOLD_MAX_S = 0.25
-_VCAM_SMOOTH_HOLD_MAX_S = 1.5
 _TRACKING_DELAY = "Đang cập nhật khuôn mặt theo khung hình mới…"
 _TRACKING_TURN = "Tạm dừng ghép. Hãy quay mặt về phía camera."
 _TRACKING_ALIGN = "Đang căn mặt theo camera…"
@@ -2603,10 +2602,9 @@ class LiveDemoStudioDialog(QDialog):
 
     def _virtual_frame_deadline(self, frame: np.ndarray) -> float:
         now = time.perf_counter()
-        expires = now + _VCAM_SMOOTH_HOLD_MAX_S
-        if frame is self._last_pasted_frame:
-            expires = min(expires, self._last_pasted_at + _VCAM_SMOOTH_HOLD_MAX_S)
-        return expires
+        # Refreshing the driver must not renew the age of a cached paste.
+        origin = min(now, self._last_pasted_at) if frame is self._last_pasted_frame else now
+        return origin + _LIVE_FROZEN_HOLD_MAX_S
 
     def _send_virtual_camera(
         self, frame_bgr: np.ndarray, *, allow_frozen: bool = False,
@@ -2633,17 +2631,10 @@ class LiveDemoStudioDialog(QDialog):
         # the exact cached paste at publication, even when the caller set a flag.
         publishable = self._live_swap_ready
         if allow_frozen:
-            now = time.perf_counter()
             publishable = (
-                frame_bgr is self._frozen_live_frame(
+                not self._live_black_warning
+                and frame_bgr is self._frozen_live_frame(
                     self._live_swap_gen, self._live_processed_seq, allow_guard_holds=True,
-                )
-                or (
-                    not self._live_black_warning
-                    and self._last_pasted_frame is not None
-                    and frame_bgr is self._last_pasted_frame
-                    and self._last_pasted_gen == self._live_swap_gen
-                    and 0.0 <= now - self._last_pasted_at <= _VCAM_SMOOTH_HOLD_MAX_S
                 )
             )
         if not publishable:
