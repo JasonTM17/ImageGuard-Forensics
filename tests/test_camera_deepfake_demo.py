@@ -163,12 +163,12 @@ def test_camera_control_full_run_offline(tmp_path: Path, monkeypatch) -> None:
     assert reloaded["evidence_files"]["plate"] == "camera_control_plate.png"
 
 
+# These failure paths stop before inference. Only the model readiness check is simulated.
 def test_camera_control_camera_failure_is_value_error(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    if yunet_integrity_error() is not None:
-        pytest.skip("Thiếu mô hình YuNet ONNX")
+    monkeypatch.setattr("imageguard.evaluation.camera_deepfake_demo.yunet_integrity_error", lambda: None)
 
     def _boom(_idx, _warmup, _count, _interval):
         raise RuntimeError("camera bị chiếm dụng")
@@ -195,8 +195,7 @@ def test_camera_control_camera_failure_is_value_error(
 
 
 def test_camera_control_validates_arguments(tmp_path: Path, monkeypatch) -> None:
-    if yunet_integrity_error() is not None:
-        pytest.skip("Thiếu mô hình YuNet ONNX")
+    monkeypatch.setattr("imageguard.evaluation.camera_deepfake_demo.yunet_integrity_error", lambda: None)
 
     def _no_call(*_a, **_k):  # pragma: no cover - không được gọi tới
         raise AssertionError("burst reader phải không bị gọi khi validate fail")
