@@ -21,7 +21,7 @@
 | [Quét video](video-deepfake-scan.md) | Quét Deepfake từng khung trên video: CLI/GUI, contract JSON, luật verdict |
 | [Tiếp nhận ảnh theo thư mục](ingest.md) | Quét thư mục và ghi nhật ký tiếp nhận |
 | [Khắc phục sự cố](troubleshooting.md) | Khắc phục sự cố trên Windows |
-| [English summary](README.en.md) | English summary |
+| [English README](README.en.md) | Hướng dẫn tiếng Anh, hình ảnh, thuật toán, sơ đồ kiến trúc và ví dụ CLI |
 
 ## Kiến trúc và phát triển
 
