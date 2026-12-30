@@ -123,6 +123,29 @@ Cùng nội dung ảnh có thể được phân tích lại bằng cấu hình k
 
 Với ảnh ghép camera, giữ thông tin bố cục khi lưu. Hai nguồn có thể khác chiều rộng, nên chia đôi ảnh theo tọa độ giữa có thể cắt sai vùng. Xem [hướng dẫn camera](user-guide.md) và [quét video](video-deepfake-scan.md).
 
+## Camera ảo và thời hạn giữ khung
+
+Trong chế độ ghép mặt trực tiếp, ảnh xem trước và ảnh chuyển đến thiết bị ảo có mục đích khác nhau. Khi mất dấu, người vận hành có thể cần nhìn thấy chuyển động để chỉnh lại vị trí. Đầu ra camera ảo chỉ được dùng khung ghép hợp lệ hoặc bảng chờ.
+
+```mermaid
+flowchart TD
+    A["Kết quả dựng hình"] --> B{"Có khung ghép mới hợp lệ?"}
+    B -->|Có| C["Gửi khung ghép mới"]
+    B -->|Không| D{"Còn được phép giữ khung cũ?"}
+    D -->|Có| E["Dùng lại đúng khung đã ghép"]
+    D -->|Không| F["Gửi bảng chờ"]
+    C --> G["Bộ phát kiểm tra hạn trước khi gửi"]
+    E --> G
+    G -->|Hết hạn| F
+    G -->|Còn hạn| H["Gửi đến thiết bị ảo"]
+```
+
+[LiveDemoStudioDialog](../src/imageguard/ui/widgets/live_demo_dialog.py) kiểm tra lại nguồn, thời điểm ghép và dữ liệu dựng hình trước khi cho phép giữ một khung. Ngân sách giữ tối đa là **250 ms**. Khung có thể bị loại sớm hơn nếu đổi nguồn, dữ liệu dựng hình đã cũ hoặc camera báo ảnh đen.
+
+Ví dụ, nếu khung được ghép tại mốc 0 ms rồi được dùng lại ở mốc 180 ms, thời gian còn lại tối đa là 70 ms. [Bộ phát](../src/imageguard/evaluation/virtual_camera.py) kiểm tra hạn trước khi gửi, kể cả sau khi mở thiết bị chậm. Mỗi lần gửi lại vẫn dùng hạn ban đầu. Đây là giới hạn trong ứng dụng, không phải cam kết về độ trễ hiển thị ở máy người nhận.
+
+Xem [kiểm thử chuyển trạng thái](../tests/test_live_3d_e2e_pipeline.py) và [kiểm thử làm mới thiết bị](../tests/test_latest_virtual_camera.py) để phân biệt một lần dựng hình với nhiều lần gửi.
+
 ## Giám sát tab
 
 ```mermaid
