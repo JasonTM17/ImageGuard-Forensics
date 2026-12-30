@@ -25,12 +25,16 @@ Dùng bản sao sạch trong thư mục thử nghiệm riêng, không chép `dat
 py -3.13 -m venv .venv
 $py = ".\.venv\Scripts\python.exe"
 & $py -m pip install -e ".[dev,lama]"
+& $py -m pip install scikit-learn==1.8.0
 $env:QT_QPA_PLATFORM = "offscreen"
+$env:IMAGEGUARD_TEST_SHM_SOAK = "1"
 & $py -m ruff check src tests scripts
-& $py -m pytest -q -ra
+& $py -m pytest -q -rs
 ```
 
-Tùy chọn `-ra` liệt kê nguyên nhân bỏ qua hoặc lỗi ở cuối phiên. Khi cần tái hiện chính xác một job, dùng phiên bản Python và các gói đã ghim trong bước cài đặt của [ci.yml](../.github/workflows/ci.yml). Job đo độ phủ còn cài `pytest-cov`.
+Tùy chọn `-rs` liệt kê nguyên nhân bỏ qua ở cuối phiên. Khi cần tái hiện chính xác một job, dùng phiên bản Python và các gói đã ghim trong bước cài đặt của [ci.yml](../.github/workflows/ci.yml). Job đo độ phủ còn cài `pytest-cov`.
+
+Hai thiết lập chỉ phục vụ kiểm thử chuyên sâu. [Bộ kiểm tra chỉ số](../tests/test_deepfake_metrics.py) dùng scikit-learn làm kết quả tham chiếu cho AUC, AP, TPR tại mức FPR cho trước và EER. [Kiểm thử bộ nhớ dùng chung](../tests/test_shm_transport_and_trt_lifecycle.py) dùng biến `IMAGEGUARD_TEST_SHM_SOAK=1` để khởi động 50 tiến trình con lần lượt, kiểm tra cả thoát bình thường, lỗi và buộc dừng. Ứng dụng desktop không cần hai thiết lập này để khởi động.
 
 ### Chọn phép thử theo phần đã sửa
 
@@ -47,6 +51,19 @@ Ví dụ chạy riêng hai phép thử camera ảo. Dấu nháy giữ nguyên t�
 ```powershell
 & $py -m pytest -q "tests/test_live_3d_e2e_pipeline.py::test_virtual_camera_never_publishes_raw_face_in_either_pipeline" "tests/test_latest_virtual_camera.py::test_obs_refresh_stops_at_deadline_and_resumes_without_reopening"
 ```
+
+## Đọc cảnh báo và các bài bị bỏ qua
+
+Trên GitHub, mở **Actions → ci → lần chạy → job → Pytest** và tìm `SKIPPED [`. Số trong ngoặc vuông là số trường hợp dùng chung một lý do tại vị trí đó. Cộng các số này trong từng job. Cộng cả ba job sẽ đếm lặp các bài chạy trên nhiều môi trường.
+
+| Điều kiện còn thiếu | Cách đối chiếu |
+| --- | --- |
+| Trọng số hoặc ảnh, video chuẩn | Kiểm tra tên tài nguyên trong lý do bỏ qua và [điều kiện sử dụng mô hình](third-party-models.md). Một số bài cần đồng thời mô hình và mẫu có nhãn. |
+| Thiết bị thu hình | [Kiểm thử chọn nguồn](../tests/test_camera_source_selection.py) cần camera thật, riêng thao tác chuyển nguồn cần ít nhất hai camera. |
+| API của hệ điều hành | DirectShow và junction của Windows cần được đối chiếu trên job Windows. Xem [kiểm thử nguồn OBS](../tests/test_studio_obs_sources.py). |
+| Dữ liệu đánh giá cục bộ | Mẫu tổng hợp đủ cho kiểm tra công thức. Đối chiếu trên tập thật cần đúng tệp chia tập và nhãn theo [chiến lược dữ liệu](dataset-strategy.md). |
+
+**Ví dụ về cảnh báo có chủ đích.** [Kiểm thử ảnh chụp liên tiếp](../tests/test_camera_burst_capture.py) tạo tiêu đề PNG khai báo 10.000 × 10.000 pixel. Pillow phải phát `DecompressionBombWarning` và ứng dụng phải trả `TOO_MANY_PIXELS` trước khi giải mã. Phép thử kiểm tra cả hai tín hiệu trong phạm vi một lần đọc. Các cảnh báo ngoài dự kiến vẫn được báo như bình thường.
 
 ## Chẩn đoán lỗi chỉ xuất hiện trên CI
 
