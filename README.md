@@ -4,14 +4,84 @@
 
 **Phân tích dấu hiệu chỉnh sửa ảnh, định vị vùng nghi vấn và sàng lọc khuôn mặt trên video, camera hoặc màn hình cuộc họp.**
 
-[Chạy thử](#chạy-thử) · [Bài thực hành](docs/first-analysis.md) · [Kiến trúc](docs/architecture.md) · [Hướng dẫn sử dụng](docs/user-guide.md) · [Thư viện tài liệu](docs/README.md) · [English](docs/README.en.md)
+[Mô tả kỹ thuật](#mô-tả-kỹ-thuật) · [Chạy thử](#chạy-thử) · [Bài thực hành](docs/first-analysis.md) · [Kiến trúc](docs/architecture.md) · [Hướng dẫn sử dụng](docs/user-guide.md) · [Thư viện tài liệu](docs/README.md) · [English](docs/README.en.md)
 
-ImageGuard là ứng dụng desktop viết bằng Python và PySide6. Bạn có thể mở ảnh để xem vùng bị sao chép, quét video để tìm mốc cần xem lại hoặc dùng CLI để lấy báo cáo JSON. Với mỗi cảnh báo, hãy kiểm tra phương pháp đã chạy, vùng ảnh liên quan và cảnh báo về chất lượng đầu vào.
+ImageGuard là ứng dụng desktop hỗ trợ kiểm tra dấu hiệu chỉnh sửa ảnh và video. Với một ảnh đơn, bạn có thể tìm các vùng có cấu trúc trùng lặp, xem cặp điểm tương ứng và đối chiếu bản đồ bất thường. Với video hoặc cuộc họp, bạn có thể tìm khung hình và khuôn mặt cần xem lại. CLI xuất JSON để đối chiếu kết quả giữa các lần chạy.
 
 ![Giao diện phân tích với lớp màu phủ lên ảnh đường phố và bảng kết quả bên phải](docs/report/figures/v2/fig_10_gui_analyze_current.png)
 
 > [!IMPORTANT]
 > Vùng màu cho biết nơi cần kiểm tra. Họa tiết lặp, nén lại hoặc khuôn mặt quá nhỏ có thể làm sai lệch kết quả. Không dùng một điểm số để kết luận ảnh là thật, giả hay xác định danh tính người tham gia.
+
+## Mô tả kỹ thuật
+
+ImageGuard xử lý hai câu hỏi khác nhau. **Phát hiện** cho biết phép thử nào tìm thấy dấu hiệu đáng xem lại. **Định vị** cho biết dấu hiệu nằm ở vùng ảnh, khuôn mặt hoặc thời điểm nào. Một bộ dò có thể trả điểm cho cả ảnh mà không tạo được mặt nạ đủ tin cậy để khoanh vùng.
+
+Ứng dụng dùng **Python, PySide6, NumPy và OpenCV**. Giao diện và CLI cùng gọi [dịch vụ phân tích](src/imageguard/services/analysis_service.py) cho ảnh tĩnh. Phần tính toán nằm trong [forensics](src/imageguard/forensics/) và có thể chạy độc lập với giao diện Qt. Các mô hình học sâu tùy chọn chạy qua ONNX Runtime. Phép thử Keypoint, Block và ELA chạy được khi chưa tải trọng số.
+
+| Dấu hiệu cần tìm | Phương pháp | Bằng chứng cần kiểm tra |
+| --- | --- | --- |
+| Một chi tiết xuất hiện ở nhiều vị trí trong cùng ảnh | SIFT hoặc ORB, ghép cặp và kiểm tra hình học bằng RANSAC | Cặp điểm, số cặp phù hợp với phép biến đổi, mặt nạ hai phía |
+| Một vùng được dịch sang vị trí khác | DCT trên khối chồng lấn và bỏ phiếu theo vectơ dịch | Hướng dịch lặp lại, số phiếu và tỷ lệ diện tích mặt nạ |
+| Nén JPEG không đồng đều | ELA ở nhiều mức chất lượng | Bản đồ sai khác sau nén lại và phân vị thứ 99 của cường độ sai khác |
+| Vùng ảnh có dấu hiệu cắt ghép | TruFor, kết hợp thông tin màu và dấu vết nhiễu | Điểm toàn ảnh, bản đồ bất thường và độ tin cậy theo điểm ảnh |
+| Bất thường trên khuôn mặt | Định vị bằng YuNet, đối chiếu tín hiệu xử lý ảnh và các bộ phân loại được chọn | Vị trí mặt, điểm theo phương pháp, chất lượng vùng cắt và mốc thời gian |
+
+<details>
+<summary><strong>1. Từ tệp ảnh đến hệ tọa độ của mặt nạ</strong></summary>
+
+[Hàm mở ảnh](src/imageguard/core/io.py) kiểm tra kích thước tệp, chữ ký định dạng và kích thước khai báo trong phần đầu ảnh trước khi giải mã toàn bộ. Cấu hình mặc định giới hạn tệp ở **100 MiB** và ảnh ở **80 triệu pixel**. Ứng dụng tính SHA-256 trên chuỗi byte gốc và áp dụng hướng xoay EXIF cho ảnh dùng để phân tích.
+
+Hai thông tin này phục vụ hai việc riêng. SHA-256 giúp đối chiếu tệp đầu vào giữa các lần chạy. Kích thước sau xoay là mốc để căn mặt nạ lên ảnh hiển thị. Khi thuật toán dùng bản thu nhỏ, mặt nạ được đưa về kích thước ảnh sau xoay. Phóng mặt nạ lên không khôi phục được chi tiết đã mất trong lúc thu nhỏ.
+
+Ví dụ, nếu một vùng chỉ rộng 8 pixel trên ảnh có cạnh dài 3.072 pixel, khi thu cạnh đó về 768 pixel, vùng này chỉ còn rộng khoảng 2 pixel. Đây là một lý do để xem lại ảnh ở độ phân giải ban đầu khi nghi có chỉnh sửa nhỏ.
+
+</details>
+
+<details>
+<summary><strong>2. Copy-move bằng điểm đặc trưng và kiểm tra hình học</strong></summary>
+
+[Keypoint](src/imageguard/forensics/keypoint/pipeline.py) tìm các điểm đặc trưng trên ảnh xám rồi mô tả vùng lân cận của từng điểm. SIFT là lựa chọn mặc định. Có thể chọn ORB trong cấu hình. Việc đối chiếu diễn ra **trong cùng một ảnh**, nên không cần ảnh gốc tham chiếu để tìm ứng viên.
+
+1. [Bộ ghép cặp](src/imageguard/forensics/keypoint/matchers.py) loại chính điểm truy vấn và so khoảng cách đến hai ứng viên gần nhất. Với ngưỡng mặc định, ứng viên đầu phải thỏa `d₁ < 0,8 × d₂`. Cặp quá gần nhau về vị trí cũng bị loại.
+2. [Bước xác minh](src/imageguard/forensics/keypoint/geo_verify.py) dùng RANSAC để tìm phép biến đổi affine giải thích được nhiều cặp. Các cặp còn lại có thể được nhóm theo độ dịch chuyển để kiểm tra thêm những vùng sao chép độc lập.
+3. Điểm số đếm các cặp phù hợp với hình học đã ước lượng. Khi có đủ đặc trưng, dưới 4 cặp tương ứng với `no_indication`, từ 4 đến 9 cặp là `inconclusive`, từ 10 cặp trở lên đạt ngưỡng nghi vấn ban đầu.
+
+**Ngoại lệ quan trọng.** Nếu có dưới 50 điểm đặc trưng, phương pháp có thể thiếu dữ liệu để kết luận. Nếu mặt nạ phủ hơn một nửa ảnh, hệ thống chuyển kết quả Keypoint về `inconclusive` vì họa tiết lặp tự nhiên có thể tạo rất nhiều cặp khớp. Mặt nạ bao gồm cả hai phía của cặp, nên không tự xác định được phía nào được sao chép trước.
+
+</details>
+
+<details>
+<summary><strong>3. Copy-move bằng khối DCT và bỏ phiếu theo độ dịch chuyển</strong></summary>
+
+[Block](src/imageguard/forensics/block/pipeline.py) dùng bản làm việc có cạnh dài tối đa 768 pixel theo cấu hình mặc định. [Bộ trích đặc trưng](src/imageguard/forensics/block/dct_blocks.py) trượt cửa sổ 16 × 16 pixel từng bước một pixel, loại khối quá phẳng và giữ 24 hệ số DCT đầu theo thứ tự zigzag sau lượng tử hóa. Cách biểu diễn này ưu tiên các thành phần tần số thấp.
+
+[Bộ bỏ phiếu](src/imageguard/forensics/block/voting.py) sắp xếp các vector đặc trưng, tìm những khối tương tự và xét độ dịch giữa từng cặp. Ví dụ, từ tọa độ (40, 60) đến (120, 90), độ dịch là (80, 30). Nếu nhiều cặp lân cận cùng cho độ dịch này, chúng cung cấp bằng chứng về một vùng được dịch chuyển nhất quán.
+
+Theo cấu hình mặc định, một độ dịch cần ít nhất 8 phiếu. Sau khi dựng mặt nạ, điểm Block bằng **số pixel thuộc mặt nạ chia cho tổng số pixel ảnh**. Mặt nạ khác rỗng nhưng phủ dưới 1% cho kết quả chưa đủ bằng chứng. Từ 1% trở lên đạt ngưỡng nghi vấn của Block. Phép xoay, lật hoặc đổi tỷ lệ có thể làm mất sự tương ứng giữa các khối.
+
+</details>
+
+<details>
+<summary><strong>4. Phân biệt dấu vết nén JPEG, cắt ghép và bất thường trên mặt</strong></summary>
+
+- [ELA](src/imageguard/forensics/auxiliary/ela.py) nén lại JPEG ở các mức chất lượng 75, 85, 90 và 95, khuếch đại sai khác rồi tổng hợp thành bản đồ. Phân vị thứ 99 mô tả phần có sai khác lớn. Biên chữ và vật thể tương phản cao cũng dễ nổi bật. ELA chỉ cung cấp tín hiệu bổ trợ.
+- [TruFor](src/imageguard/forensics/ml/splicing_trufor.py) tách điểm phát hiện toàn ảnh khỏi thông tin định vị. Khi đọc bản đồ, đối chiếu vùng bất thường với độ tin cậy ở chính vùng đó. Tỷ lệ diện tích được tô và điểm phát hiện toàn ảnh là hai đại lượng khác nhau.
+- [Phân tích từng khuôn mặt](src/imageguard/forensics/ml/deepfake_physics.py) khảo sát các dấu vết như nội suy màu, nhiễu dư và chênh lệch phổ tần số giữa các vùng. Trên ảnh nhiều người, cần giữ liên kết giữa điểm và khung bao của từng mặt. Với nguồn họp, [bước đối chiếu](src/imageguard/forensics/video/meeting.py) dùng vị trí chồng lấp để tránh ghép nhầm bằng chứng của hai người.
+- [Quét video](src/imageguard/forensics/video/scan.py) phân bố các mốc lấy mẫu trên chiều dài tệp khi biết tổng số khung. Nếu một khung mờ, bộ quét có thể tìm khung nét hơn trong phạm vi cho phép. Hãy dùng thời điểm thực tế trong báo cáo để tua lại. Một đoạn chỉnh sửa ngắn giữa hai mốc có thể bị bỏ qua.
+
+</details>
+
+<details>
+<summary><strong>5. Tổng hợp bằng chứng và tái kiểm tra kết quả</strong></summary>
+
+[Hàm tổng hợp](src/imageguard/forensics/fusion.py) xét trạng thái của từng phương pháp. Điểm Keypoint là số cặp, điểm Block là tỷ lệ diện tích và điểm ELA là cường độ sai khác. Lấy trung bình ba số này sẽ làm mất ý nghĩa của từng phép đo.
+
+Ví dụ, Keypoint có 12 cặp đã xác minh và mặt nạ nhỏ hơn 50%, còn Block có đủ khối để đối chiếu nhưng không tìm thấy vùng phù hợp. Nếu chỉ xét hai kết quả khả dụng này, chính sách `any` giữ cảnh báo Keypoint. Chính sách `corroborated` chuyển kết quả chung về `inconclusive` do thiếu bằng chứng hỗ trợ. Kết quả riêng của hai phương pháp vẫn được giữ để kiểm tra lại.
+
+Các ngưỡng trên mô tả [cấu hình mặc định](configs/thresholds.yaml). Khi trích kết quả, ghi cả `image_sha256`, `report_id`, `thresholds_hash`, chính sách tổng hợp và phiên bản mô hình. [Bài thực hành](docs/first-analysis.md) hướng dẫn cách đọc các trường này và tìm mặt nạ tương ứng trong [kho kết quả](docs/database.md).
+
+</details>
 
 ## Bắt đầu theo nhu cầu
 
