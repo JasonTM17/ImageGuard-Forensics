@@ -19,7 +19,9 @@ import pytest
 try:
     from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
     _HAS_SKLEARN = True
-except ImportError:  # pragma: no cover - sklearn không bắt buộc trong .venv CPU app
+except ModuleNotFoundError as exc:  # pragma: no cover - sklearn không bắt buộc trong .venv CPU app
+    if exc.name != "sklearn":
+        raise  # A broken installation must not silently skip the reference checks.
     average_precision_score = roc_auc_score = roc_curve = None  # type: ignore[assignment]
     _HAS_SKLEARN = False
 

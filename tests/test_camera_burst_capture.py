@@ -11,6 +11,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
+from PIL import Image, PngImagePlugin
 
 from imageguard.ingest import camera as camera_mod
 from imageguard.ingest.camera_burst import capture_device_burst, load_burst_frames
@@ -91,7 +92,9 @@ def test_frame_count_outside_range_is_rejected(tmp_path: Path) -> None:
         capture_device_burst(0, tmp_path, frame_count=3)
 
 
-def test_load_burst_rejects_declared_pixel_bomb_before_decode(tmp_path: Path) -> None:
+def test_load_burst_rejects_declared_pixel_bomb_before_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def png_header(width: int, height: int) -> bytes:
         ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
         return (
@@ -121,7 +124,15 @@ def test_load_burst_rejects_declared_pixel_bomb_before_decode(tmp_path: Path) ->
         }),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="TOO_MANY_PIXELS"):
+    def reject_decode(*_args, **_kwargs):
+        pytest.fail("An oversized PNG must be rejected during the header probe")
+
+    monkeypatch.setattr(PngImagePlugin.PngImageFile, "load", reject_decode)
+    # This synthetic header crosses both Pillow's warning threshold and our 80 MP cap.
+    with (
+        pytest.warns(Image.DecompressionBombWarning, match="100000000 pixels"),
+        pytest.raises(ValueError, match="TOO_MANY_PIXELS"),
+    ):
         load_burst_frames(manifest)
 
 
